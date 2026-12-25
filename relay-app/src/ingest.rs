@@ -1,0 +1,733 @@
+use crate::protocol::{
+    build_zip_from_entries, detect_binary, encode_archive_parts, extract_all_zip_entries,
+    extract_zip_entry, format_bytes, infer_language, infer_mime, inspect_zip_bytes, is_image_path,
+    is_media_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
+    probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler, ZipBuildEntry,
+};
+use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
+use chrono::Local;
+use ignore::WalkBuilder;
+use image::imageops::FilterType;
+use image::{DynamicImage, ImageFormat, RgbaImage};
+use std::collections::HashSet;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+const HARD_IGNORED_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".gradle",
+    ".idea",
+    ".vscode",
+    "coverage",
+];
+
+pub fn encode_rgba_to_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
+    let img = RgbaImage::from_raw(width as u32, height as u32, rgba)
+        .ok_or_else(|| "Invalid RGBA buffer dimensions".to_string())?;
+    let dyn_img = DynamicImage::ImageRgba8(img);
+    let mut cursor = Cursor::new(Vec::new());
+    dyn_img
+        .write_to(&mut cursor, ImageFormat::Png)
+        .map_err(|e| format!("Encode PNG failed: {e}"))?;
+    Ok(cursor.into_inner())
+}
+
+pub fn make_thumbnail_png(image_bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(image_bytes).ok()?;
+    let thumb = if img.width() > max_dim || img.height() > max_dim {
+        img.resize(max_dim, max_dim, FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut out = Cursor::new(Vec::new());
+    thumb.write_to(&mut out, ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+fn default_unchecked_paths(manifest: &[ArchiveEntryMeta], exclude_sensitive: bool) -> Vec<String> {
+    if !exclude_sensitive {
+        return Vec::new();
+    }
+    manifest
+        .iter()
+        .filter(|m| m.is_sensitive)
+        .map(|m| m.path.clone())
+        .collect()
+}
+
+fn first_image_thumb_from_zip(zip_bytes: &[u8], manifest: &[ArchiveEntryMeta]) -> Option<Vec<u8>> {
+    let img_meta = manifest.iter().find(|m| is_image_path(&m.path))?;
+    let raw = extract_zip_entry(zip_bytes, &img_meta.path).ok()?;
+    make_thumbnail_png(&raw, 96)
+}
+
+fn should_skip_dir_name(name: &str) -> bool {
+    HARD_IGNORED_DIRS.contains(&name)
+}
+
+fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Result<(String, Vec<ZipBuildEntry>, usize), String> {
+    let mut entries: Vec<ZipBuildEntry> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut running_bytes = 0usize;
+    let mut skipped_count = 0usize;
+
+    let inferred_title = if paths.len() == 1 {
+        paths[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("archive")
+            .to_string()
+    } else {
+        format!("files_{}", Local::now().format("%H%M%S"))
+    };
+
+    for root in paths {
+        if !root.exists() {
+            continue;
+        }
+        if root.is_file() {
+            let name = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin");
+            let rel = normalize_rel_path(name);
+            if rel.is_empty() || !seen.insert(rel.clone()) {
+                continue;
+            }
+            let bytes = std::fs::read(root)
+                .map_err(|e| format!("Read file {} failed: {e}", root.display()))?;
+            if running_bytes.saturating_add(bytes.len()) > max_total_bytes {
+                return Err(format!(
+                    "所选文件总大小超过上限 ({})，请分批或调大上限",
+                    format_bytes(max_total_bytes)
+                ));
+            }
+            running_bytes += bytes.len();
+            entries.push(ZipBuildEntry {
+                relative_path: rel,
+                bytes,
+            });
+            continue;
+        }
+
+        if root.is_dir() {
+            let root_name = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("folder")
+                .to_string();
+            let prefix_root = paths.len() > 1 || !root_name.is_empty();
+
+            let mut walker = WalkBuilder::new(root);
+            walker
+                .hidden(false)
+                .git_ignore(true)
+                .git_global(true)
+                .git_exclude(true)
+                .parents(true)
+                .filter_entry(|ent| {
+                    if ent.depth() > 0 && ent.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        if let Some(name) = ent.file_name().to_str() {
+                            if should_skip_dir_name(name) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                });
+
+            for res in walker.build() {
+                let Ok(dent) = res else {
+                    skipped_count += 1;
+                    continue;
+                };
+                if !dent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let full_path = dent.path();
+                let Ok(rel_inside) = full_path.strip_prefix(root) else {
+                    continue;
+                };
+                let rel_str = rel_inside.to_string_lossy().replace('\\', "/");
+                let combined = if prefix_root {
+                    format!("{root_name}/{rel_str}")
+                } else {
+                    rel_str
+                };
+                let clean = normalize_rel_path(&combined);
+                if clean.is_empty() || !seen.insert(clean.clone()) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(full_path) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                let file_len = meta.len() as usize;
+                if running_bytes.saturating_add(file_len) > max_total_bytes {
+                    return Err(format!(
+                        "文件夹 {} 内容总大小超过上限 ({})，已中止扫描（可在设置调大上限）",
+                        root_name,
+                        format_bytes(max_total_bytes)
+                    ));
+                }
+                let Ok(bytes) = std::fs::read(full_path) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                running_bytes += bytes.len();
+                entries.push(ZipBuildEntry {
+                    relative_path: clean,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    if entries.is_empty() {
+        return Err("未扫描到可用文件（可能均被 .gitignore 或忽略目录过滤）".to_string());
+    }
+
+    Ok((inferred_title, entries, skipped_count))
+}
+
+pub fn ingest_paths(
+    db: &mut RelayDb,
+    paths: &[PathBuf],
+    settings: &RelaySettings,
+) -> Result<(RelayItemMeta, usize), String> {
+    let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
+
+    // Single standalone image file -> store directly as Image item (fast preview & native copy!)
+    if paths.len() == 1 && paths[0].is_file() {
+        let p = &paths[0];
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let bytes = std::fs::read(p).map_err(|e| format!("读取文件失败: {e}"))?;
+        if bytes.len() > max_bytes {
+            return Err(format!(
+                "文件超过上限 {}（当前 {}）",
+                format_bytes(max_bytes),
+                format_bytes(bytes.len())
+            ));
+        }
+
+        if is_image_path(&name) {
+            let thumb = make_thumbnail_png(&bytes, 96);
+            let mime = infer_mime(&name).to_string();
+            let entry = ArchiveEntryMeta {
+                path: normalize_rel_path(&name),
+                size: bytes.len(),
+                is_binary: true,
+                is_media: true,
+                is_sensitive: is_sensitive_path(&name),
+                mime: mime.clone(),
+                language: "plaintext".to_string(),
+            };
+            let item = db.insert_item(NewItemInput {
+                kind: ItemKind::Image,
+                title: name,
+                mime,
+                raw_bytes: bytes,
+                file_count: 1,
+                media_count: 1,
+                preview_text: "图片文件".to_string(),
+                thumb_png: thumb,
+                manifest: vec![entry],
+                unchecked_paths: Vec::new(),
+            })?;
+            let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+            return Ok((item, 0));
+        }
+
+        // Single non-image binary file (e.g. PDF / DOCX / XLSX / ZIP)
+        if detect_binary(&name, &bytes) {
+            if name.to_lowercase().ends_with(".zip") {
+                if let Ok(manifest) = inspect_zip_bytes(&bytes) {
+                    let media_count = manifest.iter().filter(|m| m.is_media).count();
+                    let thumb = first_image_thumb_from_zip(&bytes, &manifest);
+                    let unchecked =
+                        default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
+                    let preview = format!(
+                        "{} 个文件{}",
+                        manifest.len(),
+                        if media_count > 0 {
+                            format!("（含 {media_count} 个图片/非文本）")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    let item = db.insert_item(NewItemInput {
+                        kind: ItemKind::Archive,
+                        title: name,
+                        mime: "application/zip".to_string(),
+                        raw_bytes: bytes,
+                        file_count: manifest.len(),
+                        media_count,
+                        preview_text: preview,
+                        thumb_png: thumb,
+                        manifest,
+                        unchecked_paths: unchecked,
+                    })?;
+                    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+                    return Ok((item, 0));
+                }
+            }
+
+            let mime = infer_mime(&name).to_string();
+            let entry = ArchiveEntryMeta {
+                path: normalize_rel_path(&name),
+                size: bytes.len(),
+                is_binary: true,
+                is_media: is_media_path(&name) || true,
+                is_sensitive: is_sensitive_path(&name),
+                mime: mime.clone(),
+                language: "plaintext".to_string(),
+            };
+            let item = db.insert_item(NewItemInput {
+                kind: ItemKind::File,
+                title: name.clone(),
+                mime: mime.clone(),
+                raw_bytes: bytes,
+                file_count: 1,
+                media_count: 1,
+                preview_text: format!("{name} ({mime})"),
+                thumb_png: None,
+                manifest: vec![entry],
+                unchecked_paths: Vec::new(),
+            })?;
+            let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+            return Ok((item, 0));
+        }
+    }
+
+    // Folder or multi-file batch -> pack into lossless ZIP preserving exact directory tree
+    let (title_base, entries, skipped) = collect_entries_from_paths(paths, max_bytes)?;
+    let (zip_bytes, manifest) = build_zip_from_entries(&entries)?;
+    if zip_bytes.len() > max_bytes {
+        return Err(format!(
+            "打包后 ZIP 体积 {} 超过上限 {}",
+            format_bytes(zip_bytes.len()),
+            format_bytes(max_bytes)
+        ));
+    }
+
+    let media_count = manifest.iter().filter(|m| m.is_media).count();
+    let thumb = first_image_thumb_from_zip(&zip_bytes, &manifest);
+    let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
+    let title = if title_base.to_lowercase().ends_with(".zip") {
+        title_base
+    } else {
+        format!("{title_base}.zip")
+    };
+    let preview = format!(
+        "{} 个文件{}",
+        manifest.len(),
+        if media_count > 0 {
+            format!("（含 {media_count} 个图片/非文本）")
+        } else {
+            "（纯代码/文本）".to_string()
+        }
+    );
+
+    let item = db.insert_item(NewItemInput {
+        kind: ItemKind::Archive,
+        title,
+        mime: "application/zip".to_string(),
+        raw_bytes: zip_bytes,
+        file_count: manifest.len(),
+        media_count,
+        preview_text: preview,
+        thumb_png: thumb,
+        manifest,
+        unchecked_paths: unchecked,
+    })?;
+    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+    Ok((item, skipped))
+}
+
+pub enum TextIngestOutcome {
+    Stored(RelayItemMeta),
+    PartialPart {
+        name: String,
+        received: usize,
+        total: usize,
+    },
+}
+
+pub fn ingest_text(
+    db: &mut RelayDb,
+    reassembler: &mut ArchiveReassembler,
+    raw_text: String,
+    settings: &RelaySettings,
+) -> Result<TextIngestOutcome, String> {
+    if raw_text.trim().is_empty() {
+        return Err("文本为空".to_string());
+    }
+
+    // 1. CR-ARCHIVE-V1 envelope (single-part or multi-part)
+    if probe_archive_envelope(&raw_text).is_some() {
+        let progress = reassembler.push_text(&raw_text)?;
+        if !progress.complete {
+            return Ok(TextIngestOutcome::PartialPart {
+                name: progress.name,
+                received: progress.received_parts.len(),
+                total: progress.total,
+            });
+        }
+        let zip_bytes = progress.zip_bytes.unwrap_or_default();
+        let manifest = inspect_zip_bytes(&zip_bytes)?;
+        let media_count = manifest.iter().filter(|m| m.is_media).count();
+        let thumb = first_image_thumb_from_zip(&zip_bytes, &manifest);
+        let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
+        let preview = format!(
+            "{} 个文件{}",
+            manifest.len(),
+            if media_count > 0 {
+                format!("（含 {media_count} 个图片/非文本）")
+            } else {
+                "（纯代码/文本）".to_string()
+            }
+        );
+        let item = db.insert_item(NewItemInput {
+            kind: ItemKind::Archive,
+            title: progress.name,
+            mime: "application/zip".to_string(),
+            raw_bytes: zip_bytes,
+            file_count: manifest.len(),
+            media_count,
+            preview_text: preview,
+            thumb_png: thumb,
+            manifest,
+            unchecked_paths: unchecked,
+        })?;
+        let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+        return Ok(TextIngestOutcome::Stored(item));
+    }
+
+    // 2. Classic BlockClip multi-file markdown -> pack into structured Code archive for tree inspection
+    let bc_entries = parse_blockclip_text(&raw_text);
+    if !bc_entries.is_empty() {
+        let (zip_bytes, manifest) = build_zip_from_entries(&bc_entries)?;
+        let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
+        let title = infer_code_bundle_title(&manifest);
+        let preview = format!("{} 个代码文件（BlockClip）", manifest.len());
+        let item = db.insert_item(NewItemInput {
+            kind: ItemKind::Code,
+            title,
+            mime: "application/zip".to_string(),
+            raw_bytes: zip_bytes,
+            file_count: manifest.len(),
+            media_count: 0,
+            preview_text: preview,
+            thumb_png: None,
+            manifest,
+            unchecked_paths: unchecked,
+        })?;
+        let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+        return Ok(TextIngestOutcome::Stored(item));
+    }
+
+    // 3. Plain text / logs / JSON / Markdown
+    let first_line = raw_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("文本片段");
+    let title: String = first_line.chars().take(48).collect();
+    let preview: String = raw_text
+        .lines()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(140)
+        .collect();
+    let raw_bytes = raw_text.into_bytes();
+    let item = db.insert_item(NewItemInput {
+        kind: ItemKind::Text,
+        title,
+        mime: "text/plain".to_string(),
+        raw_bytes,
+        file_count: 1,
+        media_count: 0,
+        preview_text: preview,
+        thumb_png: None,
+        manifest: Vec::new(),
+        unchecked_paths: Vec::new(),
+    })?;
+    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+    Ok(TextIngestOutcome::Stored(item))
+}
+
+pub fn ingest_clipboard_image(
+    db: &mut RelayDb,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    settings: &RelaySettings,
+) -> Result<RelayItemMeta, String> {
+    let png_bytes = encode_rgba_to_png(width, height, rgba)?;
+    let thumb = make_thumbnail_png(&png_bytes, 96);
+    let title = format!("screenshot_{}.png", Local::now().format("%H%M%S"));
+    let entry = ArchiveEntryMeta {
+        path: title.clone(),
+        size: png_bytes.len(),
+        is_binary: true,
+        is_media: true,
+        is_sensitive: false,
+        mime: "image/png".to_string(),
+        language: "plaintext".to_string(),
+    };
+    let item = db.insert_item(NewItemInput {
+        kind: ItemKind::Image,
+        title,
+        mime: "image/png".to_string(),
+        raw_bytes: png_bytes,
+        file_count: 1,
+        media_count: 1,
+        preview_text: format!("{width} × {height} PNG 截图"),
+        thumb_png: thumb,
+        manifest: vec![entry],
+        unchecked_paths: Vec::new(),
+    })?;
+    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+    Ok(item)
+}
+
+fn infer_code_bundle_title(manifest: &[ArchiveEntryMeta]) -> String {
+    if manifest.len() == 1 {
+        let base = manifest[0].path.rsplit('/').next().unwrap_or("code");
+        return format!("{base}.zip");
+    }
+    let roots: HashSet<&str> = manifest
+        .iter()
+        .filter_map(|m| m.path.split('/').next())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if roots.len() == 1 {
+        if let Some(root) = roots.into_iter().next() {
+            return format!("{root}.zip");
+        }
+    }
+    format!("code_{}.zip", Local::now().format("%H%M%S"))
+}
+
+pub struct OutboundRelayPayload {
+    pub archive_name: String,
+    pub parts: Vec<String>,
+    pub raw_zip_bytes: Option<Vec<u8>>,
+    pub is_plain_text: bool,
+    pub file_count: usize,
+    pub media_count: usize,
+}
+
+/// Build the outbound plain-text clipboard payload for 1 item OR a multi-item combo.
+/// - Single plain text item -> raw text directly (zero overhead!)
+/// - Single archive/code/image/file OR multiple checked items -> lossless ZIP wrapped in CR-ARCHIVE-V1 (auto-split into parts if > chunk_size_bytes)
+pub fn build_outbound_payload(
+    db: &RelayDb,
+    items: &[RelayItemMeta],
+    chunk_size_bytes: usize,
+) -> Result<OutboundRelayPayload, String> {
+    if items.is_empty() {
+        return Err("请先选中或勾选至少 1 条记录".to_string());
+    }
+
+    // Fast path: single plain text item
+    if items.len() == 1 && items[0].kind == ItemKind::Text {
+        let bytes = db.get_item_bytes(&items[0].id)?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        return Ok(OutboundRelayPayload {
+            archive_name: items[0].title.clone(),
+            parts: vec![text],
+            raw_zip_bytes: None,
+            is_plain_text: true,
+            file_count: 1,
+            media_count: 0,
+        });
+    }
+
+    // Fast path: single Archive/Code item with NO unchecked files -> encode existing ZIP bytes directly (zero re-compression!)
+    if items.len() == 1
+        && matches!(items[0].kind, ItemKind::Archive | ItemKind::Code)
+        && items[0].unchecked_paths.is_empty()
+    {
+        let zip_bytes = db.get_item_bytes(&items[0].id)?;
+        let parts = encode_archive_parts(
+            &zip_bytes,
+            &items[0].title,
+            Some(items[0].file_count),
+            Some(items[0].media_count),
+            chunk_size_bytes,
+        );
+        return Ok(OutboundRelayPayload {
+            archive_name: items[0].title.clone(),
+            parts,
+            raw_zip_bytes: Some(zip_bytes),
+            is_plain_text: false,
+            file_count: items[0].file_count,
+            media_count: items[0].media_count,
+        });
+    }
+
+    // Combine / filter entries across 1..N items into one unified ZIP preserving all directory hierarchies!
+    let mut combined: Vec<ZipBuildEntry> = Vec::new();
+    let mut used_paths: HashSet<String> = HashSet::new();
+
+    for item in items {
+        let raw = db.get_item_bytes(&item.id)?;
+        let unchecked: HashSet<&str> = item.unchecked_paths.iter().map(String::as_str).collect();
+
+        match item.kind {
+            ItemKind::Archive | ItemKind::Code => {
+                let entries = extract_all_zip_entries(&raw)?;
+                for ent in entries {
+                    if unchecked.contains(ent.relative_path.as_str()) {
+                        continue;
+                    }
+                    let unique = make_unique_path(&ent.relative_path, &mut used_paths);
+                    combined.push(ZipBuildEntry {
+                        relative_path: unique,
+                        bytes: ent.bytes,
+                    });
+                }
+            }
+            ItemKind::Image | ItemKind::File => {
+                let target_rel = if items.len() > 1 {
+                    format!("attachments/{}", normalize_rel_path(&item.title))
+                } else {
+                    normalize_rel_path(&item.title)
+                };
+                let unique = make_unique_path(&target_rel, &mut used_paths);
+                combined.push(ZipBuildEntry {
+                    relative_path: unique,
+                    bytes: raw,
+                });
+            }
+            ItemKind::Text => {
+                let base_name = format!(
+                    "notes/{}.txt",
+                    sanitize_simple_name(&item.title, "note")
+                );
+                let unique = make_unique_path(&base_name, &mut used_paths);
+                combined.push(ZipBuildEntry {
+                    relative_path: unique,
+                    bytes: raw,
+                });
+            }
+        }
+    }
+
+    if combined.is_empty() {
+        return Err("当前没有勾选任何可导出的文件".to_string());
+    }
+
+    let (zip_bytes, manifest) = build_zip_from_entries(&combined)?;
+    let media_count = manifest.iter().filter(|m| m.is_media).count();
+    let archive_name = if items.len() == 1 {
+        let base = items[0].title.trim_end_matches(".zip");
+        format!("{base}.zip")
+    } else {
+        format!("combo_{}.zip", Local::now().format("%H%M%S"))
+    };
+    let parts = encode_archive_parts(
+        &zip_bytes,
+        &archive_name,
+        Some(manifest.len()),
+        Some(media_count),
+        chunk_size_bytes,
+    );
+
+    Ok(OutboundRelayPayload {
+        archive_name,
+        parts,
+        raw_zip_bytes: Some(zip_bytes),
+        is_plain_text: false,
+        file_count: manifest.len(),
+        media_count,
+    })
+}
+
+fn make_unique_path(path: &str, used: &mut HashSet<String>) -> String {
+    let clean = normalize_rel_path(path);
+    if used.insert(clean.clone()) {
+        return clean;
+    }
+    let (dir, file) = match clean.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, clean.as_str()),
+    };
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s, Some(e)),
+        _ => (file, None),
+    };
+    for idx in 2..=9999 {
+        let candidate_file = match ext {
+            Some(e) => format!("{stem}_{idx}.{e}"),
+            None => format!("{stem}_{idx}"),
+        };
+        let candidate = match dir {
+            Some(d) => format!("{d}/{candidate_file}"),
+            None => candidate_file,
+        };
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    clean
+}
+
+fn sanitize_simple_name(raw: &str, fallback: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c > '\u{7f}' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let trimmed = s.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn save_item_to_disk(db: &RelayDb, item: &RelayItemMeta, target: &Path) -> Result<usize, String> {
+    let bytes = db.get_item_bytes(&item.id)?;
+    std::fs::write(target, &bytes).map_err(|e| format!("保存文件失败: {e}"))?;
+    Ok(bytes.len())
+}
+
+pub fn load_entry_preview(
+    db: &RelayDb,
+    item: &RelayItemMeta,
+    entry_path: &str,
+) -> Result<(Vec<u8>, bool, String), String> {
+    let raw = db.get_item_bytes(&item.id)?;
+    let bytes = if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
+        extract_zip_entry(&raw, entry_path)?
+    } else {
+        raw
+    };
+    let is_img = is_image_path(entry_path);
+    let lang = infer_language(entry_path);
+    Ok((bytes, is_img, lang))
+}

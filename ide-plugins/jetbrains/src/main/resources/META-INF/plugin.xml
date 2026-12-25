@@ -1,0 +1,110 @@
+<idea-plugin>
+    <id>com.symudo.cliprelay</id>
+    <name>ClipRelay</name>
+    <vendor email="symudo@users.noreply.github.com" url="https://github.com/symudo/clip-relay">symudo</vendor>
+
+    <description><![CDATA[
+    Copy files, folders, images, PDFs, and mixed Clip Stack as Markdown or lossless CR-ARCHIVE-V1 full archives for ClipRelay.<br>
+    Features:
+    <ul>
+        <li>Copy single/multiple files or selected code directly as Markdown code blocks.</li>
+        <li>Copy any folder or mixed selection (including PNG/JPG images, PDFs, Office docs, binaries) as a lossless CR-ARCHIVE-V1 archive preserving exact directory hierarchy.</li>
+        <li>Mixed Clip Stack: stash code files, line snippets, images, and arbitrary files across the project and copy all at once.</li>
+        <li>Smart .gitignore & sensitive file filtering + Dirty buffer first.</li>
+        <li>Full i18n support (English and Simplified Chinese).</li>
+    </ul>
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <resource-bundle>messages.BlockClipBundle</resource-bundle>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <notificationGroup id="BlockClip Notification"
+                           displayType="BALLOON"
+                           key="notification.group.name"/>
+        <applicationConfigurable parentId="tools"
+                                 instance="com.symudo.blockclip.BlockClipConfigurable"
+                                 id="com.symudo.blockclip.settings"
+                                 key="settings.display.name"
+                                 bundle="messages.BlockClipBundle"/>
+        <statusBarWidgetFactory id="com.symudo.blockclip.ClipStackStatusBarWidget"
+                                implementation="com.symudo.blockclip.ClipStackStatusBarWidgetFactory"/>
+    </extensions>
+
+    <actions>
+        <action id="com.symudo.blockclip.CopySelectionAction"
+                class="com.symudo.blockclip.CopySelectionAction"
+                text="Copy Selected Code"
+                description="Copy selected code snippet with relative path and line range">
+            <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+        </action>
+
+        <action id="com.symudo.blockclip.CopyCodeAction"
+                class="com.symudo.blockclip.CopyCodeAction"
+                text="Copy Code"
+                description="Copy file content or selection with relative path">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="after" relative-to-action="CutCopyPasteGroup"/>
+            <add-to-group group-id="EditorTabPopupMenu" anchor="after" relative-to-action="CopyPaths"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopySelectionAction"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift B"/>
+        </action>
+
+        <action id="com.symudo.blockclip.CopyFolderCodeAction"
+                class="com.symudo.blockclip.CopyFolderCodeAction"
+                text="Copy Folder Code"
+                description="Recursively copy folder contents with relative paths">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyCodeAction"/>
+        </action>
+
+        <action id="com.symudo.blockclip.CopyAsArchiveAction"
+                class="com.symudo.blockclip.CopyAsArchiveAction"
+                text="Copy as Full Archive (with Images/Binaries)"
+                description="Pack selected files or folders including images, PDFs, and binaries into a lossless CR-ARCHIVE-V1 clipboard archive">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyFolderCodeAction"/>
+            <add-to-group group-id="EditorTabPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyCodeAction"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyCodeAction"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift A"/>
+        </action>
+
+        <group id="com.symudo.blockclip.ClipStackActionGroup"
+               class="com.symudo.blockclip.ClipStackActionGroup"
+               text="Clip Stack"
+               popup="true">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyAsArchiveAction"/>
+            <add-to-group group-id="EditorTabPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyAsArchiveAction"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyAsArchiveAction"/>
+
+            <action id="com.symudo.blockclip.AddSelectionToStackAction"
+                    class="com.symudo.blockclip.AddSelectionToStackAction"
+                    text="Add Selection to Clip Stack"/>
+            <action id="com.symudo.blockclip.AddToStackAction"
+                    class="com.symudo.blockclip.AddToStackAction"
+                    text="Add to Clip Stack">
+                <keyboard-shortcut keymap="$default" first-keystroke="alt shift S"/>
+            </action>
+            <action id="com.symudo.blockclip.CopyStackAction"
+                    class="com.symudo.blockclip.CopyStackAction"
+                    text="Copy All in Clip Stack (Markdown)">
+                <keyboard-shortcut keymap="$default" first-keystroke="alt shift X"/>
+            </action>
+            <action id="com.symudo.blockclip.CopyStackAsArchiveAction"
+                    class="com.symudo.blockclip.CopyStackAsArchiveAction"
+                    text="Copy Clip Stack as Full Archive (with Images/Binaries)"/>
+            <separator/>
+            <action id="com.symudo.blockclip.ManageStackAction"
+                    class="com.symudo.blockclip.ManageStackAction"
+                    text="Manage Clip Stack..."/>
+            <action id="com.symudo.blockclip.PopStackAction"
+                    class="com.symudo.blockclip.PopStackAction"
+                    text="Pop Last Item"/>
+            <action id="com.symudo.blockclip.RemoveFromStackAction"
+                    class="com.symudo.blockclip.RemoveFromStackAction"
+                    text="Remove Current File/Folder from Stack"/>
+            <separator/>
+            <action id="com.symudo.blockclip.ClearStackAction"
+                    class="com.symudo.blockclip.ClearStackAction"
+                    text="Clear Entire Clip Stack"/>
+        </group>
+    </actions>
+</idea-plugin>

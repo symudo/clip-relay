@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-ts-ide:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.14.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+      - run: pnpm run test:ts && pnpm run build:all -- --production
+      - run: cd ide-plugins/vscode && ../../node_modules/.bin/vsce package --no-dependencies
+      - uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          cache: "gradle"
+      - run: cd ide-plugins/jetbrains && chmod +x ./gradlew && ./gradlew test buildPlugin
+      - run: |
+          mkdir -p dist-release
+          (cd browser-extension/dist/chrome && zip -qr ../../../dist-release/clip-relay-chrome-extension.zip .)
+          (cd browser-extension/dist/firefox && zip -qr ../../../dist-release/clip-relay-firefox-extension.zip .)
+          cp ide-plugins/vscode/*.vsix dist-release/
+          cp ide-plugins/jetbrains/build/distributions/*.zip dist-release/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ts-ide
+          path: dist-release/*
+
+  build-rust-win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "relay-app -> target"
+      - run: cargo test --manifest-path relay-app/Cargo.toml
+      - run: cargo build --manifest-path relay-app/Cargo.toml --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-rust-win
+          path: relay-app/target/release/clip-relay.exe
+
+  publish:
+    needs: [build-ts-ide, build-rust-win]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-ts-ide
+          path: assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-rust-win
+          path: assets
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" assets/* \
+            --title "ClipRelay ${GITHUB_REF_NAME}" \
+            --generate-notes

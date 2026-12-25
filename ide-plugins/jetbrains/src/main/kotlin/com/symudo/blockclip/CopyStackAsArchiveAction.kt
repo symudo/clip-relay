@@ -1,0 +1,119 @@
+package com.symudo.blockclip
+
+import com.intellij.notification.NotificationType
+import com.intellij.openapi.actionSystem.ActionUpdateThread
+import com.intellij.openapi.actionSystem.AnAction
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.progress.ProcessCanceledException
+import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.ProgressManager
+import com.intellij.openapi.progress.Task
+import com.intellij.openapi.project.DumbAware
+import java.awt.datatransfer.StringSelection
+import java.nio.charset.StandardCharsets
+
+class CopyStackAsArchiveAction : AnAction(), DumbAware {
+
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+
+    override fun update(e: AnActionEvent) {
+        val project = e.project
+        val count = if (project != null && !project.isDisposed) ClipStackService.getInstance(project).count() else 0
+        e.presentation.text = if (count > 0) {
+            BlockClipBundle.message("action.CopyStackAsArchive.count.text", count)
+        } else {
+            BlockClipBundle.message("action.CopyStackAsArchive.text")
+        }
+        e.presentation.isEnabledAndVisible = true
+    }
+
+    override fun actionPerformed(e: AnActionEvent) {
+        val project = e.project ?: return
+        val stackService = ClipStackService.getInstance(project)
+        val items = stackService.getItems()
+        if (items.isEmpty()) {
+            CopyAsArchiveAction.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
+            return
+        }
+
+        ProgressManager.getInstance().run(object : Task.Backgroundable(
+            project,
+            BlockClipBundle.message("progress.copying.stack"),
+            true
+        ) {
+            override fun run(indicator: ProgressIndicator) {
+                indicator.isIndeterminate = true
+                try {
+                    val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB().let { if (it <= 0) 50 else it }
+                    val maxBytes = maxSizeMB.toLong() * 1024L * 1024L
+                    var runningBytes = 0L
+
+                    val wholeFiles = LinkedHashMap<String, ByteArray>()
+                    val snippets = LinkedHashMap<String, MutableList<String>>()
+
+                    for (item in items) {
+                        indicator.checkCanceled()
+                        val rel = ArchiveEnvelopePacker.normalizeRelativePath(item.relativePath)
+                        if (rel.isEmpty()) continue
+                        if (item.isSnippet && item.snippetContent != null) {
+                            val header = item.lineRange?.let { "// Snippet ($it)\n" } ?: ""
+                            val body = "$header${item.snippetContent}"
+                            runningBytes += body.toByteArray(StandardCharsets.UTF_8).size
+                            snippets.getOrPut(rel) { mutableListOf() }.add(body)
+                        } else {
+                            val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file) ?: continue
+                            runningBytes += bytes.size
+                            wholeFiles[rel] = bytes
+                        }
+                        if (runningBytes > maxBytes) {
+                            CopyAsArchiveAction.notify(
+                                project,
+                                BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                                NotificationType.WARNING
+                            )
+                            return
+                        }
+                    }
+
+                    val entries = mutableListOf<ArchivePackEntry>()
+                    for ((rel, bytes) in wholeFiles) {
+                        entries.add(ArchivePackEntry(rel, bytes))
+                    }
+                    for ((rel, parts) in snippets) {
+                        if (!wholeFiles.containsKey(rel)) {
+                            entries.add(ArchivePackEntry(rel, parts.joinToString("\n\n").toByteArray(StandardCharsets.UTF_8)))
+                        }
+                    }
+
+                    if (entries.isEmpty()) {
+                        CopyAsArchiveAction.notify(
+                            project,
+                            BlockClipBundle.message("notification.stack.no.readable"),
+                            NotificationType.WARNING
+                        )
+                        return
+                    }
+
+                    val output = ArchiveEnvelopePacker.packToEnvelope(entries, "${project.name}_stack.zip")
+                    if (project.isDisposed) return
+                    CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
+
+                    val mediaSuffix = if (output.mediaCount > 0) " (含 ${output.mediaCount} 媒体/非文本)" else ""
+                    CopyAsArchiveAction.notify(
+                        project,
+                        "✅ 已复制暂存栈完整归档 ${output.archiveName}：${output.fileCount} 文件$mediaSuffix · ZIP ${ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())}",
+                        NotificationType.INFORMATION
+                    )
+                } catch (ex: Exception) {
+                    if (ex is ProcessCanceledException) throw ex
+                    CopyAsArchiveAction.notify(
+                        project,
+                        "ClipRelay 暂存栈打包失败: ${ex.message ?: "Unknown error"}",
+                        NotificationType.ERROR
+                    )
+                }
+            }
+        })
+    }
+}

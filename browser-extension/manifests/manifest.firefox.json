@@ -1,0 +1,69 @@
+{
+  "manifest_version": 3,
+  "name": "ClipRelay — 全媒体代码/图片/文件 AI 助手",
+  "version": "1.0.0",
+  "description": "Lossless CR-ARCHIVE-V1 & BlockClip clipboard decoder + in-memory multi-file injector (ZIP tree or Markdown + Image/PDF attachments) for Gemini, AI Studio, ChatGPT, and WorkBuddy.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "Open ClipRelay Sidebar",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "sidebar_action": {
+    "default_title": "ClipRelay",
+    "default_panel": "sidepanel/index.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "permissions": ["clipboardRead", "clipboardWrite", "storage", "activeTab", "contextMenus", "scripting"],
+  "content_scripts": [
+    {
+      "matches": [
+        "*://gemini.google.com/*",
+        "*://aistudio.google.com/*",
+        "*://ai.dev/*",
+        "*://chatgpt.com/*",
+        "*://*.chatgpt.com/*",
+        "*://chat.openai.com/*",
+        "*://workbuddy.cn/*",
+        "*://*.workbuddy.cn/*",
+        "*://workbuddy.ai/*",
+        "*://*.workbuddy.ai/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "commands": {
+    "quick-inject-default": {
+      "suggested_key": {
+        "default": "Alt+Shift+V"
+      },
+      "description": "Decode clipboard (CR-ARCHIVE-V1 / BlockClip / text) and inject into current AI chat"
+    },
+    "quick-inject-zip": {
+      "suggested_key": {
+        "default": "Alt+Shift+Z"
+      },
+      "description": "Force-pack clipboard archive/code as full ZIP tree and inject into current AI chat"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "clip-relay@symudo.github.io",
+      "strict_min_version": "121.0"
+    }
+  }
+}

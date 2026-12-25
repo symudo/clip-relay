@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  ts-and-ide:
+    name: Protocol, Extension & IDE Plugins (Linux)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.14.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Lint, Typecheck, Protocol/Extension/VS Code Tests & Production Build
+        run: |
+          pnpm run lint
+          pnpm run typecheck
+          pnpm run test:ts
+          pnpm run build:all -- --production
+
+      - name: Package VS Code VSIX
+        run: |
+          cd ide-plugins/vscode
+          ../../node_modules/.bin/vsce package --no-dependencies
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "21"
+          cache: "gradle"
+          cache-dependency-path: |
+            ide-plugins/jetbrains/build.gradle.kts
+            ide-plugins/jetbrains/settings.gradle.kts
+            ide-plugins/jetbrains/gradle/wrapper/gradle-wrapper.properties
+
+      - name: Test & Build JetBrains Plugin
+        run: |
+          cd ide-plugins/jetbrains
+          chmod +x ./gradlew
+          ./gradlew test buildPlugin
+
+      - name: Upload Chrome Extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-relay-chrome-extension
+          path: browser-extension/dist/chrome
+          retention-days: 30
+
+      - name: Upload Firefox Extension
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-relay-firefox-extension
+          path: browser-extension/dist/firefox
+          retention-days: 30
+
+      - name: Upload VS Code VSIX
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-relay-vscode-vsix
+          path: ide-plugins/vscode/*.vsix
+          retention-days: 30
+
+      - name: Upload JetBrains Plugin ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-relay-jetbrains-plugin
+          path: ide-plugins/jetbrains/build/distributions/*.zip
+          retention-days: 30
+
+  rust-windows:
+    name: Rust Single-EXE Relay App (Windows)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "relay-app -> target"
+
+      - name: Run Rust Integration, Persistence & Cross-Language Golden Tests
+        run: cargo test --manifest-path relay-app/Cargo.toml -- --nocapture
+
+      - name: Build Standalone Single-File clip-relay.exe
+        run: |
+          cargo build --manifest-path relay-app/Cargo.toml --release
+          $exe = Get-Item "relay-app\target\release\clip-relay.exe"
+          Write-Host "Built clip-relay.exe: $([math]::Round($exe.Length / 1MB, 2)) MB"
+
+      - name: Upload Windows Single-EXE Relay
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-relay-windows-exe
+          path: relay-app/target/release/clip-relay.exe
+          retention-days: 30
+
+  bundle:
+    name: Assemble All-in-One Windows Suite
+    needs: [ts-and-ide, rust-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download Chrome Extension
+        uses: actions/download-artifact@v4
+        with:
+          name: clip-relay-chrome-extension
+          path: release-artifacts/clip-relay-all-in-one/chrome-extension
+
+      - name: Download Firefox Extension
+        uses: actions/download-artifact@v4
+        with:
+          name: clip-relay-firefox-extension
+          path: release-artifacts/clip-relay-all-in-one/firefox-extension
+
+      - name: Download VS Code VSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: clip-relay-vscode-vsix
+          path: release-artifacts/clip-relay-all-in-one/vscode
+
+      - name: Download JetBrains Plugin
+        uses: actions/download-artifact@v4
+        with:
+          name: clip-relay-jetbrains-plugin
+          path: release-artifacts/clip-relay-all-in-one/jetbrains
+
+      - name: Download Windows Single-EXE Relay
+        uses: actions/download-artifact@v4
+        with:
+          name: clip-relay-windows-exe
+          path: release-artifacts/clip-relay-all-in-one
+
+      - name: Write Quick-Start Guide
+        run: |
+          cat <<'EOF' > release-artifacts/clip-relay-all-in-one/Windows免构建全家桶使用说明.txt
+          ClipRelay 全媒体高速中转套件（代码 / 图片 / PDF / 完整项目目录树）
+          ==================================================================
+
+          目录清单：
+          - clip-relay.exe      Windows 纯单文件绿色中转站（Rust + egui + SQLite WAL，双击即用）
+          - chrome-extension/   Chrome / Edge / Brave MV3 浏览器扩展（直接加载整个目录）
+          - firefox-extension/  Firefox MV3 浏览器扩展（临时载入其中的 manifest.json）
+          - vscode/             VS Code 插件（.vsix，支持纯文本与完整归档复制）
+          - jetbrains/          JetBrains 全系列插件（.zip，支持纯文本与完整归档复制）
+
+          ==================================================================
+          三步上手（零外部运行库、零本地网络端口、纯文本剪贴板无损传递任意文件）
+          ==================================================================
+
+          1. 启动中转站（clip-relay.exe）
+             - 直接双击运行 clip-relay.exe（无需安装、无需 WebView2）。
+             - 数据实时保存于单个 SQLite 数据库：%APPDATA%\clip-relay\relay.db，随时关闭打开均保持原样。
+             - 支持直接拖入任意项目文件夹/图片/PDF，或按 Ctrl+V 粘贴来自 IDE / 资源管理器 / 截图的内容；
+               顶部可一键开启「自动捕获剪贴板」，左侧可勾选多条（如代码目录 + 2 张报错图 + 1 份 PDF）组合打包；
+               按 Enter 或点击「⚡ 复制送入 AI」即可毫秒级编码为纯文本载荷写入剪贴板（超过 6 MB 自动分片）。
+
+          2. 加载浏览器扩展
+             - Chrome / Edge：打开 chrome://extensions（或 edge://extensions）-> 开启「开发者模式」
+               -> 点击「加载已解压的扩展程序」-> 选择 chrome-extension 文件夹。
+             - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
+             - 在 Gemini / AI Studio / ChatGPT / WorkBuddy 页面中：
+               * 直接在输入框按 Ctrl+V，或按 Alt+Shift+V，或打开右侧 ClipRelay 侧边栏点「⚡ 读剪贴板一键还原注入」；
+               * 侧边栏底部可随时切换两种还原模式并自动记忆：
+                 - 【📦 完整目录树 .zip】：100% 无损保留原始文件夹层级与所有代码/图片/PDF/二进制文件；
+                 - 【📄 代码 .md + 🖼 媒体】：所有文本代码合并为带 ASCII 目录树的单文件 .md，同时自动把图片/PDF 拆为独立附件一并注入！
+
+          3. 安装 IDE 插件（可选，用于项目内右键一键带图/二进制归档复制）
+             - VS Code：扩展面板右上角「...」->「从 VSIX 安装...」-> 选择 vscode\*.vsix。
+               右键文件夹/选定文件选择「ClipRelay: 复制完整归档（含图片/PDF/二进制）」（快捷键 Alt+Shift+A）。
+             - JetBrains：Settings -> Plugins -> 齿轮 -> Install Plugin from Disk... -> 选择 jetbrains\*.zip。
+               右键项目文件/文件夹选择「复制完整归档（含图片/PDF/二进制）」（快捷键 Alt+Shift+A）。
+          EOF
+
+      - name: Upload All-in-One Windows Suite
+        uses: actions/upload-artifact@v4
+        with:
+          name: clip-relay-windows-all-in-one
+          path: release-artifacts/clip-relay-all-in-one
+          retention-days: 30

@@ -1,0 +1,28 @@
+{
+  "name": "clip-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "End-to-end multi-media clipboard relay suite: Rust single-EXE desktop relay + CR-ARCHIVE-V1 protocol + MV3 browser extension + VS Code & JetBrains plugins.",
+  "scripts": {
+    "build:all": "node scripts/build-all.mjs",
+    "build:ext": "node scripts/build-all.mjs --only=ext",
+    "build:vscode": "node scripts/build-all.mjs --only=vscode",
+    "build:tests": "node scripts/build-all.mjs --only=tests",
+    "test:ts": "node scripts/build-all.mjs --only=tests && node --test out/tests/*.test.cjs",
+    "test:rust": "cargo test --manifest-path relay-app/Cargo.toml",
+    "test:all": "pnpm run test:ts && pnpm run test:rust",
+    "lint": "biome check --no-errors-on-unmatched",
+    "lint:fix": "biome check --write --no-errors-on-unmatched",
+    "typecheck": "tsc --noEmit",
+    "package:vscode": "pnpm run build:vscode -- --production && cd ide-plugins/vscode && pnpm exec vsce package --no-dependencies"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.2.4",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.3.2",
+    "esbuild": "^0.25.0",
+    "ignore": "^7.0.5",
+    "typescript": "^5.8.2"
+  }
+}

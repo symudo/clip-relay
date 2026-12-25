@@ -1,0 +1,16 @@
+node_modules/
+dist/
+out/
+build/
+target/
+release-artifacts/
+*.vsix
+*.log
+.DS_Store
+Thumbs.db
+relay-app/target/
+ide-plugins/vscode/dist/
+ide-plugins/vscode/out/
+ide-plugins/jetbrains/.gradle/
+ide-plugins/jetbrains/build/
+browser-extension/dist/

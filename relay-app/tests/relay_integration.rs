@@ -1,0 +1,284 @@
+use clip_relay::ingest::{
+    build_outbound_payload, encode_rgba_to_png, ingest_clipboard_image, ingest_paths, ingest_text,
+    TextIngestOutcome,
+};
+use clip_relay::protocol::{
+    build_zip_from_entries, decode_single_part_archive, encode_archive_parts,
+    extract_all_zip_entries, inspect_zip_bytes, parse_blockclip_text, sha256_hex,
+    ArchiveReassembler, ZipBuildEntry,
+};
+use clip_relay::storage::{ItemKind, RelayDb, RelaySettings};
+use std::time::Instant;
+
+fn sample_png_bytes() -> Vec<u8> {
+    // 4x4 RGBA solid-blue test PNG
+    let mut rgba = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..16 {
+        rgba.extend_from_slice(&[37, 99, 235, 255]);
+    }
+    encode_rgba_to_png(4, 4, rgba).expect("encode test PNG")
+}
+
+#[test]
+fn archive_envelope_single_and_multipart_roundtrip_with_integrity_checks() {
+    let png = sample_png_bytes();
+    let fake_pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n".to_vec();
+    let entries = vec![
+        ZipBuildEntry {
+            relative_path: "src/app/main.ts".to_string(),
+            bytes: b"export const greeting = 'hello world'\n".to_vec(),
+        },
+        ZipBuildEntry {
+            relative_path: "assets/ui/screen.png".to_string(),
+            bytes: png.clone(),
+        },
+        ZipBuildEntry {
+            relative_path: "docs/spec.pdf".to_string(),
+            bytes: fake_pdf.clone(),
+        },
+    ];
+
+    let (zip_bytes, metas) = build_zip_from_entries(&entries).expect("build zip");
+    assert_eq!(metas.len(), 3);
+    assert_eq!(metas.iter().filter(|m| m.is_media).count(), 2);
+
+    // Single-part roundtrip
+    let parts = encode_archive_parts(&zip_bytes, "demo_project.zip", Some(3), Some(2), 1024 * 1024);
+    assert_eq!(parts.len(), 1);
+    let (hdr, decoded) = decode_single_part_archive(&parts[0]).expect("decode single");
+    assert_eq!(hdr.name, "demo_project.zip");
+    assert_eq!(decoded, zip_bytes);
+
+    // Multi-part roundtrip using minimum chunk size (64 KB) on a >180 KB incompressible binary
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let big_bin: Vec<u8> = (0..(190 * 1024))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect();
+    let big_entries = vec![ZipBuildEntry {
+        relative_path: "data/weights.bin".to_string(),
+        bytes: big_bin.clone(),
+    }];
+    let (big_zip, _) = build_zip_from_entries(&big_entries).expect("build big zip");
+    let multi_parts = encode_archive_parts(&big_zip, "weights.zip", Some(1), Some(1), 64 * 1024);
+    assert!(multi_parts.len() >= 3, "expected >= 3 parts, got {}", multi_parts.len());
+
+    let mut reassembler = ArchiveReassembler::default();
+    // Feed out-of-order: part 2, part 3, then part 1!
+    let p2 = reassembler.push_text(&multi_parts[1]).expect("push part 2");
+    assert!(!p2.complete);
+    let p3 = reassembler.push_text(&multi_parts[2]).expect("push part 3");
+    assert!(!p3.complete);
+    let p1 = reassembler.push_text(&multi_parts[0]).expect("push part 1");
+    assert!(p1.complete);
+    let restored_zip = p1.zip_bytes.expect("restored zip");
+    assert_eq!(sha256_hex(&restored_zip), sha256_hex(&big_zip));
+
+    let extracted = extract_all_zip_entries(&restored_zip).expect("extract");
+    assert_eq!(extracted.len(), 1);
+    assert_eq!(extracted[0].relative_path, "data/weights.bin");
+    assert_eq!(extracted[0].bytes, big_bin);
+}
+
+#[test]
+fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let proj = tmp.path().join("my-app");
+    std::fs::create_dir_all(proj.join("src/utils")).unwrap();
+    std::fs::create_dir_all(proj.join("assets")).unwrap();
+    std::fs::create_dir_all(proj.join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+
+    std::fs::write(proj.join(".gitignore"), "ignored.log\n").unwrap();
+    std::fs::write(proj.join("ignored.log"), "should be ignored").unwrap();
+    std::fs::write(proj.join("node_modules/pkg/index.js"), "ignored dep").unwrap();
+    std::fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::write(proj.join("src/utils/math.ts"), "export const add = (a: number, b: number) => a + b;\n").unwrap();
+    std::fs::write(proj.join(".env.local"), "API_SECRET=super-secret\n").unwrap();
+    std::fs::write(proj.join("assets/logo.png"), sample_png_bytes()).unwrap();
+    std::fs::write(proj.join("spec.pdf"), b"%PDF-1.4\nhello pdf\n%%EOF\n").unwrap();
+
+    let db_file = tmp.path().join("relay.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let settings = RelaySettings::default();
+
+    let (item, _skipped) = ingest_paths(&mut db, &[proj.clone()], &settings).expect("ingest folder");
+    assert_eq!(item.kind, ItemKind::Archive);
+    assert_eq!(item.title, "my-app.zip");
+
+    let paths: Vec<&str> = item.manifest.iter().map(|m| m.path.as_str()).collect();
+    assert!(paths.contains(&"my-app/src/utils/math.ts"));
+    assert!(paths.contains(&"my-app/assets/logo.png"));
+    assert!(paths.contains(&"my-app/spec.pdf"));
+    assert!(paths.contains(&"my-app/.env.local"));
+    assert!(!paths.iter().any(|p| p.contains("node_modules")));
+    assert!(!paths.iter().any(|p| p.contains(".git/")));
+    assert!(!paths.iter().any(|p| p.ends_with("ignored.log")));
+
+    // Sensitive file auto-unchecked by default
+    assert!(item.unchecked_paths.contains(&"my-app/.env.local".to_string()));
+    // Thumbnail auto-generated from first image in archive!
+    assert!(item.thumb_png.is_some());
+
+    // Outbound export should exclude unchecked `.env.local` while preserving hierarchy + PNG + PDF!
+    let outbound = build_outbound_payload(&db, &[item.clone()], 6 * 1024 * 1024).expect("export");
+    assert!(!outbound.is_plain_text);
+    let (_hdr, zip_bytes) = decode_single_part_archive(&outbound.parts[0]).expect("decode");
+    let out_entries = inspect_zip_bytes(&zip_bytes).expect("inspect out");
+    let out_paths: Vec<&str> = out_entries.iter().map(|m| m.path.as_str()).collect();
+    assert!(out_paths.contains(&"my-app/src/utils/math.ts"));
+    assert!(out_paths.contains(&"my-app/assets/logo.png"));
+    assert!(out_paths.contains(&"my-app/spec.pdf"));
+    assert!(!out_paths.contains(&"my-app/.env.local"));
+}
+
+#[test]
+fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_retention() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("relay.db");
+    let settings = RelaySettings::default();
+
+    let (code_id, img_id, text_id) = {
+        let mut db = RelayDb::open_path(&db_file).expect("open db");
+        let mut reassembler = ArchiveReassembler::default();
+
+        // 1. Ingest BlockClip code
+        let bc = "File: src/index.ts\n```ts\nexport const ok = 1\n```\n";
+        let code_item = match ingest_text(&mut db, &mut reassembler, bc.to_string(), &settings).unwrap() {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        assert_eq!(code_item.kind, ItemKind::Code);
+
+        // 2. Ingest clipboard screenshot
+        let img_item = ingest_clipboard_image(&mut db, 2, 2, vec![255; 16], &settings).unwrap();
+        assert_eq!(img_item.kind, ItemKind::Image);
+
+        // 3. Ingest plain text note
+        let text_item = match ingest_text(&mut db, &mut reassembler, "Bug reproduction note".to_string(), &settings).unwrap() {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        assert_eq!(text_item.kind, ItemKind::Text);
+
+        // Pin code item and save custom settings
+        db.set_pinned(&code_item.id, true).unwrap();
+        let mut custom = settings.clone();
+        custom.chunk_size_mb = 4;
+        db.save_settings(&custom).unwrap();
+
+        (code_item.id, img_item.id, text_item.id)
+    };
+
+    // Reopen DB (simulating close & reopen app!) -> everything must persist identically!
+    let mut db = RelayDb::open_path(&db_file).expect("reopen db");
+    assert_eq!(db.load_settings().chunk_size_mb, 4);
+    let listed = db.list_items().unwrap();
+    assert_eq!(listed.len(), 3);
+    assert!(listed[0].pinned && listed[0].id == code_id);
+
+    // Combine all 3 items into 1 outbound CR-ARCHIVE-V1
+    let combo = build_outbound_payload(&db, &listed, 6 * 1024 * 1024).unwrap();
+    assert_eq!(combo.file_count, 3);
+    let (_hdr, zip_bytes) = decode_single_part_archive(&combo.parts[0]).unwrap();
+    let entries = inspect_zip_bytes(&zip_bytes).unwrap();
+    let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    assert!(paths.contains(&"src/index.ts"));
+    assert!(paths.iter().any(|p| p.starts_with("attachments/") && p.ends_with(".png")));
+    assert!(paths.iter().any(|p| p.starts_with("notes/") && p.ends_with(".txt")));
+
+    // Retention test: keep max 2 items -> oldest unpinned evicted, pinned item preserved!
+    let evicted = db.enforce_retention(2, 500).unwrap();
+    assert_eq!(evicted, 1);
+    let remaining = db.list_items().unwrap();
+    assert_eq!(remaining.len(), 2);
+    assert!(remaining.iter().any(|i| i.id == code_id));
+    assert!(remaining.iter().any(|i| i.id == text_id) || remaining.iter().any(|i| i.id == img_id));
+}
+
+#[test]
+fn performance_and_dedup_stress_test() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("perf.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open perf db");
+    let mut reassembler = ArchiveReassembler::default();
+    let settings = RelaySettings {
+        max_items: 200,
+        max_total_mb: 500,
+        ..RelaySettings::default()
+    };
+
+    let t0 = Instant::now();
+    for i in 0..220 {
+        let content = format!("Log entry #{i}\n{}", "x".repeat(2048));
+        let _ = ingest_text(&mut db, &mut reassembler, content, &settings).unwrap();
+    }
+    let ingest_elapsed = t0.elapsed();
+
+    let t1 = Instant::now();
+    let items = db.list_items().unwrap();
+    let list_elapsed = t1.elapsed();
+
+    assert_eq!(items.len(), 200, "retention cap should keep exactly 200 items");
+    assert!(
+        list_elapsed.as_millis() < 150,
+        "list_items(200) took too long: {list_elapsed:?}"
+    );
+    println!("Perf: 220 ingests in {ingest_elapsed:?}, list_items(200) in {list_elapsed:?}");
+
+    // Verify BlockClip parser handles nested fences cleanly
+    let nested = "File: README.md\n````md\n```ts\nconst x = 1\n```\n````\n";
+    let parsed = parse_blockclip_text(nested);
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].relative_path, "README.md");
+    assert!(String::from_utf8_lossy(&parsed[0].bytes).contains("const x = 1"));
+}
+
+#[test]
+fn verifies_cross_language_golden_archive_vector() {
+    let vector_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../protocol/vectors/golden-archive.txt");
+
+    // Generate vector if missing, then verify roundtrip strictly
+    if !vector_path.exists() {
+        if let Some(parent) = vector_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let entries = vec![
+            ZipBuildEntry {
+                relative_path: "src/hello.ts".to_string(),
+                bytes: "export const msg = \"你好 ClipRelay\"\n".as_bytes().to_vec(),
+            },
+            ZipBuildEntry {
+                relative_path: "中文目录/说明.md".to_string(),
+                bytes: "# 全媒体中转测试\n".as_bytes().to_vec(),
+            },
+            ZipBuildEntry {
+                relative_path: "assets/dot.png".to_string(),
+                bytes: sample_png_bytes(),
+            },
+            ZipBuildEntry {
+                relative_path: "docs/guide.pdf".to_string(),
+                bytes: b"%PDF-1.7\nClipRelay Golden\n%%EOF\n".to_vec(),
+            },
+        ];
+        let (zip_bytes, metas) = build_zip_from_entries(&entries).unwrap();
+        let media = metas.iter().filter(|m| m.is_media).count();
+        let parts = encode_archive_parts(&zip_bytes, "golden_project.zip", Some(metas.len()), Some(media), 6 * 1024 * 1024);
+        std::fs::write(&vector_path, &parts[0]).unwrap();
+    }
+
+    let raw = std::fs::read_to_string(&vector_path).expect("read golden vector");
+    let (hdr, zip_bytes) = decode_single_part_archive(&raw).expect("decode golden vector");
+    assert_eq!(hdr.name, "golden_project.zip");
+    assert_eq!(hdr.files, Some(4));
+    assert_eq!(hdr.media_count, Some(2));
+    let entries = extract_all_zip_entries(&zip_bytes).expect("extract golden zip");
+    assert_eq!(entries.len(), 4);
+    assert!(entries.iter().any(|e| e.relative_path == "中文目录/说明.md"));
+    assert!(entries.iter().any(|e| e.relative_path == "assets/dot.png" && e.bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47])));
+}

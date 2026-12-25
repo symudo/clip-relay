@@ -1,0 +1,214 @@
+{
+  "name": "clip-relay-vscode",
+  "displayName": "ClipRelay",
+  "description": "%extension.description%",
+  "version": "1.0.0",
+  "author": "symudo",
+  "publisher": "symudo",
+  "l10n": "./l10n",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/symudo/clip-relay.git"
+  },
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "copy-code-with-path.copySelection",
+        "title": "%command.copySelection%"
+      },
+      {
+        "command": "copy-code-with-path.copyCode",
+        "title": "%command.copyCode%"
+      },
+      {
+        "command": "copy-code-with-path.copyFolderCode",
+        "title": "%command.copyFolderCode%"
+      },
+      {
+        "command": "copy-code-with-path.copyAsArchive",
+        "title": "%command.copyAsArchive%"
+      },
+      {
+        "command": "copy-code-with-path.addSelectionToStack",
+        "title": "%command.addSelectionToStack%"
+      },
+      {
+        "command": "copy-code-with-path.addToStack",
+        "title": "%command.addToStack%"
+      },
+      {
+        "command": "copy-code-with-path.copyStack",
+        "title": "%command.copyStack%"
+      },
+      {
+        "command": "copy-code-with-path.copyStackAsArchive",
+        "title": "%command.copyStackAsArchive%"
+      },
+      {
+        "command": "copy-code-with-path.manageStack",
+        "title": "%command.manageStack%"
+      },
+      {
+        "command": "copy-code-with-path.popFromStack",
+        "title": "%command.popFromStack%"
+      },
+      {
+        "command": "copy-code-with-path.removeFromStack",
+        "title": "%command.removeFromStack%"
+      },
+      {
+        "command": "copy-code-with-path.clearStack",
+        "title": "%command.clearStack%"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "copy-code-with-path.copyCode",
+        "key": "alt+shift+b",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "copy-code-with-path.copyAsArchive",
+        "key": "alt+shift+a"
+      },
+      {
+        "command": "copy-code-with-path.addToStack",
+        "key": "alt+shift+s",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "copy-code-with-path.copyStack",
+        "key": "alt+shift+x"
+      }
+    ],
+    "submenus": [
+      {
+        "id": "copy-code-with-path.stackSubmenu",
+        "label": "%submenu.clipStack%"
+      }
+    ],
+    "menus": {
+      "copy-code-with-path.stackSubmenu": [
+        {
+          "command": "copy-code-with-path.addSelectionToStack",
+          "when": "editorTextFocus && editorHasSelection",
+          "group": "1_action@0"
+        },
+        {
+          "command": "copy-code-with-path.addToStack",
+          "group": "1_action@1"
+        },
+        {
+          "command": "copy-code-with-path.copyStack",
+          "group": "1_action@2"
+        },
+        {
+          "command": "copy-code-with-path.copyStackAsArchive",
+          "group": "1_action@3"
+        },
+        {
+          "command": "copy-code-with-path.manageStack",
+          "group": "2_manage@1"
+        },
+        {
+          "command": "copy-code-with-path.popFromStack",
+          "group": "2_manage@2"
+        },
+        {
+          "command": "copy-code-with-path.removeFromStack",
+          "group": "2_manage@3"
+        },
+        {
+          "command": "copy-code-with-path.clearStack",
+          "group": "3_clear@1"
+        }
+      ],
+      "explorer/context": [
+        {
+          "when": "resourceScheme == 'file' && !explorerResourceIsFolder",
+          "command": "copy-code-with-path.copyCode",
+          "group": "navigation@5"
+        },
+        {
+          "when": "resourceScheme == 'file' && explorerResourceIsFolder",
+          "command": "copy-code-with-path.copyFolderCode",
+          "group": "navigation@5"
+        },
+        {
+          "when": "!explorerResourceIsFolder && !resourceScheme && workspaceFolderCount > 0",
+          "command": "copy-code-with-path.copyFolderCode",
+          "group": "navigation@5"
+        },
+        {
+          "when": "resourceScheme == 'file'",
+          "command": "copy-code-with-path.copyAsArchive",
+          "group": "navigation@5b"
+        },
+        {
+          "when": "resourceScheme == 'file'",
+          "submenu": "copy-code-with-path.stackSubmenu",
+          "group": "navigation@6"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "command": "copy-code-with-path.copyCode",
+          "group": "navigation@5"
+        },
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "command": "copy-code-with-path.copyAsArchive",
+          "group": "navigation@5b"
+        },
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "submenu": "copy-code-with-path.stackSubmenu",
+          "group": "navigation@6"
+        }
+      ],
+      "editor/context": [
+        {
+          "when": "(resourceScheme == 'file' || resourceScheme == 'untitled') && editorHasSelection",
+          "command": "copy-code-with-path.copySelection",
+          "group": "9_cutcopypaste@99"
+        },
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "command": "copy-code-with-path.copyCode",
+          "group": "9_cutcopypaste@100"
+        },
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "command": "copy-code-with-path.copyAsArchive",
+          "group": "9_cutcopypaste@100b"
+        },
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "submenu": "copy-code-with-path.stackSubmenu",
+          "group": "9_cutcopypaste@101"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "ClipRelay",
+      "properties": {
+        "blockClip.maxContentSizeMB": {
+          "type": "number",
+          "default": 50,
+          "minimum": 0,
+          "description": "%config.maxContentSizeMB.description%"
+        }
+      }
+    }
+  }
+}

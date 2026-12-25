@@ -1,0 +1,15 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "resolveJsonModule": true,
+    "isolatedModules": true
+  },
+  "include": ["protocol/ts/**/*.ts", "browser-extension/src/**/*.ts", "ide-plugins/vscode/src/**/*.ts", "test/**/*.ts"],
+  "exclude": ["node_modules", "dist", "out", "target", "browser-extension/dist", "ide-plugins/vscode/dist"]
+}

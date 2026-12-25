@@ -1,0 +1,823 @@
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Cursor, Read, Write};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+pub const ARCHIVE_START_MARKER: &str = "<<<CLIP-RELAY-ARCHIVE-V1>>>";
+pub const ARCHIVE_END_MARKER: &str = "<<<END-CLIP-RELAY-ARCHIVE-V1>>>";
+pub const DEFAULT_ARCHIVE_MAX_BYTES: usize = 50 * 1024 * 1024;
+pub const DEFAULT_PART_RAW_BYTES: usize = 6 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArchiveEnvelopeHeader {
+    pub v: u32,
+    pub id: String,
+    pub name: String,
+    pub part: usize,
+    pub total: usize,
+    #[serde(rename = "rawSize")]
+    pub raw_size: usize,
+    pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<usize>,
+    #[serde(rename = "mediaCount", skip_serializing_if = "Option::is_none")]
+    pub media_count: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedArchivePart {
+    pub header: ArchiveEnvelopeHeader,
+    pub chunk_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveEntryMeta {
+    pub path: String,
+    pub size: usize,
+    pub is_binary: bool,
+    pub is_media: bool,
+    pub is_sensitive: bool,
+    pub mime: String,
+    pub language: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ZipBuildEntry {
+    pub relative_path: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReassemblyProgress {
+    pub id: String,
+    pub name: String,
+    pub received_parts: Vec<usize>,
+    pub total: usize,
+    pub raw_size: usize,
+    pub sha256: String,
+    pub files: Option<usize>,
+    pub media_count: Option<usize>,
+    pub complete: bool,
+    pub zip_bytes: Option<Vec<u8>>,
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+pub fn normalize_rel_path(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.len() >= 2 {
+        let bytes = s.as_bytes();
+        let first = bytes[0];
+        let last = bytes[bytes.len() - 1];
+        if first == last && (first == b'`' || first == b'"' || first == b'\'') {
+            s = s[1..s.len() - 1].trim().to_string();
+        }
+    }
+    let s = s.replace('\\', "/");
+    // Strip Windows drive letter prefix like C:/
+    let s = if s.len() >= 3
+        && s.as_bytes()[0].is_ascii_alphabetic()
+        && s.as_bytes()[1] == b':'
+        && s.as_bytes()[2] == b'/'
+    {
+        s[3..].trim_start_matches('/').to_string()
+    } else {
+        s
+    };
+
+    let mut segments: Vec<String> = Vec::new();
+    for raw_seg in s.split('/') {
+        let seg = raw_seg.trim();
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segments.pop();
+            continue;
+        }
+        let cleaned: String = seg
+            .chars()
+            .map(|c| {
+                if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if !cleaned.is_empty() && cleaned != "." && cleaned != ".." {
+            segments.push(cleaned);
+        }
+    }
+    segments.join("/")
+}
+
+pub fn is_sensitive_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or("");
+    if base == ".env" || base.starts_with(".env.") {
+        let safe_suffixes = [".example", ".sample", ".template", ".dist"];
+        return !safe_suffixes.iter().any(|suf| base.ends_with(suf));
+    }
+    let ext = base.rsplit('.').next().unwrap_or("");
+    if matches!(
+        ext,
+        "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx"
+    ) {
+        return true;
+    }
+    if matches!(
+        base,
+        "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | ".npmrc"
+            | ".pypirc"
+            | ".netrc"
+            | ".htpasswd"
+    ) {
+        return true;
+    }
+    if (base.contains("secret") || base.contains("credential") || base.contains("private_key"))
+        && matches!(ext, "json" | "yaml" | "yml" | "toml" | "ini" | "txt")
+    {
+        return true;
+    }
+    false
+}
+
+pub fn infer_mime(rel_path: &str) -> &'static str {
+    let ext = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        "json" => "application/json",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "css" => "text/css",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "ts" | "tsx" => "text/typescript",
+        "py" => "text/x-python",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn infer_language(rel_path: &str) -> String {
+    let base = rel_path.rsplit('/').next().unwrap_or("").to_lowercase();
+    if base == "dockerfile" || base.starts_with("dockerfile.") {
+        return "dockerfile".to_string();
+    }
+    if base == "makefile" {
+        return "makefile".to_string();
+    }
+    let ext = base
+        .rsplit_once('.')
+        .map(|(_, e)| e)
+        .unwrap_or("");
+    let mapped = match ext {
+        "ts" => "typescript",
+        "tsx" => "tsx",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "jsx",
+        "py" => "python",
+        "rs" => "rust",
+        "go" => "go",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "hpp" => "cpp",
+        "cs" => "csharp",
+        "json" => "json",
+        "md" | "markdown" => "markdown",
+        "yml" | "yaml" => "yaml",
+        "toml" => "toml",
+        "xml" => "xml",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "vue" => "vue",
+        "sql" => "sql",
+        "sh" | "bash" => "bash",
+        "ps1" => "powershell",
+        "txt" | "log" => "plaintext",
+        "" => "plaintext",
+        other => other,
+    };
+    mapped.to_string()
+}
+
+pub fn is_media_path(rel_path: &str) -> bool {
+    let ext = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "bmp"
+            | "ico"
+            | "svg"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "mp3"
+            | "wav"
+            | "mp4"
+            | "webm"
+            | "mov"
+    )
+}
+
+pub fn is_image_path(rel_path: &str) -> bool {
+    let ext = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+}
+
+pub fn detect_binary(rel_path: &str, bytes: &[u8]) -> bool {
+    let ext = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "avif"
+            | "bmp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "zip"
+            | "rar"
+            | "7z"
+            | "gz"
+            | "tar"
+            | "tgz"
+            | "xz"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "m4a"
+            | "flac"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "avi"
+            | "mkv"
+            | "woff"
+            | "woff2"
+            | "ttf"
+            | "otf"
+            | "eot"
+            | "exe"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "wasm"
+            | "class"
+            | "jar"
+            | "pyc"
+            | "db"
+            | "sqlite"
+            | "sqlite3"
+            | "bin"
+            | "dat"
+    ) {
+        return true;
+    }
+    let check_len = bytes.len().min(8192);
+    let mut suspicious = 0usize;
+    for &b in &bytes[..check_len] {
+        if b == 0 {
+            return true;
+        }
+        if b < 7 || (b > 14 && b < 32 && b != 27) {
+            suspicious += 1;
+        }
+    }
+    check_len > 0 && (suspicious as f64 / check_len as f64) > 0.15
+}
+
+fn is_already_compressed_ext(rel_path: &str) -> bool {
+    let ext = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "zip" | "gz" | "7z" | "rar" | "mp4" | "mp3" | "woff2" | "pdf"
+    )
+}
+
+pub fn build_zip_from_entries(entries: &[ZipBuildEntry]) -> Result<(Vec<u8>, Vec<ArchiveEntryMeta>), String> {
+    let mut buf = Cursor::new(Vec::new());
+    let mut seen = HashSet::new();
+    let mut metas = Vec::with_capacity(entries.len());
+
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        for entry in entries {
+            let clean = normalize_rel_path(&entry.relative_path);
+            if clean.is_empty() || !seen.insert(clean.clone()) {
+                continue;
+            }
+            let method = if entry.bytes.len() < 32 || is_already_compressed_ext(&clean) {
+                CompressionMethod::Stored
+            } else {
+                CompressionMethod::Deflated
+            };
+            let opts = SimpleFileOptions::default().compression_method(method);
+            writer
+                .start_file(&clean, opts)
+                .map_err(|e| format!("zip start_file failed for {clean}: {e}"))?;
+            writer
+                .write_all(&entry.bytes)
+                .map_err(|e| format!("zip write failed for {clean}: {e}"))?;
+
+            let is_binary = detect_binary(&clean, &entry.bytes);
+            let is_media = is_media_path(&clean) || is_binary;
+            let mime = if is_binary {
+                infer_mime(&clean)
+            } else {
+                let m = infer_mime(&clean);
+                if m == "application/octet-stream" {
+                    "text/plain"
+                } else {
+                    m
+                }
+            };
+            metas.push(ArchiveEntryMeta {
+                path: clean.clone(),
+                size: entry.bytes.len(),
+                is_binary,
+                is_media,
+                is_sensitive: is_sensitive_path(&clean),
+                mime: mime.to_string(),
+                language: infer_language(&clean),
+            });
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("zip finish failed: {e}"))?;
+    }
+
+    Ok((buf.into_inner(), metas))
+}
+
+pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, String> {
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let mut metas = Vec::with_capacity(archive.len());
+    let mut sample = [0u8; 8192];
+
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry #{i} read error: {e}"))?;
+        if file.is_dir() {
+            continue;
+        }
+        let clean = normalize_rel_path(file.name());
+        if clean.is_empty() {
+            continue;
+        }
+        let size = file.size() as usize;
+        let n = file.read(&mut sample).unwrap_or(0);
+        let is_binary = detect_binary(&clean, &sample[..n]);
+        let is_media = is_media_path(&clean) || is_binary;
+        let mime = if is_binary {
+            infer_mime(&clean)
+        } else {
+            let m = infer_mime(&clean);
+            if m == "application/octet-stream" {
+                "text/plain"
+            } else {
+                m
+            }
+        };
+        metas.push(ArchiveEntryMeta {
+            path: clean.clone(),
+            size,
+            is_binary,
+            is_media,
+            is_sensitive: is_sensitive_path(&clean),
+            mime: mime.to_string(),
+            language: infer_language(&clean),
+        });
+    }
+    Ok(metas)
+}
+
+pub fn extract_zip_entry(zip_bytes: &[u8], target_path: &str) -> Result<Vec<u8>, String> {
+    let want = normalize_rel_path(target_path);
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+        if file.is_dir() {
+            continue;
+        }
+        if normalize_rel_path(file.name()) == want {
+            let mut out = Vec::with_capacity(file.size() as usize);
+            file.read_to_end(&mut out)
+                .map_err(|e| format!("failed reading {want}: {e}"))?;
+            return Ok(out);
+        }
+    }
+    Err(format!("entry not found in archive: {want}"))
+}
+
+pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, String> {
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let mut entries = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+        if file.is_dir() {
+            continue;
+        }
+        let clean = normalize_rel_path(file.name());
+        if clean.is_empty() {
+            continue;
+        }
+        let mut data = Vec::with_capacity(file.size() as usize);
+        file.read_to_end(&mut data)
+            .map_err(|e| format!("read {clean}: {e}"))?;
+        entries.push(ZipBuildEntry {
+            relative_path: clean,
+            bytes: data,
+        });
+    }
+    Ok(entries)
+}
+
+pub fn encode_archive_parts(
+    zip_bytes: &[u8],
+    name: &str,
+    files: Option<usize>,
+    media_count: Option<usize>,
+    part_raw_bytes: usize,
+) -> Vec<String> {
+    let raw_size = zip_bytes.len();
+    let hash = sha256_hex(zip_bytes);
+    let id = hash[..16].to_string();
+    let safe_name = if name.to_lowercase().ends_with(".zip") {
+        name.to_string()
+    } else {
+        format!("{name}.zip")
+    };
+    let chunk_size = part_raw_bytes.max(64 * 1024);
+    let total = (raw_size.div_ceil(chunk_size)).max(1);
+
+    let mut parts = Vec::with_capacity(total);
+    for i in 0..total {
+        let start = i * chunk_size;
+        let end = (start + chunk_size).min(raw_size);
+        let slice = if start < raw_size {
+            &zip_bytes[start..end]
+        } else {
+            &[]
+        };
+        let header = ArchiveEnvelopeHeader {
+            v: 1,
+            id: id.clone(),
+            name: safe_name.clone(),
+            part: i + 1,
+            total,
+            raw_size,
+            sha256: hash.clone(),
+            files,
+            media_count,
+        };
+        let header_json = serde_json::to_string(&header).unwrap_or_default();
+        let body = BASE64.encode(slice);
+        parts.push(format!(
+            "{ARCHIVE_START_MARKER}\n{header_json}\n{body}\n{ARCHIVE_END_MARKER}"
+        ));
+    }
+    parts
+}
+
+pub fn probe_archive_envelope(text: &str) -> Option<ArchiveEnvelopeHeader> {
+    let clean = text.trim_start_matches('\u{feff}').trim();
+    if !clean.starts_with(ARCHIVE_START_MARKER) || !clean.ends_with(ARCHIVE_END_MARKER) {
+        return None;
+    }
+    let first_nl = clean.find('\n')?;
+    let rest = &clean[first_nl + 1..];
+    let second_nl = rest.find('\n')?;
+    let header_line = rest[..second_nl].trim();
+    let mut header: ArchiveEnvelopeHeader = serde_json::from_str(header_line).ok()?;
+    if header.v != 1
+        || header.id.is_empty()
+        || header.name.is_empty()
+        || header.part < 1
+        || header.total < 1
+        || header.part > header.total
+        || header.sha256.len() != 64
+        || !header.sha256.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    header.sha256 = header.sha256.to_lowercase();
+    Some(header)
+}
+
+pub fn parse_archive_part(text: &str) -> Result<ParsedArchivePart, String> {
+    let header = probe_archive_envelope(text).ok_or_else(|| "Invalid CR-ARCHIVE-V1 envelope".to_string())?;
+    let clean = text.trim_start_matches('\u{feff}').trim();
+    let first_nl = clean.find('\n').ok_or("Missing header newline")?;
+    let rest = &clean[first_nl + 1..];
+    let second_nl = rest.find('\n').ok_or("Missing payload newline")?;
+    let body_with_end = &rest[second_nl + 1..];
+    let end_idx = body_with_end
+        .rfind(ARCHIVE_END_MARKER)
+        .ok_or("Missing end marker")?;
+    let body_raw = &body_with_end[..end_idx];
+    let compact: String = body_raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let chunk_bytes = BASE64
+        .decode(compact.as_bytes())
+        .map_err(|e| format!("Invalid Base64 payload: {e}"))?;
+    Ok(ParsedArchivePart {
+        header,
+        chunk_bytes,
+    })
+}
+
+pub fn decode_single_part_archive(text: &str) -> Result<(ArchiveEnvelopeHeader, Vec<u8>), String> {
+    let parsed = parse_archive_part(text)?;
+    if parsed.header.total != 1 || parsed.header.part != 1 {
+        return Err(format!(
+            "Expected single-part archive, got {}/{}",
+            parsed.header.part, parsed.header.total
+        ));
+    }
+    if parsed.chunk_bytes.len() != parsed.header.raw_size {
+        return Err(format!(
+            "Size mismatch: expected {}, got {}",
+            parsed.header.raw_size,
+            parsed.chunk_bytes.len()
+        ));
+    }
+    let actual = sha256_hex(&parsed.chunk_bytes);
+    if actual != parsed.header.sha256 {
+        return Err(format!(
+            "SHA-256 mismatch: expected {}, got {actual}",
+            parsed.header.sha256
+        ));
+    }
+    Ok((parsed.header, parsed.chunk_bytes))
+}
+
+#[derive(Default)]
+pub struct ArchiveReassembler {
+    pending: HashMap<String, (ArchiveEnvelopeHeader, BTreeMap<usize, Vec<u8>>)>,
+}
+
+impl ArchiveReassembler {
+    pub fn push_text(&mut self, text: &str) -> Result<ReassemblyProgress, String> {
+        let parsed = parse_archive_part(text)?;
+        let header = parsed.header;
+        let entry = self
+            .pending
+            .entry(header.id.clone())
+            .or_insert_with(|| (header.clone(), BTreeMap::new()));
+        if entry.0.sha256 != header.sha256 || entry.0.total != header.total {
+            *entry = (header.clone(), BTreeMap::new());
+        }
+        entry.1.insert(header.part, parsed.chunk_bytes);
+
+        let received_parts: Vec<usize> = entry.1.keys().copied().collect();
+        if received_parts.len() < header.total {
+            return Ok(ReassemblyProgress {
+                id: header.id,
+                name: header.name,
+                received_parts,
+                total: header.total,
+                raw_size: header.raw_size,
+                sha256: header.sha256,
+                files: header.files,
+                media_count: header.media_count,
+                complete: false,
+                zip_bytes: None,
+            });
+        }
+
+        let (hdr, parts_map) = self.pending.remove(&header.id).unwrap();
+        let mut merged = Vec::with_capacity(hdr.raw_size);
+        for i in 1..=hdr.total {
+            let chunk = parts_map
+                .get(&i)
+                .ok_or_else(|| format!("Missing part {i}/{}", hdr.total))?;
+            merged.extend_from_slice(chunk);
+        }
+        if merged.len() != hdr.raw_size {
+            return Err(format!(
+                "Reassembled size mismatch: expected {}, got {}",
+                hdr.raw_size,
+                merged.len()
+            ));
+        }
+        let actual = sha256_hex(&merged);
+        if actual != hdr.sha256 {
+            return Err(format!(
+                "Reassembled SHA-256 mismatch: expected {}, got {actual}",
+                hdr.sha256
+            ));
+        }
+
+        Ok(ReassemblyProgress {
+            id: hdr.id,
+            name: hdr.name,
+            received_parts,
+            total: hdr.total,
+            raw_size: hdr.raw_size,
+            sha256: hdr.sha256,
+            files: hdr.files,
+            media_count: hdr.media_count,
+            complete: true,
+            zip_bytes: Some(merged),
+        })
+    }
+}
+
+/// Lightweight BlockClip text parser (`File: path/to/file\n```lang\n...\n````)
+/// so classic BlockClip text pasted into ClipRelay turns into a real inspectable file tree.
+pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
+    let clean = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let lines: Vec<&str> = clean.split('\n').collect();
+    let mut by_path: Vec<(String, Vec<String>)> = Vec::new();
+    let mut idx_map: HashMap<String, usize> = HashMap::new();
+
+    let mut current_path: Option<String> = None;
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 3usize;
+    let mut body_lines: Vec<String> = Vec::new();
+
+    for line in lines {
+        if in_fence {
+            let trimmed = line.trim_start_matches(' ');
+            let leading_spaces = line.len() - trimmed.len();
+            if leading_spaces <= 3
+                && trimmed.len() >= fence_len
+                && trimmed.chars().all(|c| c == fence_char || c.is_whitespace())
+                && trimmed.trim_end().chars().all(|c| c == fence_char)
+                && trimmed.trim_end().len() >= fence_len
+            {
+                if let Some(p) = current_path.take() {
+                    let content = body_lines.join("\n");
+                    if let Some(&pos) = idx_map.get(&p) {
+                        by_path[pos].1.push(content);
+                    } else {
+                        idx_map.insert(p.clone(), by_path.len());
+                        by_path.push((p, vec![content]));
+                    }
+                }
+                body_lines.clear();
+                in_fence = false;
+                continue;
+            }
+            body_lines.push(line.to_string());
+            continue;
+        }
+
+        // Check `File: <path>` header
+        if let Some(rest) = line
+            .strip_prefix("File:")
+            .or_else(|| line.strip_prefix("file:"))
+            .or_else(|| line.strip_prefix("FILE:"))
+        {
+            let trimmed = rest.trim();
+            // Strip optional `(lines 1-20)` suffix
+            let path_part = if let Some(paren_idx) = trimmed.rfind(" (line") {
+                trimmed[..paren_idx].trim()
+            } else {
+                trimmed
+            };
+            let norm = normalize_rel_path(path_part);
+            if !norm.is_empty() {
+                current_path = Some(norm);
+                body_lines.clear();
+            }
+            continue;
+        }
+
+        // Check fence start if we have a pending File: header
+        if current_path.is_some() {
+            let trimmed = line.trim_start_matches(' ');
+            let leading_spaces = line.len() - trimmed.len();
+            if leading_spaces <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+                let ch = trimmed.chars().next().unwrap();
+                let count = trimmed.chars().take_while(|&c| c == ch).count();
+                let info = &trimmed[count..];
+                if !(ch == '`' && info.contains('`')) {
+                    fence_char = ch;
+                    fence_len = count;
+                    in_fence = true;
+                    body_lines.clear();
+                }
+            }
+        }
+    }
+
+    by_path
+        .into_iter()
+        .map(|(path, snippets)| ZipBuildEntry {
+            relative_path: path,
+            bytes: snippets.join("\n\n").into_bytes(),
+        })
+        .collect()
+}
+
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut val = bytes as f64;
+    let mut unit = 0usize;
+    while val >= 1024.0 && unit + 1 < UNITS.len() {
+        val /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{val:.2} {}", UNITS[unit])
+    }
+}

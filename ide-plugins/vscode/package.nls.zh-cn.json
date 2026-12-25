@@ -1,0 +1,17 @@
+{
+  "extension.description": "一键复制代码、文件夹、图片与混合暂存栈（支持纯文本 Markdown 与无损 CR-ARCHIVE-V1 完整归档）至 ClipRelay。",
+  "command.copySelection": "BlockClip: 复制选中代码",
+  "command.copyCode": "BlockClip: 复制代码（纯文本）",
+  "command.copyFolderCode": "BlockClip: 复制文件夹代码（纯文本）",
+  "command.copyAsArchive": "ClipRelay: 复制完整归档（含图片/PDF/二进制）",
+  "command.addSelectionToStack": "加入暂存栈（选中片段）",
+  "command.addToStack": "加入暂存栈（支持代码/图片/文件）",
+  "command.copyStack": "复制暂存栈全部代码（Markdown）",
+  "command.copyStackAsArchive": "复制暂存栈为完整归档（含图片/二进制）",
+  "command.manageStack": "管理暂存栈...",
+  "command.popFromStack": "弹出最后一项",
+  "command.removeFromStack": "从暂存栈移除",
+  "command.clearStack": "清空整个暂存栈",
+  "submenu.clipStack": "ClipRelay 暂存栈",
+  "config.maxContentSizeMB.description": "单次复制或归档的最大体积上限（MB，0 表示不限制，默认 50）。"
+}
