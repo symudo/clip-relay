@@ -10,6 +10,7 @@ permissions:
 
 jobs:
   build-ts-ide:
+    name: Build Extension & IDE Plugins
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +29,10 @@ jobs:
           distribution: "temurin"
           java-version: "21"
           cache: "gradle"
+          cache-dependency-path: |
+            ide-plugins/jetbrains/build.gradle.kts
+            ide-plugins/jetbrains/settings.gradle.kts
+            ide-plugins/jetbrains/gradle/wrapper/gradle-wrapper.properties
       - run: cd ide-plugins/jetbrains && chmod +x ./gradlew && ./gradlew test buildPlugin
       - run: |
           mkdir -p dist-release
@@ -41,6 +46,7 @@ jobs:
           path: dist-release/*
 
   build-rust-win:
+    name: Build Windows clip-relay.exe
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +62,7 @@ jobs:
           path: relay-app/target/release/clip-relay.exe
 
   publish:
+    name: Publish GitHub Release
     needs: [build-ts-ide, build-rust-win]
     runs-on: ubuntu-latest
     steps:
@@ -67,10 +74,53 @@ jobs:
         with:
           name: release-rust-win
           path: assets
+      - name: Assemble Windows All-in-One Release Archive
+        run: |
+          BUNDLE="all-in-one"
+          mkdir -p "$BUNDLE/chrome-extension" "$BUNDLE/firefox-extension" "$BUNDLE/vscode" "$BUNDLE/jetbrains"
+          cp assets/clip-relay.exe "$BUNDLE/"
+          unzip -q assets/clip-relay-chrome-extension.zip -d "$BUNDLE/chrome-extension"
+          unzip -q assets/clip-relay-firefox-extension.zip -d "$BUNDLE/firefox-extension"
+          cp assets/*.vsix "$BUNDLE/vscode/"
+          cp assets/clip-relay-jetbrains-*.zip "$BUNDLE/jetbrains/"
+          cat <<'EOF' > "$BUNDLE/Windows免构建全家桶使用说明.txt"
+          ClipRelay 全媒体高速中转套件（代码 / 图片 / PDF / 完整项目目录树）
+          ==================================================================
+
+          1. 启动中转站：直接双击运行 clip-relay.exe（无需安装、无需 WebView2，数据实时存 %APPDATA%\clip-relay\relay.db）。
+          2. 加载浏览器扩展：
+             - Chrome / Edge：打开 chrome://extensions -> 开启开发者模式 -> 加载已解压的扩展程序 -> 选择 chrome-extension 文件夹。
+             - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
+          3. 安装 IDE 插件（可选）：
+             - VS Code：扩展面板右上角「...」-> 从 VSIX 安装 -> 选择 vscode\*.vsix（快捷键 Alt+Shift+A 复制完整归档）。
+             - JetBrains：Settings -> Plugins -> Install Plugin from Disk -> 选择 jetbrains\*.zip（快捷键 Alt+Shift+A 复制完整归档）。
+          EOF
+          (cd "$BUNDLE" && zip -qr "../assets/clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip" .)
+          ls -lh assets/
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          cat <<'EOF' > release-notes.md
+          ## ClipRelay ${GITHUB_REF_NAME} — 首个正式发行版
+
+          全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust 单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
+
+          ### 核心特性
+          - **Windows 单文件高速中转站 (`clip-relay.exe`)**：基于 Rust + `egui` + `wgpu(DX12)` + 静态内嵌 SQLite WAL，零 WebView2 依赖；默认单库实时持久化于 `%APPDATA%\clip-relay\relay.db`（SHA-256 去重 + Zstd 压缩），支持 `Ctrl+V` / 拖入项目目录、可选自动捕获剪贴板、多条混装（代码目录 + 截图 + PDF）及超 6 MB 自动分片。
+          - **统一 `CR-ARCHIVE-V1` 协议**：通过纯文本剪贴板无损传递完整项目目录层级及任意文件类型（代码、PNG/JPG/WebP、PDF、Office 及二进制），内置 SHA-256 校验。
+          - **MV3 浏览器扩展（Chrome / Edge / Brave / Firefox）**：支持 Gemini / AI Studio / ChatGPT / WorkBuddy（含内联文件标签防重复适配），侧边栏随时一键切换 **📦 完整目录树 `.zip`** 与 **📄 代码 `.md` + 🖼 图片/PDF 独立附件** 双还原模式。
+          - **VS Code & JetBrains 双端插件**：保留纯文本 Markdown 复制，并新增「复制完整归档（含图片/PDF/二进制）」（`Alt+Shift+A`）与混合暂存栈归档导出。
+
+          ### 附件说明
+          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含全部组件与使用说明）
+          - `clip-relay.exe`：Windows 独立单文件中转站
+          - `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包
+          - `clip-relay-vscode-1.0.0.vsix`：VS Code 插件安装包
+          - `clip-relay-jetbrains-1.0.0.zip`：JetBrains 全系列插件安装包
+          EOF
+          sed -i "s/\${GITHUB_REF_NAME}/${GITHUB_REF_NAME}/g" release-notes.md
           gh release create "${GITHUB_REF_NAME}" assets/* \
+            -R "${GITHUB_REPOSITORY}" \
             --title "ClipRelay ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --notes-file release-notes.md
