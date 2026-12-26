@@ -3,6 +3,18 @@
 use clip_relay::storage::{default_db_path, RelayDb};
 use clip_relay::ui::RelayApp;
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     let db_path = default_db_path();
     let initial_settings = RelayDb::open_path(&db_path)
@@ -17,6 +29,9 @@ fn main() -> eframe::Result<()> {
         ])
         .with_min_inner_size([640.0, 420.0])
         .with_drag_and_drop(true);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     if initial_settings.always_on_top {
         viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
     }
