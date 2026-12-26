@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ClipRelay — 全媒体高速中转站</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- 顶部精炼工具栏 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <div class="brand">
+            <svg class="brand-logo" width="24" height="24" viewBox="0 0 128 128" fill="none">
+              <title>ClipRelay</title>
+              <defs>
+                <linearGradient id="crBg" x1="16" y1="6" x2="112" y2="122" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#1E293B" />
+                  <stop offset="100%" stop-color="#0B1120" />
+                </linearGradient>
+                <linearGradient id="crAccent" x1="30" y1="74" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#38BDF8" />
+                  <stop offset="100%" stop-color="#3B82F6" />
+                </linearGradient>
+              </defs>
+              <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#crBg)" />
+              <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" stroke="white" stroke-opacity="0.18" stroke-width="2" />
+              <path d="M32 50H94M78 34L95 50L78 66" stroke="white" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" />
+              <rect x="30" y="78" width="52" height="12" rx="6" fill="url(#crAccent)" />
+              <circle cx="94" cy="84" r="6" fill="#38BDF8" />
+            </svg>
+            <span class="brand-name">ClipRelay</span>
+          </div>
+          <div class="v-divider"></div>
+          <button id="btn-paste" class="btn btn-accent" type="button" title="从系统剪贴板读取文件夹/文件/图片/代码/文本并入库 (Ctrl+V)">
+            <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" /></svg>
+            <span>粘贴入站</span>
+            <kbd>Ctrl+V</kbd>
+          </button>
+          <button id="btn-folder" class="btn btn-ghost" type="button" title="选择项目文件夹并按 .gitignore 保留目录层级打包入库">
+            <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>
+            <span>选文件夹</span>
+          </button>
+          <button id="btn-files" class="btn btn-ghost" type="button" title="选择一个或多个任意类型文件入库">
+            <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>
+            <span>选文件</span>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <button id="btn-auto" class="btn btn-toggle" type="button" title="开启后自动捕获系统剪贴板的新复制内容与截图（默认关闭）">
+            <span class="status-dot"></span>
+            <span id="auto-label">自动捕获</span>
+          </button>
+          <button id="btn-pin-win" class="btn btn-icon-text" type="button" title="切换窗口总在最前">
+            <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 17v5" /><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></svg>
+            <span id="pin-win-label">置顶</span>
+          </button>
+          <button id="btn-clear" class="btn btn-icon" type="button" title="清空所有未置顶记录（保留置顶项）">
+            <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" /></svg>
+          </button>
+          <button id="btn-theme" class="btn btn-icon" type="button" title="切换深色 / 浅色主题">
+            <svg id="theme-icon-sun" class="ic" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" /></svg>
+            <svg id="theme-icon-moon" class="ic hidden" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></svg>
+          </button>
+          <button id="btn-settings" class="btn btn-icon" type="button" title="设置">
+            <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" /></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- 主双栏内容区 -->
+      <main class="workspace">
+        <!-- 左侧中转队列 -->
+        <aside id="sidebar" class="sidebar">
+          <div class="sidebar-controls">
+            <div class="search-box">
+              <svg class="ic search-ic" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></svg>
+              <input id="search-input" type="text" placeholder="搜索文件名、目录或内容…" autocomplete="off" spellcheck="false" />
+              <button id="search-clear" class="icon-clear hidden" type="button" title="清除搜索">
+                <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+              </button>
+            </div>
+            <div id="filter-pills" class="filter-pills"></div>
+            <div id="combo-banner" class="combo-banner hidden">
+              <span id="combo-count-text"></span>
+              <button id="btn-clear-checked" class="link-btn" type="button">取消多选</button>
+            </div>
+          </div>
+          <div id="queue-list" class="queue-list"></div>
+        </aside>
+
+        <!-- 可拖拽宽度的垂直分隔条 -->
+        <div id="sidebar-resizer" class="resizer-v" title="拖动调整侧栏宽度"></div>
+
+        <!-- 右侧检查器与预览区 -->
+        <section class="inspector">
+          <div id="inspector-body" class="inspector-body"></div>
+
+          <!-- 底部固定出站栏 -->
+          <div class="outbound-dock">
+            <div id="multipart-panel" class="multipart-panel hidden"></div>
+            <div class="outbound-actions">
+              <button id="btn-export-ai" class="btn btn-primary-lg" type="button">
+                <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" /></svg>
+                <span id="export-btn-label">复制送入 AI（纯文本载荷）</span>
+                <kbd>Enter</kbd>
+              </button>
+              <button id="btn-copy-native" class="btn btn-secondary-lg" type="button" title="图片按原生位图、文本按纯文本复制给本地其他软件">
+                <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></svg>
+                <span>原生复制</span>
+              </button>
+              <button id="btn-save-as" class="btn btn-secondary-lg" type="button" title="另存原始文件或归档到磁盘">
+                <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" /><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" /><path d="M7 3v4a1 1 0 0 0 1 1h7" /></svg>
+                <span>另存为</span>
+              </button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- 底部状态栏 -->
+      <footer class="statusbar">
+        <div class="status-left">
+          <span id="busy-spinner" class="spinner hidden"></span>
+          <span id="status-text" class="status-text">就绪 · 按 Ctrl+V 粘贴或直接拖入项目文件夹 / 图片 / 文件</span>
+        </div>
+        <div id="status-stats" class="status-right">0 条 · 占用 0 B · SQLite WAL</div>
+      </footer>
+    </div>
+
+    <!-- 全屏拖放蒙层 -->
+    <div id="drop-overlay" class="drop-overlay hidden">
+      <div class="drop-card">
+        <svg class="drop-ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" x2="12" y1="3" y2="15" /></svg>
+        <div class="drop-title">松开鼠标，立即无损入库</div>
+        <div class="drop-sub">支持整个项目文件夹（自动遵循 .gitignore）、图片、PDF 及任意二进制文件</div>
+      </div>
+    </div>
+
+    <!-- 设置弹窗 -->
+    <div id="settings-modal" class="modal-backdrop hidden">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div class="modal-title">ClipRelay 设置</div>
+          <button id="btn-close-settings" class="btn btn-icon" type="button" title="关闭">
+            <svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="setting-db-path">
+            <span class="setting-db-label">本地 SQLite WAL 数据库</span>
+            <code id="settings-db-path">-</code>
+          </div>
+          <label class="setting-row">
+            <span>单归档体积上限 (MB)</span>
+            <input id="set-max-archive" type="number" min="5" max="200" step="5" />
+          </label>
+          <label class="setting-row">
+            <span>自动分片阈值 (MB)</span>
+            <input id="set-chunk-size" type="number" min="1" max="32" step="1" />
+          </label>
+          <label class="setting-row">
+            <span>历史最多保留条数</span>
+            <input id="set-max-items" type="number" min="20" max="2000" step="10" />
+          </label>
+          <label class="setting-row">
+            <span>单库最大总容量 (MB)</span>
+            <input id="set-max-total" type="number" min="50" max="5000" step="50" />
+          </label>
+          <label class="setting-check">
+            <input id="set-exclude-sensitive" type="checkbox" />
+            <span>入库归档时默认取消勾选敏感文件（.env / 私钥 / 凭证）</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>

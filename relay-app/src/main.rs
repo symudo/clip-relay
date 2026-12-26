@@ -1,67 +1,727 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use clip_relay::storage::{default_db_path, RelayDb};
-use clip_relay::ui::RelayApp;
+use base64::Engine;
+use clip_relay::clipboard::{
+    clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
+    write_clipboard_text, ClipboardPayload,
+};
+use clip_relay::ingest::{
+    build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
+    save_item_to_disk, TextIngestOutcome,
+};
+use clip_relay::protocol::{format_bytes, infer_mime, ArchiveEntryMeta, ArchiveReassembler};
+use clip_relay::storage::{
+    default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
+};
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, Size, State, WindowEvent};
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon-256.png");
+struct SharedCore {
+    db_path: PathBuf,
+    db: Mutex<RelayDb>,
+    reassembler: Mutex<ArchiveReassembler>,
+    last_clip_seq: AtomicU32,
+    auto_capture: AtomicBool,
+    pending_window_size: Mutex<Option<(f32, f32)>>,
+}
 
-fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
-    let (width, height) = img.dimensions();
-    Some(egui::IconData {
-        rgba: img.into_raw(),
-        width,
-        height,
+struct AppState {
+    core: Arc<SharedCore>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemDto {
+    id: String,
+    kind: ItemKind,
+    title: String,
+    mime: String,
+    raw_size: usize,
+    file_count: usize,
+    media_count: usize,
+    pinned: bool,
+    created_at: i64,
+    updated_at: i64,
+    preview_text: String,
+    thumb_data_url: Option<String>,
+    blob_sha256: String,
+    manifest: Vec<ArchiveEntryMeta>,
+    unchecked_paths: Vec<String>,
+}
+
+impl From<RelayItemMeta> for ItemDto {
+    fn from(m: RelayItemMeta) -> Self {
+        let thumb_data_url = m.thumb_png.as_ref().map(|png| {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+            format!("data:image/png;base64,{b64}")
+        });
+        Self {
+            id: m.id,
+            kind: m.kind,
+            title: m.title,
+            mime: m.mime,
+            raw_size: m.raw_size,
+            file_count: m.file_count,
+            media_count: m.media_count,
+            pinned: m.pinned,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            preview_text: m.preview_text,
+            thumb_data_url,
+            blob_sha256: m.blob_sha256,
+            manifest: m.manifest,
+            unchecked_paths: m.unchecked_paths,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StatsDto {
+    total_items: usize,
+    pinned_items: usize,
+    total_raw_bytes: usize,
+    total_stored_bytes: usize,
+}
+
+impl From<StorageStats> for StatsDto {
+    fn from(s: StorageStats) -> Self {
+        Self {
+            total_items: s.total_items,
+            pinned_items: s.pinned_items,
+            total_raw_bytes: s.total_raw_bytes,
+            total_stored_bytes: s.total_stored_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BootstrapDto {
+    items: Vec<ItemDto>,
+    stats: StatsDto,
+    settings: RelaySettings,
+    db_path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotDto {
+    items: Vec<ItemDto>,
+    stats: StatsDto,
+    select_id: Option<String>,
+    status: Option<String>,
+    is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportDto {
+    archive_name: String,
+    parts: Vec<String>,
+    is_plain_text: bool,
+    file_count: usize,
+    status: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewDto {
+    item_id: String,
+    entry_path: String,
+    is_image: bool,
+    text: Option<String>,
+    image_data_url: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    lang: String,
+    truncated: bool,
+}
+
+fn build_snapshot(
+    db: &RelayDb,
+    select_id: Option<String>,
+    status: Option<String>,
+    is_error: bool,
+) -> Result<SnapshotDto, String> {
+    let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
+    let stats = StatsDto::from(db.stats()?);
+    Ok(SnapshotDto {
+        items,
+        stats,
+        select_id,
+        status,
+        is_error,
     })
 }
 
-fn main() -> eframe::Result<()> {
+fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
+    let payload = read_system_clipboard()?;
+    let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let settings = db.load_settings();
+
+    match payload {
+        ClipboardPayload::Files(paths) => {
+            let (item, skipped) = ingest_paths(&mut db, &paths, &settings)?;
+            let msg = format!(
+                "已入库 {} ({} 文件 · {}){}",
+                item.title,
+                item.file_count,
+                format_bytes(item.raw_size),
+                if skipped > 0 {
+                    format!(" · 跳过 {skipped} 个不可读项")
+                } else {
+                    String::new()
+                }
+            );
+            build_snapshot(&db, Some(item.id), Some(msg), false)
+        }
+        ClipboardPayload::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            let item = ingest_clipboard_image(&mut db, width, height, rgba, &settings)?;
+            let msg = format!(
+                "已捕获截图 {} ({width}×{height} · {})",
+                item.title,
+                format_bytes(item.raw_size)
+            );
+            build_snapshot(&db, Some(item.id), Some(msg), false)
+        }
+        ClipboardPayload::Text(text) => {
+            let mut reassembler = core
+                .reassembler
+                .lock()
+                .map_err(|_| "分片拼装器锁异常".to_string())?;
+            match ingest_text(&mut db, &mut reassembler, text, &settings)? {
+                TextIngestOutcome::Stored(item) => {
+                    let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
+                    build_snapshot(&db, Some(item.id), Some(msg), false)
+                }
+                TextIngestOutcome::PartialPart {
+                    name,
+                    received,
+                    total,
+                } => build_snapshot(
+                    &db,
+                    None,
+                    Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
+                    false,
+                ),
+            }
+        }
+        ClipboardPayload::Empty => build_snapshot(&db, None, Some("剪贴板为空".to_string()), false),
+    }
+}
+
+fn ingest_paths_sync(core: &SharedCore, paths: &[PathBuf]) -> Result<SnapshotDto, String> {
+    let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let settings = db.load_settings();
+    let (item, skipped) = ingest_paths(&mut db, paths, &settings)?;
+    let msg = format!(
+        "已打包入库 {} ({} 文件 · {}){}",
+        item.title,
+        item.file_count,
+        format_bytes(item.raw_size),
+        if skipped > 0 {
+            format!(" · 跳过 {skipped} 个不可读项")
+        } else {
+            String::new()
+        }
+    );
+    build_snapshot(&db, Some(item.id), Some(msg), false)
+}
+
+#[tauri::command]
+async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let settings = db.load_settings();
+        let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
+        let stats = StatsDto::from(db.stats()?);
+        Ok(BootstrapDto {
+            items,
+            stats,
+            settings,
+            db_path: core.db_path.display().to_string(),
+        })
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn ingest_clipboard(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || ingest_clipboard_sync(&core))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn pick_folder_and_ingest(state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return Ok(None);
+        };
+        ingest_paths_sync(&core, &[folder]).map(Some)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(files) = rfd::FileDialog::new().pick_files() else {
+            return Ok(None);
+        };
+        if files.is_empty() {
+            return Ok(None);
+        }
+        ingest_paths_sync(&core, &files).map(Some)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<ExportDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let settings = db.load_settings();
+        let mut targets = Vec::with_capacity(item_ids.len());
+        for id in &item_ids {
+            if let Some(meta) = db.get_item_meta(id)? {
+                targets.push(meta);
+            }
+        }
+        if targets.is_empty() {
+            return Err("未找到要导出的条目".to_string());
+        }
+        let chunk_bytes = settings.chunk_size_mb.max(1) * 1024 * 1024;
+        let payload = build_outbound_payload(&db, &targets, chunk_bytes)?;
+        let first = payload.parts.first().cloned().unwrap_or_default();
+        let seq = write_clipboard_text(&first)?;
+        core.last_clip_seq.store(seq, Ordering::Relaxed);
+
+        let total = payload.parts.len();
+        let status = if payload.is_plain_text {
+            format!(
+                "已复制纯文本到剪贴板 ({} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注",
+                first.chars().count()
+            )
+        } else if total == 1 {
+            format!(
+                "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
+                payload.archive_name,
+                payload.file_count,
+                format_bytes(first.len())
+            )
+        } else {
+            format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
+        };
+
+        Ok(ExportDto {
+            archive_name: payload.archive_name,
+            parts: payload.parts,
+            is_plain_text: payload.is_plain_text,
+            file_count: payload.file_count,
+            status,
+        })
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn copy_part(
+    state: State<'_, AppState>,
+    idx: usize,
+    total: usize,
+    text: String,
+) -> Result<String, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let seq = write_clipboard_text(&text)?;
+        core.last_clip_seq.store(seq, Ordering::Relaxed);
+        Ok(format!(
+            "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
+            idx + 1,
+            total,
+            format_bytes(text.len())
+        ))
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<String, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let item = db
+            .get_item_meta(&item_id)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let (seq, status) = match item.kind {
+            ItemKind::Image => {
+                let bytes = db.get_item_bytes(&item.id)?;
+                let seq = write_clipboard_png_as_image(&bytes)?;
+                (seq, format!("已按原生位图复制 {}", item.title))
+            }
+            ItemKind::Text => {
+                let bytes = db.get_item_bytes(&item.id)?;
+                let s = String::from_utf8_lossy(&bytes).into_owned();
+                let seq = write_clipboard_text(&s)?;
+                (seq, format!("已按纯文本复制 {}", item.title))
+            }
+            _ => {
+                let settings = db.load_settings();
+                let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
+                let payload = build_outbound_payload(&db, &[item.clone()], chunk)?;
+                let first = payload.parts.first().cloned().unwrap_or_default();
+                let seq = write_clipboard_text(&first)?;
+                (seq, format!("已复制 {} 的传输信封到剪贴板", item.title))
+            }
+        };
+        core.last_clip_seq.store(seq, Ordering::Relaxed);
+        Ok(status)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result<Option<String>, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let item = {
+            let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+            db.get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?
+        };
+        let Some(target) = rfd::FileDialog::new()
+            .set_file_name(&item.title)
+            .save_file()
+        else {
+            return Ok(None);
+        };
+        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let len = save_item_to_disk(&db, &item, &target)?;
+        Ok(Some(format!(
+            "已保存到 {} ({})",
+            target.display(),
+            format_bytes(len)
+        )))
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn load_preview(
+    state: State<'_, AppState>,
+    item_id: String,
+    entry_path: String,
+) -> Result<PreviewDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let item = db
+            .get_item_meta(&item_id)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let (bytes, is_image, lang) = load_entry_preview(&db, &item, &entry_path)?;
+        if is_image || item.kind == ItemKind::Image {
+            let dims = image::load_from_memory(&bytes)
+                .ok()
+                .map(|img| (img.width(), img.height()));
+            let mime = if item.kind == ItemKind::Image && !item.mime.is_empty() {
+                item.mime.as_str()
+            } else {
+                infer_mime(&entry_path)
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            return Ok(PreviewDto {
+                item_id,
+                entry_path,
+                is_image: true,
+                text: None,
+                image_data_url: Some(format!("data:{mime};base64,{b64}")),
+                width: dims.map(|d| d.0),
+                height: dims.map(|d| d.1),
+                lang,
+                truncated: false,
+            });
+        }
+        const MAX_PREVIEW_BYTES: usize = 80_000;
+        let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+        let slice = if truncated {
+            &bytes[..MAX_PREVIEW_BYTES]
+        } else {
+            &bytes
+        };
+        let text = String::from_utf8_lossy(slice).into_owned();
+        Ok(PreviewDto {
+            item_id,
+            entry_path,
+            is_image: false,
+            text: Some(text),
+            image_data_url: None,
+            width: None,
+            height: None,
+            lang,
+            truncated,
+        })
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn set_pinned(state: State<'_, AppState>, item_id: String, pinned: bool) -> Result<(), String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        db.set_pinned(&item_id, pinned)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn set_unchecked_paths(
+    state: State<'_, AppState>,
+    item_id: String,
+    unchecked: Vec<String>,
+) -> Result<(), String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        db.set_unchecked_paths(&item_id, &unchecked)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn delete_item(state: State<'_, AppState>, item_id: String) -> Result<SnapshotDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        db.delete_item(&item_id)?;
+        build_snapshot(&db, None, Some("已删除条目".to_string()), false)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn clear_unpinned(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let n = db.clear_unpinned()?;
+        build_snapshot(
+            &db,
+            None,
+            Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
+            false,
+        )
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn update_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: RelaySettings,
+    enforce_retention: bool,
+) -> Result<Option<SnapshotDto>, String> {
+    let always_on_top = settings.always_on_top;
+    let auto_capture = settings.auto_capture;
+
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_always_on_top(always_on_top);
+    }
+
+    let core = Arc::clone(&state.core);
+    if auto_capture && !core.auto_capture.load(Ordering::Relaxed) {
+        core.last_clip_seq
+            .store(clipboard_sequence_number(), Ordering::Relaxed);
+    }
+    core.auto_capture.store(auto_capture, Ordering::Relaxed);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        db.save_settings(&settings)?;
+        if enforce_retention {
+            let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
+            if evicted > 0 {
+                return build_snapshot(&db, None, None, false).map(Some);
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+fn main() {
     let db_path = default_db_path();
-    let initial_settings = RelayDb::open_path(&db_path)
-        .map(|db| db.load_settings())
-        .unwrap_or_default();
+    let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
+    let initial_settings = db.load_settings();
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("ClipRelay — 全媒体高速中转站")
-        .with_inner_size([
-            initial_settings.window_width.clamp(680.0, 2400.0),
-            initial_settings.window_height.clamp(460.0, 1600.0),
+    let core = Arc::new(SharedCore {
+        db_path,
+        db: Mutex::new(db),
+        reassembler: Mutex::new(ArchiveReassembler::default()),
+        last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
+        auto_capture: AtomicBool::new(initial_settings.auto_capture),
+        pending_window_size: Mutex::new(None),
+    });
+
+    let setup_core = Arc::clone(&core);
+    let event_core = Arc::clone(&core);
+
+    tauri::Builder::default()
+        .manage(AppState { core })
+        .setup(move |app| {
+            if let Some(win) = app.get_webview_window("main") {
+                let w = initial_settings.window_width.clamp(740.0, 2400.0) as f64;
+                let h = initial_settings.window_height.clamp(460.0, 1600.0) as f64;
+                let _ = win.set_size(Size::Logical(LogicalSize::new(w, h)));
+                if initial_settings.always_on_top {
+                    let _ = win.set_always_on_top(true);
+                }
+
+                // Fallback show in case frontend script takes longer than expected
+                let win_fallback = win.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(650));
+                    let _ = win_fallback.show();
+                });
+            }
+
+            // Lightweight optional clipboard sequence watcher (idle when auto_capture is false)
+            let app_handle = app.handle().clone();
+            let poll_core = Arc::clone(&setup_core);
+            std::thread::Builder::new()
+                .name("clip-relay-auto-capture".to_string())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(350));
+                    if !poll_core.auto_capture.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let seq = clipboard_sequence_number();
+                    let prev = poll_core.last_clip_seq.load(Ordering::Relaxed);
+                    if seq != 0 && seq != prev {
+                        poll_core.last_clip_seq.store(seq, Ordering::Relaxed);
+                        match ingest_clipboard_sync(&poll_core) {
+                            Ok(snapshot) => {
+                                let _ = app_handle.emit("state-updated", snapshot);
+                            }
+                            Err(err) => {
+                                let _ = app_handle.emit("status-error", err);
+                            }
+                        }
+                    }
+                })
+                .expect("spawn clipboard poll thread");
+
+            Ok(())
+        })
+        .on_window_event(move |window, event| match event {
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    let scale = window.scale_factor().unwrap_or(1.0);
+                    let w = (size.width as f64 / scale) as f32;
+                    let h = (size.height as f64 / scale) as f32;
+                    if let Ok(mut pending) = event_core.pending_window_size.lock() {
+                        *pending = Some((w, h));
+                    }
+                }
+            }
+            WindowEvent::CloseRequested { .. } => {
+                // Save latest window geometry and exit cleanly (never stay resident in background).
+                if let Ok(mut pending) = event_core.pending_window_size.lock() {
+                    if let Some((w, h)) = pending.take() {
+                        if let Ok(db) = event_core.db.lock() {
+                            let mut s = db.load_settings();
+                            s.window_width = w;
+                            s.window_height = h;
+                            let _ = db.save_settings(&s);
+                        }
+                    }
+                }
+            }
+            WindowEvent::DragDrop(drop_event) => {
+                let app_handle = window.app_handle().clone();
+                match drop_event {
+                    DragDropEvent::Enter { .. } => {
+                        let _ = app_handle.emit("drag-state", true);
+                    }
+                    DragDropEvent::Leave => {
+                        let _ = app_handle.emit("drag-state", false);
+                    }
+                    DragDropEvent::Drop { paths, .. } => {
+                        let _ = app_handle.emit("drag-state", false);
+                        if !paths.is_empty() {
+                            let paths_owned = paths.clone();
+                            let drop_core = Arc::clone(&event_core);
+                            tauri::async_runtime::spawn_blocking(move || {
+                                match ingest_paths_sync(&drop_core, &paths_owned) {
+                                    Ok(snapshot) => {
+                                        let _ = app_handle.emit("state-updated", snapshot);
+                                    }
+                                    Err(err) => {
+                                        let _ = app_handle.emit("status-error", err);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            show_main_window,
+            ingest_clipboard,
+            pick_folder_and_ingest,
+            pick_files_and_ingest,
+            export_ai,
+            copy_part,
+            copy_native,
+            save_item_dialog,
+            load_preview,
+            set_pinned,
+            set_unchecked_paths,
+            delete_item,
+            clear_unpinned,
+            update_settings,
         ])
-        .with_min_inner_size([640.0, 420.0])
-        .with_drag_and_drop(true);
-    if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-    if initial_settings.always_on_top {
-        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
-    }
-
-    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
-    #[cfg(windows)]
-    {
-        // Prefer DX12 + integrated/low-power GPU on Windows to avoid dual-GPU cross-copy stalls
-        // during window dragging while still allowing WGPU_BACKEND / WGPU_POWER_PREF overrides.
-        wgpu_setup.instance_descriptor.backends =
-            eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
-        wgpu_setup.power_preference = eframe::wgpu::PowerPreference::from_env()
-            .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
-    }
-
-    let wgpu_options = eframe::WgpuConfiguration {
-        surface: eframe::SurfaceConfig::LOW_LATENCY,
-        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
-        ..Default::default()
-    };
-
-    let options = eframe::NativeOptions {
-        viewport,
-        wgpu_options,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "ClipRelay",
-        options,
-        Box::new(move |cc| Ok(Box::new(RelayApp::new(cc, db_path)))),
-    )
+        .run(tauri::generate_context!())
+        .expect("error while running ClipRelay");
 }
