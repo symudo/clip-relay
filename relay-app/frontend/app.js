@@ -2,6 +2,7 @@
   const tauri = window.__TAURI__
   const invoke = tauri.core.invoke
   const listen = tauri.event.listen
+  const systemDarkMedia = window.matchMedia('(prefers-color-scheme: dark)')
 
   const ICONS = {
     zap: '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" /></svg>',
@@ -17,30 +18,32 @@
     file: '<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>',
     text: '<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M17 6.1H3" /><path d="M21 12.1H3" /><path d="M15.1 18H3" /></svg>',
     folder:
-      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24" style="color:var(--cyan)"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>',
+      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></svg>',
     chevron: '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></svg>',
-    pdf: '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24" style="color:#f87171"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>',
+    copy: '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></svg>',
+    save: '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" /><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" /><path d="M7 3v4a1 1 0 0 0 1 1h7" /></svg>',
+    pdf: '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>',
     fileSm:
-      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24" style="color:var(--text-muted)"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>',
+      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /></svg>',
     imgSm:
-      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24" style="color:var(--warning)"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" /></svg>',
+      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /><circle cx="9" cy="9" r="2" /><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" /></svg>',
     binSm:
-      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24" style="color:var(--purple)"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /></svg>',
+      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /></svg>',
     upload:
       '<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" x2="12" y1="3" y2="15" /></svg>'
   }
 
   const KIND_INFO = {
-    archive: { label: '归档', cls: 'kind-archive', icon: ICONS.archive },
-    code: { label: '代码', cls: 'kind-code', icon: ICONS.code },
-    image: { label: '图片', cls: 'kind-image', icon: ICONS.image },
-    file: { label: '文件', cls: 'kind-file', icon: ICONS.file },
-    text: { label: '文本', cls: 'kind-text', icon: ICONS.text }
+    archive: { label: '归档', icon: ICONS.archive },
+    code: { label: '代码', icon: ICONS.code },
+    image: { label: '图片', icon: ICONS.image },
+    file: { label: '文件', icon: ICONS.file },
+    text: { label: '文本', icon: ICONS.text }
   }
 
   const FILTERS = [
     ['all', '全部'],
-    ['archive', '归档/代码'],
+    ['archive', '归档'],
     ['image', '图片'],
     ['file', '文件'],
     ['text', '文本'],
@@ -51,7 +54,8 @@
     items: [],
     stats: { totalItems: 0, pinnedItems: 0, totalRawBytes: 0, totalStoredBytes: 0 },
     settings: {
-      dark_mode: true,
+      dark_mode: false,
+      theme_mode: null,
       auto_capture: false,
       always_on_top: false,
       max_items: 200,
@@ -75,18 +79,20 @@
     imageActualSize: false,
     multipart: null,
     busyCount: 0,
-    statusText: '就绪 · 按 Ctrl+V 粘贴或直接拖入项目文件夹 / 图片 / 文件',
-    statusIsError: false
+    toastTimer: null
   }
 
   const el = {
     btnPaste: document.getElementById('btn-paste'),
+    btnExportAi: document.getElementById('btn-export-ai'),
+    exportBtnLabel: document.getElementById('export-btn-label'),
+    btnAddMenu: document.getElementById('btn-add-menu'),
+    addMenu: document.getElementById('add-menu'),
     btnFolder: document.getElementById('btn-folder'),
     btnFiles: document.getElementById('btn-files'),
     btnAuto: document.getElementById('btn-auto'),
     autoLabel: document.getElementById('auto-label'),
     btnPinWin: document.getElementById('btn-pin-win'),
-    pinWinLabel: document.getElementById('pin-win-label'),
     btnClear: document.getElementById('btn-clear'),
     btnTheme: document.getElementById('btn-theme'),
     themeSun: document.getElementById('theme-icon-sun'),
@@ -103,17 +109,18 @@
     queueList: document.getElementById('queue-list'),
     inspectorBody: document.getElementById('inspector-body'),
     multipartPanel: document.getElementById('multipart-panel'),
-    btnExportAi: document.getElementById('btn-export-ai'),
-    exportBtnLabel: document.getElementById('export-btn-label'),
-    btnCopyNative: document.getElementById('btn-copy-native'),
-    btnSaveAs: document.getElementById('btn-save-as'),
     busySpinner: document.getElementById('busy-spinner'),
     statusText: document.getElementById('status-text'),
     statusStats: document.getElementById('status-stats'),
+    toast: document.getElementById('toast'),
+    toastIcOk: document.getElementById('toast-ic-ok'),
+    toastIcErr: document.getElementById('toast-ic-err'),
+    toastMsg: document.getElementById('toast-msg'),
     dropOverlay: document.getElementById('drop-overlay'),
     settingsModal: document.getElementById('settings-modal'),
     btnCloseSettings: document.getElementById('btn-close-settings'),
     settingsDbPath: document.getElementById('settings-db-path'),
+    setThemeMode: document.getElementById('set-theme-mode'),
     setMaxArchive: document.getElementById('set-max-archive'),
     setChunkSize: document.getElementById('set-chunk-size'),
     setMaxItems: document.getElementById('set-max-items'),
@@ -143,10 +150,19 @@
   }
 
   function setStatus(text, isError = false) {
-    state.statusText = text
-    state.statusIsError = isError
     el.statusText.textContent = text
     el.statusText.classList.toggle('error', isError)
+  }
+
+  function showToast(text, isError = false) {
+    if (state.toastTimer) clearTimeout(state.toastTimer)
+    el.toastMsg.textContent = text
+    el.toastIcOk.classList.toggle('hidden', isError)
+    el.toastIcErr.classList.toggle('hidden', !isError)
+    el.toast.classList.remove('hidden')
+    state.toastTimer = setTimeout(() => {
+      el.toast.classList.add('hidden')
+    }, 2800)
   }
 
   function setBusy(delta) {
@@ -154,18 +170,26 @@
     el.busySpinner.classList.toggle('hidden', state.busyCount === 0)
   }
 
-  function applyTheme() {
-    const dark = state.settings.dark_mode
-    document.documentElement.dataset.theme = dark ? 'dark' : 'light'
-    el.themeSun.classList.toggle('hidden', !dark)
-    el.themeMoon.classList.toggle('hidden', dark)
+  function effectiveTheme() {
+    const mode = state.settings.theme_mode
+    if (mode === 'dark' || mode === 'light') return mode
+    return systemDarkMedia.matches ? 'dark' : 'light'
   }
 
-  function syncTopbarControls() {
+  function applyTheme() {
+    const theme = effectiveTheme()
+    const isDark = theme === 'dark'
+    document.documentElement.dataset.theme = theme
+    el.themeSun.classList.toggle('hidden', !isDark)
+    el.themeMoon.classList.toggle('hidden', isDark)
+    el.btnTheme.title = isDark ? '切换为浅色主题' : '切换为深色主题'
+  }
+
+  function syncControls() {
     el.btnAuto.classList.toggle('active', state.settings.auto_capture)
-    el.autoLabel.textContent = state.settings.auto_capture ? '自动捕获: 开' : '自动捕获'
+    el.autoLabel.textContent = state.settings.auto_capture ? '自动捕获: 开' : '自动捕获: 关'
     el.btnPinWin.classList.toggle('active', state.settings.always_on_top)
-    el.pinWinLabel.textContent = state.settings.always_on_top ? '已置顶' : '置顶'
+    el.btnPinWin.title = state.settings.always_on_top ? '取消窗口置顶' : '窗口总在最前'
   }
 
   function syncStatsBar() {
@@ -211,12 +235,11 @@
   }
 
   function renderFilterPills() {
-    const html = FILTERS.map(([key, label]) => {
+    el.filterPills.innerHTML = FILTERS.map(([key, label]) => {
       const active = state.settings.filter_kind === key ? ' active' : ''
       const cnt = countForFilter(key)
-      return `<button class="pill${active}" type="button" data-filter="${key}">${label}<span class="pill-cnt">${cnt}</span></button>`
+      return `<button class="seg-tab${active}" type="button" data-filter="${key}">${label}<span class="seg-cnt">${cnt}</span></button>`
     }).join('')
-    el.filterPills.innerHTML = html
   }
 
   function renderComboBanner() {
@@ -227,61 +250,11 @@
     }
   }
 
-  function renderQueue() {
-    renderFilterPills()
-    renderComboBanner()
-    const list = getFilteredItems()
-    if (list.length === 0) {
-      el.queueList.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-icon-wrap">${ICONS.upload}</div>
-          <div class="empty-title">中转队列为空</div>
-          <div class="empty-sub">把项目文件夹、图片或 PDF 拖进窗口，或直接按 Ctrl+V 瞬时入库</div>
-        </div>
-      `
-      return
-    }
-
-    el.queueList.innerHTML = list
-      .map((item) => {
-        const ki = KIND_INFO[item.kind] || KIND_INFO.text
-        const isSelected = item.id === state.selectedId
-        const isChecked = state.checkedIds.has(item.id)
-        const mediaVisual = item.thumbDataUrl
-          ? `<img class="queue-thumb" src="${item.thumbDataUrl}" alt="" />`
-          : `<div class="queue-kind-icon ${ki.cls}">${ki.icon}</div>`
-        const subMeta = `${item.fileCount > 1 ? `${item.fileCount} 文件` : escapeHtml(item.mime)} · ${formatBytes(item.rawSize)} · ${formatTime(item.updatedAt)}`
-        return `
-          <div class="queue-card${isSelected ? ' selected' : ''}" data-item-id="${escapeHtml(item.id)}">
-            <input class="queue-check" type="checkbox" data-act="check" ${isChecked ? 'checked' : ''} />
-            ${mediaVisual}
-            <div class="queue-main">
-              <div class="queue-title-row">
-                <span class="queue-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</span>
-              </div>
-              <div class="queue-meta">${subMeta}</div>
-            </div>
-            <div class="queue-actions">
-              <button class="card-act" type="button" data-act="export" title="一键复制送入 AI">${ICONS.zap}</button>
-              <button class="card-act${item.pinned ? ' pinned' : ''}" type="button" data-act="pin" title="置顶（永不自动淘汰）">${item.pinned ? ICONS.starFilled : ICONS.star}</button>
-              <button class="card-act danger" type="button" data-act="delete" title="删除">${ICONS.x}</button>
-            </div>
-          </div>
-        `
-      })
-      .join('')
-  }
-
-  function renderOutboundDock() {
+  function renderTopExportAndMultipart() {
     const ids = activeExportIds()
     const isCombo = state.checkedIds.size > 1
-    const sel = selectedItem()
-
     el.btnExportAi.disabled = ids.length === 0
-    el.exportBtnLabel.textContent = isCombo ? `合并 ${ids.length} 项并复制送入 AI` : '复制送入 AI（纯文本载荷）'
-
-    el.btnCopyNative.classList.toggle('hidden', !sel)
-    el.btnSaveAs.classList.toggle('hidden', !sel)
+    el.exportBtnLabel.textContent = isCombo ? `合并 ${ids.length} 项送入 AI` : '复制送入 AI'
 
     if (!state.multipart || state.multipart.parts.length <= 1) {
       el.multipartPanel.classList.add('hidden')
@@ -302,11 +275,53 @@
     el.multipartPanel.innerHTML = `
       <strong>分片传输（${escapeHtml(mp.archiveName)} · ${mp.copiedParts.size}/${total} 已复制）：</strong>
       ${pills}
-      <button class="btn btn-accent" style="height:24px;padding:0 9px;font-size:11.5px" type="button" data-part-idx="${nextIdx}">复制下一片 (${nextIdx + 1}/${total})</button>
+      <button class="btn btn-primary btn-xs" type="button" data-part-idx="${nextIdx}">复制下一片 (${nextIdx + 1}/${total})</button>
     `
   }
 
-  // 将扁平路径构建成可折叠嵌套目录树
+  function renderQueue() {
+    renderFilterPills()
+    renderComboBanner()
+    const list = getFilteredItems()
+    if (list.length === 0) {
+      el.queueList.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon-wrap">${ICONS.upload}</div>
+          <div class="empty-title">中转队列为空</div>
+          <div class="empty-sub">按 Ctrl+V 粘贴剪贴板，或直接拖入项目文件夹 / 图片 / PDF</div>
+        </div>
+      `
+      return
+    }
+
+    el.queueList.innerHTML = list
+      .map((item) => {
+        const ki = KIND_INFO[item.kind] || KIND_INFO.text
+        const isSelected = item.id === state.selectedId
+        const isChecked = state.checkedIds.has(item.id)
+        const mediaVisual = item.thumbDataUrl
+          ? `<img class="queue-thumb" src="${item.thumbDataUrl}" alt="" />`
+          : `<div class="queue-kind-icon">${ki.icon}</div>`
+        const subMeta = `${item.fileCount > 1 ? `${item.fileCount} 文件` : escapeHtml(item.mime)} · ${formatBytes(item.rawSize)} · ${formatTime(item.updatedAt)}`
+        return `
+          <div class="queue-card${isSelected ? ' selected' : ''}" data-item-id="${escapeHtml(item.id)}">
+            <input class="queue-check" type="checkbox" data-act="check" ${isChecked ? 'checked' : ''} />
+            ${mediaVisual}
+            <div class="queue-main">
+              <div class="queue-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
+              <div class="queue-meta">${subMeta}</div>
+            </div>
+            <div class="queue-actions">
+              <button class="card-act" type="button" data-act="export" title="一键复制送入 AI">${ICONS.zap}</button>
+              <button class="card-act${item.pinned ? ' pinned' : ''}" type="button" data-act="pin" title="置顶（永不自动淘汰）">${item.pinned ? ICONS.starFilled : ICONS.star}</button>
+              <button class="card-act danger" type="button" data-act="delete" title="删除">${ICONS.x}</button>
+            </div>
+          </div>
+        `
+      })
+      .join('')
+  }
+
   function buildFileTree(entries) {
     const root = { name: '', fullPath: '', dirs: new Map(), files: [] }
     for (const entry of entries) {
@@ -343,8 +358,8 @@
       const pad = 6 + depth * 16
       rows.push(`
         <div class="tree-row" style="padding-left:${pad}px" data-dir="${escapeHtml(dir.fullPath)}">
-          <span class="tree-chevron${collapsed ? '' : ' open'}" data-toggle-dir="${escapeHtml(dir.fullPath)}">${ICONS.chevron}</span>
-          <input class="queue-check tree-dir-check" type="checkbox" data-dir-check="${escapeHtml(dir.fullPath)}" data-check-state="${checkState}" ${checkState === 'all' ? 'checked' : ''} />
+          <span class="tree-chevron${collapsed ? '' : ' open'}">${ICONS.chevron}</span>
+          <input class="queue-check" type="checkbox" data-dir-check="${escapeHtml(dir.fullPath)}" data-check-state="${checkState}" ${checkState === 'all' ? 'checked' : ''} />
           ${ICONS.folder}
           <span class="tree-name tree-folder-name">${escapeHtml(dir.name)}</span>
           <span class="tree-size">${checkedCount}/${allPaths.length}</span>
@@ -380,7 +395,6 @@
     }
   }
 
-  // 极速轻量单遍词法语法高亮（零重型库，不破坏 HTML 转义）
   const CODE_TOKEN_RE =
     /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(async|await|break|case|catch|class|const|continue|default|defer|elif|else|enum|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|let|loop|match|mod|mut|new|nil|none|null|package|private|protected|pub|public|return|self|static|struct|super|switch|this|throw|trait|true|try|type|typeof|undefined|unsafe|use|val|var|void|where|while|yield)\b|\b([A-Z][A-Za-z0-9_]{1,})\b|\b(\d+(?:\.\d+)?)\b/g
 
@@ -390,9 +404,7 @@
     CODE_TOKEN_RE.lastIndex = 0
     let m = CODE_TOKEN_RE.exec(line)
     while (m) {
-      if (m.index > last) {
-        out += escapeHtml(line.slice(last, m.index))
-      }
+      if (m.index > last) out += escapeHtml(line.slice(last, m.index))
       const raw = escapeHtml(m[0])
       if (m[1]) out += `<span class="tok-com">${raw}</span>`
       else if (m[2]) out += `<span class="tok-str">${raw}</span>`
@@ -427,8 +439,8 @@
           <div class="preview-bar">
             <div class="preview-path">${ICONS.imgSm}<span>${escapeHtml(p.entryPath)}</span></div>
             <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
-              <span>${dimsText}</span>
-              <button class="btn btn-sm" id="btn-toggle-zoom" type="button">${zoomLabel}</button>
+              <span class="tabular">${dimsText}</span>
+              <button class="btn btn-outline btn-xs" id="btn-toggle-zoom" type="button">${zoomLabel}</button>
             </div>
           </div>
           <div class="image-stage">
@@ -456,7 +468,7 @@
           <div class="preview-path">${ICONS.fileSm}<span>${escapeHtml(p.entryPath)}</span></div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
             ${p.lang ? `<span class="preview-lang">${escapeHtml(p.lang)}</span>` : ''}
-            <span>${lines.length} 行</span>
+            <span class="tabular">${lines.length} 行</span>
           </div>
         </div>
         <div class="code-scroll">
@@ -474,7 +486,7 @@
   }
 
   function renderInspector() {
-    renderOutboundDock()
+    renderTopExportAndMultipart()
 
     if (state.checkedIds.size > 1) {
       const targets = state.items.filter((it) => state.checkedIds.has(it.id))
@@ -482,10 +494,10 @@
         <div class="item-header">
           <div class="item-header-left">
             <div class="item-title-line">
-              <span class="badge kind-archive">组合打包</span>
+              <span class="badge">组合打包</span>
               <h2 class="item-heading">多条混合封装模式（已选 ${targets.length} 项）</h2>
             </div>
-            <div class="item-subtitle">目录归档保留原始相对层级，截图/单文件自动归入 attachments/，文本笔记归入 notes/，一次送入 AI</div>
+            <div class="item-subtitle">目录归档保留原始相对层级，截图/单文件自动归入 attachments/，文本笔记归入 notes/，点击顶部「合并送入 AI」一次导出</div>
           </div>
         </div>
         <div class="combo-list">
@@ -495,10 +507,10 @@
               return `
                 <div class="combo-row">
                   <div style="display:flex;align-items:center;gap:8px;min-width:0">
-                    <span class="badge ${ki.cls}">${ki.label}</span>
+                    <span class="badge">${ki.label}</span>
                     <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(it.title)}</strong>
                   </div>
-                  <span style="font-size:12px;color:var(--text-muted);flex-shrink:0">${it.fileCount} 文件 · ${formatBytes(it.rawSize)}</span>
+                  <span class="tabular" style="font-size:12px;color:hsl(var(--muted-foreground));flex-shrink:0">${it.fileCount} 文件 · ${formatBytes(it.rawSize)}</span>
                 </div>
               `
             })
@@ -513,8 +525,8 @@
       el.inspectorBody.innerHTML = `
         <div class="empty-state">
           <div class="empty-icon-wrap">${ICONS.upload}</div>
-          <div class="empty-title">准备就绪</div>
-          <div class="empty-sub">直接把项目文件夹、截图或 PDF 拖进窗口，或按 Ctrl+V 读取剪贴板即可毫秒级入库</div>
+          <div class="empty-title">准备就绪 · 快进快出</div>
+          <div class="empty-sub">点击顶部「粘贴入站」(Ctrl+V) 或直接拖入文件夹/图片，然后点「复制送入 AI」(Enter) 即可一气呵成</div>
         </div>
       `
       return
@@ -526,10 +538,20 @@
       <div class="item-header">
         <div class="item-header-left">
           <div class="item-title-line">
-            <span class="badge ${ki.cls}">${ki.label}</span>
+            <span class="badge">${ki.label}</span>
             <h2 class="item-heading" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</h2>
           </div>
           <div class="item-subtitle">${formatBytes(item.rawSize)} · ${item.fileCount} 文件${mediaNote} · 更新于 ${formatTime(item.updatedAt)}</div>
+        </div>
+        <div class="item-header-actions">
+          <button class="btn btn-outline btn-sm" id="btn-copy-native" type="button" title="图片按原生位图、文本按纯文本复制给本地其他软件">
+            ${ICONS.copy}
+            <span>原生复制</span>
+          </button>
+          <button class="btn btn-outline btn-sm" id="btn-save-as" type="button" title="另存原始文件或归档到磁盘">
+            ${ICONS.save}
+            <span>另存为</span>
+          </button>
         </div>
       </div>
     `
@@ -555,10 +577,10 @@
             <div class="tree-toolbar">
               <div class="tree-toolbar-left">
                 <input id="tree-search" class="tree-search" type="text" value="${escapeHtml(state.treeFilter)}" placeholder="筛选归档内路径…" autocomplete="off" spellcheck="false" />
-                <button class="btn btn-sm" id="btn-tree-all" type="button">全选</button>
-                <button class="btn btn-sm" id="btn-tree-invert" type="button">反选</button>
-                <button class="btn btn-sm" id="btn-tree-fold" type="button">${hasCollapsed ? '全部展开' : '全部折叠'}</button>
-                ${sensitiveCount > 0 ? `<button class="btn btn-sm btn-sm-danger" id="btn-tree-sensitive" type="button">排除敏感 (${sensitiveCount})</button>` : ''}
+                <button class="btn btn-outline btn-xs" id="btn-tree-all" type="button">全选</button>
+                <button class="btn btn-outline btn-xs" id="btn-tree-invert" type="button">反选</button>
+                <button class="btn btn-outline btn-xs" id="btn-tree-fold" type="button">${hasCollapsed ? '全部展开' : '全部折叠'}</button>
+                ${sensitiveCount > 0 ? `<button class="btn btn-destructive-soft btn-xs" id="btn-tree-sensitive" type="button">排除敏感 (${sensitiveCount})</button>` : ''}
               </div>
               <div class="tree-toolbar-right">
                 <span class="tree-counter">已选 ${selectedCount}/${item.manifest.length} 文件</span>
@@ -586,15 +608,15 @@
       <div class="file-info-card">
         <div class="file-info-kv"><span class="file-info-k">文件名</span><span>${escapeHtml(item.title)}</span></div>
         <div class="file-info-kv"><span class="file-info-k">MIME 类型</span><span>${escapeHtml(item.mime)}</span></div>
-        <div class="file-info-kv"><span class="file-info-k">原始体积</span><span>${formatBytes(item.rawSize)}</span></div>
-        <div style="margin-top:6px;font-size:12px;color:var(--text-muted)">点击下方「复制送入 AI」即可封装为无损纯文本载荷，在浏览器扩展中还原为原始文件附件。</div>
+        <div class="file-info-kv"><span class="file-info-k">原始体积</span><span class="tabular">${formatBytes(item.rawSize)}</span></div>
+        <div style="margin-top:4px;font-size:12px;color:hsl(var(--muted-foreground))">点击顶部「复制送入 AI」(Enter) 即可封装为无损纯文本载荷，在浏览器扩展中还原为原始文件附件。</div>
       </div>
     `
   }
 
   function renderAll() {
     applyTheme()
-    syncTopbarControls()
+    syncControls()
     syncStatsBar()
     renderQueue()
     renderInspector()
@@ -642,12 +664,19 @@
       .catch((err) => setStatus(String(err), true))
   }
 
-  function applySnapshot(snap) {
+  function applySnapshot(snap, options = {}) {
+    const { clearCheckedOnNew = false, toastOnSuccess = false } = options
     state.items = snap.items
     state.stats = snap.stats
     const validIds = new Set(state.items.map((i) => i.id))
-    for (const id of [...state.checkedIds]) {
-      if (!validIds.has(id)) state.checkedIds.delete(id)
+
+    if (clearCheckedOnNew && snap.selectId) {
+      // 快进快出联动：新内容入库时清空旧多选，避免误导出旧组合
+      state.checkedIds.clear()
+    } else {
+      for (const id of [...state.checkedIds]) {
+        if (!validIds.has(id)) state.checkedIds.delete(id)
+      }
     }
 
     let selectionChanged = false
@@ -667,6 +696,9 @@
 
     if (snap.status) {
       setStatus(snap.status, Boolean(snap.isError))
+      if (toastOnSuccess || snap.isError) {
+        showToast(snap.status, Boolean(snap.isError))
+      }
     }
 
     renderAll()
@@ -681,7 +713,9 @@
     try {
       return await fn()
     } catch (err) {
-      setStatus(String(err), true)
+      const msg = String(err)
+      setStatus(msg, true)
+      showToast(msg, true)
       return null
     } finally {
       setBusy(-1)
@@ -690,7 +724,7 @@
 
   async function triggerIngestClipboard() {
     const snap = await runBusy('正在读取系统剪贴板…', () => invoke('ingest_clipboard'))
-    if (snap) applySnapshot(snap)
+    if (snap) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
   }
 
   async function triggerExport(itemIds) {
@@ -698,6 +732,7 @@
     const res = await runBusy('正在封装并写入剪贴板…', () => invoke('export_ai', { itemIds }))
     if (!res) return
     setStatus(res.status, false)
+    showToast(res.status, false)
     if (res.parts.length > 1) {
       state.multipart = {
         archiveName: res.archiveName,
@@ -708,7 +743,7 @@
     } else {
       state.multipart = null
     }
-    renderOutboundDock()
+    renderTopExportAndMultipart()
   }
 
   function updateUncheckedOptimistic(item, nextSet) {
@@ -730,8 +765,13 @@
     invoke('set_pinned', { itemId, pinned: nextPinned }).catch((err) => setStatus(String(err), true))
   }
 
+  function closeAddMenu() {
+    el.addMenu.classList.add('hidden')
+  }
+
   function openSettings() {
     el.settingsDbPath.textContent = state.dbPath
+    el.setThemeMode.value = state.settings.theme_mode || 'system'
     el.setMaxArchive.value = String(state.settings.max_archive_mb)
     el.setChunkSize.value = String(state.settings.chunk_size_mb)
     el.setMaxItems.value = String(state.settings.max_items)
@@ -746,47 +786,79 @@
 
   function bindEvents() {
     el.btnPaste.addEventListener('click', triggerIngestClipboard)
+    el.btnExportAi.addEventListener('click', () => triggerExport(activeExportIds()))
+
+    // 添加下拉菜单
+    el.btnAddMenu.addEventListener('click', (ev) => {
+      ev.stopPropagation()
+      el.addMenu.classList.toggle('hidden')
+    })
+    document.addEventListener('click', (ev) => {
+      if (!ev.target.closest('.dropdown-wrap')) closeAddMenu()
+    })
 
     el.btnFolder.addEventListener('click', async () => {
-      const snap = await runBusy('等待选择文件夹…', () => invoke('pick_folder_and_ingest'))
-      if (snap) applySnapshot(snap)
+      closeAddMenu()
+      const snap = await runBusy('等待选择项目文件夹…', () => invoke('pick_folder_and_ingest'))
+      if (snap) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
       else setStatus('已取消选择', false)
     })
 
     el.btnFiles.addEventListener('click', async () => {
+      closeAddMenu()
       const snap = await runBusy('等待选择文件…', () => invoke('pick_files_and_ingest'))
-      if (snap) applySnapshot(snap)
+      if (snap) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
       else setStatus('已取消选择', false)
     })
 
     el.btnAuto.addEventListener('click', () => {
       state.settings.auto_capture = !state.settings.auto_capture
-      syncTopbarControls()
+      syncControls()
       persistSettings(false)
-      setStatus(state.settings.auto_capture ? '已开启剪贴板自动捕获' : '已关闭剪贴板自动捕获', false)
+      const msg = state.settings.auto_capture ? '已开启剪贴板自动捕获' : '已关闭剪贴板自动捕获'
+      setStatus(msg, false)
+      showToast(msg, false)
     })
 
     el.btnPinWin.addEventListener('click', () => {
       state.settings.always_on_top = !state.settings.always_on_top
-      syncTopbarControls()
+      syncControls()
       persistSettings(false)
     })
 
     el.btnClear.addEventListener('click', async () => {
       const snap = await runBusy('正在清空未置顶记录…', () => invoke('clear_unpinned'))
-      if (snap) applySnapshot(snap)
+      if (snap) applySnapshot(snap, { toastOnSuccess: true })
     })
 
+    // 顶栏深浅主题一键切换（手动覆盖并记住）
     el.btnTheme.addEventListener('click', () => {
-      state.settings.dark_mode = !state.settings.dark_mode
+      const next = effectiveTheme() === 'dark' ? 'light' : 'dark'
+      state.settings.theme_mode = next
+      state.settings.dark_mode = next === 'dark'
       applyTheme()
       persistSettings(false)
+    })
+
+    // 系统主题变化时实时响应（仅当处于跟随系统模式）
+    systemDarkMedia.addEventListener('change', () => {
+      if (!state.settings.theme_mode) {
+        applyTheme()
+      }
     })
 
     el.btnSettings.addEventListener('click', openSettings)
     el.btnCloseSettings.addEventListener('click', closeSettings)
     el.settingsModal.addEventListener('click', (ev) => {
       if (ev.target === el.settingsModal) closeSettings()
+    })
+
+    el.setThemeMode.addEventListener('change', () => {
+      const val = el.setThemeMode.value
+      state.settings.theme_mode = val === 'system' ? null : val
+      state.settings.dark_mode = effectiveTheme() === 'dark'
+      applyTheme()
+      persistSettings(false)
     })
 
     const onSettingChange = (enforceRetention) => {
@@ -807,7 +879,7 @@
     el.setMaxTotal.addEventListener('change', () => onSettingChange(true))
     el.setExcludeSensitive.addEventListener('change', () => onSettingChange(false))
 
-    // 搜索与过滤
+    // 搜索与分段过滤
     el.searchInput.addEventListener('input', () => {
       state.searchQuery = el.searchInput.value
       el.searchClear.classList.toggle('hidden', !state.searchQuery)
@@ -895,8 +967,26 @@
       }
     })
 
-    el.inspectorBody.addEventListener('click', (ev) => {
+    el.inspectorBody.addEventListener('click', async (ev) => {
       const item = selectedItem()
+
+      if (ev.target.closest('#btn-copy-native') && item) {
+        const msg = await runBusy('正在按原生格式复制…', () => invoke('copy_native', { itemId: item.id }))
+        if (msg) {
+          setStatus(msg, false)
+          showToast(msg, false)
+        }
+        return
+      }
+
+      if (ev.target.closest('#btn-save-as') && item) {
+        const msg = await runBusy('正在保存…', () => invoke('save_item_dialog', { itemId: item.id }))
+        if (msg) {
+          setStatus(msg, false)
+          showToast(msg, false)
+        }
+        return
+      }
 
       if (ev.target.id === 'btn-toggle-zoom' || ev.target.id === 'preview-img') {
         state.imageActualSize = !state.imageActualSize
@@ -981,23 +1071,7 @@
       }
     })
 
-    // 出站动作与多分片复制
-    el.btnExportAi.addEventListener('click', () => triggerExport(activeExportIds()))
-
-    el.btnCopyNative.addEventListener('click', async () => {
-      const sel = selectedItem()
-      if (!sel) return
-      const msg = await runBusy('正在按原生格式复制…', () => invoke('copy_native', { itemId: sel.id }))
-      if (msg) setStatus(msg, false)
-    })
-
-    el.btnSaveAs.addEventListener('click', async () => {
-      const sel = selectedItem()
-      if (!sel) return
-      const msg = await runBusy('正在保存…', () => invoke('save_item_dialog', { itemId: sel.id }))
-      if (msg) setStatus(msg, false)
-    })
-
+    // 多分片复制
     el.multipartPanel.addEventListener('click', async (ev) => {
       const btn = ev.target.closest('[data-part-idx]')
       if (!btn || !state.multipart) return
@@ -1010,7 +1084,8 @@
         state.multipart.copiedParts.add(idx)
         state.multipart.lastCopiedIdx = idx
         setStatus(msg, false)
-        renderOutboundDock()
+        showToast(msg, false)
+        renderTopExportAndMultipart()
       }
     })
 
@@ -1023,7 +1098,7 @@
     })
     window.addEventListener('mousemove', (ev) => {
       if (!resizing) return
-      const w = Math.min(500, Math.max(250, ev.clientX))
+      const w = Math.min(480, Math.max(250, ev.clientX))
       el.sidebar.style.width = `${w}px`
     })
     window.addEventListener('mouseup', () => {
@@ -1035,6 +1110,7 @@
     // 全局键盘快捷键
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
+        closeAddMenu()
         if (!el.settingsModal.classList.contains('hidden')) {
           closeSettings()
           return
@@ -1048,7 +1124,7 @@
       }
 
       const tag = document.activeElement ? document.activeElement.tagName : ''
-      const inInput = tag === 'INPUT' || tag === 'TEXTAREA'
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
       if (inInput) return
 
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
@@ -1071,10 +1147,12 @@
       el.dropOverlay.classList.toggle('hidden', !event.payload)
     })
     await listen('state-updated', (event) => {
-      applySnapshot(event.payload)
+      applySnapshot(event.payload, { clearCheckedOnNew: true, toastOnSuccess: true })
     })
     await listen('status-error', (event) => {
-      setStatus(String(event.payload), true)
+      const msg = String(event.payload)
+      setStatus(msg, true)
+      showToast(msg, true)
     })
 
     try {
@@ -1092,7 +1170,6 @@
       }
 
       renderAll()
-      // 首帧 DOM 绘制完成后再显现窗口，彻底零白屏闪烁
       requestAnimationFrame(() => {
         invoke('show_main_window').catch(() => {})
       })

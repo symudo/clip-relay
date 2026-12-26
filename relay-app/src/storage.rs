@@ -65,6 +65,8 @@ pub struct RelayItemMeta {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
+    #[serde(default)]
+    pub theme_mode: Option<String>,
     pub auto_capture: bool,
     pub always_on_top: bool,
     pub max_items: usize,
@@ -82,6 +84,7 @@ impl Default for RelaySettings {
     fn default() -> Self {
         Self {
             dark_mode: true,
+            theme_mode: None,
             auto_capture: false,
             always_on_top: false,
             max_items: DEFAULT_MAX_ITEMS,
