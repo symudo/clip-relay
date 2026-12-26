@@ -520,12 +520,20 @@ async function handleClipboardQuickInject(): Promise<void> {
 }
 
 async function handleReadClipboardIntoWorkbench(): Promise<void> {
+  let txt: string
   try {
-    const txt = await navigator.clipboard.readText()
-    if (!txt || !txt.trim()) {
-      setStatus('剪贴板为空')
-      return
-    }
+    txt = await navigator.clipboard.readText()
+  } catch {
+    $<HTMLTextAreaElement>('bc-paste-input').focus()
+    setStatus('自动读剪贴板受限，请直接点击粘贴框按 Ctrl+V')
+    return
+  }
+
+  if (!txt || !txt.trim()) {
+    setStatus('剪贴板为空')
+    return
+  }
+  try {
     if (probeArchiveEnvelope(txt).match) {
       await importArchiveEnvelope(txt, true)
       return
@@ -537,12 +545,7 @@ async function handleReadClipboardIntoWorkbench(): Promise<void> {
       setStatus('未识别为归档或 BlockClip 多文件格式，可点「作为单文件加入列表」或转到「长文本转文件」')
     }
   } catch (err) {
-    if (err instanceof Error && err.message.includes('SHA-256')) {
-      setStatus(`❌ ${err.message}`)
-      return
-    }
-    $<HTMLTextAreaElement>('bc-paste-input').focus()
-    setStatus('自动读剪贴板受限，请直接点击粘贴框按 Ctrl+V')
+    setStatus(`❌ 解析失败：${err instanceof Error ? err.message : String(err)}`)
   }
 }
 
@@ -623,47 +626,51 @@ function updateTextStats(): void {
 
 async function handleTextQuick(mode: RestoreMode): Promise<void> {
   const raw = $<HTMLTextAreaElement>('text-input').value
-  if (probeArchiveEnvelope(raw).match) {
-    const progress = await reassembler.pushText(raw)
-    updateMultipartBanner()
-    if (!progress.complete || !progress.zipBytes) {
-      activateTab('pack')
+  try {
+    if (probeArchiveEnvelope(raw).match) {
+      const progress = await reassembler.pushText(raw)
+      updateMultipartBanner()
+      if (!progress.complete || !progress.zipBytes) {
+        activateTab('pack')
+        return
+      }
+      const customName = $<HTMLInputElement>('text-custom-name').value.trim()
+      const restored = await restoreZipBytesToAttachments(
+        progress.zipBytes,
+        progress.name,
+        mode,
+        settings.excludeSensitiveByDefault,
+        customName
+      )
+      await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Archive')
       return
     }
-    const customName = $<HTMLInputElement>('text-custom-name').value.trim()
-    const restored = await restoreZipBytesToAttachments(
-      progress.zipBytes,
-      progress.name,
-      mode,
-      settings.excludeSensitiveByDefault,
-      customName
-    )
-    await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Archive')
-    return
-  }
 
-  const parsed = parseBlockClipText(raw)
-  let merged = mergeParsedFiles(parsed)
-  if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
-  if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
-  if (merged.length === 0) {
-    setStatus('未解析到有效代码块')
-    return
+    const parsed = parseBlockClipText(raw)
+    let merged = mergeParsedFiles(parsed)
+    if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
+    if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
+    if (merged.length === 0) {
+      setStatus('未解析到有效代码块')
+      return
+    }
+    const enc = new TextEncoder()
+    const extracted: ExtractedZipFile[] = merged.map((m) => ({
+      relativePath: m.relativePath,
+      bytes: enc.encode(m.content),
+      isBinary: m.isBinary,
+      isMedia: m.isBinary,
+      isSensitive: m.isSensitive,
+      mimeType: 'text/plain',
+      language: m.language,
+      textContent: m.content
+    }))
+    const customName = $<HTMLInputElement>('text-custom-name').value.trim()
+    const restored = await buildRestoreAttachments(extracted, mode, customName)
+    await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Text')
+  } catch (err) {
+    setStatus(`❌ 处理失败：${err instanceof Error ? err.message : String(err)}`)
   }
-  const enc = new TextEncoder()
-  const extracted: ExtractedZipFile[] = merged.map((m) => ({
-    relativePath: m.relativePath,
-    bytes: enc.encode(m.content),
-    isBinary: m.isBinary,
-    isMedia: m.isBinary,
-    isSensitive: m.isSensitive,
-    mimeType: 'text/plain',
-    language: m.language,
-    textContent: m.content
-  }))
-  const customName = $<HTMLInputElement>('text-custom-name').value.trim()
-  const restored = await buildRestoreAttachments(extracted, mode, customName)
-  await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Text')
 }
 
 async function handlePlainTextAction(downloadOnly: boolean): Promise<void> {

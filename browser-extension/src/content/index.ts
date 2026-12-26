@@ -179,7 +179,7 @@ export function initContentScript(): void {
     rawText: string,
     mode: RestoreMode,
     editorToClean: HTMLElement | null = null
-  ): Promise<void> {
+  ): Promise<boolean> {
     const settings = await loadSettings()
     const parsed = parseBlockClipText(rawText)
     let merged = mergeParsedFiles(parsed)
@@ -187,7 +187,7 @@ export function initContentScript(): void {
     if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
     if (merged.length === 0) {
       overlay.showToast('未解析到可打包的有效代码文件', 'error', 2600)
-      return
+      return false
     }
 
     const extracted = merged.map((m) => ({
@@ -212,13 +212,15 @@ export function initContentScript(): void {
     if (editorToClean) removePastedTextFromEditor(editorToClean, rawText)
     const res = await deliverFilesWithFeedback(files, restored.summary)
     if (!res.ok && editorToClean) insertPlainTextIntoEditor(editorToClean, rawText)
+    return res.ok
   }
 
-  async function deliverPlainTextAsFile(text: string, customName = ''): Promise<void> {
+  async function deliverPlainTextAsFile(text: string, customName = ''): Promise<boolean> {
     const settings = await loadSettings()
     const { fileName } = makeTextFileName(text, customName, settings.defaultTextExt, settings.smartFileName)
     const file = new File([text], fileName, { type: getMimeType(fileName) })
-    await deliverFilesWithFeedback([file], '已转为文件附件')
+    const res = await deliverFilesWithFeedback([file], '已转为文件附件')
+    return res.ok
   }
 
   // Cached copy of settings for synchronous paste decisions
@@ -292,7 +294,8 @@ export function initContentScript(): void {
           e.stopPropagation()
           e.stopImmediatePropagation()
           const mode = cachedSettings.restoreMode
-          void packBlockClipTextAndDeliver(text, mode).then(() => {
+          void packBlockClipTextAndDeliver(text, mode).then((ok) => {
+            if (!ok) return
             overlay.showToast(`已自动转为${mode === 'hybrid_md' ? '单文件 MD' : '完整 ZIP'}附件`, 'success', 3600, {
               label: '改贴原文',
               onClick: () => insertPlainTextIntoEditor(editor, text)
@@ -322,7 +325,8 @@ export function initContentScript(): void {
         e.preventDefault()
         e.stopPropagation()
         e.stopImmediatePropagation()
-        void deliverPlainTextAsFile(text).then(() => {
+        void deliverPlainTextAsFile(text).then((ok) => {
+          if (!ok) return
           overlay.showToast(`已将 ${text.length.toLocaleString()} 字长文本转为附件`, 'success', 3500, {
             label: '改贴原文',
             onClick: () => insertPlainTextIntoEditor(editor, text)

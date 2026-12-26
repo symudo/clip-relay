@@ -24,6 +24,7 @@ struct SharedCore {
     db_path: PathBuf,
     db: Mutex<RelayDb>,
     reassembler: Mutex<ArchiveReassembler>,
+    clip_io_lock: Mutex<()>,
     last_clip_seq: AtomicU32,
     auto_capture: AtomicBool,
     pending_window_size: Mutex<Option<(f32, f32)>>,
@@ -351,22 +352,27 @@ async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<Snap
 async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<ExportDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let settings = db.load_settings();
-        let mut targets = Vec::with_capacity(item_ids.len());
-        for id in &item_ids {
-            if let Some(meta) = db.get_item_meta(id)? {
-                targets.push(meta);
+        let payload = {
+            let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+            let settings = db.load_settings();
+            let mut targets = Vec::with_capacity(item_ids.len());
+            for id in &item_ids {
+                if let Some(meta) = db.get_item_meta(id)? {
+                    targets.push(meta);
+                }
             }
-        }
-        if targets.is_empty() {
-            return Err("未找到要导出的条目".to_string());
-        }
-        let chunk_bytes = settings.chunk_size_mb.max(1) * 1024 * 1024;
-        let payload = build_outbound_payload(&db, &targets, chunk_bytes)?;
+            if targets.is_empty() {
+                return Err("未找到要导出的条目".to_string());
+            }
+            let chunk_bytes = settings.chunk_size_mb.max(1) * 1024 * 1024;
+            build_outbound_payload(&db, &targets, chunk_bytes)?
+        };
         let first = payload.parts.first().cloned().unwrap_or_default();
-        let seq = write_clipboard_text(&first)?;
-        core.last_clip_seq.store(seq, Ordering::Relaxed);
+        {
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = write_clipboard_text(&first)?;
+            core.last_clip_seq.store(seq, Ordering::SeqCst);
+        }
 
         let total = payload.parts.len();
         let status = if payload.is_plain_text {
@@ -406,8 +412,11 @@ async fn copy_part(
 ) -> Result<String, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let seq = write_clipboard_text(&text)?;
-        core.last_clip_seq.store(seq, Ordering::Relaxed);
+        {
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let seq = write_clipboard_text(&text)?;
+            core.last_clip_seq.store(seq, Ordering::SeqCst);
+        }
         Ok(format!(
             "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
             idx + 1,
@@ -423,32 +432,49 @@ async fn copy_part(
 async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<String, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let item = db
-            .get_item_meta(&item_id)?
-            .ok_or_else(|| "条目不存在".to_string())?;
-        let (seq, status) = match item.kind {
-            ItemKind::Image => {
-                let bytes = db.get_item_bytes(&item.id)?;
-                let seq = write_clipboard_png_as_image(&bytes)?;
-                (seq, format!("已按原生位图复制 {}", item.title))
-            }
-            ItemKind::Text => {
-                let bytes = db.get_item_bytes(&item.id)?;
-                let s = String::from_utf8_lossy(&bytes).into_owned();
-                let seq = write_clipboard_text(&s)?;
-                (seq, format!("已按纯文本复制 {}", item.title))
-            }
-            _ => {
-                let settings = db.load_settings();
-                let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
-                let payload = build_outbound_payload(&db, &[item.clone()], chunk)?;
-                let first = payload.parts.first().cloned().unwrap_or_default();
-                let seq = write_clipboard_text(&first)?;
-                (seq, format!("已复制 {} 的传输信封到剪贴板", item.title))
+        enum NativeCopyData {
+            Image(Vec<u8>, String),
+            Text(String, String),
+        }
+        let data = {
+            let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+            let item = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            match item.kind {
+                ItemKind::Image => {
+                    let bytes = db.get_item_bytes(&item.id)?;
+                    NativeCopyData::Image(bytes, format!("已按原生位图复制 {}", item.title))
+                }
+                ItemKind::Text => {
+                    let bytes = db.get_item_bytes(&item.id)?;
+                    let s = String::from_utf8_lossy(&bytes).into_owned();
+                    NativeCopyData::Text(s, format!("已按纯文本复制 {}", item.title))
+                }
+                _ => {
+                    let settings = db.load_settings();
+                    let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
+                    let payload = build_outbound_payload(&db, &[item.clone()], chunk)?;
+                    let first = payload.parts.first().cloned().unwrap_or_default();
+                    NativeCopyData::Text(first, format!("已复制 {} 的传输信封到剪贴板", item.title))
+                }
             }
         };
-        core.last_clip_seq.store(seq, Ordering::Relaxed);
+        let status = {
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match data {
+                NativeCopyData::Image(bytes, status) => {
+                    let seq = write_clipboard_png_as_image(&bytes)?;
+                    core.last_clip_seq.store(seq, Ordering::SeqCst);
+                    status
+                }
+                NativeCopyData::Text(text, status) => {
+                    let seq = write_clipboard_text(&text)?;
+                    core.last_clip_seq.store(seq, Ordering::SeqCst);
+                    status
+                }
+            }
+        };
         Ok(status)
     })
     .await
@@ -611,13 +637,21 @@ async fn update_settings(
     }
 
     let core = Arc::clone(&state.core);
-    if auto_capture && !core.auto_capture.load(Ordering::Relaxed) {
+    if auto_capture && !core.auto_capture.load(Ordering::SeqCst) {
+        let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
         core.last_clip_seq
-            .store(clipboard_sequence_number(), Ordering::Relaxed);
+            .store(clipboard_sequence_number(), Ordering::SeqCst);
     }
-    core.auto_capture.store(auto_capture, Ordering::Relaxed);
+    core.auto_capture.store(auto_capture, Ordering::SeqCst);
 
     tauri::async_runtime::spawn_blocking(move || {
+        let mut settings = settings;
+        if let Ok(pending) = core.pending_window_size.lock() {
+            if let Some((w, h)) = *pending {
+                settings.window_width = w;
+                settings.window_height = h;
+            }
+        }
         let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
         db.save_settings(&settings)?;
         if enforce_retention {
@@ -641,6 +675,7 @@ fn main() {
         db_path,
         db: Mutex::new(db),
         reassembler: Mutex::new(ArchiveReassembler::default()),
+        clip_io_lock: Mutex::new(()),
         last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
         auto_capture: AtomicBool::new(initial_settings.auto_capture),
         pending_window_size: Mutex::new(None),
@@ -675,13 +710,24 @@ fn main() {
                 .name("clip-relay-auto-capture".to_string())
                 .spawn(move || loop {
                     std::thread::sleep(Duration::from_millis(350));
-                    if !poll_core.auto_capture.load(Ordering::Relaxed) {
+                    if !poll_core.auto_capture.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let seq = clipboard_sequence_number();
-                    let prev = poll_core.last_clip_seq.load(Ordering::Relaxed);
-                    if seq != 0 && seq != prev {
-                        poll_core.last_clip_seq.store(seq, Ordering::Relaxed);
+                    let should_ingest = {
+                        let _clip_guard = poll_core
+                            .clip_io_lock
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let seq = clipboard_sequence_number();
+                        let prev = poll_core.last_clip_seq.load(Ordering::SeqCst);
+                        if seq != 0 && seq != prev {
+                            poll_core.last_clip_seq.store(seq, Ordering::SeqCst);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_ingest {
                         match ingest_clipboard_sync(&poll_core) {
                             Ok(snapshot) => {
                                 let _ = app_handle.emit("state-updated", snapshot);

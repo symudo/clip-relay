@@ -167,7 +167,7 @@ jobs:
           ==================================================================
 
           目录清单：
-          - clip-relay.exe      Windows 纯单文件绿色中转站（Rust + egui + SQLite WAL，双击即用）
+          - clip-relay.exe      Windows 纯单文件绿色中转站（Rust + Tauri v2 + SQLite WAL，双击即用，点 × 彻底退出不常驻）
           - chrome-extension/   Chrome / Edge / Brave MV3 浏览器扩展（直接加载整个目录）
           - firefox-extension/  Firefox MV3 浏览器扩展（临时载入其中的 manifest.json）
           - vscode/             VS Code 插件（.vsix，支持纯文本与完整归档复制）
@@ -178,7 +178,7 @@ jobs:
           ==================================================================
 
           1. 启动中转站（clip-relay.exe）
-             - 直接双击运行 clip-relay.exe（无需安装、无需 WebView2）。
+             - 直接双击运行 clip-relay.exe（绿色单文件免安装，复用 Windows 内置 WebView2，用完点 × 彻底退出不常驻）。
              - 数据实时保存于单个 SQLite 数据库：%APPDATA%\clip-relay\relay.db，随时关闭打开均保持原样。
              - 支持直接拖入任意项目文件夹/图片/PDF，或按 Ctrl+V 粘贴来自 IDE / 资源管理器 / 截图的内容；
                顶部可一键开启「自动捕获剪贴板」，左侧可勾选多条（如代码目录 + 2 张报错图 + 1 份 PDF）组合打包；

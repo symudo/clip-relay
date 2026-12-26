@@ -124,26 +124,46 @@ if (isFirefoxRuntime() && extApi.action?.onClicked) {
   })
 }
 
-// Context menus
+// Context menus (compatible with both Chrome callback API and Firefox Promise API)
+function createContextMenus(): void {
+  const defs = [
+    {
+      id: 'cliprelay-inject-default',
+      title: 'ClipRelay: 剪贴板一键还原并注入（默认模式）',
+      contexts: ['editable', 'page']
+    },
+    {
+      id: 'cliprelay-inject-zip',
+      title: 'ClipRelay: 还原为 📦 完整目录树 ZIP 注入',
+      contexts: ['editable', 'page']
+    },
+    {
+      id: 'cliprelay-inject-hybrid',
+      title: 'ClipRelay: 还原为 📄 代码 .md + 🖼 媒体独立附件注入',
+      contexts: ['editable', 'page']
+    }
+  ]
+  for (const def of defs) {
+    try {
+      extApi.contextMenus?.create?.(def)
+    } catch {}
+  }
+}
+
 extApi.runtime?.onInstalled?.addListener(() => {
   try {
-    extApi.contextMenus?.removeAll?.(() => {
-      extApi.contextMenus?.create?.({
-        id: 'cliprelay-inject-default',
-        title: 'ClipRelay: 剪贴板一键还原并注入（默认模式）',
-        contexts: ['editable', 'page']
-      })
-      extApi.contextMenus?.create?.({
-        id: 'cliprelay-inject-zip',
-        title: 'ClipRelay: 还原为 📦 完整目录树 ZIP 注入',
-        contexts: ['editable', 'page']
-      })
-      extApi.contextMenus?.create?.({
-        id: 'cliprelay-inject-hybrid',
-        title: 'ClipRelay: 还原为 📄 代码 .md + 🖼 媒体独立附件注入',
-        contexts: ['editable', 'page']
-      })
-    })
+    const removeAll = extApi.contextMenus?.removeAll
+    if (!removeAll) {
+      createContextMenus()
+      return
+    }
+    if (isFirefoxRuntime()) {
+      Promise.resolve(removeAll.call(extApi.contextMenus))
+        .catch(() => {})
+        .finally(() => createContextMenus())
+      return
+    }
+    removeAll.call(extApi.contextMenus, () => createContextMenus())
   } catch {}
 })
 

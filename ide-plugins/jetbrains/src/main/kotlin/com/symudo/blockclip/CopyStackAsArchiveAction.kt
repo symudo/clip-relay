@@ -62,6 +62,15 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                             runningBytes += body.toByteArray(StandardCharsets.UTF_8).size
                             snippets.getOrPut(rel) { mutableListOf() }.add(body)
                         } else {
+                            val estimatedSize = CopyAsArchiveAction.estimateBytesSizeDirtyFirst(item.file)
+                            if (estimatedSize > maxBytes - runningBytes) {
+                                CopyAsArchiveAction.notify(
+                                    project,
+                                    BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                                    NotificationType.WARNING
+                                )
+                                return
+                            }
                             val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file) ?: continue
                             runningBytes += bytes.size
                             wholeFiles[rel] = bytes

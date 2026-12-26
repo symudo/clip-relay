@@ -289,7 +289,7 @@ function waitForAttachmentConfirmation(
   fileName: string,
   editor: HTMLElement | null,
   timeoutMs: number
-): Promise<boolean> {
+): { promise: Promise<boolean>; cancel: () => void } {
   const allowInside = Boolean(adapter.allowAttachmentSignalsInsideEditor)
   const baselinePreviews = countSignals(scope, adapter.attachmentPreviewSelectors, editor, allowInside)
   const baselineProgress = countSignals(scope, adapter.progressSelectors, editor, allowInside)
@@ -302,34 +302,40 @@ function waitForAttachmentConfirmation(
     return false
   }
 
-  return new Promise<boolean>((resolve) => {
+  let cleanup: () => void = () => {}
+  const promise = new Promise<boolean>((resolve) => {
     if (check()) {
       resolve(true)
       return
     }
     let done = false
-    const observer = new MutationObserver(() => {
-      if (done) return
-      if (check()) {
-        done = true
-        observer.disconnect()
-        clearTimeout(timer)
-        resolve(true)
-      }
-    })
-    try {
-      observer.observe(scope, { childList: true, subtree: true, attributes: true, characterData: true })
-    } catch {
-      resolve(false)
-      return
-    }
-    const timer = setTimeout(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const finish = (result: boolean) => {
       if (done) return
       done = true
       observer.disconnect()
-      resolve(check())
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      resolve(result)
+    }
+    const observer = new MutationObserver(() => {
+      if (check()) finish(true)
+    })
+    cleanup = () => finish(false)
+    try {
+      observer.observe(scope, { childList: true, subtree: true, attributes: true, characterData: true })
+    } catch {
+      finish(false)
+      return
+    }
+    timer = setTimeout(() => {
+      finish(check())
     }, timeoutMs)
   })
+
+  return { promise, cancel: cleanup }
 }
 
 export function buildChannelOrder(
@@ -366,7 +372,7 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i]
     const watchMs = i === 0 ? primaryTimeout : fallbackTimeout
-    const watchPromise = waitForAttachmentConfirmation(scope, adapter, file.name, editor, watchMs)
+    const watcher = waitForAttachmentConfirmation(scope, adapter, file.name, editor, watchMs)
 
     let attempt: { ok: boolean; release: () => void }
     if (channel === 'paste') {
@@ -377,10 +383,13 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
       attempt = dispatchInputChannel(scope, file, doc)
     }
 
-    if (!attempt.ok) continue
+    if (!attempt.ok) {
+      watcher.cancel()
+      continue
+    }
     setTimeout(() => attempt.release(), 800)
 
-    const confirmed = await watchPromise
+    const confirmed = await watcher.promise
     if (confirmed) {
       return { ok: true, strategy: channel, injectedCount: 1 }
     }
@@ -422,7 +431,7 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
     const res = await deliverFileToPage({
       adapter: options.adapter,
       file: files[i],
-      uploadMode: winningChannel && options.uploadMode === 'auto' ? winningChannel : options.uploadMode,
+      uploadMode: options.uploadMode,
       preferredChannel: winningChannel,
       verifyTimeoutMs: options.verifyTimeoutMs,
       doc: options.doc

@@ -4,8 +4,8 @@ use clip_relay::ingest::{
 };
 use clip_relay::protocol::{
     build_zip_from_entries, decode_single_part_archive, encode_archive_parts,
-    extract_all_zip_entries, inspect_zip_bytes, parse_blockclip_text, sha256_hex,
-    ArchiveReassembler, ZipBuildEntry,
+    extract_all_zip_entries, infer_mime, inspect_zip_bytes, is_sensitive_path,
+    parse_blockclip_text, sha256_hex, ArchiveReassembler, ZipBuildEntry,
 };
 use clip_relay::storage::{ItemKind, RelayDb, RelaySettings};
 use std::time::Instant;
@@ -281,4 +281,80 @@ fn verifies_cross_language_golden_archive_vector() {
     assert_eq!(entries.len(), 4);
     assert!(entries.iter().any(|e| e.relative_path == "中文目录/说明.md"));
     assert!(entries.iter().any(|e| e.relative_path == "assets/dot.png" && e.bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47])));
+}
+
+#[test]
+fn guards_against_spoofed_raw_size_extensionless_mime_and_prose_markdown() {
+    // 1. Spoofed huge rawSize in envelope header must fail fast without OOM allocation
+    let mut reassembler = ArchiveReassembler::default();
+    let bogus = "<<<CLIP-RELAY-ARCHIVE-V1>>>\n{\"v\":1,\"id\":\"spoof01\",\"name\":\"bad.zip\",\"part\":1,\"total\":1,\"rawSize\":999999999999,\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}\nSGVsbG8=\n<<<END-CLIP-RELAY-ARCHIVE-V1>>>";
+    let err = reassembler.push_text(bogus).unwrap_err();
+    assert!(
+        err.contains("size mismatch"),
+        "expected size mismatch error, got: {err}"
+    );
+
+    // 2. Extensionless files must not be misclassified by their bare filename
+    assert_eq!(infer_mime("zip"), "application/octet-stream");
+    assert_eq!(infer_mime("png"), "application/octet-stream");
+    assert_eq!(infer_mime("docs/json"), "application/octet-stream");
+    assert_eq!(infer_mime("assets/pic.PNG"), "image/png");
+    assert!(!is_sensitive_path("key"));
+    assert!(!is_sensitive_path("docs/pem"));
+    assert!(is_sensitive_path("certs/server.key"));
+    assert!(is_sensitive_path(".env.production"));
+    assert!(!is_sensitive_path(".env.example"));
+
+    // 3. Normal Markdown / AI reply mentioning `File:` followed by prose & code must stay plain text
+    let prose_note = "排查记录如下：\nFile: src/app.ts\n这里我先解释一下上面的排查步骤，并且贴一段演示代码：\n\n```ts\nconsole.log('demo')\n```\n\n以上就是结论。";
+    assert!(
+        parse_blockclip_text(prose_note).is_empty(),
+        "prose between File: and fence should not be captured as BlockClip archive"
+    );
+
+    let article_with_one_block = format!(
+        "{}\n\nFile: src/demo.ts\n```ts\nexport const a = 1\n```\n",
+        "这是一段很长的中文排查笔记与背景说明，用来测试单文件块混杂在普通文档中时不会被误判为代码包。".repeat(6)
+    );
+    assert!(
+        parse_blockclip_text(&article_with_one_block).is_empty(),
+        "prose-dominated note with one File block should remain plain text"
+    );
+
+    // 4. Archive exceeding max_archive_mb must be rejected on ingest_text
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut db = RelayDb::open_path(&tmp.path().join("limit.db")).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    // Ensure zip > 1 MB by using incompressible pseudo-random bytes
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let rand_bytes: Vec<u8> = (0..(1_300 * 1024))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect();
+    let (incompressible_zip, _) = build_zip_from_entries(&[ZipBuildEntry {
+        relative_path: "data.bin".to_string(),
+        bytes: rand_bytes,
+    }])
+    .unwrap();
+    assert!(incompressible_zip.len() > 1024 * 1024);
+    let parts = encode_archive_parts(
+        &incompressible_zip,
+        "huge.zip",
+        Some(1),
+        Some(1),
+        6 * 1024 * 1024,
+    );
+    let tight_settings = RelaySettings {
+        max_archive_mb: 1,
+        ..RelaySettings::default()
+    };
+    let limit_err = ingest_text(&mut db, &mut ra, parts[0].clone(), &tight_settings).unwrap_err();
+    assert!(
+        limit_err.contains("超过上限"),
+        "expected size limit error, got: {limit_err}"
+    );
 }

@@ -10,8 +10,9 @@
 [VS Code / JetBrains 插件 / 资源管理器 / 截图]
         │  Ctrl+C / 右键复制完整归档 / 拖入文件夹
         ▼
-[clip-relay.exe — Rust 高性能单文件中转站]
-  • egui + wgpu(DX12/WARP) 零 WebView2 依赖，冷启动 < 80ms
+[clip-relay.exe — Rust + Tauri v2 单文件中转站]
+  • Rust 原生核心 + Tauri v2 零框架前端（shadcn/ui Zinc 风格、无边框自定义标题栏）
+  • 点 × 彻底退出不常驻后台，复用系统 WebView2，单文件便携可执行
   • 单文件 SQLite WAL 数据库 (%APPDATA%\clip-relay\relay.db)
   • 元数据与大 BLOB 物理分表 + SHA-256 去重 + Zstd 压缩
   • 实时持久化，关闭重开原样恢复；支持多条混装 & >6MB 自动分片

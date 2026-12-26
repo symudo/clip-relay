@@ -21,7 +21,11 @@ function getRelativePathForUri(uri: vscode.Uri): string {
   return normalizePath(rel || uri.fsPath.split(/[/\\]/).pop() || 'file.bin')
 }
 
-async function readUriBytesDirtyFirst(uri: vscode.Uri): Promise<Uint8Array | null> {
+async function readUriBytesDirtyFirst(
+  uri: vscode.Uri,
+  remainingBytes: number,
+  overflowMessage: string
+): Promise<Uint8Array | null> {
   const targetStr = uri.toString()
   const targetKey = normalizePathKey(uri.fsPath)
   const openDoc = vscode.workspace.textDocuments.find(
@@ -29,11 +33,28 @@ async function readUriBytesDirtyFirst(uri: vscode.Uri): Promise<Uint8Array | nul
       d.uri.toString() === targetStr || (d.uri.scheme === uri.scheme && normalizePathKey(d.uri.fsPath) === targetKey)
   )
   if (openDoc) {
-    return new TextEncoder().encode(openDoc.getText())
+    const bytes = new TextEncoder().encode(openDoc.getText())
+    if (bytes.byteLength > remainingBytes) {
+      throw new Error(overflowMessage)
+    }
+    return bytes
   }
   try {
-    return await vscode.workspace.fs.readFile(uri)
-  } catch {
+    const stat = await vscode.workspace.fs.stat(uri)
+    if (stat.size > remainingBytes) {
+      throw new Error(overflowMessage)
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message === overflowMessage) throw err
+  }
+  try {
+    const bytes = await vscode.workspace.fs.readFile(uri)
+    if (bytes.byteLength > remainingBytes) {
+      throw new Error(overflowMessage)
+    }
+    return bytes
+  } catch (err) {
+    if (err instanceof Error && err.message === overflowMessage) throw err
     return null
   }
 }
@@ -46,15 +67,13 @@ export async function exportUrisAsArchiveEnvelope(
   const seen = new Set<string>()
   let runningRaw = 0
   let mediaCount = 0
+  const overflowMsg = `归档原始体积超过上限 ${formatBytes(maxBytes)}，请减少文件或调大设置上限`
 
   for (const uri of uris) {
     const rel = getRelativePathForUri(uri)
     if (!rel || seen.has(rel)) continue
-    const bytes = await readUriBytesDirtyFirst(uri)
+    const bytes = await readUriBytesDirtyFirst(uri, maxBytes - runningRaw, overflowMsg)
     if (!bytes) continue
-    if (runningRaw + bytes.byteLength > maxBytes) {
-      throw new Error(`归档原始体积超过上限 ${formatBytes(maxBytes)}，请减少文件或调大设置上限`)
-    }
     seen.add(rel)
     runningRaw += bytes.byteLength
     if (detectBinaryBytes(rel, bytes) || isMediaPath(rel)) mediaCount++
@@ -101,6 +120,7 @@ export async function exportStackItemsAsArchiveEnvelope(
   const snippetBuckets = new Map<string, string[]>()
   const binaryEntries = new Map<string, Uint8Array>()
   let runningRaw = 0
+  const overflowMsg = `暂存栈总大小超过上限 ${formatBytes(maxBytes)}`
 
   for (const item of items) {
     const rel = normalizePath(item.relativePath)
@@ -113,15 +133,14 @@ export async function exportStackItemsAsArchiveEnvelope(
       existing.push(text)
       snippetBuckets.set(rel, existing)
       runningRaw += Buffer.byteLength(text, 'utf8')
+      if (runningRaw > maxBytes) {
+        throw new Error(overflowMsg)
+      }
     } else {
-      const bytes = await readUriBytesDirtyFirst(item.uri)
+      const bytes = await readUriBytesDirtyFirst(item.uri, maxBytes - runningRaw, overflowMsg)
       if (!bytes) continue
       runningRaw += bytes.byteLength
       binaryEntries.set(rel, bytes)
-    }
-
-    if (runningRaw > maxBytes) {
-      throw new Error(`暂存栈总大小超过上限 ${formatBytes(maxBytes)}`)
     }
   }
 

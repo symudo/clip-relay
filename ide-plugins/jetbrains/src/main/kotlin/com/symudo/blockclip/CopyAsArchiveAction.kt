@@ -80,6 +80,15 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                     for (vf in collected.values) {
                         indicator.checkCanceled()
                         val relPath = MarkdownFormatter.getRelativePath(vf, project)
+                        val estimatedSize = estimateBytesSizeDirtyFirst(vf)
+                        if (estimatedSize > maxBytes - runningBytes) {
+                            notify(
+                                project,
+                                BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                                NotificationType.WARNING
+                            )
+                            return
+                        }
                         val bytes = readBytesDirtyFirst(vf) ?: continue
                         runningBytes += bytes.size
                         if (runningBytes > maxBytes) {
@@ -125,6 +134,19 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
     }
 
     companion object {
+        fun estimateBytesSizeDirtyFirst(vf: VirtualFile): Long {
+            val cached = ReadAction.compute<Long?, Throwable> {
+                if (!vf.isValid || vf.isDirectory) return@compute null
+                val doc = FileDocumentManager.getInstance().getCachedDocument(vf)
+                if (doc != null) {
+                    doc.text.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                } else {
+                    vf.length
+                }
+            }
+            return cached ?: 0L
+        }
+
         fun readBytesDirtyFirst(vf: VirtualFile): ByteArray? {
             return ReadAction.compute<ByteArray?, Exception> {
                 if (!vf.isValid || vf.isDirectory) return@compute null

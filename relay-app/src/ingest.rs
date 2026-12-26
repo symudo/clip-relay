@@ -388,6 +388,14 @@ pub fn ingest_text(
             });
         }
         let zip_bytes = progress.zip_bytes.unwrap_or_default();
+        let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
+        if zip_bytes.len() > max_bytes {
+            return Err(format!(
+                "归档体积 {} 超过上限 {} MB，可在设置中调大上限",
+                format_bytes(zip_bytes.len()),
+                settings.max_archive_mb.max(1)
+            ));
+        }
         let manifest = inspect_zip_bytes(&zip_bytes)?;
         let media_count = manifest.iter().filter(|m| m.is_media).count();
         let thumb = first_image_thumb_from_zip(&zip_bytes, &manifest);
@@ -480,6 +488,14 @@ pub fn ingest_clipboard_image(
     settings: &RelaySettings,
 ) -> Result<RelayItemMeta, String> {
     let png_bytes = encode_rgba_to_png(width, height, rgba)?;
+    let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
+    if png_bytes.len() > max_bytes {
+        return Err(format!(
+            "图片体积 {} 超过上限 {} MB，可在设置中调大上限",
+            format_bytes(png_bytes.len()),
+            settings.max_archive_mb.max(1)
+        ));
+    }
     let thumb = make_thumbnail_png(&png_bytes, 96);
     let title = format!("screenshot_{}.png", Local::now().format("%H%M%S"));
     let entry = ArchiveEntryMeta {

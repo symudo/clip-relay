@@ -38,7 +38,17 @@ fn read_windows_hdrop_files() -> Option<Vec<PathBuf>> {
         if IsClipboardFormatAvailable(CF_HDROP) == 0 {
             return None;
         }
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        let mut opened = false;
+        for attempt in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !opened {
             return None;
         }
         let mut result = Vec::new();
@@ -76,6 +86,17 @@ fn read_windows_hdrop_files() -> Option<Vec<PathBuf>> {
     None
 }
 
+fn should_prefer_image_over_text(text: &str) -> bool {
+    // Archive envelopes always take priority as text
+    if crate::protocol::probe_archive_envelope(text).is_some() {
+        return false;
+    }
+    // Browsers / chat apps copying an image often place a single-line URL or short alt text
+    // alongside CF_DIB, whereas tabular/multiline copies (e.g. Excel / IDE) contain tabs or newlines.
+    let trimmed = text.trim();
+    !trimmed.contains('\n') && !trimmed.contains('\r') && !trimmed.contains('\t') && trimmed.len() <= 2048
+}
+
 pub fn read_system_clipboard() -> Result<ClipboardPayload, String> {
     // 1. Explorer-copied files/folders (CF_HDROP on Windows) take top priority
     if let Some(files) = read_windows_hdrop_files() {
@@ -84,25 +105,31 @@ pub fn read_system_clipboard() -> Result<ClipboardPayload, String> {
 
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("Open clipboard failed: {e}"))?;
 
-    // 2. Plain text (covers CR-ARCHIVE-V1, BlockClip code, and normal text)
-    if let Ok(text) = cb.get_text() {
-        if !text.is_empty() {
-            return Ok(ClipboardPayload::Text(text));
-        }
-    }
+    let text = cb.get_text().ok().filter(|t| !t.is_empty());
+    let image = cb.get_image().ok().filter(|img| {
+        img.width > 0 && img.height > 0 && !img.bytes.is_empty()
+    });
 
-    // 3. Native image / screenshot (CF_DIB / PNG)
-    if let Ok(img) = cb.get_image() {
-        if img.width > 0 && img.height > 0 && !img.bytes.is_empty() {
-            return Ok(ClipboardPayload::Image {
-                width: img.width,
-                height: img.height,
-                rgba: img.bytes.into_owned(),
-            });
+    match (text, image) {
+        (Some(t), Some(img)) => {
+            if should_prefer_image_over_text(&t) {
+                Ok(ClipboardPayload::Image {
+                    width: img.width,
+                    height: img.height,
+                    rgba: img.bytes.into_owned(),
+                })
+            } else {
+                Ok(ClipboardPayload::Text(t))
+            }
         }
+        (Some(t), None) => Ok(ClipboardPayload::Text(t)),
+        (None, Some(img)) => Ok(ClipboardPayload::Image {
+            width: img.width,
+            height: img.height,
+            rgba: img.bytes.into_owned(),
+        }),
+        (None, None) => Ok(ClipboardPayload::Empty),
     }
-
-    Ok(ClipboardPayload::Empty)
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<u32, String> {

@@ -2,7 +2,7 @@
   "name": "clip-relay-vscode",
   "displayName": "ClipRelay",
   "description": "%extension.description%",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "symudo",
   "publisher": "symudo",
   "l10n": "./l10n",

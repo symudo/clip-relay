@@ -127,7 +127,7 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
         let safe_suffixes = [".example", ".sample", ".template", ".dist"];
         return !safe_suffixes.iter().any(|suf| base.ends_with(suf));
     }
-    let ext = base.rsplit('.').next().unwrap_or("");
+    let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if matches!(
         ext,
         "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx"
@@ -156,12 +156,10 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
 }
 
 pub fn infer_mime(rel_path: &str) -> &'static str {
-    let ext = rel_path
-        .rsplit('/')
-        .next()
-        .unwrap_or("")
-        .rsplit('.')
-        .next()
+    let base = rel_path.rsplit('/').next().unwrap_or("");
+    let ext = base
+        .rsplit_once('.')
+        .map(|(_, e)| e)
         .unwrap_or("")
         .to_lowercase();
     match ext.as_str() {
@@ -678,19 +676,19 @@ impl ArchiveReassembler {
         }
 
         let (hdr, parts_map) = self.pending.remove(&header.id).unwrap();
-        let mut merged = Vec::with_capacity(hdr.raw_size);
+        let actual_total: usize = parts_map.values().map(|chunk| chunk.len()).sum();
+        if actual_total != hdr.raw_size {
+            return Err(format!(
+                "Reassembled size mismatch: expected {}, got {actual_total}",
+                hdr.raw_size
+            ));
+        }
+        let mut merged = Vec::with_capacity(actual_total);
         for i in 1..=hdr.total {
             let chunk = parts_map
                 .get(&i)
                 .ok_or_else(|| format!("Missing part {i}/{}", hdr.total))?;
             merged.extend_from_slice(chunk);
-        }
-        if merged.len() != hdr.raw_size {
-            return Err(format!(
-                "Reassembled size mismatch: expected {}, got {}",
-                hdr.raw_size,
-                merged.len()
-            ));
         }
         let actual = sha256_hex(&merged);
         if actual != hdr.sha256 {
@@ -728,6 +726,8 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
     let mut fence_char = '`';
     let mut fence_len = 3usize;
     let mut body_lines: Vec<String> = Vec::new();
+    let mut prose_chars = 0usize;
+    let mut code_chars = 0usize;
 
     for line in lines {
         if in_fence {
@@ -741,6 +741,7 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
             {
                 if let Some(p) = current_path.take() {
                     let content = body_lines.join("\n");
+                    code_chars += content.trim().chars().count();
                     if let Some(&pos) = idx_map.get(&p) {
                         by_path[pos].1.push(content);
                     } else {
@@ -773,11 +774,18 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
             if !norm.is_empty() {
                 current_path = Some(norm);
                 body_lines.clear();
+            } else {
+                current_path = None;
             }
             continue;
         }
 
-        // Check fence start if we have a pending File: header
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() || trimmed_line == "---" {
+            continue;
+        }
+
+        // Check fence start only when immediately following a `File:` header (with optional blank lines)
         if current_path.is_some() {
             let trimmed = line.trim_start_matches(' ');
             let leading_spaces = line.len() - trimmed.len();
@@ -790,9 +798,23 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
                     fence_len = count;
                     in_fence = true;
                     body_lines.clear();
+                    continue;
                 }
             }
+            // Any non-blank, non-fence prose line cancels the pending `File:` header
+            current_path = None;
         }
+
+        prose_chars += trimmed_line.chars().count();
+    }
+
+    // Heuristic guard: avoid misclassifying normal Markdown notes / AI replies as BlockClip bundles
+    let total_non_ws = prose_chars + code_chars;
+    if by_path.is_empty()
+        || (by_path.len() == 1 && total_non_ws > 0 && prose_chars * 2 > total_non_ws)
+        || (prose_chars > 1200 && total_non_ws > 0 && prose_chars * 100 > total_non_ws * 45)
+    {
+        return Vec::new();
     }
 
     by_path

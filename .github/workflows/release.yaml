@@ -87,7 +87,7 @@ jobs:
           ClipRelay 全媒体高速中转套件（代码 / 图片 / PDF / 完整项目目录树）
           ==================================================================
 
-          1. 启动中转站：直接双击运行 clip-relay.exe（无需安装、无需 WebView2，数据实时存 %APPDATA%\clip-relay\relay.db）。
+          1. 启动中转站：直接双击运行 clip-relay.exe（绿色单文件免安装，复用 Windows 内置 WebView2，点 × 彻底退出不常驻，数据实时存 %APPDATA%\clip-relay\relay.db）。
           2. 加载浏览器扩展：
              - Chrome / Edge：打开 chrome://extensions -> 开启开发者模式 -> 加载已解压的扩展程序 -> 选择 chrome-extension 文件夹。
              - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
@@ -101,25 +101,29 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          VER="${GITHUB_REF_NAME#v}"
           cat <<'EOF' > release-notes.md
-          ## ClipRelay ${GITHUB_REF_NAME} — 首个正式发行版
+          ## ClipRelay ${GITHUB_REF_NAME}
 
-          全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust 单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
+          全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + Tauri v2 单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
 
-          ### 核心特性
-          - **Windows 单文件高速中转站 (`clip-relay.exe`)**：基于 Rust + `egui` + `wgpu(DX12)` + 静态内嵌 SQLite WAL，零 WebView2 依赖；默认单库实时持久化于 `%APPDATA%\clip-relay\relay.db`（SHA-256 去重 + Zstd 压缩），支持 `Ctrl+V` / 拖入项目目录、可选自动捕获剪贴板、多条混装（代码目录 + 截图 + PDF）及超 6 MB 自动分片。
-          - **统一 `CR-ARCHIVE-V1` 协议**：通过纯文本剪贴板无损传递完整项目目录层级及任意文件类型（代码、PNG/JPG/WebP、PDF、Office 及二进制），内置 SHA-256 校验。
-          - **MV3 浏览器扩展（Chrome / Edge / Brave / Firefox）**：支持 Gemini / AI Studio / ChatGPT / WorkBuddy（含内联文件标签防重复适配），侧边栏随时一键切换 **📦 完整目录树 `.zip`** 与 **📄 代码 `.md` + 🖼 图片/PDF 独立附件** 双还原模式。
-          - **VS Code & JetBrains 双端插件**：保留纯文本 Markdown 复制，并新增「复制完整归档（含图片/PDF/二进制）」（`Alt+Shift+A`）与混合暂存栈归档导出。
+          ### 本次版本亮点
+          - **桌面端全面升级（Rust + Tauri v2 零框架前端）**：采用 shadcn/ui Zinc 极简现代风格、跟随系统亮/暗主题、一体式自定义无边框标题栏与「曜石双轨接力」图标，彻底告别缩放闪烁与图标乱码；点 `×` 彻底退出不常驻后台。
+          - **快进快出体验优化**：顶栏「粘贴入站 + 复制送入 AI」并排快捷触发，归档路径筛选局部刷新不再打断中文输入法，代码高亮按语言精准区分 `#` 注释。
+          - **全链路稳定性与隐形 Bug 修复**：
+            - 修复浏览器扩展混合多文件注入（`hybrid_md`）后续附件丧失回退与静默假成功问题，以及粘贴拦截失败后被绿色成功 Toast 覆盖的问题；
+            - 修复 Firefox MV3 下右键菜单未注册的问题，并优化侧边栏解码错误反馈与 `hybrid_md` 附件映射说明；
+            - 修复桌面端剪贴板同时含图与单行链接时图片被吞、普通 Markdown 误判为 BlockClip `.zip`、开启自动捕获时导出自捕获竞态、`ArchiveReassembler` 预分配长度校验与无后缀 MIME 误判等问题；
+            - 优化 VS Code / JetBrains 插件大文件归档前先做体积预检，并显式指定 JetBrains ZIP UTF-8 编码。
 
           ### 附件说明
           - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含全部组件与使用说明）
-          - `clip-relay.exe`：Windows 独立单文件中转站
+          - `clip-relay.exe`：Windows 独立单文件中转站（4 MB 级单文件，复用系统 WebView2）
           - `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包
-          - `clip-relay-vscode-1.0.0.vsix`：VS Code 插件安装包
-          - `clip-relay-jetbrains-1.0.0.zip`：JetBrains 全系列插件安装包
+          - `clip-relay-vscode-${VER}.vsix`：VS Code 插件安装包
+          - `clip-relay-jetbrains-${VER}.zip`：JetBrains 全系列插件安装包
           EOF
-          sed -i "s/\${GITHUB_REF_NAME}/${GITHUB_REF_NAME}/g" release-notes.md
+          sed -i "s/\${GITHUB_REF_NAME}/${GITHUB_REF_NAME}/g; s/\${VER}/${VER}/g" release-notes.md
           gh release create "${GITHUB_REF_NAME}" assets/* \
             -R "${GITHUB_REPOSITORY}" \
             --title "ClipRelay ${GITHUB_REF_NAME}" \

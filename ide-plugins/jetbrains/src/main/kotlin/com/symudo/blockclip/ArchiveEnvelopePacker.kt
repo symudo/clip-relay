@@ -87,7 +87,7 @@ object ArchiveEnvelopePacker {
         var fileCount = 0
         var mediaCount = 0
 
-        ZipOutputStream(baos).use { zos ->
+        ZipOutputStream(baos, StandardCharsets.UTF_8).use { zos ->
             for (entry in entries) {
                 val cleanPath = normalizeRelativePath(entry.relativePath)
                 if (cleanPath.isEmpty() || !seen.add(cleanPath)) continue

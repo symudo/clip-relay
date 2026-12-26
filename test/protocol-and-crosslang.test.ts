@@ -203,4 +203,49 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.equal(clean.longTextThreshold, 200_000)
     assert.equal(clean.defaultTextExt, '.txt')
   })
+
+  it('annotates renamed companion media filenames in hybrid_md markdown summary', async () => {
+    const pngA = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3])
+    const pngB = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 4, 5, 6])
+    const restored = await buildRestoreAttachments(
+      [
+        {
+          relativePath: 'app/src/main.ts',
+          bytes: new TextEncoder().encode('export const x = 1\n'),
+          isBinary: false,
+          isMedia: false,
+          isSensitive: false,
+          mimeType: 'text/plain',
+          language: 'ts',
+          textContent: 'export const x = 1\n'
+        },
+        {
+          relativePath: 'app/a/logo.png',
+          bytes: pngA,
+          isBinary: true,
+          isMedia: true,
+          isSensitive: false,
+          mimeType: 'image/png',
+          language: 'plaintext'
+        },
+        {
+          relativePath: 'app/b/logo.png',
+          bytes: pngB,
+          isBinary: true,
+          isMedia: true,
+          isSensitive: false,
+          mimeType: 'image/png',
+          language: 'plaintext'
+        }
+      ],
+      'hybrid_md'
+    )
+
+    assert.equal(restored.attachments.length, 3)
+    const mdText = new TextDecoder().decode(restored.attachments[0].bytes)
+    assert.ok(mdText.includes('`app/a/logo.png` → 附件 `logo.png`'))
+    assert.ok(mdText.includes('`app/b/logo.png` → 附件 `app__b__logo.png`'))
+    assert.equal(restored.attachments[1].fileName, 'logo.png')
+    assert.equal(restored.attachments[2].fileName, 'app__b__logo.png')
+  })
 })

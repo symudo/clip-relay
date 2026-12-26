@@ -402,14 +402,41 @@
     }
   }
 
-  const CODE_TOKEN_RE =
+  const HASH_COMMENT_LANGS = new Set([
+    'python',
+    'py',
+    'bash',
+    'sh',
+    'shell',
+    'zsh',
+    'yaml',
+    'yml',
+    'toml',
+    'ruby',
+    'rb',
+    'perl',
+    'r',
+    'dockerfile',
+    'makefile',
+    'ini',
+    'powershell',
+    'ps1',
+    'conf',
+    'dotenv'
+  ])
+
+  const CODE_TOKEN_SLASH_RE =
+    /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(async|await|break|case|catch|class|const|continue|default|defer|elif|else|enum|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|let|loop|match|mod|mut|new|nil|none|null|package|private|protected|pub|public|return|self|static|struct|super|switch|this|throw|trait|true|try|type|typeof|undefined|unsafe|use|val|var|void|where|while|yield)\b|\b([A-Z][A-Za-z0-9_]{1,})\b|\b(\d+(?:\.\d+)?)\b/g
+
+  const CODE_TOKEN_HASH_RE =
     /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(async|await|break|case|catch|class|const|continue|default|defer|elif|else|enum|export|extends|false|finally|fn|for|from|func|function|if|impl|import|in|interface|let|loop|match|mod|mut|new|nil|none|null|package|private|protected|pub|public|return|self|static|struct|super|switch|this|throw|trait|true|try|type|typeof|undefined|unsafe|use|val|var|void|where|while|yield)\b|\b([A-Z][A-Za-z0-9_]{1,})\b|\b(\d+(?:\.\d+)?)\b/g
 
-  function highlightLine(line) {
+  function highlightLine(line, lang) {
+    const re = HASH_COMMENT_LANGS.has((lang || '').toLowerCase()) ? CODE_TOKEN_HASH_RE : CODE_TOKEN_SLASH_RE
     let out = ''
     let last = 0
-    CODE_TOKEN_RE.lastIndex = 0
-    let m = CODE_TOKEN_RE.exec(line)
+    re.lastIndex = 0
+    let m = re.exec(line)
     while (m) {
       if (m.index > last) out += escapeHtml(line.slice(last, m.index))
       const raw = escapeHtml(m[0])
@@ -419,8 +446,8 @@
       else if (m[4]) out += `<span class="tok-type">${raw}</span>`
       else if (m[5]) out += `<span class="tok-num">${raw}</span>`
       else out += raw
-      last = CODE_TOKEN_RE.lastIndex
-      m = CODE_TOKEN_RE.exec(line)
+      last = re.lastIndex
+      m = re.exec(line)
     }
     if (last < line.length) out += escapeHtml(line.slice(last))
     return out
@@ -461,7 +488,7 @@
     const highlightEnabled = lines.length <= 1500
     const rowsHtml = lines
       .map((line, i) => {
-        const rendered = highlightEnabled ? highlightLine(line) : escapeHtml(line)
+        const rendered = highlightEnabled ? highlightLine(line, p.lang) : escapeHtml(line)
         return `<tr><td class="code-ln">${i + 1}</td><td class="code-src">${rendered || ' '}</td></tr>`
       })
       .join('')
@@ -490,6 +517,27 @@
     el.inspectorBody.querySelectorAll('input[data-check-state="mixed"]').forEach((box) => {
       box.indeterminate = true
     })
+  }
+
+  function renderTreeRowsForItem(item) {
+    const uncheckedSet = new Set(item.uncheckedPaths)
+    const tf = state.treeFilter.trim().toLowerCase()
+    const filteredEntries = tf ? item.manifest.filter((m) => m.path.toLowerCase().includes(tf)) : item.manifest
+    const tree = buildFileTree(filteredEntries)
+    const rows = []
+    const activeEntryPath =
+      state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
+    renderTreeRows(tree, 0, uncheckedSet, activeEntryPath, rows)
+    return { rows, uncheckedSet }
+  }
+
+  function renderTreeScrollOnly() {
+    const item = selectedItem()
+    const treeScroll = document.getElementById('tree-scroll')
+    if (!item || !treeScroll || (item.kind !== 'archive' && item.kind !== 'code')) return
+    const { rows } = renderTreeRowsForItem(item)
+    treeScroll.innerHTML = rows.join('')
+    applyIndeterminateStates()
   }
 
   function renderInspector() {
@@ -564,14 +612,7 @@
     `
 
     if (item.kind === 'archive' || item.kind === 'code') {
-      const uncheckedSet = new Set(item.uncheckedPaths)
-      const tf = state.treeFilter.trim().toLowerCase()
-      const filteredEntries = tf ? item.manifest.filter((m) => m.path.toLowerCase().includes(tf)) : item.manifest
-      const tree = buildFileTree(filteredEntries)
-      const rows = []
-      const activeEntryPath =
-        state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
-      renderTreeRows(tree, 0, uncheckedSet, activeEntryPath, rows)
+      const { rows, uncheckedSet } = renderTreeRowsForItem(item)
 
       const sensitiveCount = item.manifest.filter((m) => m.is_sensitive).length
       const selectedCount = item.manifest.length - uncheckedSet.size
@@ -995,14 +1036,8 @@
     // 右侧检查器与目录树事件委托
     el.inspectorBody.addEventListener('input', (ev) => {
       if (ev.target.id === 'tree-search') {
-        const cursor = ev.target.selectionStart
         state.treeFilter = ev.target.value
-        renderInspector()
-        const nextInput = document.getElementById('tree-search')
-        if (nextInput) {
-          nextInput.focus()
-          nextInput.setSelectionRange(cursor, cursor)
-        }
+        renderTreeScrollOnly()
       }
     })
 

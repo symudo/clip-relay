@@ -91,8 +91,24 @@ export async function buildRestoreAttachments(
   // Hybrid mode: merge all text/code into 1 Markdown with full ASCII tree + extract all images/PDFs/binaries as standalone File attachments!
   const attachments: RestoredAttachment[] = []
   const usedNames = new Set<string>()
+  const mdFileName =
+    textFiles.length > 0
+      ? inferArchiveFileName(
+          files.map((f) => f.relativePath),
+          '.md',
+          customName
+        ).fileName
+      : null
+  if (mdFileName) {
+    usedNames.add(mdFileName.toLowerCase())
+  }
 
-  if (textFiles.length > 0) {
+  const mediaWithNames = mediaFiles.map((mf) => ({
+    file: mf,
+    uniqueName: makeUniqueAttachmentName(mf.relativePath, usedNames)
+  }))
+
+  if (textFiles.length > 0 && mdFileName) {
     const mdItems = files.map((f) => ({
       relativePath: f.relativePath,
       language: f.language,
@@ -100,25 +116,22 @@ export async function buildRestoreAttachments(
       isBinary: f.isBinary
     }))
     let mdText = buildSingleMarkdownText(mdItems, 'ClipRelay Bundle')
-    if (mediaFiles.length > 0) {
-      const mappingLines = mediaFiles.map((m) => `- \`${m.relativePath}\` (${m.mimeType})`)
+    if (mediaWithNames.length > 0) {
+      const mappingLines = mediaWithNames.map(({ file: m, uniqueName }) =>
+        uniqueName !== m.relativePath
+          ? `- \`${m.relativePath}\` → 附件 \`${uniqueName}\` (${m.mimeType})`
+          : `- \`${m.relativePath}\` (${m.mimeType})`
+      )
       mdText = `${mdText}\n## Companion Media & Binary Attachments\n\n${mappingLines.join('\n')}\n`
     }
-    const { fileName } = inferArchiveFileName(
-      files.map((f) => f.relativePath),
-      '.md',
-      customName
-    )
-    usedNames.add(fileName.toLowerCase())
     attachments.push({
-      fileName,
+      fileName: mdFileName,
       mimeType: 'text/markdown',
       bytes: new TextEncoder().encode(mdText)
     })
   }
 
-  for (const mf of mediaFiles) {
-    const uniqueName = makeUniqueAttachmentName(mf.relativePath, usedNames)
+  for (const { file: mf, uniqueName } of mediaWithNames) {
     attachments.push({
       fileName: uniqueName,
       mimeType: mf.mimeType || 'application/octet-stream',
