@@ -22,12 +22,24 @@ use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, Size, State
 
 struct SharedCore {
     db_path: PathBuf,
-    db: Mutex<RelayDb>,
+    db: Mutex<Option<RelayDb>>,
     reassembler: Mutex<ArchiveReassembler>,
     clip_io_lock: Mutex<()>,
     last_clip_seq: AtomicU32,
     auto_capture: AtomicBool,
+    shutting_down: AtomicBool,
     pending_window_size: Mutex<Option<(f32, f32)>>,
+}
+
+impl SharedCore {
+    fn with_db<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut RelayDb) -> Result<R, String>,
+    {
+        let mut guard = self.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let db = guard.as_mut().ok_or_else(|| "数据库已关闭".to_string())?;
+        f(db)
+    }
 }
 
 struct AppState {
@@ -162,95 +174,98 @@ fn build_snapshot(
 
 fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
     let payload = read_system_clipboard()?;
-    let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-    let settings = db.load_settings();
+    core.with_db(|db| {
+        let settings = db.load_settings();
 
-    match payload {
-        ClipboardPayload::Files(paths) => {
-            let (item, skipped) = ingest_paths(&mut db, &paths, &settings)?;
-            let msg = format!(
-                "已入库 {} ({} 文件 · {}){}",
-                item.title,
-                item.file_count,
-                format_bytes(item.raw_size),
-                if skipped > 0 {
-                    format!(" · 跳过 {skipped} 个不可读项")
-                } else {
-                    String::new()
-                }
-            );
-            build_snapshot(&db, Some(item.id), Some(msg), false)
-        }
-        ClipboardPayload::Image {
-            width,
-            height,
-            rgba,
-        } => {
-            let item = ingest_clipboard_image(&mut db, width, height, rgba, &settings)?;
-            let msg = format!(
-                "已捕获截图 {} ({width}×{height} · {})",
-                item.title,
-                format_bytes(item.raw_size)
-            );
-            build_snapshot(&db, Some(item.id), Some(msg), false)
-        }
-        ClipboardPayload::Text(text) => {
-            let mut reassembler = core
-                .reassembler
-                .lock()
-                .map_err(|_| "分片拼装器锁异常".to_string())?;
-            match ingest_text(&mut db, &mut reassembler, text, &settings)? {
-                TextIngestOutcome::Stored(item) => {
-                    let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
-                    build_snapshot(&db, Some(item.id), Some(msg), false)
-                }
-                TextIngestOutcome::PartialPart {
-                    name,
-                    received,
-                    total,
-                } => build_snapshot(
-                    &db,
-                    None,
-                    Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
-                    false,
-                ),
+        match payload {
+            ClipboardPayload::Files(paths) => {
+                let (item, skipped) = ingest_paths(db, &paths, &settings)?;
+                let msg = format!(
+                    "已入库 {} ({} 文件 · {}){}",
+                    item.title,
+                    item.file_count,
+                    format_bytes(item.raw_size),
+                    if skipped > 0 {
+                        format!(" · 跳过 {skipped} 个不可读项")
+                    } else {
+                        String::new()
+                    }
+                );
+                build_snapshot(db, Some(item.id), Some(msg), false)
             }
+            ClipboardPayload::Image {
+                width,
+                height,
+                rgba,
+            } => {
+                let item = ingest_clipboard_image(db, width, height, rgba, &settings)?;
+                let msg = format!(
+                    "已捕获截图 {} ({width}×{height} · {})",
+                    item.title,
+                    format_bytes(item.raw_size)
+                );
+                build_snapshot(db, Some(item.id), Some(msg), false)
+            }
+            ClipboardPayload::Text(text) => {
+                let mut reassembler = core
+                    .reassembler
+                    .lock()
+                    .map_err(|_| "分片拼装器锁异常".to_string())?;
+                match ingest_text(db, &mut reassembler, text, &settings)? {
+                    TextIngestOutcome::Stored(item) => {
+                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
+                        build_snapshot(db, Some(item.id), Some(msg), false)
+                    }
+                    TextIngestOutcome::PartialPart {
+                        name,
+                        received,
+                        total,
+                    } => build_snapshot(
+                        db,
+                        None,
+                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
+                        false,
+                    ),
+                }
+            }
+            ClipboardPayload::Empty => build_snapshot(db, None, Some("剪贴板为空".to_string()), false),
         }
-        ClipboardPayload::Empty => build_snapshot(&db, None, Some("剪贴板为空".to_string()), false),
-    }
+    })
 }
 
 fn ingest_paths_sync(core: &SharedCore, paths: &[PathBuf]) -> Result<SnapshotDto, String> {
-    let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-    let settings = db.load_settings();
-    let (item, skipped) = ingest_paths(&mut db, paths, &settings)?;
-    let msg = format!(
-        "已打包入库 {} ({} 文件 · {}){}",
-        item.title,
-        item.file_count,
-        format_bytes(item.raw_size),
-        if skipped > 0 {
-            format!(" · 跳过 {skipped} 个不可读项")
-        } else {
-            String::new()
-        }
-    );
-    build_snapshot(&db, Some(item.id), Some(msg), false)
+    core.with_db(|db| {
+        let settings = db.load_settings();
+        let (item, skipped) = ingest_paths(db, paths, &settings)?;
+        let msg = format!(
+            "已打包入库 {} ({} 文件 · {}){}",
+            item.title,
+            item.file_count,
+            format_bytes(item.raw_size),
+            if skipped > 0 {
+                format!(" · 跳过 {skipped} 个不可读项")
+            } else {
+                String::new()
+            }
+        );
+        build_snapshot(db, Some(item.id), Some(msg), false)
+    })
 }
 
 #[tauri::command]
 async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let settings = db.load_settings();
-        let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
-        let stats = StatsDto::from(db.stats()?);
-        Ok(BootstrapDto {
-            items,
-            stats,
-            settings,
-            db_path: core.db_path.display().to_string(),
+        core.with_db(|db| {
+            let settings = db.load_settings();
+            let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
+            let stats = StatsDto::from(db.stats()?);
+            Ok(BootstrapDto {
+                items,
+                stats,
+                settings,
+                db_path: core.db_path.display().to_string(),
+            })
         })
     })
     .await
@@ -352,8 +367,7 @@ async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<Snap
 async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<ExportDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = {
-            let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let payload = core.with_db(|db| {
             let settings = db.load_settings();
             let mut targets = Vec::with_capacity(item_ids.len());
             for id in &item_ids {
@@ -365,8 +379,8 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
                 return Err("未找到要导出的条目".to_string());
             }
             let chunk_bytes = settings.chunk_size_mb.max(1) * 1024 * 1024;
-            build_outbound_payload(&db, &targets, chunk_bytes)?
-        };
+            build_outbound_payload(db, &targets, chunk_bytes)
+        })?;
         let first = payload.parts.first().cloned().unwrap_or_default();
         {
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -436,30 +450,38 @@ async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<Stri
             Image(Vec<u8>, String),
             Text(String, String),
         }
-        let data = {
-            let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let data = core.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
             match item.kind {
                 ItemKind::Image => {
                     let bytes = db.get_item_bytes(&item.id)?;
-                    NativeCopyData::Image(bytes, format!("已按原生位图复制 {}", item.title))
+                    Ok(NativeCopyData::Image(
+                        bytes,
+                        format!("已按原生位图复制 {}", item.title),
+                    ))
                 }
                 ItemKind::Text => {
                     let bytes = db.get_item_bytes(&item.id)?;
                     let s = String::from_utf8_lossy(&bytes).into_owned();
-                    NativeCopyData::Text(s, format!("已按纯文本复制 {}", item.title))
+                    Ok(NativeCopyData::Text(
+                        s,
+                        format!("已按纯文本复制 {}", item.title),
+                    ))
                 }
                 _ => {
                     let settings = db.load_settings();
                     let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
-                    let payload = build_outbound_payload(&db, &[item.clone()], chunk)?;
+                    let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
                     let first = payload.parts.first().cloned().unwrap_or_default();
-                    NativeCopyData::Text(first, format!("已复制 {} 的传输信封到剪贴板", item.title))
+                    Ok(NativeCopyData::Text(
+                        first,
+                        format!("已复制 {} 的传输信封到剪贴板", item.title),
+                    ))
                 }
             }
-        };
+        })?;
         let status = {
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             match data {
@@ -485,19 +507,17 @@ async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<Stri
 async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result<Option<String>, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let item = {
-            let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let item = core.with_db(|db| {
             db.get_item_meta(&item_id)?
-                .ok_or_else(|| "条目不存在".to_string())?
-        };
+                .ok_or_else(|| "条目不存在".to_string())
+        })?;
         let Some(target) = rfd::FileDialog::new()
             .set_file_name(&item.title)
             .save_file()
         else {
             return Ok(None);
         };
-        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let len = save_item_to_disk(&db, &item, &target)?;
+        let len = core.with_db(|db| save_item_to_disk(db, &item, &target))?;
         Ok(Some(format!(
             "已保存到 {} ({})",
             target.display(),
@@ -516,11 +536,13 @@ async fn load_preview(
 ) -> Result<PreviewDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let item = db
-            .get_item_meta(&item_id)?
-            .ok_or_else(|| "条目不存在".to_string())?;
-        let (bytes, is_image, lang) = load_entry_preview(&db, &item, &entry_path)?;
+        let (item, bytes, is_image, lang) = core.with_db(|db| {
+            let item = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let (bytes, is_image, lang) = load_entry_preview(db, &item, &entry_path)?;
+            Ok((item, bytes, is_image, lang))
+        })?;
         if is_image || item.kind == ItemKind::Image {
             let dims = image::load_from_memory(&bytes)
                 .ok()
@@ -570,12 +592,9 @@ async fn load_preview(
 #[tauri::command]
 async fn set_pinned(state: State<'_, AppState>, item_id: String, pinned: bool) -> Result<(), String> {
     let core = Arc::clone(&state.core);
-    tauri::async_runtime::spawn_blocking(move || {
-        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        db.set_pinned(&item_id, pinned)
-    })
-    .await
-    .map_err(|e| format!("后台任务失败: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || core.with_db(|db| db.set_pinned(&item_id, pinned)))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -586,8 +605,7 @@ async fn set_unchecked_paths(
 ) -> Result<(), String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        db.set_unchecked_paths(&item_id, &unchecked)
+        core.with_db(|db| db.set_unchecked_paths(&item_id, &unchecked))
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -597,9 +615,10 @@ async fn set_unchecked_paths(
 async fn delete_item(state: State<'_, AppState>, item_id: String) -> Result<SnapshotDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        db.delete_item(&item_id)?;
-        build_snapshot(&db, None, Some("已删除条目".to_string()), false)
+        core.with_db(|db| {
+            db.delete_item(&item_id)?;
+            build_snapshot(db, None, Some("已删除条目".to_string()), false)
+        })
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -609,14 +628,15 @@ async fn delete_item(state: State<'_, AppState>, item_id: String) -> Result<Snap
 async fn clear_unpinned(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let n = db.clear_unpinned()?;
-        build_snapshot(
-            &db,
-            None,
-            Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
-            false,
-        )
+        core.with_db(|db| {
+            let n = db.clear_unpinned()?;
+            build_snapshot(
+                db,
+                None,
+                Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
+                false,
+            )
+        })
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -652,15 +672,16 @@ async fn update_settings(
                 settings.window_height = h;
             }
         }
-        let mut db = core.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        db.save_settings(&settings)?;
-        if enforce_retention {
-            let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
-            if evicted > 0 {
-                return build_snapshot(&db, None, None, false).map(Some);
+        core.with_db(|db| {
+            db.save_settings(&settings)?;
+            if enforce_retention {
+                let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
+                if evicted > 0 {
+                    return build_snapshot(db, None, None, false).map(Some);
+                }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -673,11 +694,12 @@ fn main() {
 
     let core = Arc::new(SharedCore {
         db_path,
-        db: Mutex::new(db),
+        db: Mutex::new(Some(db)),
         reassembler: Mutex::new(ArchiveReassembler::default()),
         clip_io_lock: Mutex::new(()),
         last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
         auto_capture: AtomicBool::new(initial_settings.auto_capture),
+        shutting_down: AtomicBool::new(false),
         pending_window_size: Mutex::new(None),
     });
 
@@ -710,6 +732,9 @@ fn main() {
                 .name("clip-relay-auto-capture".to_string())
                 .spawn(move || loop {
                     std::thread::sleep(Duration::from_millis(350));
+                    if poll_core.shutting_down.load(Ordering::SeqCst) {
+                        break;
+                    }
                     if !poll_core.auto_capture.load(Ordering::SeqCst) {
                         continue;
                     }
@@ -756,15 +781,22 @@ fn main() {
                 }
             }
             WindowEvent::CloseRequested { .. } => {
-                // Save latest window geometry and exit cleanly (never stay resident in background).
-                if let Ok(mut pending) = event_core.pending_window_size.lock() {
-                    if let Some((w, h)) = pending.take() {
-                        if let Ok(db) = event_core.db.lock() {
-                            let mut s = db.load_settings();
-                            s.window_width = w;
-                            s.window_height = h;
-                            let _ = db.save_settings(&s);
+                // Stop polling, persist latest window geometry, compact/truncate WAL, and
+                // explicitly drop the SQLite handle so `-wal`/`-shm` sidecars are removed on exit.
+                event_core.shutting_down.store(true, Ordering::SeqCst);
+                event_core.auto_capture.store(false, Ordering::SeqCst);
+                if let Ok(mut guard) = event_core.db.lock() {
+                    if let Some(db) = guard.take() {
+                        if let Ok(mut pending) = event_core.pending_window_size.lock() {
+                            if let Some((w, h)) = pending.take() {
+                                let mut s = db.load_settings();
+                                s.window_width = w;
+                                s.window_height = h;
+                                let _ = db.save_settings(&s);
+                            }
                         }
+                        db.prepare_clean_close();
+                        drop(db);
                     }
                 }
             }

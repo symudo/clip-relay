@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ClipRelay — 全媒体代码/图片/文件 AI 助手",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Lossless CR-ARCHIVE-V1 & BlockClip clipboard decoder + in-memory multi-file injector (ZIP tree or Markdown + Image/PDF attachments) for Gemini, AI Studio, ChatGPT, and WorkBuddy.",
   "icons": {
     "16": "icons/icon16.png",

@@ -457,7 +457,7 @@
     const p = state.activePreview
     if (!p) {
       return `
-        <div class="preview-section">
+        <div id="preview-section" class="preview-section">
           <div class="empty-state" style="padding:16px">
             <div class="empty-sub">点击上方目录树中的任意文件即可实时预览代码或图片</div>
           </div>
@@ -469,7 +469,7 @@
       const dimsText = p.width && p.height ? `${p.width} × ${p.height}` : ''
       const zoomLabel = state.imageActualSize ? '适应窗口' : '100% 原图'
       return `
-        <div class="preview-section">
+        <div id="preview-section" class="preview-section">
           <div class="preview-bar">
             <div class="preview-path">${ICONS.imgSm}<span>${escapeHtml(p.entryPath)}</span></div>
             <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
@@ -497,7 +497,7 @@
       : ''
 
     return `
-      <div class="preview-section">
+      <div id="preview-section" class="preview-section">
         <div class="preview-bar">
           <div class="preview-path">${ICONS.fileSm}<span>${escapeHtml(p.entryPath)}</span></div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
@@ -519,6 +519,8 @@
     })
   }
 
+  let lastRenderedInspectorItemId = null
+
   function renderTreeRowsForItem(item) {
     const uncheckedSet = new Set(item.uncheckedPaths)
     const tf = state.treeFilter.trim().toLowerCase()
@@ -531,19 +533,54 @@
     return { rows, uncheckedSet }
   }
 
-  function renderTreeScrollOnly() {
+  function renderTreeOnly() {
     const item = selectedItem()
     const treeScroll = document.getElementById('tree-scroll')
-    if (!item || !treeScroll || (item.kind !== 'archive' && item.kind !== 'code')) return
-    const { rows } = renderTreeRowsForItem(item)
+    if (!item || !treeScroll || (item.kind !== 'archive' && item.kind !== 'code')) {
+      renderInspector()
+      return
+    }
+    const prevScrollTop = treeScroll.scrollTop
+    const { rows, uncheckedSet } = renderTreeRowsForItem(item)
     treeScroll.innerHTML = rows.join('')
+    treeScroll.scrollTop = prevScrollTop
+
+    const counter = el.inspectorBody.querySelector('.tree-counter')
+    if (counter) {
+      const selectedCount = item.manifest.length - uncheckedSet.size
+      counter.textContent = `已选 ${selectedCount}/${item.manifest.length} 文件`
+    }
+    const foldBtn = document.getElementById('btn-tree-fold')
+    if (foldBtn) {
+      foldBtn.textContent = state.collapsedDirs.size > 0 ? '全部展开' : '全部折叠'
+    }
     applyIndeterminateStates()
+  }
+
+  function renderPreviewOnly() {
+    const previewEl = document.getElementById('preview-section')
+    if (!previewEl) {
+      renderInspector()
+      return
+    }
+    previewEl.outerHTML = renderPreviewPanelHtml()
+
+    const item = selectedItem()
+    const treeScroll = document.getElementById('tree-scroll')
+    if (item && treeScroll) {
+      const activePath =
+        state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
+      treeScroll.querySelectorAll('.tree-row[data-preview-path]').forEach((row) => {
+        row.classList.toggle('active', row.dataset.previewPath === activePath)
+      })
+    }
   }
 
   function renderInspector() {
     renderTopExportAndMultipart()
 
     if (state.checkedIds.size > 1) {
+      lastRenderedInspectorItemId = null
       const targets = state.items.filter((it) => state.checkedIds.has(it.id))
       el.inspectorBody.innerHTML = `
         <div class="item-header">
@@ -577,6 +614,7 @@
 
     const item = selectedItem()
     if (!item) {
+      lastRenderedInspectorItemId = null
       el.inspectorBody.innerHTML = `
         <div class="empty-state">
           <div class="empty-icon-wrap">${ICONS.upload}</div>
@@ -612,6 +650,8 @@
     `
 
     if (item.kind === 'archive' || item.kind === 'code') {
+      const prevTreeScroll =
+        lastRenderedInspectorItemId === item.id ? document.getElementById('tree-scroll')?.scrollTop || 0 : 0
       const { rows, uncheckedSet } = renderTreeRowsForItem(item)
 
       const sensitiveCount = item.manifest.filter((m) => m.is_sensitive).length
@@ -639,9 +679,16 @@
           ${renderPreviewPanelHtml()}
         </div>
       `
+      lastRenderedInspectorItemId = item.id
+      if (prevTreeScroll > 0) {
+        const nextTreeScroll = document.getElementById('tree-scroll')
+        if (nextTreeScroll) nextTreeScroll.scrollTop = prevTreeScroll
+      }
       applyIndeterminateStates()
       return
     }
+
+    lastRenderedInspectorItemId = item.id
 
     if (item.kind === 'image' || item.kind === 'text') {
       el.inspectorBody.innerHTML = `
@@ -677,7 +724,7 @@
       if (seq !== state.previewRequestSeq || state.selectedId !== itemId) return
       state.activePreview = preview
       state.imageActualSize = false
-      renderInspector()
+      renderPreviewOnly()
     } catch (err) {
       if (seq === state.previewRequestSeq) {
         setStatus(String(err), true)
@@ -797,7 +844,7 @@
   function updateUncheckedOptimistic(item, nextSet) {
     const nextArr = [...nextSet]
     item.uncheckedPaths = nextArr
-    renderInspector()
+    renderTreeOnly()
     invoke('set_unchecked_paths', { itemId: item.id, unchecked: nextArr }).catch((err) => setStatus(String(err), true))
   }
 
@@ -1037,7 +1084,7 @@
     el.inspectorBody.addEventListener('input', (ev) => {
       if (ev.target.id === 'tree-search') {
         state.treeFilter = ev.target.value
-        renderTreeScrollOnly()
+        renderTreeOnly()
       }
     })
 
@@ -1064,7 +1111,7 @@
 
       if (ev.target.id === 'btn-toggle-zoom' || ev.target.id === 'preview-img') {
         state.imageActualSize = !state.imageActualSize
-        renderInspector()
+        renderPreviewOnly()
         return
       }
 
@@ -1102,7 +1149,7 @@
             }
           }
         }
-        renderInspector()
+        renderTreeOnly()
         return
       }
 
@@ -1135,7 +1182,7 @@
         const dirPath = dirRow.dataset.dir
         if (state.collapsedDirs.has(dirPath)) state.collapsedDirs.delete(dirPath)
         else state.collapsedDirs.add(dirPath)
-        renderInspector()
+        renderTreeOnly()
         return
       }
 

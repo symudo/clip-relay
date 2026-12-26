@@ -5,7 +5,7 @@ plugins {
 }
 
 group = "com.symudo"
-version = "1.1.0"
+version = "1.1.1"
 
 repositories {
     maven("https://maven-central.storage-download.googleapis.com/maven2")

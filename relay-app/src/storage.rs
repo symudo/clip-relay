@@ -148,9 +148,11 @@ impl RelayDb {
         }
         let conn = Connection::open(&path_buf)
             .map_err(|e| format!("Failed opening SQLite DB {}: {e}", path_buf.display()))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
 
         conn.execute_batch(
             "
+            PRAGMA busy_timeout = 5000;
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
@@ -453,7 +455,7 @@ impl RelayDb {
             .map_err(|e| format!("Delete item failed: {e}"))?;
         Self::gc_orphan_blobs(&tx)?;
         tx.commit().map_err(|e| format!("Commit delete failed: {e}"))?;
-        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        self.reclaim_space();
         Ok(())
     }
 
@@ -467,7 +469,7 @@ impl RelayDb {
             .map_err(|e| format!("Clear unpinned failed: {e}"))?;
         Self::gc_orphan_blobs(&tx)?;
         tx.commit().map_err(|e| format!("Commit clear failed: {e}"))?;
-        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(128);");
+        self.reclaim_space();
         Ok(deleted)
     }
 
@@ -516,8 +518,30 @@ impl RelayDb {
         Self::gc_orphan_blobs(&tx)?;
         tx.commit()
             .map_err(|e| format!("Commit retention failed: {e}"))?;
-        let _ = self.conn.execute_batch("PRAGMA incremental_vacuum(64);");
+        self.reclaim_space();
         Ok(to_delete.len())
+    }
+
+    /// Reclaim freed database pages and truncate the WAL file so deleting/clearing
+    /// large entries immediately frees disk space instead of leaving a bloated `-wal`.
+    pub fn reclaim_space(&self) {
+        let remaining: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+            .unwrap_or(1);
+        if remaining == 0 {
+            let _ = self.conn.execute_batch("VACUUM;");
+        } else {
+            let _ = self.conn.execute_batch("PRAGMA incremental_vacuum;");
+        }
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    /// Flush & shrink free space and truncate WAL before explicitly dropping the connection.
+    /// Dropping the final `RelayDb` right afterward triggers `sqlite3_close`, which removes
+    /// the `-wal` and `-shm` sidecar files so only a compact `relay.db` remains on disk.
+    pub fn prepare_clean_close(&self) {
+        self.reclaim_space();
     }
 
     fn gc_orphan_blobs(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {

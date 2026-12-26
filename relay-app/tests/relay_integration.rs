@@ -358,3 +358,52 @@ fn guards_against_spoofed_raw_size_extensionless_mime_and_prose_markdown() {
         "expected size limit error, got: {limit_err}"
     );
 }
+
+#[test]
+fn compacts_wal_on_clear_and_leaves_single_compact_db_file_on_clean_close() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("relay.db");
+    let wal_file = tmp.path().join("relay.db-wal");
+    let shm_file = tmp.path().join("relay.db-shm");
+
+    let mut state: u64 = 0x55aa_1234_9876_fedc;
+    let rand_blob: Vec<u8> = (0..(512 * 1024))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect();
+    let (zip_bytes, _) = build_zip_from_entries(&[ZipBuildEntry {
+        relative_path: "big.bin".to_string(),
+        bytes: rand_blob,
+    }])
+    .unwrap();
+    let parts = encode_archive_parts(&zip_bytes, "big.zip", Some(1), Some(1), 6 * 1024 * 1024);
+
+    {
+        let mut db = RelayDb::open_path(&db_file).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let _ = ingest_text(&mut db, &mut ra, parts[0].clone(), &settings).expect("ingest big");
+
+        // Clear all unpinned items -> WAL should be truncated and DB shrunk
+        let cleared = db.clear_unpinned().expect("clear");
+        assert_eq!(cleared, 1);
+
+        let wal_len = std::fs::metadata(&wal_file).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_len, 0, "WAL should be truncated to 0 bytes after clear");
+
+        db.prepare_clean_close();
+    }
+
+    // After clean drop/close, sidecar `-wal` and `-shm` files must be gone and main db compact
+    assert!(!wal_file.exists(), "relay.db-wal should be removed on clean close");
+    assert!(!shm_file.exists(), "relay.db-shm should be removed on clean close");
+    let final_size = std::fs::metadata(&db_file).expect("db exists").len();
+    assert!(
+        final_size < 128 * 1024,
+        "empty compacted relay.db should be < 128 KB, got {final_size} bytes"
+    );
+}
