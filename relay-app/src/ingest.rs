@@ -358,6 +358,7 @@ pub fn ingest_paths(
     Ok((item, skipped))
 }
 
+#[derive(Debug)]
 pub enum TextIngestOutcome {
     Stored(RelayItemMeta),
     PartialPart {
