@@ -83,6 +83,13 @@
   }
 
   const el = {
+    appShell: document.getElementById('app'),
+    topbar: document.querySelector('.topbar'),
+    btnWinMin: document.getElementById('btn-win-min'),
+    btnWinMax: document.getElementById('btn-win-max'),
+    winIcMax: document.getElementById('win-ic-max'),
+    winIcRestore: document.getElementById('win-ic-restore'),
+    btnWinClose: document.getElementById('btn-win-close'),
     btnPaste: document.getElementById('btn-paste'),
     btnExportAi: document.getElementById('btn-export-ai'),
     exportBtnLabel: document.getElementById('export-btn-label'),
@@ -784,7 +791,39 @@
     el.settingsModal.classList.add('hidden')
   }
 
+  function syncMaximizeState(isMax) {
+    el.appShell.classList.toggle('maximized', isMax)
+    el.winIcMax.classList.toggle('hidden', isMax)
+    el.winIcRestore.classList.toggle('hidden', !isMax)
+    el.btnWinMax.title = isMax ? '向下还原' : '最大化'
+  }
+
   function bindEvents() {
+    // 自定义标题栏：空白/品牌区左键拖动窗口，双击最大化/还原
+    el.topbar.addEventListener('mousedown', (ev) => {
+      if (ev.button !== 0) return
+      if (ev.target.closest('button, input, a, .dropdown-wrap, .quick-pair, .win-controls')) return
+      if (ev.detail === 2) {
+        invoke('window_toggle_maximize')
+          .then((isMax) => syncMaximizeState(Boolean(isMax)))
+          .catch(() => {})
+      } else if (ev.detail === 1) {
+        invoke('window_start_dragging').catch(() => {})
+      }
+    })
+
+    el.btnWinMin.addEventListener('click', () => {
+      invoke('window_minimize').catch(() => {})
+    })
+    el.btnWinMax.addEventListener('click', () => {
+      invoke('window_toggle_maximize')
+        .then((isMax) => syncMaximizeState(Boolean(isMax)))
+        .catch(() => {})
+    })
+    el.btnWinClose.addEventListener('click', () => {
+      invoke('window_close').catch(() => {})
+    })
+
     el.btnPaste.addEventListener('click', triggerIngestClipboard)
     el.btnExportAi.addEventListener('click', () => triggerExport(activeExportIds()))
 
@@ -1143,6 +1182,9 @@
   async function init() {
     bindEvents()
 
+    await listen('window-maximized', (event) => {
+      syncMaximizeState(Boolean(event.payload))
+    })
     await listen('drag-state', (event) => {
       el.dropOverlay.classList.toggle('hidden', !event.payload)
     })
@@ -1170,6 +1212,9 @@
       }
 
       renderAll()
+      invoke('window_is_maximized')
+        .then((isMax) => syncMaximizeState(Boolean(isMax)))
+        .catch(() => {})
       requestAnimationFrame(() => {
         invoke('show_main_window').catch(() => {})
       })

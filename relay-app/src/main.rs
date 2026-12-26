@@ -265,6 +265,52 @@ fn show_main_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn window_start_dragging(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.start_dragging()
+            .map_err(|e| format!("窗口拖动失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn window_minimize(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.minimize().map_err(|e| format!("窗口最小化失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn window_toggle_maximize(app: AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window("main") {
+        let is_max = win.is_maximized().unwrap_or(false);
+        if is_max {
+            win.unmaximize().map_err(|e| format!("还原窗口失败: {e}"))?;
+            return Ok(false);
+        }
+        win.maximize().map_err(|e| format!("最大化窗口失败: {e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn window_is_maximized(app: AppHandle) -> bool {
+    app.get_webview_window("main")
+        .and_then(|win| win.is_maximized().ok())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn window_close(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.close().map_err(|e| format!("关闭窗口失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 async fn ingest_clipboard(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || ingest_clipboard_sync(&core))
@@ -652,7 +698,9 @@ fn main() {
         })
         .on_window_event(move |window, event| match event {
             WindowEvent::Resized(size) => {
-                if size.width > 0 && size.height > 0 {
+                let maximized = window.is_maximized().unwrap_or(false);
+                let _ = window.app_handle().emit("window-maximized", maximized);
+                if !maximized && size.width > 0 && size.height > 0 {
                     let scale = window.scale_factor().unwrap_or(1.0);
                     let w = (size.width as f64 / scale) as f32;
                     let h = (size.height as f64 / scale) as f32;
@@ -708,6 +756,11 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             show_main_window,
+            window_start_dragging,
+            window_minimize,
+            window_toggle_maximize,
+            window_is_maximized,
+            window_close,
             ingest_clipboard,
             pick_folder_and_ingest,
             pick_files_and_ingest,

@@ -154,6 +154,32 @@
               <circle cx="12" cy="12" r="3" />
             </svg>
           </button>
+
+          <div class="v-divider"></div>
+
+          <!-- 自定义窗口控制三键 -->
+          <div class="win-controls">
+            <button id="btn-win-min" class="win-btn" type="button" title="最小化">
+              <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M5 12h14" />
+              </svg>
+            </button>
+            <button id="btn-win-max" class="win-btn" type="button" title="最大化">
+              <svg id="win-ic-max" class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                <rect x="4" y="4" width="16" height="16" rx="2" />
+              </svg>
+              <svg id="win-ic-restore" class="ic-xs hidden" aria-hidden="true" viewBox="0 0 24 24">
+                <rect x="4" y="8" width="12" height="12" rx="1.8" />
+                <path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2" />
+              </svg>
+            </button>
+            <button id="btn-win-close" class="win-btn win-btn-close" type="button" title="关闭（彻底退出）">
+              <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M18 6 6 18" />
+                <path d="m6 6 12 12" />
+              </svg>
+            </button>
+          </div>
         </div>
       </header>
 
