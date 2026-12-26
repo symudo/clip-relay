@@ -9,7 +9,7 @@ fn main() -> eframe::Result<()> {
         .map(|db| db.load_settings())
         .unwrap_or_default();
 
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("ClipRelay — 全媒体高速中转站")
         .with_inner_size([
             initial_settings.window_width.clamp(680.0, 2400.0),
@@ -17,9 +17,30 @@ fn main() -> eframe::Result<()> {
         ])
         .with_min_inner_size([640.0, 420.0])
         .with_drag_and_drop(true);
+    if initial_settings.always_on_top {
+        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
+    }
+
+    let mut wgpu_setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    #[cfg(windows)]
+    {
+        // Prefer DX12 + integrated/low-power GPU on Windows to avoid dual-GPU cross-copy stalls
+        // during window dragging while still allowing WGPU_BACKEND / WGPU_POWER_PREF overrides.
+        wgpu_setup.instance_descriptor.backends =
+            eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+        wgpu_setup.power_preference = eframe::wgpu::PowerPreference::from_env()
+            .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
+    }
+
+    let wgpu_options = eframe::WgpuConfiguration {
+        surface: eframe::SurfaceConfig::LOW_LATENCY,
+        wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(wgpu_setup),
+        ..Default::default()
+    };
 
     let options = eframe::NativeOptions {
         viewport,
+        wgpu_options,
         ..Default::default()
     };
 

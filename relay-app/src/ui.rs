@@ -26,6 +26,11 @@ enum WorkerJob {
         chunk_size_bytes: usize,
     },
     CopyNative(RelayItemMeta),
+    CopyPart {
+        idx: usize,
+        total: usize,
+        text: String,
+    },
     PreviewEntry {
         item: RelayItemMeta,
         entry_path: String,
@@ -44,7 +49,19 @@ enum WorkerJob {
     },
     DeleteItem(String),
     ClearUnpinned,
-    SaveSettings(RelaySettings),
+    SaveSettings {
+        settings: RelaySettings,
+        enforce_retention: bool,
+    },
+}
+
+enum DecodedPreview {
+    Image {
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
+    Text(String),
 }
 
 enum WorkerEvent {
@@ -53,6 +70,7 @@ enum WorkerEvent {
         stats: StorageStats,
         select_id: Option<String>,
         status: Option<String>,
+        finish_busy: bool,
     },
     ExportReady {
         archive_name: String,
@@ -64,15 +82,20 @@ enum WorkerEvent {
         self_seq: u32,
         status: String,
     },
+    PartCopied {
+        idx: usize,
+        self_seq: u32,
+        status: String,
+    },
     PreviewLoaded {
         item_id: String,
         entry_path: String,
-        bytes: Vec<u8>,
-        is_image: bool,
+        content: DecodedPreview,
     },
     Status {
         text: String,
         is_error: bool,
+        finish_busy: bool,
     },
 }
 
@@ -96,6 +119,7 @@ pub struct RelayApp {
     items: Vec<RelayItemMeta>,
     stats: StorageStats,
     settings: RelaySettings,
+    db_path: PathBuf,
     db_path_display: String,
 
     search_query: String,
@@ -114,7 +138,7 @@ pub struct RelayApp {
 
     last_clip_seq: u32,
     last_clip_poll: Instant,
-    last_saved_window: (f32, f32),
+    pending_window_save: Option<Instant>,
     theme_applied: Option<bool>,
 }
 
@@ -151,41 +175,73 @@ pub fn install_system_cjk_fonts(ctx: &Context) {
     }
 }
 
-fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<WorkerJob>, Receiver<WorkerEvent>) {
+fn spawn_worker(
+    db_path: PathBuf,
+    initial_settings: RelaySettings,
+    ctx: Context,
+) -> (Sender<WorkerJob>, Receiver<WorkerEvent>) {
     let (job_tx, job_rx) = mpsc::channel::<WorkerJob>();
     let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
 
     std::thread::Builder::new()
         .name("clip-relay-worker".to_string())
         .spawn(move || {
+            let emit = |ev: WorkerEvent| {
+                if evt_tx.send(ev).is_ok() {
+                    // Wake the reactive UI event loop immediately once background work completes.
+                    ctx.request_repaint();
+                }
+            };
+
             let Ok(mut db) = RelayDb::open_path(&db_path) else {
-                let _ = evt_tx.send(WorkerEvent::Status {
+                emit(WorkerEvent::Status {
                     text: format!("无法打开数据库: {}", db_path.display()),
                     is_error: true,
+                    finish_busy: false,
                 });
                 return;
             };
             let mut settings = initial_settings;
             let mut reassembler = ArchiveReassembler::default();
 
-            let send_snapshot = |db: &RelayDb, select_id: Option<String>, status: Option<String>| {
+            let send_snapshot = |db: &RelayDb,
+                                 select_id: Option<String>,
+                                 status: Option<String>,
+                                 finish_busy: bool| {
                 if let (Ok(items), Ok(stats)) = (db.list_items(), db.stats()) {
-                    let _ = evt_tx.send(WorkerEvent::Snapshot {
+                    emit(WorkerEvent::Snapshot {
                         items,
                         stats,
                         select_id,
                         status,
+                        finish_busy,
+                    });
+                } else if finish_busy {
+                    emit(WorkerEvent::Status {
+                        text: "读取本地数据库状态失败".to_string(),
+                        is_error: true,
+                        finish_busy: true,
                     });
                 }
             };
 
             while let Ok(job) = job_rx.recv() {
                 match job {
-                    WorkerJob::SaveSettings(next) => {
+                    WorkerJob::SaveSettings {
+                        settings: next,
+                        enforce_retention,
+                    } => {
                         settings = next;
                         let _ = db.save_settings(&settings);
-                        let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
-                        send_snapshot(&db, None, None);
+                        if enforce_retention {
+                            if let Ok(evicted) =
+                                db.enforce_retention(settings.max_items, settings.max_total_mb)
+                            {
+                                if evicted > 0 {
+                                    send_snapshot(&db, None, None, false);
+                                }
+                            }
+                        }
                     }
                     WorkerJob::IngestClipboard => match read_system_clipboard() {
                         Ok(ClipboardPayload::Files(paths)) => {
@@ -202,12 +258,13 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                                             String::new()
                                         }
                                     );
-                                    send_snapshot(&db, Some(item.id), Some(msg));
+                                    send_snapshot(&db, Some(item.id), Some(msg), true);
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::Status {
+                                    emit(WorkerEvent::Status {
                                         text: err,
                                         is_error: true,
+                                        finish_busy: true,
                                     });
                                 }
                             }
@@ -223,12 +280,13 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                                     item.title,
                                     format_bytes(item.raw_size)
                                 );
-                                send_snapshot(&db, Some(item.id), Some(msg));
+                                send_snapshot(&db, Some(item.id), Some(msg), true);
                             }
                             Err(err) => {
-                                let _ = evt_tx.send(WorkerEvent::Status {
+                                emit(WorkerEvent::Status {
                                     text: err,
                                     is_error: true,
+                                    finish_busy: true,
                                 });
                             }
                         },
@@ -240,38 +298,42 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                                         item.title,
                                         format_bytes(item.raw_size)
                                     );
-                                    send_snapshot(&db, Some(item.id), Some(msg));
+                                    send_snapshot(&db, Some(item.id), Some(msg), true);
                                 }
                                 Ok(TextIngestOutcome::PartialPart {
                                     name,
                                     received,
                                     total,
                                 }) => {
-                                    let _ = evt_tx.send(WorkerEvent::Status {
+                                    emit(WorkerEvent::Status {
                                         text: format!(
                                             "已收到分片 {received}/{total} ({name})，请继续粘贴下一片"
                                         ),
                                         is_error: false,
+                                        finish_busy: true,
                                     });
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::Status {
+                                    emit(WorkerEvent::Status {
                                         text: err,
                                         is_error: true,
+                                        finish_busy: true,
                                     });
                                 }
                             }
                         }
                         Ok(ClipboardPayload::Empty) => {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: "剪贴板为空".to_string(),
                                 is_error: false,
+                                finish_busy: true,
                             });
                         }
                         Err(err) => {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: err,
                                 is_error: true,
+                                finish_busy: true,
                             });
                         }
                     },
@@ -288,12 +350,13 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                                     String::new()
                                 }
                             );
-                            send_snapshot(&db, Some(item.id), Some(msg));
+                            send_snapshot(&db, Some(item.id), Some(msg), true);
                         }
                         Err(err) => {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: err,
                                 is_error: true,
+                                finish_busy: true,
                             });
                         }
                     },
@@ -323,7 +386,7 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                                             "归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收"
                                         )
                                     };
-                                    let _ = evt_tx.send(WorkerEvent::ExportReady {
+                                    emit(WorkerEvent::ExportReady {
                                         archive_name: payload.archive_name,
                                         parts: payload.parts,
                                         self_seq,
@@ -331,17 +394,19 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                                     });
                                 }
                                 Err(err) => {
-                                    let _ = evt_tx.send(WorkerEvent::Status {
+                                    emit(WorkerEvent::Status {
                                         text: err,
                                         is_error: true,
+                                        finish_busy: true,
                                     });
                                 }
                             }
                         }
                         Err(err) => {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: err,
                                 is_error: true,
+                                finish_busy: true,
                             });
                         }
                     },
@@ -370,65 +435,109 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                         };
                         match res {
                             Ok((self_seq, status)) => {
-                                let _ = evt_tx.send(WorkerEvent::NativeCopied { self_seq, status });
+                                emit(WorkerEvent::NativeCopied { self_seq, status });
                             }
                             Err(err) => {
-                                let _ = evt_tx.send(WorkerEvent::Status {
+                                emit(WorkerEvent::Status {
                                     text: err,
                                     is_error: true,
+                                    finish_busy: true,
                                 });
                             }
                         }
                     }
+                    WorkerJob::CopyPart { idx, total, text } => match write_clipboard_text(&text) {
+                        Ok(self_seq) => {
+                            emit(WorkerEvent::PartCopied {
+                                idx,
+                                self_seq,
+                                status: format!(
+                                    "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
+                                    idx + 1,
+                                    total,
+                                    format_bytes(text.len())
+                                ),
+                            });
+                        }
+                        Err(err) => {
+                            emit(WorkerEvent::Status {
+                                text: err,
+                                is_error: true,
+                                finish_busy: true,
+                            });
+                        }
+                    },
                     WorkerJob::PreviewEntry { item, entry_path } => {
                         match load_entry_preview(&db, &item, &entry_path) {
                             Ok((bytes, is_image, _lang)) => {
-                                let _ = evt_tx.send(WorkerEvent::PreviewLoaded {
+                                let content = if is_image {
+                                    match image::load_from_memory(&bytes) {
+                                        Ok(dyn_img) => {
+                                            let rgba = dyn_img.to_rgba8();
+                                            let (w, h) = rgba.dimensions();
+                                            DecodedPreview::Image {
+                                                width: w as usize,
+                                                height: h as usize,
+                                                rgba: rgba.into_raw(),
+                                            }
+                                        }
+                                        Err(_) => decode_text_preview(&bytes),
+                                    }
+                                } else {
+                                    decode_text_preview(&bytes)
+                                };
+                                emit(WorkerEvent::PreviewLoaded {
                                     item_id: item.id,
                                     entry_path,
-                                    bytes,
-                                    is_image,
+                                    content,
                                 });
                             }
                             Err(err) => {
-                                let _ = evt_tx.send(WorkerEvent::Status {
+                                emit(WorkerEvent::Status {
                                     text: err,
                                     is_error: true,
+                                    finish_busy: false,
                                 });
                             }
                         }
                     }
                     WorkerJob::SaveItem { item, target } => match save_item_to_disk(&db, &item, &target) {
                         Ok(len) => {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: format!("已保存到 {} ({})", target.display(), format_bytes(len)),
                                 is_error: false,
+                                finish_busy: true,
                             });
                         }
                         Err(err) => {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: err,
                                 is_error: true,
+                                finish_busy: true,
                             });
                         }
                     },
                     WorkerJob::SetPinned { item_id, pinned } => {
                         if let Err(err) = db.set_pinned(&item_id, pinned) {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: err,
                                 is_error: true,
+                                finish_busy: false,
                             });
-                        } else {
-                            send_snapshot(&db, None, None);
                         }
                     }
                     WorkerJob::SetUnchecked { item_id, unchecked } => {
-                        let _ = db.set_unchecked_paths(&item_id, &unchecked);
-                        send_snapshot(&db, None, None);
+                        if let Err(err) = db.set_unchecked_paths(&item_id, &unchecked) {
+                            emit(WorkerEvent::Status {
+                                text: err,
+                                is_error: true,
+                                finish_busy: false,
+                            });
+                        }
                     }
                     WorkerJob::DeleteItem(id) => {
                         let _ = db.delete_item(&id);
-                        send_snapshot(&db, None, Some("已删除条目".to_string()));
+                        send_snapshot(&db, None, Some("已删除条目".to_string()), true);
                     }
                     WorkerJob::ClearUnpinned => match db.clear_unpinned() {
                         Ok(n) => {
@@ -436,12 +545,14 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
                                 &db,
                                 None,
                                 Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
+                                true,
                             );
                         }
                         Err(err) => {
-                            let _ = evt_tx.send(WorkerEvent::Status {
+                            emit(WorkerEvent::Status {
                                 text: err,
                                 is_error: true,
+                                finish_busy: true,
                             });
                         }
                     },
@@ -451,6 +562,41 @@ fn spawn_worker(db_path: PathBuf, initial_settings: RelaySettings) -> (Sender<Wo
         .expect("spawn clip-relay worker thread");
 
     (job_tx, evt_rx)
+}
+
+fn decode_text_preview(bytes: &[u8]) -> DecodedPreview {
+    let slice = if bytes.len() > 40_000 {
+        &bytes[..40_000]
+    } else {
+        bytes
+    };
+    let mut txt = String::from_utf8_lossy(slice).into_owned();
+    if bytes.len() > 40_000 {
+        txt.push_str("\n\n…（预览已截断前 40 KB，完整内容保留在归档中）");
+    }
+    DecodedPreview::Text(txt)
+}
+
+fn ensure_thumb_texture(
+    cache: &mut HashMap<String, TextureHandle>,
+    ctx: &Context,
+    blob_sha256: &str,
+    thumb_png: Option<&[u8]>,
+) -> Option<egui::TextureId> {
+    if let Some(handle) = cache.get(blob_sha256) {
+        return Some(handle.id());
+    }
+    let png = thumb_png?;
+    let img = image::load_from_memory(png).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+    if cache.len() > 120 {
+        cache.clear();
+    }
+    let handle = ctx.load_texture(format!("thumb_{blob_sha256}"), color, TextureOptions::LINEAR);
+    let id = handle.id();
+    cache.insert(blob_sha256.to_string(), handle);
+    Some(id)
 }
 
 impl RelayApp {
@@ -473,8 +619,8 @@ impl RelayApp {
             .filter(|id| items.iter().any(|it| &it.id == id))
             .or_else(|| items.first().map(|it| it.id.clone()));
 
-        let (tx, rx) = spawn_worker(db_path.clone(), settings.clone());
-        let last_saved_window = (settings.window_width, settings.window_height);
+        let (tx, rx) = spawn_worker(db_path.clone(), settings.clone(), cc.egui_ctx.clone());
+        let db_path_display = db_path.display().to_string();
 
         let mut app = Self {
             tx,
@@ -482,7 +628,8 @@ impl RelayApp {
             items,
             stats,
             settings,
-            db_path_display: db_path.display().to_string(),
+            db_path,
+            db_path_display,
             search_query: String::new(),
             tree_filter: String::new(),
             selected_id,
@@ -496,7 +643,7 @@ impl RelayApp {
             busy_count: 0,
             last_clip_seq: clipboard_sequence_number(),
             last_clip_poll: Instant::now(),
-            last_saved_window,
+            pending_window_save: None,
             theme_applied: None,
         };
 
@@ -505,8 +652,11 @@ impl RelayApp {
         app
     }
 
-    fn save_settings_async(&self) {
-        let _ = self.tx.send(WorkerJob::SaveSettings(self.settings.clone()));
+    fn save_settings_async(&self, enforce_retention: bool) {
+        let _ = self.tx.send(WorkerJob::SaveSettings {
+            settings: self.settings.clone(),
+            enforce_retention,
+        });
     }
 
     fn dispatch_job(&mut self, job: WorkerJob, track_busy: bool) {
@@ -516,16 +666,17 @@ impl RelayApp {
         let _ = self.tx.send(job);
     }
 
-    fn selected_item(&self) -> Option<&RelayItemMeta> {
+    fn selected_item_index(&self) -> Option<usize> {
         let id = self.selected_id.as_deref()?;
-        self.items.iter().find(|it| it.id == id)
+        self.items.iter().position(|it| it.id == id)
     }
 
     fn request_default_preview_for_selected(&mut self) {
-        let Some(item) = self.selected_item().cloned() else {
+        let Some(idx) = self.selected_item_index() else {
             self.active_preview = None;
             return;
         };
+        let item = self.items[idx].clone();
         match item.kind {
             ItemKind::Image => {
                 self.dispatch_job(
@@ -572,8 +723,11 @@ impl RelayApp {
                     stats,
                     select_id,
                     status,
+                    finish_busy,
                 } => {
-                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if finish_busy {
+                        self.busy_count = self.busy_count.saturating_sub(1);
+                    }
                     self.items = items;
                     self.stats = stats;
                     let valid_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
@@ -582,7 +736,7 @@ impl RelayApp {
                     if let Some(new_sel) = select_id {
                         self.selected_id = Some(new_sel.clone());
                         self.settings.selected_item_id = Some(new_sel);
-                        self.save_settings_async();
+                        self.save_settings_async(false);
                         self.request_default_preview_for_selected();
                     } else if self
                         .selected_id
@@ -628,23 +782,35 @@ impl RelayApp {
                     self.status_text = status;
                     self.status_is_error = false;
                 }
+                WorkerEvent::PartCopied {
+                    idx,
+                    self_seq,
+                    status,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.last_clip_seq = self_seq;
+                    if let Some(mp) = &mut self.multipart {
+                        mp.copied_parts.insert(idx);
+                        mp.last_copied_idx = idx;
+                    }
+                    self.status_text = status;
+                    self.status_is_error = false;
+                }
                 WorkerEvent::PreviewLoaded {
                     item_id,
                     entry_path,
-                    bytes,
-                    is_image,
+                    content,
                 } => {
                     if self.selected_id.as_deref() != Some(item_id.as_str()) {
                         continue;
                     }
-                    if is_image {
-                        if let Ok(dyn_img) = image::load_from_memory(&bytes) {
-                            let rgba = dyn_img.to_rgba8();
-                            let (w, h) = rgba.dimensions();
-                            let color = ColorImage::from_rgba_unmultiplied(
-                                [w as usize, h as usize],
-                                rgba.as_raw(),
-                            );
+                    match content {
+                        DecodedPreview::Image {
+                            width,
+                            height,
+                            rgba,
+                        } => {
+                            let color = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
                             let tex = ctx.load_texture(
                                 format!("preview_{item_id}_{entry_path}"),
                                 color,
@@ -654,56 +820,32 @@ impl RelayApp {
                                 entry_path,
                                 text: None,
                                 texture: Some(tex),
-                                image_dims: Some((w as usize, h as usize)),
+                                image_dims: Some((width, height)),
                             });
-                            continue;
+                        }
+                        DecodedPreview::Text(txt) => {
+                            self.active_preview = Some(ActivePreview {
+                                entry_path,
+                                text: Some(txt),
+                                texture: None,
+                                image_dims: None,
+                            });
                         }
                     }
-                    let slice = if bytes.len() > 40_000 {
-                        &bytes[..40_000]
-                    } else {
-                        &bytes
-                    };
-                    let mut txt = String::from_utf8_lossy(slice).into_owned();
-                    if bytes.len() > 40_000 {
-                        txt.push_str("\n\n…（预览已截断前 40 KB，完整内容保留在归档中）");
-                    }
-                    self.active_preview = Some(ActivePreview {
-                        entry_path,
-                        text: Some(txt),
-                        texture: None,
-                        image_dims: None,
-                    });
                 }
-                WorkerEvent::Status { text, is_error } => {
-                    self.busy_count = self.busy_count.saturating_sub(1);
+                WorkerEvent::Status {
+                    text,
+                    is_error,
+                    finish_busy,
+                } => {
+                    if finish_busy {
+                        self.busy_count = self.busy_count.saturating_sub(1);
+                    }
                     self.status_text = text;
                     self.status_is_error = is_error;
                 }
             }
         }
-    }
-
-    fn ensure_thumb_texture(&mut self, ctx: &Context, item: &RelayItemMeta) -> Option<egui::TextureId> {
-        if let Some(handle) = self.thumb_textures.get(&item.blob_sha256) {
-            return Some(handle.id());
-        }
-        let png = item.thumb_png.as_ref()?;
-        let img = image::load_from_memory(png).ok()?.to_rgba8();
-        let (w, h) = img.dimensions();
-        let color = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
-        // Keep texture cache bounded for minimal memory footprint
-        if self.thumb_textures.len() > 120 {
-            self.thumb_textures.clear();
-        }
-        let handle = ctx.load_texture(
-            format!("thumb_{}", item.blob_sha256),
-            color,
-            TextureOptions::LINEAR,
-        );
-        let id = handle.id();
-        self.thumb_textures.insert(item.blob_sha256.clone(), handle);
-        Some(id)
     }
 
     fn apply_theme_if_needed(&mut self, ctx: &Context) {
@@ -750,7 +892,7 @@ impl RelayApp {
         }
 
         // Ctrl+V anywhere outside focused text input -> ingest full system clipboard (files/folders/image/text)
-        let wants_kb = ctx.wants_keyboard_input();
+        let wants_kb = ctx.egui_wants_keyboard_input();
         if !wants_kb {
             let paste_pressed = ctx.input(|i| {
                 i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
@@ -772,14 +914,32 @@ impl RelayApp {
         }
 
         // Optional clipboard auto-capture (OFF by default; uses zero-hook sequence counter on Windows)
-        if self.settings.auto_capture && self.last_clip_poll.elapsed() >= Duration::from_millis(350) {
-            self.last_clip_poll = Instant::now();
-            let seq = clipboard_sequence_number();
-            if seq != 0 && seq != self.last_clip_seq {
-                self.last_clip_seq = seq;
-                self.dispatch_job(WorkerJob::IngestClipboard, true);
+        if self.settings.auto_capture {
+            let elapsed = self.last_clip_poll.elapsed();
+            if elapsed >= Duration::from_millis(350) {
+                self.last_clip_poll = Instant::now();
+                let seq = clipboard_sequence_number();
+                if seq != 0 && seq != self.last_clip_seq {
+                    self.last_clip_seq = seq;
+                    self.dispatch_job(WorkerJob::IngestClipboard, true);
+                }
+                ctx.request_repaint_after(Duration::from_millis(350));
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(350) - elapsed);
             }
-            ctx.request_repaint_after(Duration::from_millis(350));
+        }
+    }
+
+    fn export_target_count(&self) -> usize {
+        if !self.checked_ids.is_empty() {
+            self.items
+                .iter()
+                .filter(|it| self.checked_ids.contains(&it.id))
+                .count()
+        } else if self.selected_item_index().is_some() {
+            1
+        } else {
+            0
         }
     }
 
@@ -790,18 +950,19 @@ impl RelayApp {
                 .filter(|it| self.checked_ids.contains(&it.id))
                 .cloned()
                 .collect()
-        } else if let Some(sel) = self.selected_item() {
-            vec![sel.clone()]
+        } else if let Some(idx) = self.selected_item_index() {
+            vec![self.items[idx].clone()]
         } else {
             Vec::new()
         }
     }
 
-    fn filtered_items(&self) -> Vec<RelayItemMeta> {
+    fn filtered_item_indices(&self) -> Vec<usize> {
         let q = self.search_query.trim().to_lowercase();
         self.items
             .iter()
-            .filter(|it| {
+            .enumerate()
+            .filter_map(|(idx, it)| {
                 let kind_ok = match self.settings.filter_kind.as_str() {
                     "archive" => matches!(it.kind, ItemKind::Archive | ItemKind::Code),
                     "image" => it.kind == ItemKind::Image,
@@ -811,16 +972,18 @@ impl RelayApp {
                     _ => true,
                 };
                 if !kind_ok {
-                    return false;
+                    return None;
                 }
-                if q.is_empty() {
-                    return true;
-                }
-                it.title.to_lowercase().contains(&q)
+                if q.is_empty()
+                    || it.title.to_lowercase().contains(&q)
                     || it.preview_text.to_lowercase().contains(&q)
                     || it.manifest.iter().any(|m| m.path.to_lowercase().contains(&q))
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
             })
-            .cloned()
             .collect()
     }
 }
@@ -844,26 +1007,35 @@ fn format_timestamp(ms: i64) -> String {
 }
 
 impl eframe::App for RelayApp {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        self.apply_theme_if_needed(ctx);
-        self.poll_worker_events(ctx);
-        self.handle_global_shortcuts_and_drops(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.apply_theme_if_needed(&ctx);
+        self.poll_worker_events(&ctx);
+        self.handle_global_shortcuts_and_drops(&ctx);
 
-        // Persist window size changes lazily
+        // Debounce window resize persistence so dragging borders never floods SQLite.
         if let Some(rect) = ctx.input(|i| i.viewport().inner_rect) {
             let (w, h) = (rect.width(), rect.height());
-            if (w - self.last_saved_window.0).abs() > 16.0 || (h - self.last_saved_window.1).abs() > 16.0 {
-                self.last_saved_window = (w, h);
+            if (w - self.settings.window_width).abs() > 8.0
+                || (h - self.settings.window_height).abs() > 8.0
+            {
                 self.settings.window_width = w;
                 self.settings.window_height = h;
-                self.save_settings_async();
+                self.pending_window_save = Some(Instant::now());
+                ctx.request_repaint_after(Duration::from_millis(450));
+            }
+        }
+        if let Some(since) = self.pending_window_save {
+            if since.elapsed() >= Duration::from_millis(400) {
+                self.pending_window_save = None;
+                self.save_settings_async(false);
             }
         }
 
         // Top toolbar
-        egui::TopBottomPanel::top("top_bar")
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(12, 8)))
-            .show(ctx, |ui| {
+        egui::Panel::top("top_bar")
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 8)))
+            .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("CR")
@@ -916,7 +1088,8 @@ impl eframe::App for RelayApp {
                     {
                         self.settings.auto_capture = !self.settings.auto_capture;
                         self.last_clip_seq = clipboard_sequence_number();
-                        self.save_settings_async();
+                        self.last_clip_poll = Instant::now();
+                        self.save_settings_async(false);
                     }
 
                     let pin_label = if self.settings.always_on_top {
@@ -934,7 +1107,7 @@ impl eframe::App for RelayApp {
                         } else {
                             egui::WindowLevel::Normal
                         }));
-                        self.save_settings_async();
+                        self.save_settings_async(false);
                     }
 
                     if ui.button("🗑 清未置顶").clicked() {
@@ -953,16 +1126,16 @@ impl eframe::App for RelayApp {
                             .clicked()
                         {
                             self.settings.dark_mode = !self.settings.dark_mode;
-                            self.save_settings_async();
+                            self.save_settings_async(false);
                         }
                     });
                 });
             });
 
         // Bottom status bar
-        egui::TopBottomPanel::bottom("status_bar")
-            .frame(egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(12, 6)))
-            .show(ctx, |ui| {
+        egui::Panel::bottom("status_bar")
+            .frame(egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(12, 6)))
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if self.busy_count > 0 {
                         ui.spinner();
@@ -997,8 +1170,9 @@ impl eframe::App for RelayApp {
                 .collapsible(false)
                 .resizable(false)
                 .default_width(420.0)
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     let mut changed = false;
+                    let mut retention_changed = false;
                     ui.label(RichText::new(format!("数据库路径: {}", self.db_path_display)).weak().size(11.5));
                     ui.add_space(6.0);
 
@@ -1016,15 +1190,19 @@ impl eframe::App for RelayApp {
                     });
                     ui.horizontal(|ui| {
                         ui.label("历史最多保留条数:");
-                        changed |= ui
+                        let c = ui
                             .add(egui::DragValue::new(&mut self.settings.max_items).range(20..=2000))
                             .changed();
+                        changed |= c;
+                        retention_changed |= c;
                     });
                     ui.horizontal(|ui| {
                         ui.label("单库最大总容量 (MB):");
-                        changed |= ui
+                        let c = ui
                             .add(egui::DragValue::new(&mut self.settings.max_total_mb).range(50..=5000))
                             .changed();
+                        changed |= c;
+                        retention_changed |= c;
                     });
                     changed |= ui
                         .checkbox(
@@ -1034,20 +1212,20 @@ impl eframe::App for RelayApp {
                         .changed();
 
                     if changed {
-                        self.save_settings_async();
+                        self.save_settings_async(retention_changed);
                     }
                 });
             self.show_settings = open;
         }
 
         // Left pane: Search, Filter Pills, Virtualized Queue
-        let visible_items = self.filtered_items();
-        egui::SidePanel::left("queue_pane")
+        let visible_indices = self.filtered_item_indices();
+        egui::Panel::left("queue_pane")
             .resizable(true)
-            .default_width(330.0)
-            .min_width(250.0)
-            .max_width(480.0)
-            .show(ctx, |ui| {
+            .default_size(330.0)
+            .min_size(250.0)
+            .max_size(480.0)
+            .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.add(
@@ -1075,7 +1253,7 @@ impl eframe::App for RelayApp {
                             .clicked()
                         {
                             self.settings.filter_kind = key.to_string();
-                            self.save_settings_async();
+                            self.save_settings_async(false);
                         }
                     }
                 });
@@ -1096,7 +1274,7 @@ impl eframe::App for RelayApp {
 
                 ui.separator();
 
-                if visible_items.is_empty() {
+                if visible_indices.is_empty() {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("中转队列为空").weak().size(14.0));
@@ -1109,19 +1287,25 @@ impl eframe::App for RelayApp {
                     });
                 } else {
                     let row_height = 66.0;
-                    let total_rows = visible_items.len();
+                    let total_rows = visible_indices.len();
                     let mut action_select: Option<String> = None;
-                    let mut action_export: Option<RelayItemMeta> = None;
+                    let mut action_export: Option<usize> = None;
                     let mut action_pin: Option<(String, bool)> = None;
                     let mut action_delete: Option<String> = None;
 
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show_rows(ui, row_height, total_rows, |ui, range| {
-                            for idx in range {
-                                let item = &visible_items[idx];
+                            for row_idx in range {
+                                let item_idx = visible_indices[row_idx];
+                                let item = &self.items[item_idx];
                                 let is_selected = self.selected_id.as_deref() == Some(item.id.as_str());
-                                let thumb_id = self.ensure_thumb_texture(ctx, item);
+                                let thumb_id = ensure_thumb_texture(
+                                    &mut self.thumb_textures,
+                                    &ctx,
+                                    &item.blob_sha256,
+                                    item.thumb_png.as_deref(),
+                                );
 
                                 let fill = if is_selected {
                                     ui.visuals().selection.bg_fill.linear_multiply(0.28)
@@ -1191,7 +1375,7 @@ impl eframe::App for RelayApp {
                                                 action_select = Some(item.id.clone());
                                             }
                                             if resp.double_clicked() {
-                                                action_export = Some(item.clone());
+                                                action_export = Some(item_idx);
                                             }
 
                                             ui.with_layout(
@@ -1216,7 +1400,7 @@ impl eframe::App for RelayApp {
                                                         .on_hover_text("一键复制送入 AI")
                                                         .clicked()
                                                     {
-                                                        action_export = Some(item.clone());
+                                                        action_export = Some(item_idx);
                                                     }
                                                 },
                                             );
@@ -1229,13 +1413,30 @@ impl eframe::App for RelayApp {
                     if let Some(id) = action_select {
                         self.selected_id = Some(id.clone());
                         self.settings.selected_item_id = Some(id);
-                        self.save_settings_async();
+                        self.save_settings_async(false);
                         self.request_default_preview_for_selected();
                     }
-                    if let Some(item) = action_export {
+                    if let Some(idx) = action_export {
+                        let item = self.items[idx].clone();
                         self.trigger_export(vec![item]);
                     }
                     if let Some((id, pinned)) = action_pin {
+                        // Optimistic local update so pin toggle & ordering reflect immediately.
+                        if let Some(it) = self.items.iter_mut().find(|it| it.id == id) {
+                            if it.pinned != pinned {
+                                it.pinned = pinned;
+                                if pinned {
+                                    self.stats.pinned_items += 1;
+                                } else {
+                                    self.stats.pinned_items = self.stats.pinned_items.saturating_sub(1);
+                                }
+                                self.items.sort_by(|a, b| {
+                                    b.pinned
+                                        .cmp(&a.pinned)
+                                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                                });
+                            }
+                        }
                         self.dispatch_job(WorkerJob::SetPinned { item_id: id, pinned }, false);
                     }
                     if let Some(id) = action_delete {
@@ -1246,17 +1447,18 @@ impl eframe::App for RelayApp {
             });
 
         // Right pane: Inspector, Directory Tree, Image/Code Preview, Multi-Part Stepper, Outbound Bar
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             // Outbound action bar pinned at bottom of right pane
-            let export_targets = self.active_export_targets();
+            let export_count = self.export_target_count();
             let is_combo = self.checked_ids.len() > 1;
-            let selected_snapshot = self.selected_item().cloned();
+            let selected_idx = self.selected_item_index();
 
-            egui::TopBottomPanel::bottom("outbound_bar")
+            egui::Panel::bottom("outbound_bar")
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(4, 8)))
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     // Multi-part stepper if last export had > 1 part
-                    if let Some(mp) = &mut self.multipart {
+                    let mut copy_part_job: Option<(usize, usize, String)> = None;
+                    if let Some(mp) = &self.multipart {
                         let total = mp.parts.len();
                         let mut copy_idx: Option<usize> = None;
                         egui::Frame::NONE
@@ -1294,65 +1496,52 @@ impl eframe::App for RelayApp {
                             });
                         if let Some(idx) = copy_idx {
                             if let Some(part_txt) = mp.parts.get(idx) {
-                                match write_clipboard_text(part_txt) {
-                                    Ok(seq) => {
-                                        self.last_clip_seq = seq;
-                                        mp.copied_parts.insert(idx);
-                                        mp.last_copied_idx = idx;
-                                        self.status_text = format!(
-                                            "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
-                                            idx + 1,
-                                            total,
-                                            format_bytes(part_txt.len())
-                                        );
-                                        self.status_is_error = false;
-                                    }
-                                    Err(err) => {
-                                        self.status_text = err;
-                                        self.status_is_error = true;
-                                    }
-                                }
+                                copy_part_job = Some((idx, total, part_txt.clone()));
                             }
                         }
                         ui.add_space(6.0);
                     }
+                    if let Some((idx, total, text)) = copy_part_job {
+                        self.dispatch_job(WorkerJob::CopyPart { idx, total, text }, true);
+                    }
 
                     ui.horizontal(|ui| {
                         let cta_label = if is_combo {
-                            format!("⚡ 合并 {} 项并复制送入 AI (Enter)", export_targets.len())
+                            format!("⚡ 合并 {} 项并复制送入 AI (Enter)", export_count)
                         } else {
                             "⚡ 复制送入 AI（纯文本载荷 · Enter）".to_string()
                         };
                         let primary_btn = egui::Button::new(RichText::new(cta_label).strong().color(Color32::WHITE))
                             .fill(Color32::from_rgb(37, 99, 235))
                             .min_size(Vec2::new(240.0, 34.0));
-                        if ui
-                            .add_enabled(!export_targets.is_empty(), primary_btn)
-                            .clicked()
-                        {
-                            self.trigger_export(export_targets.clone());
+                        if ui.add_enabled(export_count > 0, primary_btn).clicked() {
+                            let targets = self.active_export_targets();
+                            self.trigger_export(targets);
                         }
 
-                        if let Some(sel) = &selected_snapshot {
+                        if let Some(idx) = selected_idx {
                             if ui
                                 .add_sized(Vec2::new(110.0, 34.0), egui::Button::new("📋 原生复制"))
                                 .on_hover_text("图片按原生位图、文本按纯文本复制给本地其他软件")
                                 .clicked()
                             {
-                                self.dispatch_job(WorkerJob::CopyNative(sel.clone()), true);
+                                let sel = self.items[idx].clone();
+                                self.dispatch_job(WorkerJob::CopyNative(sel), true);
                             }
 
                             if ui
                                 .add_sized(Vec2::new(96.0, 34.0), egui::Button::new("💾 另存为"))
                                 .clicked()
                             {
+                                let title = self.items[idx].title.clone();
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .set_file_name(&sel.title)
+                                    .set_file_name(&title)
                                     .save_file()
                                 {
+                                    let sel = self.items[idx].clone();
                                     self.dispatch_job(
                                         WorkerJob::SaveItem {
-                                            item: sel.clone(),
+                                            item: sel,
                                             target: path,
                                         },
                                         true,
@@ -1365,7 +1554,7 @@ impl eframe::App for RelayApp {
 
             // Main inspector body
             if is_combo {
-                ui.heading(format!("多条组合打包模式（已选 {} 项）", export_targets.len()));
+                ui.heading(format!("多条组合打包模式（已选 {} 项）", export_count));
                 ui.label(
                     RichText::new(
                         "勾选的项目目录归档会保持原相对路径，图片/单文件会自动归类至 attachments/，笔记归类至 notes/，一次性封装送入 AI。",
@@ -1374,7 +1563,7 @@ impl eframe::App for RelayApp {
                 );
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    for it in &export_targets {
+                    for it in self.items.iter().filter(|it| self.checked_ids.contains(&it.id)) {
                         ui.horizontal(|ui| {
                             let (b, c) = kind_badge(it.kind);
                             ui.label(RichText::new(b).size(11.0).color(Color32::WHITE).background_color(c));
@@ -1391,145 +1580,167 @@ impl eframe::App for RelayApp {
                         ui.add_space(4.0);
                     }
                 });
-            } else if let Some(mut item) = selected_snapshot {
-                ui.horizontal(|ui| {
-                    let (b, c) = kind_badge(item.kind);
-                    ui.label(RichText::new(b).size(11.0).color(Color32::WHITE).background_color(c));
-                    ui.heading(&item.title);
-                });
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {} 文件{} · 更新于 {}",
-                        format_bytes(item.raw_size),
-                        item.file_count,
-                        if item.media_count > 0 {
-                            format!("（含 {} 媒体/非文本）", item.media_count)
-                        } else {
-                            String::new()
-                        },
-                        format_timestamp(item.updated_at)
-                    ))
-                    .weak()
-                    .size(12.0),
-                );
+            } else if let Some(idx) = selected_idx {
+                let item_kind = self.items[idx].kind;
+                {
+                    let item = &self.items[idx];
+                    ui.horizontal(|ui| {
+                        let (b, c) = kind_badge(item.kind);
+                        ui.label(RichText::new(b).size(11.0).color(Color32::WHITE).background_color(c));
+                        ui.heading(&item.title);
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} 文件{} · 更新于 {}",
+                            format_bytes(item.raw_size),
+                            item.file_count,
+                            if item.media_count > 0 {
+                                format!("（含 {} 媒体/非文本）", item.media_count)
+                            } else {
+                                String::new()
+                            },
+                            format_timestamp(item.updated_at)
+                        ))
+                        .weak()
+                        .size(12.0),
+                    );
+                }
                 ui.separator();
 
-                match item.kind {
+                match item_kind {
                     ItemKind::Archive | ItemKind::Code => {
-                        let sensitive_total = item.manifest.iter().filter(|m| m.is_sensitive).count();
-                        let mut unchecked_set: HashSet<String> =
-                            item.unchecked_paths.iter().cloned().collect();
-                        let mut unchecked_changed = false;
-
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.tree_filter)
-                                    .desired_width(200.0)
-                                    .hint_text("筛选归档内路径…"),
-                            );
-                            if ui.small_button("全选").clicked() {
-                                unchecked_set.clear();
-                                unchecked_changed = true;
-                            }
-                            if ui.small_button("反选").clicked() {
-                                for m in &item.manifest {
-                                    if unchecked_set.contains(&m.path) {
-                                        unchecked_set.remove(&m.path);
-                                    } else {
-                                        unchecked_set.insert(m.path.clone());
-                                    }
-                                }
-                                unchecked_changed = true;
-                            }
-                            if sensitive_total > 0 && ui.small_button(format!("⚠ 排除敏感 ({sensitive_total})")).clicked()
-                            {
-                                for m in &item.manifest {
-                                    if m.is_sensitive {
-                                        unchecked_set.insert(m.path.clone());
-                                    }
-                                }
-                                unchecked_changed = true;
-                            }
-                        });
-                        ui.add_space(4.0);
-
-                        let tf = self.tree_filter.trim().to_lowercase();
-                        let filtered_manifest: Vec<_> = item
-                            .manifest
-                            .iter()
-                            .filter(|m| tf.is_empty() || m.path.to_lowercase().contains(&tf))
-                            .cloned()
-                            .collect();
-
+                        let mut unchecked_update: Option<Vec<String>> = None;
                         let mut preview_target: Option<String> = None;
-                        let tree_height = (ui.available_height() * 0.48).clamp(130.0, 290.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("archive_tree_scroll")
-                            .max_height(tree_height)
-                            .auto_shrink([false, false])
-                            .show_rows(ui, 24.0, filtered_manifest.len(), |ui, range| {
-                                for idx in range {
-                                    let entry = &filtered_manifest[idx];
-                                    let mut is_checked = !unchecked_set.contains(&entry.path);
-                                    ui.horizontal(|ui| {
-                                        if ui.checkbox(&mut is_checked, "").changed() {
-                                            if is_checked {
-                                                unchecked_set.remove(&entry.path);
-                                            } else {
-                                                unchecked_set.insert(entry.path.clone());
-                                            }
-                                            unchecked_changed = true;
-                                        }
-                                        let icon = if is_image_path(&entry.path) {
-                                            "🖼"
-                                        } else if entry.path.to_lowercase().ends_with(".pdf") {
-                                            "📕"
-                                        } else if entry.is_binary {
-                                            "📦"
+
+                        {
+                            let item = &self.items[idx];
+                            let sensitive_total = item.manifest.iter().filter(|m| m.is_sensitive).count();
+                            let mut unchecked_set: HashSet<String> =
+                                item.unchecked_paths.iter().cloned().collect();
+                            let mut unchecked_changed = false;
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.tree_filter)
+                                        .desired_width(200.0)
+                                        .hint_text("筛选归档内路径…"),
+                                );
+                                if ui.small_button("全选").clicked() {
+                                    unchecked_set.clear();
+                                    unchecked_changed = true;
+                                }
+                                if ui.small_button("反选").clicked() {
+                                    for m in &item.manifest {
+                                        if unchecked_set.contains(&m.path) {
+                                            unchecked_set.remove(&m.path);
                                         } else {
-                                            "📄"
-                                        };
-                                        let is_active = self
-                                            .active_preview
-                                            .as_ref()
-                                            .map(|p| p.entry_path == entry.path)
-                                            .unwrap_or(false);
-                                        if ui
-                                            .selectable_label(is_active, format!("{icon} {}", entry.path))
-                                            .clicked()
-                                        {
-                                            preview_target = Some(entry.path.clone());
+                                            unchecked_set.insert(m.path.clone());
                                         }
-                                        if entry.is_sensitive {
-                                            ui.label(
-                                                RichText::new("敏感")
-                                                    .size(10.0)
-                                                    .color(Color32::WHITE)
-                                                    .background_color(Color32::from_rgb(220, 38, 38)),
-                                            );
+                                    }
+                                    unchecked_changed = true;
+                                }
+                                if sensitive_total > 0
+                                    && ui.small_button(format!("⚠ 排除敏感 ({sensitive_total})")).clicked()
+                                {
+                                    for m in &item.manifest {
+                                        if m.is_sensitive {
+                                            unchecked_set.insert(m.path.clone());
                                         }
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.label(RichText::new(format_bytes(entry.size)).weak().size(11.0));
-                                        });
-                                    });
+                                    }
+                                    unchecked_changed = true;
                                 }
                             });
+                            ui.add_space(4.0);
 
-                        if unchecked_changed {
-                            let next_vec: Vec<String> = unchecked_set.into_iter().collect();
-                            item.unchecked_paths = next_vec.clone();
+                            let tf = self.tree_filter.trim().to_lowercase();
+                            let filtered_manifest_indices: Vec<usize> = item
+                                .manifest
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(m_idx, m)| {
+                                    if tf.is_empty() || m.path.to_lowercase().contains(&tf) {
+                                        Some(m_idx)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+
+                            let tree_height = (ui.available_height() * 0.48).clamp(130.0, 290.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("archive_tree_scroll")
+                                .max_height(tree_height)
+                                .auto_shrink([false, false])
+                                .show_rows(ui, 24.0, filtered_manifest_indices.len(), |ui, range| {
+                                    for row_idx in range {
+                                        let entry = &item.manifest[filtered_manifest_indices[row_idx]];
+                                        let mut is_checked = !unchecked_set.contains(&entry.path);
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut is_checked, "").changed() {
+                                                if is_checked {
+                                                    unchecked_set.remove(&entry.path);
+                                                } else {
+                                                    unchecked_set.insert(entry.path.clone());
+                                                }
+                                                unchecked_changed = true;
+                                            }
+                                            let icon = if is_image_path(&entry.path) {
+                                                "🖼"
+                                            } else if entry.path.to_lowercase().ends_with(".pdf") {
+                                                "📕"
+                                            } else if entry.is_binary {
+                                                "📦"
+                                            } else {
+                                                "📄"
+                                            };
+                                            let is_active = self
+                                                .active_preview
+                                                .as_ref()
+                                                .map(|p| p.entry_path == entry.path)
+                                                .unwrap_or(false);
+                                            if ui
+                                                .selectable_label(is_active, format!("{icon} {}", entry.path))
+                                                .clicked()
+                                            {
+                                                preview_target = Some(entry.path.clone());
+                                            }
+                                            if entry.is_sensitive {
+                                                ui.label(
+                                                    RichText::new("敏感")
+                                                        .size(10.0)
+                                                        .color(Color32::WHITE)
+                                                        .background_color(Color32::from_rgb(220, 38, 38)),
+                                                );
+                                            }
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                ui.label(RichText::new(format_bytes(entry.size)).weak().size(11.0));
+                                            });
+                                        });
+                                    }
+                                });
+
+                            if unchecked_changed {
+                                unchecked_update = Some(unchecked_set.into_iter().collect());
+                            }
+                        }
+
+                        if let Some(next_vec) = unchecked_update {
+                            // Optimistic local update so checkboxes never bounce back waiting for SQLite.
+                            let item_id = self.items[idx].id.clone();
+                            self.items[idx].unchecked_paths = next_vec.clone();
                             self.dispatch_job(
                                 WorkerJob::SetUnchecked {
-                                    item_id: item.id.clone(),
+                                    item_id,
                                     unchecked: next_vec,
                                 },
                                 false,
                             );
                         }
                         if let Some(path) = preview_target {
+                            let item = self.items[idx].clone();
                             self.dispatch_job(
                                 WorkerJob::PreviewEntry {
-                                    item: item.clone(),
+                                    item,
                                     entry_path: path,
                                 },
                                 false,
@@ -1543,6 +1754,7 @@ impl eframe::App for RelayApp {
                         self.render_preview_area(ui);
                     }
                     ItemKind::File => {
+                        let item = &self.items[idx];
                         ui.add_space(12.0);
                         ui.label(format!("文件名: {}", item.title));
                         ui.label(format!("MIME 类型: {}", item.mime));
@@ -1566,6 +1778,14 @@ impl eframe::App for RelayApp {
                 });
             }
         });
+    }
+
+    fn on_exit(&mut self) {
+        if self.pending_window_save.take().is_some() {
+            if let Ok(db) = RelayDb::open_path(&self.db_path) {
+                let _ = db.save_settings(&self.settings);
+            }
+        }
     }
 }
 
