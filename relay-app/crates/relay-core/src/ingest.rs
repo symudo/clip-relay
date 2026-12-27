@@ -1,8 +1,9 @@
 use crate::protocol::{
     build_zip_from_entries, detect_binary, encode_archive_parts, extract_all_zip_entries,
-    extract_zip_entry, format_bytes, infer_language, infer_mime, inspect_zip_bytes, is_image_path,
-    is_media_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
-    probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler, ZipBuildEntry,
+    extract_zip_entry, extract_zip_entry_limited, format_bytes, infer_language, infer_mime,
+    inspect_zip_bytes, is_image_path, is_media_path, is_sensitive_path, normalize_rel_path,
+    parse_blockclip_text, probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler,
+    ZipBuildEntry,
 };
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
 use chrono::Local;
@@ -100,9 +101,18 @@ fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Resu
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("file.bin");
-            let rel = normalize_rel_path(name);
-            if rel.is_empty() || !seen.insert(rel.clone()) {
+            let clean = normalize_rel_path(name);
+            if clean.is_empty() {
                 continue;
+            }
+            let meta = std::fs::metadata(root)
+                .map_err(|e| format!("Read file metadata {} failed: {e}", root.display()))?;
+            let file_len = meta.len();
+            if (running_bytes as u64).saturating_add(file_len) > max_total_bytes as u64 {
+                return Err(format!(
+                    "所选文件总大小超过上限 ({})，请分批或调大上限",
+                    format_bytes(max_total_bytes)
+                ));
             }
             let bytes = std::fs::read(root)
                 .map_err(|e| format!("Read file {} failed: {e}", root.display()))?;
@@ -112,6 +122,7 @@ fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Resu
                     format_bytes(max_total_bytes)
                 ));
             }
+            let rel = make_unique_path(&clean, &mut seen);
             running_bytes += bytes.len();
             entries.push(ZipBuildEntry {
                 relative_path: rel,
@@ -121,12 +132,21 @@ fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Resu
         }
 
         if root.is_dir() {
-            let root_name = root
+            let raw_root_name = root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("folder")
                 .to_string();
-            let prefix_root = paths.len() > 1 || !root_name.is_empty();
+            let prefix_root = paths.len() > 1 || !raw_root_name.is_empty();
+            // Disambiguate colliding top-level folder names when multiple folders share a basename
+            let mut root_name = raw_root_name.clone();
+            if prefix_root && paths.len() > 1 {
+                let mut suffix = 2usize;
+                while seen.iter().any(|p| p.starts_with(&format!("{root_name}/"))) {
+                    root_name = format!("{raw_root_name}_{suffix}");
+                    suffix += 1;
+                }
+            }
 
             let mut walker = WalkBuilder::new(root);
             walker
@@ -215,6 +235,14 @@ pub fn ingest_paths(
             .and_then(|s| s.to_str())
             .unwrap_or("file.bin")
             .to_string();
+        let meta = std::fs::metadata(p).map_err(|e| format!("读取文件信息失败: {e}"))?;
+        if meta.len() > max_bytes as u64 {
+            return Err(format!(
+                "文件超过上限 {}（当前 {}）",
+                format_bytes(max_bytes),
+                format_bytes(meta.len().min(usize::MAX as u64) as usize)
+            ));
+        }
         let bytes = std::fs::read(p).map_err(|e| format!("读取文件失败: {e}"))?;
         if bytes.len() > max_bytes {
             return Err(format!(
@@ -248,7 +276,11 @@ pub fn ingest_paths(
                 manifest: vec![entry],
                 unchecked_paths: Vec::new(),
             })?;
-            let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+            let _ = db.enforce_retention_protecting(
+                settings.max_items,
+                settings.max_total_mb,
+                Some(&item.id),
+            );
             return Ok((item, 0));
         }
 
@@ -281,7 +313,11 @@ pub fn ingest_paths(
                         manifest,
                         unchecked_paths: unchecked,
                     })?;
-                    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+                    let _ = db.enforce_retention_protecting(
+                        settings.max_items,
+                        settings.max_total_mb,
+                        Some(&item.id),
+                    );
                     return Ok((item, 0));
                 }
             }
@@ -308,7 +344,11 @@ pub fn ingest_paths(
                 manifest: vec![entry],
                 unchecked_paths: Vec::new(),
             })?;
-            let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+            let _ = db.enforce_retention_protecting(
+                settings.max_items,
+                settings.max_total_mb,
+                Some(&item.id),
+            );
             return Ok((item, 0));
         }
     }
@@ -354,7 +394,11 @@ pub fn ingest_paths(
         manifest,
         unchecked_paths: unchecked,
     })?;
-    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+    let _ = db.enforce_retention_protecting(
+        settings.max_items,
+        settings.max_total_mb,
+        Some(&item.id),
+    );
     Ok((item, skipped))
 }
 
@@ -377,9 +421,17 @@ pub fn ingest_text(
     if raw_text.trim().is_empty() {
         return Err("文本为空".to_string());
     }
+    let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
 
     // 1. CR-ARCHIVE-V1 envelope (single-part or multi-part)
-    if probe_archive_envelope(&raw_text).is_some() {
+    if let Some(probed) = probe_archive_envelope(&raw_text) {
+        if probed.raw_size > max_bytes {
+            return Err(format!(
+                "归档体积 {} 超过上限 {} MB，可在设置中调大上限",
+                format_bytes(probed.raw_size),
+                settings.max_archive_mb.max(1)
+            ));
+        }
         let progress = reassembler.push_text(&raw_text)?;
         if !progress.complete {
             return Ok(TextIngestOutcome::PartialPart {
@@ -389,7 +441,6 @@ pub fn ingest_text(
             });
         }
         let zip_bytes = progress.zip_bytes.unwrap_or_default();
-        let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
         if zip_bytes.len() > max_bytes {
             return Err(format!(
                 "归档体积 {} 超过上限 {} MB，可在设置中调大上限",
@@ -422,8 +473,20 @@ pub fn ingest_text(
             manifest,
             unchecked_paths: unchecked,
         })?;
-        let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+        let _ = db.enforce_retention_protecting(
+            settings.max_items,
+            settings.max_total_mb,
+            Some(&item.id),
+        );
         return Ok(TextIngestOutcome::Stored(item));
+    }
+
+    if raw_text.len() > max_bytes {
+        return Err(format!(
+            "文本体积 {} 超过上限 {} MB，可在设置中调大上限",
+            format_bytes(raw_text.len()),
+            settings.max_archive_mb.max(1)
+        ));
     }
 
     // 2. Classic BlockClip multi-file markdown -> pack into structured Code archive for tree inspection
@@ -445,7 +508,11 @@ pub fn ingest_text(
             manifest,
             unchecked_paths: unchecked,
         })?;
-        let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+        let _ = db.enforce_retention_protecting(
+            settings.max_items,
+            settings.max_total_mb,
+            Some(&item.id),
+        );
         return Ok(TextIngestOutcome::Stored(item));
     }
 
@@ -477,7 +544,11 @@ pub fn ingest_text(
         manifest: Vec::new(),
         unchecked_paths: Vec::new(),
     })?;
-    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+    let _ = db.enforce_retention_protecting(
+        settings.max_items,
+        settings.max_total_mb,
+        Some(&item.id),
+    );
     Ok(TextIngestOutcome::Stored(item))
 }
 
@@ -520,7 +591,11 @@ pub fn ingest_clipboard_image(
         manifest: vec![entry],
         unchecked_paths: Vec::new(),
     })?;
-    let _ = db.enforce_retention(settings.max_items, settings.max_total_mb);
+    let _ = db.enforce_retention_protecting(
+        settings.max_items,
+        settings.max_total_mb,
+        Some(&item.id),
+    );
     Ok(item)
 }
 
@@ -733,18 +808,60 @@ pub fn save_item_to_disk(db: &RelayDb, item: &RelayItemMeta, target: &Path) -> R
     Ok(bytes.len())
 }
 
+pub struct EntryPreviewData {
+    pub bytes: Vec<u8>,
+    pub is_image: bool,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub lang: String,
+    pub mime: String,
+}
+
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 80_000;
+
 pub fn load_entry_preview(
     db: &RelayDb,
     item: &RelayItemMeta,
     entry_path: &str,
-) -> Result<(Vec<u8>, bool, String), String> {
-    let raw = db.get_item_bytes(&item.id)?;
-    let bytes = if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
-        extract_zip_entry(&raw, entry_path)?
-    } else {
-        raw
-    };
-    let is_img = is_image_path(entry_path);
+) -> Result<EntryPreviewData, String> {
+    let is_img = item.kind == ItemKind::Image || is_image_path(entry_path);
     let lang = infer_language(entry_path);
-    Ok((bytes, is_img, lang))
+    let mime = infer_mime(entry_path).to_string();
+    let raw = db.get_item_bytes(&item.id)?;
+
+    if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
+        if is_img {
+            let bytes = extract_zip_entry(&raw, entry_path)?;
+            return Ok(EntryPreviewData {
+                bytes,
+                is_image: true,
+                is_binary: true,
+                truncated: false,
+                lang,
+                mime,
+            });
+        }
+        // Stream only up to MAX_TEXT_PREVIEW_BYTES + 64 so giant log/binary entries open instantly
+        let (bytes, truncated) =
+            extract_zip_entry_limited(&raw, entry_path, MAX_TEXT_PREVIEW_BYTES + 64)?;
+        let is_bin = detect_binary(entry_path, &bytes);
+        return Ok(EntryPreviewData {
+            bytes,
+            is_image: false,
+            is_binary: is_bin,
+            truncated,
+            lang,
+            mime,
+        });
+    }
+
+    let is_bin = !is_img && item.kind != ItemKind::Text && detect_binary(entry_path, &raw);
+    Ok(EntryPreviewData {
+        bytes: raw,
+        is_image: is_img,
+        is_binary: is_bin,
+        truncated: false,
+        lang,
+        mime,
+    })
 }

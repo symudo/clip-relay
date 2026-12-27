@@ -15,7 +15,7 @@ export interface SiteAdapter {
 }
 
 export function isVisibleElement(el: Element | null | undefined): el is HTMLElement {
-  if (!el || !el.isConnected) return false
+  if (!el?.isConnected) return false
   const htmlEl = el as HTMLElement
   if (typeof htmlEl.getBoundingClientRect === 'function') {
     const r = htmlEl.getBoundingClientRect()

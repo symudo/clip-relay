@@ -69,19 +69,24 @@ object ArchiveEnvelopePacker {
     fun escapeJson(raw: String): String {
         val sb = StringBuilder(raw.length + 8)
         for (ch in raw) {
-            when (ch) {
-                '\\' -> sb.append("\\\\")
-                '"' -> sb.append("\\\"")
-                '\n' -> sb.append("\\n")
-                '\r' -> sb.append("\\r")
-                '\t' -> sb.append("\\t")
+            when {
+                ch == '\\' -> sb.append("\\\\")
+                ch == '"' -> sb.append("\\\"")
+                ch == '\n' -> sb.append("\\n")
+                ch == '\r' -> sb.append("\\r")
+                ch == '\t' -> sb.append("\\t")
+                ch.code < 0x20 -> sb.append(String.format("\\u%04x", ch.code))
                 else -> sb.append(ch)
             }
         }
         return sb.toString()
     }
 
-    fun packToEnvelope(entries: List<ArchivePackEntry>, archiveName: String): ArchiveEnvelopeOutput {
+    fun packToEnvelope(
+        entries: List<ArchivePackEntry>,
+        archiveName: String,
+        onEntry: (() -> Unit)? = null
+    ): ArchiveEnvelopeOutput {
         val baos = ByteArrayOutputStream()
         val seen = HashSet<String>()
         var fileCount = 0
@@ -89,6 +94,7 @@ object ArchiveEnvelopePacker {
 
         ZipOutputStream(baos, StandardCharsets.UTF_8).use { zos ->
             for (entry in entries) {
+                onEntry?.invoke()
                 val cleanPath = normalizeRelativePath(entry.relativePath)
                 if (cleanPath.isEmpty() || !seen.add(cleanPath)) continue
                 val ze = ZipEntry(cleanPath)

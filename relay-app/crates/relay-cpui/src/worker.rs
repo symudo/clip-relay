@@ -5,9 +5,9 @@ use relay_core::clipboard::{
 };
 use relay_core::ingest::{
     build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
-    save_item_to_disk, TextIngestOutcome,
+    save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
 };
-use relay_core::protocol::{format_bytes, ArchiveReassembler};
+use relay_core::protocol::{format_bytes, truncate_utf8_preview, ArchiveReassembler};
 use relay_core::storage::{
     ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
 };
@@ -97,10 +97,18 @@ pub struct PreviewLoaded {
 }
 
 pub enum AppEvent {
-    Snapshot(SnapshotPayload),
+    Snapshot {
+        payload: SnapshotPayload,
+        clears_busy: bool,
+    },
     ExportDone(ExportOutcome),
     Preview(PreviewLoaded),
-    Message { text: String, is_error: bool, toast: bool },
+    Message {
+        text: String,
+        is_error: bool,
+        toast: bool,
+        clears_busy: bool,
+    },
 }
 
 pub fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<(Bitmap, (u32, u32))> {
@@ -140,8 +148,32 @@ fn build_snapshot(
     })
 }
 
-pub fn ingest_clipboard_sync(core: &SharedCore, toast: bool) -> Result<SnapshotPayload, String> {
+/// Atomically read the system clipboard under `clip_io_lock` and update `last_clip_seq`.
+/// When `only_if_changed` is true (auto-capture thread), returns `Ok(None)` if sequence didn't advance.
+fn read_clipboard_locked(
+    core: &SharedCore,
+    only_if_changed: bool,
+) -> Result<Option<ClipboardPayload>, String> {
+    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = clipboard_sequence_number();
+    if only_if_changed {
+        let prev = core.last_clip_seq.load(Ordering::SeqCst);
+        if seq == 0 || seq == prev {
+            return Ok(None);
+        }
+    }
     let payload = read_system_clipboard()?;
+    if seq != 0 {
+        core.last_clip_seq.store(seq, Ordering::SeqCst);
+    }
+    Ok(Some(payload))
+}
+
+pub fn ingest_clipboard_payload(
+    core: &SharedCore,
+    payload: ClipboardPayload,
+    toast: bool,
+) -> Result<SnapshotPayload, String> {
     core.with_db(|db| {
         let settings = db.load_settings();
         match payload {
@@ -203,6 +235,11 @@ pub fn ingest_clipboard_sync(core: &SharedCore, toast: bool) -> Result<SnapshotP
     })
 }
 
+pub fn ingest_clipboard_sync(core: &SharedCore, toast: bool) -> Result<SnapshotPayload, String> {
+    let payload = read_clipboard_locked(core, false)?.unwrap_or(ClipboardPayload::Empty);
+    ingest_clipboard_payload(core, payload, toast)
+}
+
 fn send_event(tx: &Sender<AppEvent>, waker: &Option<Waker>, ev: AppEvent) {
     let _ = tx.send(ev);
     if let Some(w) = waker {
@@ -225,37 +262,56 @@ pub fn spawn_auto_capture_thread(
             if !core.auto_capture.load(Ordering::SeqCst) {
                 continue;
             }
-            let should_ingest = {
-                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let seq = clipboard_sequence_number();
-                let prev = core.last_clip_seq.load(Ordering::SeqCst);
-                if seq != 0 && seq != prev {
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                    true
-                } else {
-                    false
+            match read_clipboard_locked(&core, true) {
+                Ok(Some(payload)) => {
+                    if !core.shutting_down.load(Ordering::SeqCst) {
+                        match ingest_clipboard_payload(&core, payload, false) {
+                            Ok(snap) => send_event(
+                                &tx,
+                                &waker,
+                                AppEvent::Snapshot {
+                                    payload: snap,
+                                    clears_busy: false,
+                                },
+                            ),
+                            Err(err) => send_event(
+                                &tx,
+                                &waker,
+                                AppEvent::Message {
+                                    text: err,
+                                    is_error: true,
+                                    toast: true,
+                                    clears_busy: false,
+                                },
+                            ),
+                        }
+                    }
                 }
-            };
-            if should_ingest && !core.shutting_down.load(Ordering::SeqCst) {
-                match ingest_clipboard_sync(&core, false) {
-                    Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
-                    Err(err) => send_event(
-                        &tx,
-                        &waker,
-                        AppEvent::Message {
-                            text: err,
-                            is_error: true,
-                            toast: true,
-                        },
-                    ),
-                }
+                Ok(None) => {}
+                Err(err) => send_event(
+                    &tx,
+                    &waker,
+                    AppEvent::Message {
+                        text: err,
+                        is_error: true,
+                        toast: false,
+                        clears_busy: false,
+                    },
+                ),
             }
         });
 }
 
 pub fn spawn_ingest_clipboard(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
     std::thread::spawn(move || match ingest_clipboard_sync(&core, true) {
-        Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+        Ok(snap) => send_event(
+            &tx,
+            &waker,
+            AppEvent::Snapshot {
+                payload: snap,
+                clears_busy: true,
+            },
+        ),
         Err(err) => send_event(
             &tx,
             &waker,
@@ -263,6 +319,7 @@ pub fn spawn_ingest_clipboard(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker
                 text: err,
                 is_error: true,
                 toast: true,
+                clears_busy: true,
             },
         ),
     });
@@ -292,7 +349,14 @@ pub fn spawn_ingest_paths(
             build_snapshot(db, Some(item.id), Some(msg), false, true)
         });
         match res {
-            Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Ok(snap) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: true,
+                },
+            ),
             Err(err) => send_event(
                 &tx,
                 &waker,
@@ -300,6 +364,7 @@ pub fn spawn_ingest_paths(
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -365,6 +430,7 @@ pub fn spawn_export_ai(
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -400,6 +466,7 @@ pub fn spawn_copy_part(
                     text: msg,
                     is_error: false,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
             Err(err) => send_event(
@@ -409,6 +476,7 @@ pub fn spawn_copy_part(
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -481,6 +549,7 @@ pub fn spawn_copy_native(
                     text: msg,
                     is_error: false,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
             Err(err) => send_event(
@@ -490,6 +559,7 @@ pub fn spawn_copy_native(
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -519,6 +589,7 @@ pub fn spawn_save_item(
                     text: msg,
                     is_error: false,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
             Err(err) => send_event(
@@ -528,6 +599,7 @@ pub fn spawn_save_item(
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -547,9 +619,9 @@ pub fn spawn_load_preview(
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
-            let (bytes, is_image, lang) = load_entry_preview(db, &item, &entry_path)?;
-            if is_image || item.kind == ItemKind::Image {
-                let decoded = decode_bitmap_from_bytes(&bytes);
+            let loaded = load_entry_preview(db, &item, &entry_path)?;
+            if loaded.is_image {
+                let decoded = decode_bitmap_from_bytes(&loaded.bytes);
                 let (bitmap, image_dims) = match decoded {
                     Some((b, d)) => (Some(b), Some(d)),
                     None => (None, None),
@@ -562,19 +634,32 @@ pub fn spawn_load_preview(
                     text_lines: Vec::new(),
                     bitmap,
                     image_dims,
-                    lang,
+                    lang: loaded.lang,
                     truncated: false,
                 });
             }
-            const MAX_PREVIEW_BYTES: usize = 80_000;
-            let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-            let slice = if truncated {
-                &bytes[..MAX_PREVIEW_BYTES]
-            } else {
-                &bytes
-            };
-            let text = String::from_utf8_lossy(slice);
-            let text_lines = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
+            if loaded.is_binary {
+                return Ok(PreviewLoaded {
+                    seq,
+                    item_id,
+                    entry_path: entry_path.clone(),
+                    is_image: false,
+                    text_lines: vec![
+                        format!("二进制文件（{}），不支持文本预览。", loaded.mime),
+                        "该文件原始字节已无损保存在归档中，发送给 AI 或「另存为」时将原样还原。".to_string(),
+                    ],
+                    bitmap: None,
+                    image_dims: None,
+                    lang: "plaintext".to_string(),
+                    truncated: false,
+                });
+            }
+            let (text, cut) = truncate_utf8_preview(&loaded.bytes, MAX_TEXT_PREVIEW_BYTES);
+            let truncated = loaded.truncated || cut;
+            let text_lines = text
+                .split('\n')
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .collect();
             Ok(PreviewLoaded {
                 seq,
                 item_id,
@@ -583,7 +668,7 @@ pub fn spawn_load_preview(
                 text_lines,
                 bitmap: None,
                 image_dims: None,
-                lang,
+                lang: loaded.lang,
                 truncated,
             })
         });
@@ -596,6 +681,7 @@ pub fn spawn_load_preview(
                     text: err,
                     is_error: true,
                     toast: false,
+                    clears_busy: false,
                 },
             ),
         }
@@ -614,7 +700,14 @@ pub fn spawn_delete_item(
             build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
         });
         match res {
-            Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Ok(snap) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: true,
+                },
+            ),
             Err(err) => send_event(
                 &tx,
                 &waker,
@@ -622,6 +715,7 @@ pub fn spawn_delete_item(
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -641,7 +735,14 @@ pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: 
             )
         });
         match res {
-            Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Ok(snap) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: true,
+                },
+            ),
             Err(err) => send_event(
                 &tx,
                 &waker,
@@ -649,6 +750,7 @@ pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: 
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -662,14 +764,15 @@ pub fn spawn_save_settings(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    if settings.auto_capture && !core.auto_capture.load(Ordering::SeqCst) {
-        let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        core.last_clip_seq
-            .store(clipboard_sequence_number(), Ordering::SeqCst);
-    }
+    let turning_on_auto = settings.auto_capture && !core.auto_capture.load(Ordering::SeqCst);
     core.auto_capture.store(settings.auto_capture, Ordering::SeqCst);
 
     std::thread::spawn(move || {
+        if turning_on_auto {
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            core.last_clip_seq
+                .store(clipboard_sequence_number(), Ordering::SeqCst);
+        }
         let res = core.with_db(|db| {
             db.save_settings(&settings)?;
             if enforce_retention {
@@ -681,7 +784,14 @@ pub fn spawn_save_settings(
             Ok(None)
         });
         match res {
-            Ok(Some(snap)) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Ok(Some(snap)) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: false,
+                },
+            ),
             Ok(None) => {}
             Err(err) => send_event(
                 &tx,
@@ -690,6 +800,7 @@ pub fn spawn_save_settings(
                     text: err,
                     is_error: true,
                     toast: true,
+                    clears_busy: false,
                 },
             ),
         }
@@ -713,11 +824,13 @@ pub fn toggle_dir_unchecked(
     current: &[String],
     dir_path: &str,
     check_all: bool,
+    filter: &str,
 ) -> Vec<String> {
     let prefix = format!("{dir_path}/");
+    let tf = filter.trim().to_lowercase();
     let mut set: HashSet<String> = current.iter().cloned().collect();
     for m in manifest {
-        if m.path.starts_with(&prefix) {
+        if m.path.starts_with(&prefix) && (tf.is_empty() || m.path.to_lowercase().contains(&tf)) {
             if check_all {
                 set.remove(&m.path);
             } else {

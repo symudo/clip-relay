@@ -11,7 +11,7 @@ use cpui::{
     Shortcut, Style, Ui, Waker, Window,
 };
 use highlight::{tokenize_code_line, TokenKind};
-use relay_core::protocol::{format_bytes, is_image_path};
+use relay_core::protocol::{format_bytes, is_image_path, sanitize_suggested_filename};
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
 };
@@ -175,6 +175,10 @@ struct ClipRelayApp {
     // Caches
     app_logo: Option<Bitmap>,
     thumb_cache: HashMap<String, Bitmap>,
+    items_version: u64,
+    filter_cache_sig: (FilterKind, String, u64),
+    cached_filtered_indices: Vec<usize>,
+    cached_filter_counts: [usize; 6],
     tree_cache_sig: (String, String, u64),
     tree_version: u64,
     cached_tree_rows: Vec<FlatTreeRow>,
@@ -244,6 +248,10 @@ impl ClipRelayApp {
             latest_normal_size: None,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
             thumb_cache: HashMap::new(),
+            items_version: 0,
+            filter_cache_sig: (FilterKind::All, String::new(), u64::MAX),
+            cached_filtered_indices: Vec::new(),
+            cached_filter_counts: [0; 6],
             tree_cache_sig: (String::new(), String::new(), u64::MAX),
             tree_version: 0,
             cached_tree_rows: Vec::new(),
@@ -295,9 +303,29 @@ impl ClipRelayApp {
         }
     }
 
-    fn filtered_item_indices(&self) -> Vec<usize> {
+    fn ensure_filtered_cache(&mut self) {
+        let sig = (self.filter_kind, self.search_query.clone(), self.items_version);
+        if self.filter_cache_sig == sig {
+            return;
+        }
+        let mut counts = [0usize; 6];
+        for it in &self.items {
+            counts[0] += 1;
+            match it.kind {
+                ItemKind::Archive | ItemKind::Code => counts[1] += 1,
+                ItemKind::Image => counts[2] += 1,
+                ItemKind::File => counts[3] += 1,
+                ItemKind::Text => counts[4] += 1,
+            }
+            if it.pinned {
+                counts[5] += 1;
+            }
+        }
+        self.cached_filter_counts = counts;
+
         let q = self.search_query.trim().to_lowercase();
-        self.items
+        self.cached_filtered_indices = self
+            .items
             .iter()
             .enumerate()
             .filter(|(_, it)| {
@@ -317,7 +345,8 @@ impl ClipRelayApp {
                     .any(|m| m.path.to_lowercase().contains(&q))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        self.filter_cache_sig = sig;
     }
 
     fn ensure_tree_cache(&mut self) {
@@ -341,9 +370,14 @@ impl ClipRelayApp {
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                AppEvent::Snapshot(snap) => {
-                    self.busy_count = self.busy_count.saturating_sub(1);
-                    self.apply_snapshot(snap);
+                AppEvent::Snapshot {
+                    payload,
+                    clears_busy,
+                } => {
+                    if clears_busy {
+                        self.busy_count = self.busy_count.saturating_sub(1);
+                    }
+                    self.apply_snapshot(payload);
                 }
                 AppEvent::ExportDone(out) => {
                     self.busy_count = self.busy_count.saturating_sub(1);
@@ -378,8 +412,11 @@ impl ClipRelayApp {
                     text,
                     is_error,
                     toast,
+                    clears_busy,
                 } => {
-                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if clears_busy {
+                        self.busy_count = self.busy_count.saturating_sub(1);
+                    }
                     self.status_text = text.clone();
                     self.status_is_error = is_error;
                     if toast {
@@ -393,6 +430,8 @@ impl ClipRelayApp {
     fn apply_snapshot(&mut self, snap: SnapshotPayload) {
         self.items = snap.items;
         self.stats = snap.stats;
+        self.items_version = self.items_version.wrapping_add(1);
+        self.tree_version = self.tree_version.wrapping_add(1);
         self.sync_thumb_cache();
 
         let valid_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
@@ -619,6 +658,7 @@ impl ClipRelayApp {
                     .cmp(&a.pinned)
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
+            self.items_version = self.items_version.wrapping_add(1);
             persist_pinned_async(Arc::clone(&self.core), item_id.to_string(), next);
         }
     }
@@ -845,15 +885,9 @@ impl ClipRelayApp {
     fn render_sidebar(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
-        let filtered = self.filtered_item_indices();
-        let counts: [usize; 6] = [
-            self.count_for_filter(FilterKind::All),
-            self.count_for_filter(FilterKind::Archive),
-            self.count_for_filter(FilterKind::Image),
-            self.count_for_filter(FilterKind::File),
-            self.count_for_filter(FilterKind::Text),
-            self.count_for_filter(FilterKind::Pinned),
-        ];
+        self.ensure_filtered_cache();
+        let counts = self.cached_filter_counts;
+        let filtered_len = self.cached_filtered_indices.len();
 
         ui.column()
             .fill()
@@ -983,7 +1017,7 @@ impl ClipRelayApp {
                 ui.separator();
 
                 // Virtualized queue list
-                if filtered.is_empty() {
+                if filtered_len == 0 {
                     ui.column().fill().center().p(20).gap(10).children(|ui| {
                         ui.row()
                             .size(44, 44)
@@ -1022,11 +1056,11 @@ impl ClipRelayApp {
                     let mut action_delete: Option<String> = None;
 
                     let list_resp = ui
-                        .list(filtered.len())
+                        .list(filtered_len)
                         .row_height(74.0)
                         .fill()
                         .show(|ui, row_idx| {
-                            let item_idx = filtered[row_idx];
+                            let item_idx = self.cached_filtered_indices[row_idx];
                             let item = &self.items[item_idx];
                             let is_selected =
                                 self.selected_id.as_deref() == Some(item.id.as_str());
@@ -1212,7 +1246,8 @@ impl ClipRelayApp {
                     if self.scroll_to_selected {
                         self.scroll_to_selected = false;
                         if let Some(sel) = self.selected_id.as_deref() {
-                            if let Some(row_idx) = filtered
+                            if let Some(row_idx) = self
+                                .cached_filtered_indices
                                 .iter()
                                 .position(|&item_idx| self.items[item_idx].id == sel)
                             {
@@ -1229,6 +1264,7 @@ impl ClipRelayApp {
                         self.toggle_pin(&id);
                     } else if let Some(id) = action_delete {
                         self.checked_ids.remove(&id);
+                        self.multipart = None;
                         self.busy_count += 1;
                         spawn_delete_item(
                             Arc::clone(&self.core),
@@ -1316,6 +1352,7 @@ impl ClipRelayApp {
                             .tooltip("清空所有未置顶记录（保留置顶项并立即缩容数据库）")
                             .clicked()
                         {
+                            self.multipart = None;
                             self.busy_count += 1;
                             spawn_clear_unpinned(
                                 Arc::clone(&self.core),
@@ -1544,13 +1581,17 @@ impl ClipRelayApp {
                                 .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
                                 .clicked()
                             {
-                                self.busy_count += 1;
-                                spawn_copy_native(
-                                    Arc::clone(&self.core),
-                                    item.id.clone(),
-                                    self.tx.clone(),
-                                    self.waker.clone(),
-                                );
+                                if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+                                    self.busy_count += 1;
+                                    spawn_copy_native(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                } else {
+                                    self.trigger_export_ai(Some(vec![item.id.clone()]));
+                                }
                             }
                             if ui
                                 .button("另存为")
@@ -1559,12 +1600,16 @@ impl ClipRelayApp {
                                 .tooltip("另存原始文件或归档到磁盘")
                                 .clicked()
                             {
+                                let suggested = sanitize_suggested_filename(
+                                    &item.title,
+                                    item.kind == ItemKind::Text,
+                                );
                                 self.pending_save_item_id = Some(item.id.clone());
                                 ui.show_file_dialog(
                                     "save-item",
                                     FileDialog::save_file()
                                         .title("另存为")
-                                        .file_name(&item.title),
+                                        .file_name(&suggested),
                                 );
                             }
                         });
@@ -1764,6 +1809,7 @@ impl ClipRelayApp {
                                     total_count,
                                     check_state,
                                 } => {
+                                    let mut box_changed = false;
                                     let (_, resp) = ui
                                         .row()
                                         .w_fill()
@@ -1790,11 +1836,13 @@ impl ClipRelayApp {
                                                 .indeterminate(mixed)
                                                 .changed()
                                             {
+                                                box_changed = true;
                                                 next_unchecked = Some(toggle_dir_unchecked(
                                                     &item.manifest,
                                                     &item.unchecked_paths,
                                                     full_path,
                                                     chk,
+                                                    &self.tree_filter,
                                                 ));
                                             }
 
@@ -1815,7 +1863,7 @@ impl ClipRelayApp {
                                                 .muted()
                                                 .tabular_nums(true);
                                         });
-                                    if resp.clicked() {
+                                    if !box_changed && resp.clicked() {
                                         toggle_collapse_dir = Some(full_path.clone());
                                     }
                                 }
@@ -1833,6 +1881,7 @@ impl ClipRelayApp {
                                     } else {
                                         t.muted.alpha(0.0)
                                     };
+                                    let mut box_changed = false;
                                     let (_, resp) = ui
                                         .row()
                                         .w_fill()
@@ -1846,6 +1895,7 @@ impl ClipRelayApp {
                                         .children_with_response(|ui| {
                                             let mut chk = *checked;
                                             if ui.checkbox(&mut chk, "").changed() {
+                                                box_changed = true;
                                                 let mut set: HashSet<String> =
                                                     item.unchecked_paths.iter().cloned().collect();
                                                 if chk {
@@ -1889,7 +1939,7 @@ impl ClipRelayApp {
                                                 .muted()
                                                 .tabular_nums(true);
                                         });
-                                    if resp.clicked() {
+                                    if !box_changed && resp.clicked() {
                                         preview_file_path = Some(full_path.clone());
                                     }
                                 }

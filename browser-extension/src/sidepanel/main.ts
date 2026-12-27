@@ -103,7 +103,7 @@ function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string):
   a.href = url
   a.download = fileName
   a.click()
-  setTimeout(() => URL.revokeObjectURL(url), 1000)
+  setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }
 
 function updateMultipartBanner(): void {
@@ -256,10 +256,7 @@ function itemTypeIcon(item: WorkbenchItem): string {
   return '📄'
 }
 
-function renderFileList(): void {
-  const container = $('file-list')
-  container.replaceChildren()
-
+function syncWorkbenchSummary(): void {
   const checked = items.filter((i) => !uncheckedIds.has(i.id))
   const totalBytes = checked.reduce((sum, i) => sum + i.bytes.byteLength, 0)
   const mediaCount = checked.filter((i) => i.isBinary).length
@@ -275,6 +272,12 @@ function renderFileList(): void {
   } else {
     banner.classList.add('hidden')
   }
+}
+
+function renderFileList(): void {
+  const container = $('file-list')
+  container.replaceChildren()
+  syncWorkbenchSummary()
 
   if (items.length === 0) {
     const empty = document.createElement('div')
@@ -295,7 +298,7 @@ function renderFileList(): void {
     cb.addEventListener('change', () => {
       if (cb.checked) uncheckedIds.delete(item.id)
       else uncheckedIds.add(item.id)
-      renderFileList()
+      syncWorkbenchSummary()
     })
 
     const meta = document.createElement('div')
@@ -454,7 +457,7 @@ async function handleClipboardQuickInject(): Promise<void> {
       }
     }
 
-    if (!txt || !txt.trim()) {
+    if (!txt?.trim()) {
       setStatus('剪贴板为空，请先从 ClipRelay 中转站或 IDE 复制内容')
       return
     }
@@ -513,6 +516,7 @@ async function handleClipboardQuickInject(): Promise<void> {
     const bytes = new TextEncoder().encode(txt)
     await injectAttachmentsIntoActiveTab([{ fileName, mimeType: getMimeType(fileName), bytes }], fileName, 'Text')
   } catch (err) {
+    updateMultipartBanner()
     setStatus(`❌ 剪贴板解析失败：${err instanceof Error ? err.message : String(err)}`)
   } finally {
     btn.disabled = false
@@ -529,7 +533,7 @@ async function handleReadClipboardIntoWorkbench(): Promise<void> {
     return
   }
 
-  if (!txt || !txt.trim()) {
+  if (!txt?.trim()) {
     setStatus('剪贴板为空')
     return
   }
@@ -545,6 +549,7 @@ async function handleReadClipboardIntoWorkbench(): Promise<void> {
       setStatus('未识别为归档或 BlockClip 多文件格式，可点「作为单文件加入列表」或转到「长文本转文件」')
     }
   } catch (err) {
+    updateMultipartBanner()
     setStatus(`❌ 解析失败：${err instanceof Error ? err.message : String(err)}`)
   }
 }

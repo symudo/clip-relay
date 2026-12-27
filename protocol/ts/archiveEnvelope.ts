@@ -238,13 +238,15 @@ export function probeArchiveEnvelope(text: string): ArchiveProbeResult {
       !parsed.id ||
       typeof parsed.name !== 'string' ||
       !parsed.name ||
-      typeof parsed.part !== 'number' ||
-      typeof parsed.total !== 'number' ||
-      parsed.part < 1 ||
-      parsed.total < 1 ||
-      parsed.part > parsed.total ||
-      typeof parsed.rawSize !== 'number' ||
-      parsed.rawSize < 0 ||
+      !Number.isInteger(parsed.part) ||
+      !Number.isInteger(parsed.total) ||
+      parsed.part! < 1 ||
+      parsed.total! < 1 ||
+      parsed.part! > parsed.total! ||
+      parsed.total! > 512 ||
+      !Number.isInteger(parsed.rawSize) ||
+      parsed.rawSize! < 0 ||
+      parsed.rawSize! > 512 * 1024 * 1024 ||
       typeof parsed.sha256 !== 'string' ||
       !/^[0-9a-f]{64}$/i.test(parsed.sha256)
     ) {
@@ -256,9 +258,9 @@ export function probeArchiveEnvelope(text: string): ArchiveProbeResult {
         v: 1,
         id: parsed.id,
         name: parsed.name,
-        part: parsed.part,
-        total: parsed.total,
-        rawSize: parsed.rawSize,
+        part: parsed.part!,
+        total: parsed.total!,
+        rawSize: parsed.rawSize!,
         sha256: parsed.sha256.toLowerCase(),
         files: typeof parsed.files === 'number' ? parsed.files : undefined,
         mediaCount: typeof parsed.mediaCount === 'number' ? parsed.mediaCount : undefined
@@ -306,10 +308,34 @@ export async function decodeSinglePartArchive(text: string): Promise<{
 interface PendingTransfer {
   header: ArchiveEnvelopeHeader
   parts: Map<number, Uint8Array>
+  updatedAt: number
 }
+
+const MAX_PENDING_TRANSFERS = 4
+const PENDING_TRANSFER_TTL_MS = 10 * 60 * 1000
 
 export class ArchivePartReassembler {
   private readonly pending = new Map<string, PendingTransfer>()
+
+  private pruneStale(now: number): void {
+    for (const [id, entry] of this.pending) {
+      if (now - entry.updatedAt >= PENDING_TRANSFER_TTL_MS) {
+        this.pending.delete(id)
+      }
+    }
+    while (this.pending.size >= MAX_PENDING_TRANSFERS) {
+      let oldestId: string | null = null
+      let oldestAt = Number.POSITIVE_INFINITY
+      for (const [id, entry] of this.pending) {
+        if (entry.updatedAt < oldestAt) {
+          oldestAt = entry.updatedAt
+          oldestId = id
+        }
+      }
+      if (!oldestId) break
+      this.pending.delete(oldestId)
+    }
+  }
 
   public async pushText(text: string): Promise<ReassemblyProgress> {
     const parsed = parseArchivePart(text)
@@ -318,10 +344,16 @@ export class ArchivePartReassembler {
 
   public async pushPart(parsed: ParsedArchivePart): Promise<ReassemblyProgress> {
     const { header, chunkBytes } = parsed
+    const now = Date.now()
+    if (!this.pending.has(header.id)) {
+      this.pruneStale(now)
+    }
     let entry = this.pending.get(header.id)
     if (!entry || entry.header.sha256 !== header.sha256 || entry.header.total !== header.total) {
-      entry = { header, parts: new Map() }
+      entry = { header, parts: new Map(), updatedAt: now }
       this.pending.set(header.id, entry)
+    } else {
+      entry.updatedAt = now
     }
     entry.parts.set(header.part, chunkBytes)
 

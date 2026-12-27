@@ -347,10 +347,21 @@
     return root
   }
 
-  function collectSubtreePaths(dirNode, out = []) {
-    for (const f of dirNode.files) out.push(f.path)
-    for (const sub of dirNode.dirs.values()) collectSubtreePaths(sub, out)
-    return out
+  function computeTreeCounts(dirNode, uncheckedSet) {
+    let checked = 0
+    let total = 0
+    for (const f of dirNode.files) {
+      total += 1
+      if (!uncheckedSet.has(f.path)) checked += 1
+    }
+    for (const sub of dirNode.dirs.values()) {
+      const counts = computeTreeCounts(sub, uncheckedSet)
+      checked += counts.checked
+      total += counts.total
+    }
+    dirNode.checkedCount = checked
+    dirNode.totalCount = total
+    return { checked, total }
   }
 
   function renderTreeRows(dirNode, depth, uncheckedSet, activeEntryPath, rows) {
@@ -358,9 +369,9 @@
     const sortedFiles = [...dirNode.files].sort((a, b) => a.fileName.localeCompare(b.fileName))
 
     for (const dir of sortedDirs) {
-      const allPaths = collectSubtreePaths(dir)
-      const checkedCount = allPaths.filter((p) => !uncheckedSet.has(p)).length
-      const checkState = checkedCount === 0 ? 'none' : checkedCount === allPaths.length ? 'all' : 'mixed'
+      const checkedCount = dir.checkedCount || 0
+      const totalCount = dir.totalCount || 0
+      const checkState = checkedCount === 0 ? 'none' : checkedCount === totalCount ? 'all' : 'mixed'
       const collapsed = state.collapsedDirs.has(dir.fullPath)
       const pad = 6 + depth * 16
       rows.push(`
@@ -369,7 +380,7 @@
           <input class="queue-check" type="checkbox" data-dir-check="${escapeHtml(dir.fullPath)}" data-check-state="${checkState}" ${checkState === 'all' ? 'checked' : ''} />
           ${ICONS.folder}
           <span class="tree-name tree-folder-name">${escapeHtml(dir.name)}</span>
-          <span class="tree-size">${checkedCount}/${allPaths.length}</span>
+          <span class="tree-size">${checkedCount}/${totalCount}</span>
         </div>
       `)
       if (!collapsed) {
@@ -488,7 +499,7 @@
     const highlightEnabled = lines.length <= 1500
     const rowsHtml = lines
       .map((line, i) => {
-        const rendered = highlightEnabled ? highlightLine(line, p.lang) : escapeHtml(line)
+        const rendered = highlightEnabled && line.length <= 2000 ? highlightLine(line, p.lang) : escapeHtml(line)
         return `<tr><td class="code-ln">${i + 1}</td><td class="code-src">${rendered || ' '}</td></tr>`
       })
       .join('')
@@ -526,6 +537,7 @@
     const tf = state.treeFilter.trim().toLowerCase()
     const filteredEntries = tf ? item.manifest.filter((m) => m.path.toLowerCase().includes(tf)) : item.manifest
     const tree = buildFileTree(filteredEntries)
+    computeTreeCounts(tree, uncheckedSet)
     const rows = []
     const activeEntryPath =
       state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
@@ -751,8 +763,12 @@
     }
   }
 
+  let settingsPersistChain = Promise.resolve()
+
   function persistSettings(enforceRetention = false) {
-    invoke('update_settings', { settings: state.settings, enforceRetention })
+    const snapshot = { ...state.settings }
+    settingsPersistChain = settingsPersistChain
+      .then(() => invoke('update_settings', { settings: snapshot, enforceRetention }))
       .then((snap) => {
         if (snap) applySnapshot(snap)
       })
@@ -790,6 +806,7 @@
         if (state.searchQuery.trim()) {
           state.searchQuery = ''
           el.searchInput.value = ''
+          el.searchClear.classList.add('hidden')
         }
       }
       state.selectedId = snap.selectId
@@ -822,6 +839,8 @@
     }
   }
 
+  const BUSY_ERROR_SENTINEL = Symbol('busy-error')
+
   async function runBusy(label, fn) {
     if (label) setStatus(label, false)
     setBusy(1)
@@ -831,7 +850,7 @@
       const msg = String(err)
       setStatus(msg, true)
       showToast(msg, true)
-      return null
+      return BUSY_ERROR_SENTINEL
     } finally {
       setBusy(-1)
     }
@@ -839,13 +858,13 @@
 
   async function triggerIngestClipboard() {
     const snap = await runBusy('正在读取系统剪贴板…', () => invoke('ingest_clipboard'))
-    if (snap) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
+    if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
   }
 
   async function triggerExport(itemIds) {
     if (!itemIds || itemIds.length === 0) return
     const res = await runBusy('正在封装并写入剪贴板…', () => invoke('export_ai', { itemIds }))
-    if (!res) return
+    if (!res || res === BUSY_ERROR_SENTINEL) return
     setStatus(res.status, false)
     showToast(res.status, false)
     if (res.parts.length > 1) {
@@ -947,6 +966,7 @@
     el.btnFolder.addEventListener('click', async () => {
       closeAddMenu()
       const snap = await runBusy('等待选择项目文件夹…', () => invoke('pick_folder_and_ingest'))
+      if (snap === BUSY_ERROR_SENTINEL) return
       if (snap) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
       else setStatus('已取消选择', false)
     })
@@ -954,6 +974,7 @@
     el.btnFiles.addEventListener('click', async () => {
       closeAddMenu()
       const snap = await runBusy('等待选择文件…', () => invoke('pick_files_and_ingest'))
+      if (snap === BUSY_ERROR_SENTINEL) return
       if (snap) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
       else setStatus('已取消选择', false)
     })
@@ -974,8 +995,9 @@
     })
 
     el.btnClear.addEventListener('click', async () => {
+      state.multipart = null
       const snap = await runBusy('正在清空未置顶记录…', () => invoke('clear_unpinned'))
-      if (snap) applySnapshot(snap, { toastOnSuccess: true })
+      if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap, { toastOnSuccess: true })
     })
 
     // 顶栏深浅主题一键切换（手动覆盖并记住）
@@ -1076,8 +1098,9 @@
       }
       if (act === 'delete') {
         state.checkedIds.delete(id)
+        state.multipart = null
         const snap = await runBusy('正在删除…', () => invoke('delete_item', { itemId: id }))
-        if (snap) applySnapshot(snap)
+        if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap)
         return
       }
 
@@ -1087,7 +1110,8 @@
         state.collapsedDirs.clear()
         state.treeFilter = ''
         state.activePreview = null
-        renderQueue()
+        el.queueList.querySelectorAll('.queue-card.selected').forEach((n) => n.classList.remove('selected'))
+        card.classList.add('selected')
         renderInspector()
         persistSettings(false)
         requestDefaultPreviewForSelected()
@@ -1112,8 +1136,12 @@
       const item = selectedItem()
 
       if (ev.target.closest('#btn-copy-native') && item) {
+        if (item.kind !== 'image' && item.kind !== 'text') {
+          await triggerExport([item.id])
+          return
+        }
         const msg = await runBusy('正在按原生格式复制…', () => invoke('copy_native', { itemId: item.id }))
-        if (msg) {
+        if (msg && msg !== BUSY_ERROR_SENTINEL) {
           setStatus(msg, false)
           showToast(msg, false)
         }
@@ -1122,7 +1150,7 @@
 
       if (ev.target.closest('#btn-save-as') && item) {
         const msg = await runBusy('正在保存…', () => invoke('save_item_dialog', { itemId: item.id }))
-        if (msg) {
+        if (msg && msg !== BUSY_ERROR_SENTINEL) {
           setStatus(msg, false)
           showToast(msg, false)
         }
@@ -1176,9 +1204,10 @@
       const dirCheck = ev.target.closest('input[data-dir-check]')
       if (dirCheck) {
         const prefix = `${dirCheck.dataset.dirCheck}/`
+        const tf = state.treeFilter.trim().toLowerCase()
         const next = new Set(item.uncheckedPaths)
         for (const m of item.manifest) {
-          if (m.path.startsWith(prefix)) {
+          if (m.path.startsWith(prefix) && (!tf || m.path.toLowerCase().includes(tf))) {
             if (dirCheck.checked) next.delete(m.path)
             else next.add(m.path)
           }

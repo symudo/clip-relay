@@ -47,5 +47,7 @@
   "Copying selected files...": "Copying selected files...",
   "Scanning folder files for Clip Stack...": "Scanning folder files for Clip Stack...",
   "Formatting and copying Clip Stack...": "Formatting and copying Clip Stack...",
-  "Scanning files ({0} found)...": "Scanning files ({0} found)..."
+  "Scanning files ({0} found)...": "Scanning files ({0} found)...",
+  "No file or folder selected.": "No file or folder selected.",
+  "Clip stack is empty.": "Clip stack is empty."
 }

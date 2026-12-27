@@ -262,9 +262,12 @@ function countFileNameMentions(
   let hits = 0
 
   try {
-    const attrSel = `[title*="${escapeCssAttr(stem)}" i], [aria-label*="${escapeCssAttr(stem)}" i]`
-    for (const el of Array.from(scope.querySelectorAll(attrSel))) {
-      if (!isExcludedNode(el, editor, allowInsideEditor)) hits++
+    const attrQuery = stem.length >= 4 ? stem : needle
+    if (attrQuery.length >= 3) {
+      const attrSel = `[title*="${escapeCssAttr(attrQuery)}" i], [aria-label*="${escapeCssAttr(attrQuery)}" i]`
+      for (const el of Array.from(scope.querySelectorAll(attrSel))) {
+        if (!isExcludedNode(el, editor, allowInsideEditor)) hits++
+      }
     }
   } catch {}
 
@@ -387,7 +390,7 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
       watcher.cancel()
       continue
     }
-    setTimeout(() => attempt.release(), 800)
+    setTimeout(() => attempt.release(), 5000)
 
     const confirmed = await watcher.promise
     if (confirmed) {
@@ -438,7 +441,7 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
     })
     if (res.ok) {
       injectedCount++
-      if (!winningChannel && res.strategy) winningChannel = res.strategy
+      if (res.strategy) winningChannel = res.strategy
     } else {
       lastError = res.error
     }

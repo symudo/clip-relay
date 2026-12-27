@@ -58,14 +58,13 @@ export async function buildRestoreAttachments(
 
   if (mode === 'zip') {
     if (prebuiltZipBytes && !customName) {
-      const name =
-        prebuiltZipName && prebuiltZipName.toLowerCase().endsWith('.zip')
-          ? prebuiltZipName
-          : inferArchiveFileName(
-              files.map((f) => f.relativePath),
-              '.zip',
-              prebuiltZipName || ''
-            ).fileName
+      const name = prebuiltZipName?.toLowerCase().endsWith('.zip')
+        ? prebuiltZipName
+        : inferArchiveFileName(
+            files.map((f) => f.relativePath),
+            '.zip',
+            prebuiltZipName || ''
+          ).fileName
       return {
         attachments: [{ fileName: name, mimeType: 'application/zip', bytes: prebuiltZipBytes }],
         summary: `完整目录树 ZIP (${files.length} 文件${mediaFiles.length > 0 ? `，含 ${mediaFiles.length} 媒体/非文本` : ''})`,

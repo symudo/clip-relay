@@ -1164,13 +1164,15 @@ export function activate(context: vscode.ExtensionContext) {
               vscode.window.showWarningMessage('未找到可打包的文件')
               return
             }
-            const res = await exportUrisAsArchiveEnvelope(collected.files, maxBytes)
+            const res = await exportUrisAsArchiveEnvelope(collected.files, maxBytes, token)
+            if (!res || token.isCancellationRequested) return
             await vscode.env.clipboard.writeText(res.envelopeText)
             const mediaInfo = res.mediaCount > 0 ? `，含 ${res.mediaCount} 个图片/非文本` : ''
             vscode.window.showInformationMessage(
               `✅ 已复制完整归档 ${res.archiveName}（${res.fileCount} 文件${mediaInfo} · ZIP ${formatBytes(res.zipBytesLength)}），可粘贴到 ClipRelay 或 AI 网页`
             )
           } catch (err) {
+            if (token.isCancellationRequested || getErrorMessage(err) === 'CANCELLED') return
             vscode.window.showErrorMessage(`ClipRelay 归档打包失败: ${getErrorMessage(err)}`)
           }
         }
@@ -1188,16 +1190,27 @@ export function activate(context: vscode.ExtensionContext) {
       }
       const { sizeMB } = getMaxContentConfig()
       const maxBytes = sizeMB > 0 ? sizeMB * 1024 * 1024 : 50 * 1024 * 1024
-      try {
-        const res = await exportStackItemsAsArchiveEnvelope(items, maxBytes)
-        await vscode.env.clipboard.writeText(res.envelopeText)
-        const mediaInfo = res.mediaCount > 0 ? `，含 ${res.mediaCount} 个图片/非文本` : ''
-        vscode.window.showInformationMessage(
-          `✅ 已复制暂存栈完整归档 ${res.archiveName}（${res.fileCount} 文件${mediaInfo} · ZIP ${formatBytes(res.zipBytesLength)}）`
-        )
-      } catch (err) {
-        vscode.window.showErrorMessage(`ClipRelay 暂存栈打包失败: ${getErrorMessage(err)}`)
-      }
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: 'ClipRelay: 正在打包暂存栈完整归档…',
+          cancellable: true
+        },
+        async (_progress, token) => {
+          try {
+            const res = await exportStackItemsAsArchiveEnvelope(items, maxBytes, token)
+            if (!res || token.isCancellationRequested) return
+            await vscode.env.clipboard.writeText(res.envelopeText)
+            const mediaInfo = res.mediaCount > 0 ? `，含 ${res.mediaCount} 个图片/非文本` : ''
+            vscode.window.showInformationMessage(
+              `✅ 已复制暂存栈完整归档 ${res.archiveName}（${res.fileCount} 文件${mediaInfo} · ZIP ${formatBytes(res.zipBytesLength)}）`
+            )
+          } catch (err) {
+            if (token.isCancellationRequested || getErrorMessage(err) === 'CANCELLED') return
+            vscode.window.showErrorMessage(`ClipRelay 暂存栈打包失败: ${getErrorMessage(err)}`)
+          }
+        }
+      )
     }
   )
 

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
+use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -11,6 +12,10 @@ pub const ARCHIVE_START_MARKER: &str = "<<<CLIP-RELAY-ARCHIVE-V1>>>";
 pub const ARCHIVE_END_MARKER: &str = "<<<END-CLIP-RELAY-ARCHIVE-V1>>>";
 pub const DEFAULT_ARCHIVE_MAX_BYTES: usize = 50 * 1024 * 1024;
 pub const DEFAULT_PART_RAW_BYTES: usize = 6 * 1024 * 1024;
+pub const DEFAULT_MAX_EXTRACT_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PENDING_REASSEMBLIES: usize = 4;
+const PENDING_REASSEMBLY_TTL: Duration = Duration::from_secs(600);
+const MAX_REASSEMBLY_RAW_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArchiveEnvelopeHeader {
@@ -147,12 +152,60 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
     ) {
         return true;
     }
-    if (base.contains("secret") || base.contains("credential") || base.contains("private_key"))
-        && matches!(ext, "json" | "yaml" | "yml" | "toml" | "ini" | "txt")
+    if (base.contains("secret")
+        || base.contains("credential")
+        || base.contains("private_key")
+        || base.contains("private-key"))
+        && (ext.is_empty()
+            || matches!(
+                ext,
+                "json" | "yaml" | "yml" | "toml" | "ini" | "txt" | "conf" | "cfg" | "env"
+            ))
     {
         return true;
     }
     false
+}
+
+/// Sanitize a suggested filename for Windows/cross-platform Save dialogs.
+pub fn sanitize_suggested_filename(raw: &str, is_plain_text: bool) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if (c as u32) < 0x20 => '_',
+            _ => c,
+        })
+        .take(96)
+        .collect();
+    cleaned = cleaned.trim().trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        cleaned = if is_plain_text {
+            "snippet".to_string()
+        } else {
+            "clip-relay-item".to_string()
+        };
+    }
+    if is_plain_text && !cleaned.contains('.') {
+        cleaned.push_str(".txt");
+    }
+    cleaned
+}
+
+/// Safely truncate UTF-8 byte slice to at most `max_bytes` without splitting a multi-byte char.
+pub fn truncate_utf8_preview(bytes: &[u8], max_bytes: usize) -> (String, bool) {
+    if bytes.len() <= max_bytes {
+        return (String::from_utf8_lossy(bytes).into_owned(), false);
+    }
+    let mut cut = max_bytes;
+    // Back up past any UTF-8 continuation bytes (0b10xx_xxxx) to land on a char boundary.
+    while cut > 0 && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        cut -= 1;
+    }
+    if cut == 0 {
+        cut = max_bytes;
+    }
+    (String::from_utf8_lossy(&bytes[..cut]).into_owned(), true)
 }
 
 pub fn infer_mime(rel_path: &str) -> &'static str {
@@ -167,6 +220,7 @@ pub fn infer_mime(rel_path: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
         "bmp" => "image/bmp",
         "ico" => "image/x-icon",
         "svg" => "image/svg+xml",
@@ -477,21 +531,47 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
 }
 
 pub fn extract_zip_entry(zip_bytes: &[u8], target_path: &str) -> Result<Vec<u8>, String> {
+    let (bytes, truncated) =
+        extract_zip_entry_limited(zip_bytes, target_path, DEFAULT_MAX_EXTRACT_BYTES)?;
+    if truncated {
+        return Err(format!(
+            "归档内文件 {} 解压体积超过安全上限 ({})",
+            normalize_rel_path(target_path),
+            format_bytes(DEFAULT_MAX_EXTRACT_BYTES)
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read at most `max_bytes` from a single ZIP entry without trusting the header's `uncompressed_size`.
+/// Returns `(bytes, truncated)` where `truncated == true` means the entry exceeded `max_bytes`.
+pub fn extract_zip_entry_limited(
+    zip_bytes: &[u8],
+    target_path: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool), String> {
     let want = normalize_rel_path(target_path);
     let reader = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|e| format!("zip entry #{i} error: {e}"))?;
         if file.is_dir() {
             continue;
         }
         if normalize_rel_path(file.name()) == want {
-            let mut out = Vec::with_capacity(file.size() as usize);
-            file.read_to_end(&mut out)
+            let cap = (file.size() as usize).min(max_bytes).min(1024 * 1024);
+            let mut out = Vec::with_capacity(cap);
+            let limit = (max_bytes as u64).saturating_add(1);
+            file.take(limit)
+                .read_to_end(&mut out)
                 .map_err(|e| format!("failed reading {want}: {e}"))?;
-            return Ok(out);
+            let truncated = out.len() > max_bytes;
+            if truncated {
+                out.truncate(max_bytes);
+            }
+            return Ok((out, truncated));
         }
     }
     Err(format!("entry not found in archive: {want}"))
@@ -500,9 +580,10 @@ pub fn extract_zip_entry(zip_bytes: &[u8], target_path: &str) -> Result<Vec<u8>,
 pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, String> {
     let reader = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
-    let mut entries = Vec::with_capacity(archive.len());
+    let mut entries = Vec::with_capacity(archive.len().min(4096));
+    let mut total_extracted = 0usize;
     for i in 0..archive.len() {
-        let mut file = archive
+        let file = archive
             .by_index(i)
             .map_err(|e| format!("zip entry #{i} error: {e}"))?;
         if file.is_dir() {
@@ -512,9 +593,20 @@ pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, S
         if clean.is_empty() {
             continue;
         }
-        let mut data = Vec::with_capacity(file.size() as usize);
-        file.read_to_end(&mut data)
+        let remaining = DEFAULT_MAX_EXTRACT_BYTES.saturating_sub(total_extracted);
+        let cap = (file.size() as usize).min(remaining).min(1024 * 1024);
+        let mut data = Vec::with_capacity(cap);
+        let limit = (remaining as u64).saturating_add(1);
+        file.take(limit)
+            .read_to_end(&mut data)
             .map_err(|e| format!("read {clean}: {e}"))?;
+        if data.len() > remaining {
+            return Err(format!(
+                "归档总解压体积超过安全上限 ({})，已拦截防内存溢出",
+                format_bytes(DEFAULT_MAX_EXTRACT_BYTES)
+            ));
+        }
+        total_extracted = total_extracted.saturating_add(data.len());
         entries.push(ZipBuildEntry {
             relative_path: clean,
             bytes: data,
@@ -643,19 +735,51 @@ pub fn decode_single_part_archive(text: &str) -> Result<(ArchiveEnvelopeHeader, 
 
 #[derive(Default)]
 pub struct ArchiveReassembler {
-    pending: HashMap<String, (ArchiveEnvelopeHeader, BTreeMap<usize, Vec<u8>>)>,
+    pending: HashMap<String, (ArchiveEnvelopeHeader, BTreeMap<usize, Vec<u8>>, Instant)>,
 }
 
 impl ArchiveReassembler {
+    fn prune_stale(&mut self) {
+        let now = Instant::now();
+        self.pending
+            .retain(|_, (_, _, updated)| now.duration_since(*updated) < PENDING_REASSEMBLY_TTL);
+        while self.pending.len() >= MAX_PENDING_REASSEMBLIES {
+            if let Some(oldest_key) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, (_, _, updated))| *updated)
+                .map(|(k, _)| k.clone())
+            {
+                self.pending.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn push_text(&mut self, text: &str) -> Result<ReassemblyProgress, String> {
         let parsed = parse_archive_part(text)?;
         let header = parsed.header;
+        if header.raw_size > MAX_REASSEMBLY_RAW_BYTES || header.total > 512 {
+            return Err(format!(
+                "分片归档声明体积或分片数超限 ({} · {} 片)",
+                format_bytes(header.raw_size),
+                header.total
+            ));
+        }
+
+        if !self.pending.contains_key(&header.id) {
+            self.prune_stale();
+        }
+        let now = Instant::now();
         let entry = self
             .pending
             .entry(header.id.clone())
-            .or_insert_with(|| (header.clone(), BTreeMap::new()));
+            .or_insert_with(|| (header.clone(), BTreeMap::new(), now));
         if entry.0.sha256 != header.sha256 || entry.0.total != header.total {
-            *entry = (header.clone(), BTreeMap::new());
+            *entry = (header.clone(), BTreeMap::new(), now);
+        } else {
+            entry.2 = now;
         }
         entry.1.insert(header.part, parsed.chunk_bytes);
 
@@ -675,7 +799,7 @@ impl ArchiveReassembler {
             });
         }
 
-        let (hdr, parts_map) = self.pending.remove(&header.id).unwrap();
+        let (hdr, parts_map, _) = self.pending.remove(&header.id).unwrap();
         let actual_total: usize = parts_map.values().map(|chunk| chunk.len()).sum();
         if actual_total != hdr.raw_size {
             return Err(format!(

@@ -271,7 +271,7 @@ export function estimateBlockClipForChat(
 }
 
 export function parseBlockClipText(rawText: string): ParsedBlockFile[] {
-  if (!rawText || !rawText.trim()) return []
+  if (!rawText?.trim()) return []
   const normalizedText = rawText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   const lines = normalizedText.split('\n')
   const results: ParsedBlockFile[] = []
@@ -288,7 +288,7 @@ export function parseBlockClipText(rawText: string): ParsedBlockFile[] {
   let codeLines: string[] = []
 
   function finalizeCurrentFile(): void {
-    if (!currentFile || !currentFile.relativePath) {
+    if (!currentFile?.relativePath) {
       currentFile = null
       inCodeBlock = false
       fenceEndRegex = null

@@ -1,3 +1,4 @@
+import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import * as vscode from 'vscode'
 import { DEFAULT_ARCHIVE_MAX_BYTES, encodeArchiveParts } from '../../../protocol/ts/archiveEnvelope'
@@ -8,6 +9,8 @@ import { detectBinaryBytes, isMediaPath } from '../../../protocol/ts/zipReader'
 import type { ClipItem } from './clipStack'
 import { normalizePathKey } from './formatter'
 
+const deflateRawAsync = promisify(zlib.deflateRaw)
+
 export interface ArchiveExportResult {
   envelopeText: string
   archiveName: string
@@ -17,7 +20,8 @@ export interface ArchiveExportResult {
 }
 
 function getRelativePathForUri(uri: vscode.Uri): string {
-  const rel = vscode.workspace.asRelativePath(uri, false)
+  const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
+  const rel = vscode.workspace.asRelativePath(uri, multiRoot)
   return normalizePath(rel || uri.fsPath.split(/[/\\]/).pop() || 'file.bin')
 }
 
@@ -61,8 +65,9 @@ async function readUriBytesDirtyFirst(
 
 export async function exportUrisAsArchiveEnvelope(
   uris: vscode.Uri[],
-  maxBytes = DEFAULT_ARCHIVE_MAX_BYTES
-): Promise<ArchiveExportResult> {
+  maxBytes = DEFAULT_ARCHIVE_MAX_BYTES,
+  token?: vscode.CancellationToken
+): Promise<ArchiveExportResult | null> {
   const entries: ZipInputEntry[] = []
   const seen = new Set<string>()
   let runningRaw = 0
@@ -70,6 +75,7 @@ export async function exportUrisAsArchiveEnvelope(
   const overflowMsg = `归档原始体积超过上限 ${formatBytes(maxBytes)}，请减少文件或调大设置上限`
 
   for (const uri of uris) {
+    if (token?.isCancellationRequested) return null
     const rel = getRelativePathForUri(uri)
     if (!rel || seen.has(rel)) continue
     const bytes = await readUriBytesDirtyFirst(uri, maxBytes - runningRaw, overflowMsg)
@@ -80,17 +86,20 @@ export async function exportUrisAsArchiveEnvelope(
     entries.push({ relativePath: rel, content: bytes })
   }
 
+  if (token?.isCancellationRequested) return null
   if (entries.length === 0) {
     throw new Error('未收集到可打包的文件')
   }
 
   const zip = await buildZipArchive(entries, {
-    deflateRaw: (raw) => {
-      const buf = zlib.deflateRawSync(raw, { level: 6 })
+    deflateRaw: async (raw) => {
+      if (token?.isCancellationRequested) throw new Error('CANCELLED')
+      const buf = (await deflateRawAsync(raw, { level: 6 })) as Buffer
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     }
   })
 
+  if (token?.isCancellationRequested) return null
   const { fileName } = inferArchiveFileName(
     entries.map((e) => e.relativePath),
     '.zip'
@@ -114,8 +123,9 @@ export async function exportUrisAsArchiveEnvelope(
 
 export async function exportStackItemsAsArchiveEnvelope(
   items: ClipItem[],
-  maxBytes = DEFAULT_ARCHIVE_MAX_BYTES
-): Promise<ArchiveExportResult> {
+  maxBytes = DEFAULT_ARCHIVE_MAX_BYTES,
+  token?: vscode.CancellationToken
+): Promise<ArchiveExportResult | null> {
   const entries: ZipInputEntry[] = []
   const snippetBuckets = new Map<string, string[]>()
   const binaryEntries = new Map<string, Uint8Array>()
@@ -123,6 +133,7 @@ export async function exportStackItemsAsArchiveEnvelope(
   const overflowMsg = `暂存栈总大小超过上限 ${formatBytes(maxBytes)}`
 
   for (const item of items) {
+    if (token?.isCancellationRequested) return null
     const rel = normalizePath(item.relativePath)
     if (!rel) continue
 
@@ -155,16 +166,20 @@ export async function exportStackItemsAsArchiveEnvelope(
     }
   }
 
+  if (token?.isCancellationRequested) return null
   if (entries.length === 0) {
     throw new Error('暂存栈为空或无可读取文件')
   }
 
   const zip = await buildZipArchive(entries, {
-    deflateRaw: (raw) => {
-      const buf = zlib.deflateRawSync(raw, { level: 6 })
+    deflateRaw: async (raw) => {
+      if (token?.isCancellationRequested) throw new Error('CANCELLED')
+      const buf = (await deflateRawAsync(raw, { level: 6 })) as Buffer
       return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     }
   })
+
+  if (token?.isCancellationRequested) return null
 
   const { fileName } = inferArchiveFileName(
     entries.map((e) => e.relativePath),

@@ -208,7 +208,12 @@ export function isMediaPath(relPath: string): boolean {
   return MEDIA_EXTS.has(ext)
 }
 
-async function defaultBrowserInflateRaw(bytes: Uint8Array): Promise<Uint8Array> {
+const DEFAULT_MAX_ZIP_EXTRACT_BYTES = 128 * 1024 * 1024
+
+async function defaultBrowserInflateRaw(
+  bytes: Uint8Array,
+  maxBytes = DEFAULT_MAX_ZIP_EXTRACT_BYTES
+): Promise<Uint8Array> {
   if (typeof DecompressionStream !== 'function') {
     throw new Error('DecompressionStream("deflate-raw") is unavailable in this runtime; pass options.inflateRaw')
   }
@@ -218,15 +223,22 @@ async function defaultBrowserInflateRaw(bytes: Uint8Array): Promise<Uint8Array> 
   const reader = ds.readable.getReader()
   const chunks: Uint8Array[] = []
   let totalLen = 0
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) break
-    if (value) {
-      chunks.push(value)
-      totalLen += value.byteLength
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      if (value) {
+        totalLen += value.byteLength
+        if (totalLen > maxBytes) {
+          await reader.cancel().catch(() => {})
+          throw new Error(`ZIP entry decompressed size exceeds safety limit (${maxBytes} bytes)`)
+        }
+        chunks.push(value)
+      }
     }
+  } finally {
+    await writePromise.catch(() => {})
   }
-  await writePromise
   const merged = new Uint8Array(totalLen)
   let offset = 0
   for (const chunk of chunks) {
@@ -249,11 +261,14 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
   }
   const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength)
 
-  // Locate End of Central Directory record (EOCD: 0x06054b50)
+  // Locate End of Central Directory record (EOCD: 0x06054b50) with comment length check
   const minPos = Math.max(0, zipBytes.byteLength - 65557)
   let eocdPos = -1
   for (let pos = zipBytes.byteLength - 22; pos >= minPos; pos--) {
-    if (view.getUint32(pos, true) === 0x06054b50) {
+    if (
+      view.getUint32(pos, true) === 0x06054b50 &&
+      view.getUint16(pos + 20, true) === zipBytes.byteLength - (pos + 22)
+    ) {
       eocdPos = pos
       break
     }
@@ -269,9 +284,10 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     throw new Error('Invalid ZIP: central directory out of bounds')
   }
 
-  const inflateFn = options.inflateRaw ?? defaultBrowserInflateRaw
+  const customInflate = options.inflateRaw
   const verifyCrc = options.verifyCrc !== false
   const out: ExtractedZipFile[] = []
+  let totalExtractedBytes = 0
 
   let cursor = centralOffset
   for (let i = 0; i < totalEntries; i++) {
@@ -306,15 +322,31 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
       throw new Error(`ZIP entry data out of bounds: ${relativePath}`)
     }
 
+    const remainingBudget = DEFAULT_MAX_ZIP_EXTRACT_BYTES - totalExtractedBytes
+    if (uncompSize > remainingBudget) {
+      throw new Error(
+        `ZIP total decompressed size exceeds safety limit (${DEFAULT_MAX_ZIP_EXTRACT_BYTES} bytes) at ${relativePath}`
+      )
+    }
+
     const compressedSlice = zipBytes.subarray(dataStart, dataEnd)
     let rawBytes: Uint8Array
     if (method === 0) {
       rawBytes = compressedSlice.slice()
     } else if (method === 8) {
-      rawBytes = await inflateFn(compressedSlice)
+      rawBytes = customInflate
+        ? await customInflate(compressedSlice)
+        : await defaultBrowserInflateRaw(compressedSlice, remainingBudget)
     } else {
       throw new Error(`Unsupported ZIP compression method ${method} for ${relativePath}`)
     }
+
+    if (rawBytes.byteLength > remainingBudget) {
+      throw new Error(
+        `ZIP total decompressed size exceeds safety limit (${DEFAULT_MAX_ZIP_EXTRACT_BYTES} bytes) at ${relativePath}`
+      )
+    }
+    totalExtractedBytes += rawBytes.byteLength
 
     if (rawBytes.byteLength !== uncompSize) {
       throw new Error(`ZIP entry size mismatch for ${relativePath}: expected ${uncompSize}, got ${rawBytes.byteLength}`)

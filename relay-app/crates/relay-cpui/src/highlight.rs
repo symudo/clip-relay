@@ -105,10 +105,19 @@ fn is_keyword(word: &str) -> bool {
 
 /// 零正则依赖的轻量单行词法切分器：
 /// - 仅对 Python / Shell / YAML / TOML 等语言把 `#` 识别为行注释，不误伤 Rust `#[derive]` / C `#include` / CSS `#09090b`。
+/// - 单行超长（如压缩单行 JS/JSON）自动降级纯文本，避免低配机掉帧；单引号区分 Rust 生命周期 `'a` 与英文撇号。
 pub fn tokenize_code_line<'a>(line: &'a str, lang: &str) -> Vec<(&'a str, TokenKind)> {
+    const MAX_HIGHLIGHT_LINE_BYTES: usize = 2000;
     let bytes = line.as_bytes();
     let len = bytes.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    if len > MAX_HIGHLIGHT_LINE_BYTES {
+        return vec![(line, TokenKind::Normal)];
+    }
     let hash_comment = supports_hash_comment(lang);
+    let is_rust = matches!(lang.to_ascii_lowercase().as_str(), "rust" | "rs");
     let mut tokens: Vec<(&'a str, TokenKind)> = Vec::new();
     let mut i = 0usize;
     let mut normal_start = 0usize;
@@ -147,26 +156,38 @@ pub fn tokenize_code_line<'a>(line: &'a str, lang: &str) -> Vec<(&'a str, TokenK
             continue;
         }
 
-        // String literals: "...", '...', `...`
+        // String / char literals: "...", '...', `...`
         if b == b'"' || b == b'\'' || b == b'`' {
-            flush_normal(&mut tokens, normal_start, i);
             let quote = b;
             let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < len {
+                if bytes[j] == b'\\' && j + 1 < len {
+                    j += 2;
                     continue;
                 }
-                if bytes[i] == quote {
-                    i += 1;
+                if bytes[j] == quote {
+                    j += 1;
+                    closed = true;
                     break;
                 }
-                i += 1;
+                j += 1;
             }
-            tokens.push((&line[start..i], TokenKind::String));
-            normal_start = i;
-            continue;
+            // For single quotes: require a matching closing quote on the same line, and in Rust
+            // only match short char literals ('a', '\n', '\u{...}') so lifetimes ('a, 'static) stay normal.
+            let accept = if quote == b'\'' {
+                closed && (!is_rust || (j - start <= 12 && j - start >= 3))
+            } else {
+                true
+            };
+            if accept {
+                flush_normal(&mut tokens, normal_start, start);
+                tokens.push((&line[start..j], TokenKind::String));
+                i = j;
+                normal_start = i;
+                continue;
+            }
         }
 
         // ASCII identifiers (keywords & PascalCase type names)
@@ -234,5 +255,14 @@ mod tests {
         assert!(py_tokens
             .iter()
             .any(|(t, k)| *t == "42" && *k == TokenKind::Number));
+
+        // Rust lifetimes ('a) must not tint the rest of the line as a string
+        let lt_tokens = tokenize_code_line("fn render<'a>(ui: &mut Ui<'a>, ch: 'x') {}", "rust");
+        assert!(lt_tokens
+            .iter()
+            .any(|(t, k)| *t == "'x'" && *k == TokenKind::String));
+        assert!(!lt_tokens
+            .iter()
+            .any(|(t, k)| t.contains("ui: &mut") && *k == TokenKind::String));
     }
 }

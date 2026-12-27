@@ -106,30 +106,40 @@ pub fn read_system_clipboard() -> Result<ClipboardPayload, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("Open clipboard failed: {e}"))?;
 
     let text = cb.get_text().ok().filter(|t| !t.is_empty());
-    let image = cb.get_image().ok().filter(|img| {
-        img.width > 0 && img.height > 0 && !img.bytes.is_empty()
-    });
 
-    match (text, image) {
-        (Some(t), Some(img)) => {
-            if should_prefer_image_over_text(&t) {
-                Ok(ClipboardPayload::Image {
-                    width: img.width,
-                    height: img.height,
-                    rgba: img.bytes.into_owned(),
-                })
-            } else {
-                Ok(ClipboardPayload::Text(t))
-            }
+    // Fast path: if text exists and takes priority (e.g. multiline code/Excel or CR-ARCHIVE-V1),
+    // skip decoding any attached clipboard bitmap completely!
+    if let Some(t) = text {
+        if !should_prefer_image_over_text(&t) {
+            return Ok(ClipboardPayload::Text(t));
         }
-        (Some(t), None) => Ok(ClipboardPayload::Text(t)),
-        (None, Some(img)) => Ok(ClipboardPayload::Image {
+        if let Some(img) = cb
+            .get_image()
+            .ok()
+            .filter(|img| img.width > 0 && img.height > 0 && !img.bytes.is_empty())
+        {
+            return Ok(ClipboardPayload::Image {
+                width: img.width,
+                height: img.height,
+                rgba: img.bytes.into_owned(),
+            });
+        }
+        return Ok(ClipboardPayload::Text(t));
+    }
+
+    if let Some(img) = cb
+        .get_image()
+        .ok()
+        .filter(|img| img.width > 0 && img.height > 0 && !img.bytes.is_empty())
+    {
+        return Ok(ClipboardPayload::Image {
             width: img.width,
             height: img.height,
             rgba: img.bytes.into_owned(),
-        }),
-        (None, None) => Ok(ClipboardPayload::Empty),
+        });
     }
+
+    Ok(ClipboardPayload::Empty)
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<u32, String> {

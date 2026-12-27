@@ -7,9 +7,12 @@ use relay_core::clipboard::{
 };
 use relay_core::ingest::{
     build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
-    save_item_to_disk, TextIngestOutcome,
+    save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
 };
-use relay_core::protocol::{format_bytes, infer_mime, ArchiveEntryMeta, ArchiveReassembler};
+use relay_core::protocol::{
+    format_bytes, infer_mime, sanitize_suggested_filename, truncate_utf8_preview,
+    ArchiveEntryMeta, ArchiveReassembler,
+};
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
 };
@@ -172,8 +175,29 @@ fn build_snapshot(
     })
 }
 
-fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
+fn read_clipboard_locked(
+    core: &SharedCore,
+    only_if_changed: bool,
+) -> Result<Option<ClipboardPayload>, String> {
+    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = clipboard_sequence_number();
+    if only_if_changed {
+        let prev = core.last_clip_seq.load(Ordering::SeqCst);
+        if seq == 0 || seq == prev {
+            return Ok(None);
+        }
+    }
     let payload = read_system_clipboard()?;
+    if seq != 0 {
+        core.last_clip_seq.store(seq, Ordering::SeqCst);
+    }
+    Ok(Some(payload))
+}
+
+fn ingest_clipboard_payload(
+    core: &SharedCore,
+    payload: ClipboardPayload,
+) -> Result<SnapshotDto, String> {
     core.with_db(|db| {
         let settings = db.load_settings();
 
@@ -231,6 +255,11 @@ fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
             ClipboardPayload::Empty => build_snapshot(db, None, Some("剪贴板为空".to_string()), false),
         }
     })
+}
+
+fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
+    let payload = read_clipboard_locked(core, false)?.unwrap_or(ClipboardPayload::Empty);
+    ingest_clipboard_payload(core, payload)
 }
 
 fn ingest_paths_sync(core: &SharedCore, paths: &[PathBuf]) -> Result<SnapshotDto, String> {
@@ -511,8 +540,9 @@ async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result
             db.get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())
         })?;
+        let suggested = sanitize_suggested_filename(&item.title, item.kind == ItemKind::Text);
         let Some(target) = rfd::FileDialog::new()
-            .set_file_name(&item.title)
+            .set_file_name(&suggested)
             .save_file()
         else {
             return Ok(None);
@@ -536,23 +566,24 @@ async fn load_preview(
 ) -> Result<PreviewDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let (item, bytes, is_image, lang) = core.with_db(|db| {
+        let (item, loaded) = core.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
-            let (bytes, is_image, lang) = load_entry_preview(db, &item, &entry_path)?;
-            Ok((item, bytes, is_image, lang))
+            let loaded = load_entry_preview(db, &item, &entry_path)?;
+            Ok((item, loaded))
         })?;
-        if is_image || item.kind == ItemKind::Image {
-            let dims = image::load_from_memory(&bytes)
+        if loaded.is_image {
+            let dims = image::ImageReader::new(std::io::Cursor::new(&loaded.bytes))
+                .with_guessed_format()
                 .ok()
-                .map(|img| (img.width(), img.height()));
+                .and_then(|r| r.into_dimensions().ok());
             let mime = if item.kind == ItemKind::Image && !item.mime.is_empty() {
                 item.mime.as_str()
             } else {
                 infer_mime(&entry_path)
             };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&loaded.bytes);
             return Ok(PreviewDto {
                 item_id,
                 entry_path,
@@ -561,18 +592,27 @@ async fn load_preview(
                 image_data_url: Some(format!("data:{mime};base64,{b64}")),
                 width: dims.map(|d| d.0),
                 height: dims.map(|d| d.1),
-                lang,
+                lang: loaded.lang,
                 truncated: false,
             });
         }
-        const MAX_PREVIEW_BYTES: usize = 80_000;
-        let truncated = bytes.len() > MAX_PREVIEW_BYTES;
-        let slice = if truncated {
-            &bytes[..MAX_PREVIEW_BYTES]
-        } else {
-            &bytes
-        };
-        let text = String::from_utf8_lossy(slice).into_owned();
+        if loaded.is_binary {
+            return Ok(PreviewDto {
+                item_id,
+                entry_path,
+                is_image: false,
+                text: Some(format!(
+                    "二进制文件（{}），不支持文本预览。\n该文件原始字节已无损保存在归档中，发送给 AI 或「另存为」时将原样还原。",
+                    loaded.mime
+                )),
+                image_data_url: None,
+                width: None,
+                height: None,
+                lang: "plaintext".to_string(),
+                truncated: false,
+            });
+        }
+        let (text, cut) = truncate_utf8_preview(&loaded.bytes, MAX_TEXT_PREVIEW_BYTES);
         Ok(PreviewDto {
             item_id,
             entry_path,
@@ -581,8 +621,8 @@ async fn load_preview(
             image_data_url: None,
             width: None,
             height: None,
-            lang,
-            truncated,
+            lang: loaded.lang,
+            truncated: loaded.truncated || cut,
         })
     })
     .await
@@ -657,14 +697,15 @@ async fn update_settings(
     }
 
     let core = Arc::clone(&state.core);
-    if auto_capture && !core.auto_capture.load(Ordering::SeqCst) {
-        let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        core.last_clip_seq
-            .store(clipboard_sequence_number(), Ordering::SeqCst);
-    }
+    let turning_on_auto = auto_capture && !core.auto_capture.load(Ordering::SeqCst);
     core.auto_capture.store(auto_capture, Ordering::SeqCst);
 
     tauri::async_runtime::spawn_blocking(move || {
+        if turning_on_auto {
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            core.last_clip_seq
+                .store(clipboard_sequence_number(), Ordering::SeqCst);
+        }
         let mut settings = settings;
         if let Ok(pending) = core.pending_window_size.lock() {
             if let Some((w, h)) = *pending {
@@ -738,28 +779,22 @@ fn main() {
                     if !poll_core.auto_capture.load(Ordering::SeqCst) {
                         continue;
                     }
-                    let should_ingest = {
-                        let _clip_guard = poll_core
-                            .clip_io_lock
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        let seq = clipboard_sequence_number();
-                        let prev = poll_core.last_clip_seq.load(Ordering::SeqCst);
-                        if seq != 0 && seq != prev {
-                            poll_core.last_clip_seq.store(seq, Ordering::SeqCst);
-                            true
-                        } else {
-                            false
+                    match read_clipboard_locked(&poll_core, true) {
+                        Ok(Some(payload)) => {
+                            if !poll_core.shutting_down.load(Ordering::SeqCst) {
+                                match ingest_clipboard_payload(&poll_core, payload) {
+                                    Ok(snapshot) => {
+                                        let _ = app_handle.emit("state-updated", snapshot);
+                                    }
+                                    Err(err) => {
+                                        let _ = app_handle.emit("status-error", err);
+                                    }
+                                }
+                            }
                         }
-                    };
-                    if should_ingest {
-                        match ingest_clipboard_sync(&poll_core) {
-                            Ok(snapshot) => {
-                                let _ = app_handle.emit("state-updated", snapshot);
-                            }
-                            Err(err) => {
-                                let _ = app_handle.emit("status-error", err);
-                            }
+                        Ok(None) => {}
+                        Err(err) => {
+                            let _ = app_handle.emit("status-error", err);
                         }
                     }
                 })

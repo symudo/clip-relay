@@ -62,8 +62,8 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                             runningBytes += body.toByteArray(StandardCharsets.UTF_8).size
                             snippets.getOrPut(rel) { mutableListOf() }.add(body)
                         } else {
-                            val estimatedSize = CopyAsArchiveAction.estimateBytesSizeDirtyFirst(item.file)
-                            if (estimatedSize > maxBytes - runningBytes) {
+                            val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file, maxBytes - runningBytes)
+                            if (bytes === CopyAsArchiveAction.SIZE_LIMIT_EXCEEDED) {
                                 CopyAsArchiveAction.notify(
                                     project,
                                     BlockClipBundle.message("notification.error.too.large", maxSizeMB),
@@ -71,7 +71,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                                 )
                                 return
                             }
-                            val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file) ?: continue
+                            if (bytes == null) continue
                             runningBytes += bytes.size
                             wholeFiles[rel] = bytes
                         }
@@ -104,7 +104,9 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                         return
                     }
 
-                    val output = ArchiveEnvelopePacker.packToEnvelope(entries, "${project.name}_stack.zip")
+                    val output = ArchiveEnvelopePacker.packToEnvelope(entries, "${project.name}_stack.zip") {
+                        indicator.checkCanceled()
+                    }
                     if (project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
 

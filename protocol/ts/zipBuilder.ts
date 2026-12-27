@@ -87,12 +87,17 @@ export async function buildZipArchive(
   entries: ZipInputEntry[],
   options: ZipBuildOptions = {}
 ): Promise<ZipBuildResult> {
-  const cleaned = entries
-    .map((entry) => ({
-      path: normalizePath(entry.relativePath),
+  const seen = new Set<string>()
+  const cleaned: Array<{ path: string; rawBytes: Uint8Array }> = []
+  for (const entry of entries) {
+    const path = normalizePath(entry.relativePath)
+    if (!path || seen.has(path)) continue
+    seen.add(path)
+    cleaned.push({
+      path,
       rawBytes: typeof entry.content === 'string' ? encodeUtf8Bytes(entry.content) : entry.content
-    }))
-    .filter((entry) => entry.path.length > 0)
+    })
+  }
 
   if (cleaned.length > ZIP_MAX_ENTRIES) {
     throw new Error(`ZIP entry count exceeds standard limit (${ZIP_MAX_ENTRIES})`)

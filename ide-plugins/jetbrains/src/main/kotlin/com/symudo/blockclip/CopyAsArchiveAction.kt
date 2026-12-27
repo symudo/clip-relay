@@ -54,18 +54,12 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                 indicator.isIndeterminate = true
                 try {
                     val projectBaseDir = project?.basePath?.let { File(it) }
-                    val collected = LinkedHashMap<String, VirtualFile>()
-                    for (vf in targets) {
-                        indicator.checkCanceled()
-                        if (vf.isDirectory) {
-                            val subFiles = GitIgnoreFilter.collectAllFiles(vf, projectBaseDir, indicator, project)
-                            for (f in subFiles) {
-                                collected.putIfAbsent(f.path, f)
-                            }
-                        } else if (vf.isValid) {
-                            collected.putIfAbsent(vf.path, vf)
-                        }
-                    }
+                    val collected = GitIgnoreFilter.collectFilesFromTargets(
+                        targets,
+                        projectBaseDir,
+                        indicator,
+                        project
+                    )
 
                     if (collected.isEmpty()) {
                         notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
@@ -77,11 +71,11 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                     var runningBytes = 0L
                     val entries = mutableListOf<ArchivePackEntry>()
 
-                    for (vf in collected.values) {
+                    for (vf in collected) {
                         indicator.checkCanceled()
                         val relPath = MarkdownFormatter.getRelativePath(vf, project)
-                        val estimatedSize = estimateBytesSizeDirtyFirst(vf)
-                        if (estimatedSize > maxBytes - runningBytes) {
+                        val bytes = readBytesDirtyFirst(vf, maxBytes - runningBytes)
+                        if (bytes === SIZE_LIMIT_EXCEEDED) {
                             notify(
                                 project,
                                 BlockClipBundle.message("notification.error.too.large", maxSizeMB),
@@ -89,7 +83,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                             )
                             return
                         }
-                        val bytes = readBytesDirtyFirst(vf) ?: continue
+                        if (bytes == null) continue
                         runningBytes += bytes.size
                         if (runningBytes > maxBytes) {
                             notify(
@@ -107,7 +101,9 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                         return
                     }
 
-                    val output = ArchiveEnvelopePacker.packToEnvelope(entries, "$archiveBase.zip")
+                    val output = ArchiveEnvelopePacker.packToEnvelope(entries, "$archiveBase.zip") {
+                        indicator.checkCanceled()
+                    }
                     if (project != null && project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
 
@@ -134,27 +130,36 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
     }
 
     companion object {
-        fun estimateBytesSizeDirtyFirst(vf: VirtualFile): Long {
-            val cached = ReadAction.compute<Long?, Throwable> {
+        internal val SIZE_LIMIT_EXCEEDED = ByteArray(0)
+
+        /**
+         * Reads file bytes preferring an unsaved editor Document (skipping partial previews of large files),
+         * while keeping disk I/O (`vf.contentsToByteArray()`) OUTSIDE the IntelliJ global ReadAction so
+         * editor typing / write actions are never blocked during archive packing.
+         */
+        fun readBytesDirtyFirst(vf: VirtualFile, remainingBytes: Long = Long.MAX_VALUE): ByteArray? {
+            val cachedText = ReadAction.compute<String?, Throwable> {
                 if (!vf.isValid || vf.isDirectory) return@compute null
-                val doc = FileDocumentManager.getInstance().getCachedDocument(vf)
-                if (doc != null) {
-                    doc.text.toByteArray(StandardCharsets.UTF_8).size.toLong()
+                val fdm = FileDocumentManager.getInstance()
+                val doc = fdm.getCachedDocument(vf)
+                if (doc != null && !fdm.isPartialPreviewOfALargeFile(doc)) {
+                    doc.text
                 } else {
-                    vf.length
+                    null
                 }
             }
-            return cached ?: 0L
-        }
+            if (cachedText != null) {
+                val bytes = cachedText.toByteArray(StandardCharsets.UTF_8)
+                return if (bytes.size.toLong() > remainingBytes) SIZE_LIMIT_EXCEEDED else bytes
+            }
 
-        fun readBytesDirtyFirst(vf: VirtualFile): ByteArray? {
-            return ReadAction.compute<ByteArray?, Exception> {
-                if (!vf.isValid || vf.isDirectory) return@compute null
-                val doc = FileDocumentManager.getInstance().getCachedDocument(vf)
-                if (doc != null) {
-                    return@compute doc.text.toByteArray(StandardCharsets.UTF_8)
-                }
-                vf.contentsToByteArray()
+            if (!vf.isValid || vf.isDirectory) return null
+            if (vf.length > remainingBytes) return SIZE_LIMIT_EXCEEDED
+            return try {
+                val bytes = vf.contentsToByteArray()
+                if (bytes.size.toLong() > remainingBytes) SIZE_LIMIT_EXCEEDED else bytes
+            } catch (_: Exception) {
+                null
             }
         }
 

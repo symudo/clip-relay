@@ -407,3 +407,65 @@ fn compacts_wal_on_clear_and_leaves_single_compact_db_file_on_clean_close() {
         "empty compacted relay.db should be < 128 KB, got {final_size} bytes"
     );
 }
+
+#[test]
+fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() {
+    use relay_core::protocol::{
+        extract_zip_entry_limited, sanitize_suggested_filename, truncate_utf8_preview,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("retention_protect.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let mut settings = RelaySettings::default();
+    settings.max_items = 1; // Tight cap: 1 pinned item already fills max_items
+
+    let pinned_item = match ingest_text(&mut db, &mut ra, "pinned-content".to_string(), &settings)
+        .expect("ingest pinned")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    db.set_pinned(&pinned_item.id, true).expect("pin");
+
+    // Ingesting a fresh item when pinned items already reach max_items must NOT immediately evict it
+    let fresh = match ingest_text(&mut db, &mut ra, "brand-new-content".to_string(), &settings)
+        .expect("ingest fresh")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    assert!(
+        db.get_item_meta(&fresh.id).expect("query").is_some(),
+        "newly ingested item must survive immediate enforce_retention"
+    );
+
+    // UTF-8 safe truncation must never split a 3-byte CJK character into U+FFFD
+    let chinese = "中文测试内容".repeat(20);
+    let (cut, truncated) = truncate_utf8_preview(chinese.as_bytes(), 10);
+    assert!(truncated);
+    assert!(!cut.contains('\u{FFFD}'));
+    assert!(cut.len() <= 10);
+
+    // Filename sanitization for Windows Save dialogs
+    assert_eq!(
+        sanitize_suggested_filename("https://example.com/?a=1&b=2", true),
+        "https___example.com__a=1&b=2.txt"
+    );
+    assert_eq!(
+        sanitize_suggested_filename("archive.zip", false),
+        "archive.zip"
+    );
+
+    // Limited ZIP entry extraction must stop at max_bytes without full allocation
+    let big_text = "A".repeat(10_000);
+    let (zip_bytes, _) = build_zip_from_entries(&[ZipBuildEntry {
+        relative_path: "big.log".to_string(),
+        bytes: big_text.into_bytes(),
+    }])
+    .unwrap();
+    let (head, was_cut) = extract_zip_entry_limited(&zip_bytes, "big.log", 256).unwrap();
+    assert!(was_cut);
+    assert_eq!(head.len(), 256);
+}

@@ -47,5 +47,7 @@
   "Copying selected files...": "正在复制所选文件...",
   "Scanning folder files for Clip Stack...": "正在扫描文件夹并加入暂存栈...",
   "Formatting and copying Clip Stack...": "正在格式化并复制暂存栈代码...",
-  "Scanning files ({0} found)...": "正在扫描文件（已发现 {0} 个）..."
+  "Scanning files ({0} found)...": "正在扫描文件（已发现 {0} 个）...",
+  "No file or folder selected.": "未选中任何文件或文件夹。",
+  "Clip stack is empty.": "暂存栈为空。"
 }

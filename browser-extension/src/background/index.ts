@@ -203,6 +203,8 @@ extApi.runtime?.onMessage?.addListener((msg: BgRequest, _sender: any, sendRespon
   if (isFirefoxRuntime()) {
     return promise
   }
-  void promise.then(sendResponse)
+  void promise.then(sendResponse, (err) => {
+    sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+  })
   return true
 })

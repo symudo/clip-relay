@@ -260,18 +260,20 @@ impl RelayDb {
                 "application/zip" | "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
             ) || raw_size < 256;
 
-            let (compression, stored_bytes) = if skip_zstd {
-                ("none", input.raw_bytes.clone())
+            let (compression, stored_bytes): (&str, std::borrow::Cow<'_, [u8]>) = if skip_zstd {
+                ("none", std::borrow::Cow::Borrowed(&input.raw_bytes))
             } else {
                 match zstd::bulk::compress(&input.raw_bytes, 3) {
-                    Ok(compressed) if compressed.len() < raw_size => ("zstd", compressed),
-                    _ => ("none", input.raw_bytes.clone()),
+                    Ok(compressed) if compressed.len() < raw_size => {
+                        ("zstd", std::borrow::Cow::Owned(compressed))
+                    }
+                    _ => ("none", std::borrow::Cow::Borrowed(&input.raw_bytes)),
                 }
             };
 
             tx.execute(
                 "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, ?2, ?3, ?4)",
-                params![&sha256, compression, raw_size as i64, stored_bytes],
+                params![&sha256, compression, raw_size as i64, stored_bytes.as_ref()],
             )
             .map_err(|e| format!("Insert blob failed: {e}"))?;
         }
@@ -406,7 +408,11 @@ impl RelayDb {
             .map_err(|e| format!("Load blob {sha256} failed: {e}"))?;
 
         if compression == "zstd" {
-            zstd::bulk::decompress(&data, (raw_size.max(0) as usize).saturating_add(1024))
+            const MAX_DECOMPRESSED_BLOB_BYTES: usize = 256 * 1024 * 1024;
+            let bound = (raw_size.max(0) as usize)
+                .saturating_add(1024)
+                .min(MAX_DECOMPRESSED_BLOB_BYTES);
+            zstd::bulk::decompress(&data, bound)
                 .map_err(|e| format!("Zstd decompress failed: {e}"))
         } else {
             Ok(data)
@@ -474,32 +480,76 @@ impl RelayDb {
     }
 
     pub fn enforce_retention(&mut self, max_items: usize, max_total_mb: usize) -> Result<usize, String> {
+        self.enforce_retention_protecting(max_items, max_total_mb, None)
+    }
+
+    pub fn enforce_retention_protecting(
+        &mut self,
+        max_items: usize,
+        max_total_mb: usize,
+        protect_id: Option<&str>,
+    ) -> Result<usize, String> {
         let max_bytes = max_total_mb.saturating_mul(1024 * 1024);
-        let items = self.list_items()?;
+
+        // Lightweight scalar query: avoids deserializing manifest_json & thumb_png for every item
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, pinned, updated_at, raw_size
+                 FROM items
+                 ORDER BY pinned DESC, updated_at DESC",
+            )
+            .map_err(|e| format!("Prepare retention query failed: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)? != 0,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?.max(0) as usize,
+                ))
+            })
+            .map_err(|e| format!("Query retention rows failed: {e}"))?;
+
+        let mut pinned_count = 0usize;
+        let mut pinned_bytes = 0usize;
+        let mut unpinned: Vec<(String, i64, usize)> = Vec::new();
+        for r in rows {
+            let (id, pinned, updated_at, raw_size) =
+                r.map_err(|e| format!("Read retention row failed: {e}"))?;
+            if pinned {
+                pinned_count += 1;
+                pinned_bytes = pinned_bytes.saturating_add(raw_size);
+            } else {
+                unpinned.push((id, updated_at, raw_size));
+            }
+        }
+        drop(stmt);
+
+        unpinned.sort_by(|a, b| b.1.cmp(&a.1));
+
         let mut to_delete: HashSet<String> = HashSet::new();
-
-        // Count & size over unpinned items ordered newest-first (list_items returns pinned DESC, updated_at DESC)
-        let mut unpinned: Vec<&RelayItemMeta> = items.iter().filter(|it| !it.pinned).collect();
-        // Sort newest first explicitly
-        unpinned.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-
-        let pinned_bytes: usize = items
-            .iter()
-            .filter(|it| it.pinned)
-            .map(|it| it.raw_size)
-            .sum();
-
-        let mut kept_count = items.iter().filter(|it| it.pinned).count();
+        let mut kept_count = pinned_count;
+        let mut kept_unpinned_count = 0usize;
         let mut kept_bytes = pinned_bytes;
 
-        for item in unpinned {
+        for (id, _, raw_size) in unpinned {
+            if protect_id == Some(id.as_str()) {
+                kept_count += 1;
+                kept_unpinned_count += 1;
+                kept_bytes = kept_bytes.saturating_add(raw_size);
+                continue;
+            }
             let exceeds_count = kept_count >= max_items;
-            let exceeds_bytes = max_bytes > 0 && kept_bytes.saturating_add(item.raw_size) > max_bytes && kept_count > 0;
+            let exceeds_bytes = max_bytes > 0
+                && kept_bytes.saturating_add(raw_size) > max_bytes
+                && kept_unpinned_count > 0;
             if exceeds_count || exceeds_bytes {
-                to_delete.insert(item.id.clone());
+                to_delete.insert(id);
             } else {
                 kept_count += 1;
-                kept_bytes = kept_bytes.saturating_add(item.raw_size);
+                kept_unpinned_count += 1;
+                kept_bytes = kept_bytes.saturating_add(raw_size);
             }
         }
 

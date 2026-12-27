@@ -142,7 +142,7 @@ export function initContentScript(): void {
     }
   }
 
-  async function decodeAndDeliverArchiveText(rawText: string, modeOverride?: RestoreMode): Promise<void> {
+  async function decodeAndDeliverArchiveText(rawText: string, modeOverride?: RestoreMode): Promise<boolean> {
     try {
       const settings = await loadSettings()
       const mode = modeOverride ?? settings.restoreMode
@@ -153,7 +153,7 @@ export function initContentScript(): void {
           'info',
           4200
         )
-        return
+        return true
       }
       const restored = await restoreZipBytesToAttachments(
         progress.zipBytes,
@@ -168,10 +168,12 @@ export function initContentScript(): void {
         ) as ArrayBuffer
         return new File([buf], att.fileName, { type: att.mimeType })
       })
-      await deliverFilesWithFeedback(files, restored.summary)
+      const res = await deliverFilesWithFeedback(files, restored.summary)
+      return res.ok
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       overlay.showToast(`❌ 归档解码失败: ${msg}`, 'error', 4000)
+      return false
     }
   }
 
@@ -366,21 +368,20 @@ export function initContentScript(): void {
       const promise = (async () => {
         try {
           const text = await navigator.clipboard.readText()
-          if (!text || !text.trim()) {
+          if (!text?.trim()) {
             overlay.showToast('剪贴板为空，未检测到文本', 'info', 2200)
             return { ok: false, error: 'Empty clipboard' }
           }
           if (probeArchiveEnvelope(text).match) {
-            await decodeAndDeliverArchiveText(text, msg.restoreMode)
-            return { ok: true, siteId: adapter.id }
+            const ok = await decodeAndDeliverArchiveText(text, msg.restoreMode)
+            return { ok, siteId: adapter.id }
           }
           const parsed = parseBlockClipText(text)
-          if (parsed.length > 0) {
-            await packBlockClipTextAndDeliver(text, msg.restoreMode || cachedSettings.restoreMode)
-          } else {
-            await deliverPlainTextAsFile(text, msg.customName || '')
-          }
-          return { ok: true, siteId: adapter.id }
+          const ok =
+            parsed.length > 0
+              ? await packBlockClipTextAndDeliver(text, msg.restoreMode || cachedSettings.restoreMode)
+              : await deliverPlainTextAsFile(text, msg.customName || '')
+          return { ok, siteId: adapter.id }
         } catch (err) {
           const errMsg = err instanceof Error ? err.message : String(err)
           overlay.showToast('请打开 ClipRelay 侧边栏点「⚡ 读剪贴板一键直注」或在输入框直接 Ctrl+V', 'error', 3600)

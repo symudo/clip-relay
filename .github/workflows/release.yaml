@@ -22,7 +22,29 @@ jobs:
           node-version: "22"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
-      - run: pnpm run test:ts && pnpm run build:all -- --production
+      - name: Verify Tag Version Consistency
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          node -e '
+            const fs = require("fs");
+            const ver = process.argv[1];
+            const checks = [
+              ["package.json", JSON.parse(fs.readFileSync("package.json", "utf8")).version],
+              ["relay-app/crates/relay-tauri/tauri.conf.json", JSON.parse(fs.readFileSync("relay-app/crates/relay-tauri/tauri.conf.json", "utf8")).version],
+              ["browser-extension/manifests/manifest.chrome.json", JSON.parse(fs.readFileSync("browser-extension/manifests/manifest.chrome.json", "utf8")).version],
+              ["browser-extension/manifests/manifest.firefox.json", JSON.parse(fs.readFileSync("browser-extension/manifests/manifest.firefox.json", "utf8")).version],
+              ["ide-plugins/vscode/package.json", JSON.parse(fs.readFileSync("ide-plugins/vscode/package.json", "utf8")).version],
+              ["relay-app/Cargo.toml", (fs.readFileSync("relay-app/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m) || [])[1]],
+              ["ide-plugins/jetbrains/build.gradle.kts", (fs.readFileSync("ide-plugins/jetbrains/build.gradle.kts", "utf8").match(/^version\s*=\s*"([^"]+)"/m) || [])[1]]
+            ];
+            const mismatches = checks.filter(([, v]) => v !== ver);
+            if (mismatches.length > 0) {
+              console.error("Version mismatch against tag " + ver + ":", mismatches);
+              process.exit(1);
+            }
+            console.log("All 7 version manifests match " + ver);
+          ' "$TAG_VER"
+      - run: pnpm run lint && pnpm run typecheck && pnpm run test:ts && pnpm run build:all -- --production
       - run: cd ide-plugins/vscode && ../../node_modules/.bin/vsce package --no-dependencies
       - uses: actions/setup-java@v6
         with:
@@ -101,6 +123,7 @@ jobs:
              - JetBrains：Settings -> Plugins -> Install Plugin from Disk -> 选择 jetbrains\*.zip（快捷键 Alt+Shift+A 复制完整归档）。
           EOF
           (cd "$BUNDLE" && zip -qr "../assets/clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip" .)
+          (cd assets && sha256sum * > SHA256SUMS.txt)
           ls -lh assets/
       - name: Create GitHub Release
         env:
@@ -110,14 +133,15 @@ jobs:
           cat <<'EOF' > release-notes.md
           ## ClipRelay ${GITHUB_REF_NAME}
 
-          全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + Tauri v2 单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
+          全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + CPUI 主力版 & Tauri v2 备选版双单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
 
           ### 本次版本亮点
           - **新增 CPUI 极致性能主力版 (`clip-relay.exe`)，同仓双版本并存**：
-            - 基于 **Rust + CPUI 0.4.3 纯 CPU 软件渲染**，**零 WebView2 子进程、零 GPU/DX12 驱动依赖**，低配机极速冷启动、极低内存、缩放零闪烁；
-            - 1:1 复刻 shadcn/ui Zinc 亮/暗主题、一体式自定义无边框标题栏、并排「粘贴入站 + 复制送入 AI」快进快出工具栏、虚拟滚动三态目录树（原地不回顶）、语言感知代码高亮与图片缩放预览；
-            - 原 Tauri v2 版保留为 **`clip-relay-webview.exe`**，两者 100% 共享 `relay-core` 核心与 `%APPDATA%\clip-relay\relay.db` 数据库，可随时无缝切换。
-          - **SQLite 自动缩容、单文件退出与强杀防锁**：删除/清空自动回收空闲页并截断 WAL，正常关闭自动清理 `-wal`/`-shm`，内置 `busy_timeout = 5000ms` 保障命令行强杀重启零冲突。
+            - 基于 **Rust + CPUI 0.4.3 纯 CPU 软件渲染**，**零 WebView2 子进程、零 GPU/DX12 驱动依赖**，低配机极速冷启动、极低内存、缩放与悬停零闪烁，关窗毫秒级瞬隐且零进程残留；
+            - 1:1 复刻 shadcn/ui Zinc 亮/暗主题、一体式自定义无边框标题栏、全框架简体中文本地化、并排「粘贴入站 + 复制送入 AI」快进快出工具栏、6 项带计数快捷筛选、虚拟滚动三态目录树（原地不回顶）、语言感知代码高亮与图片缩放预览；
+            - 原 Tauri v2 版保留为 **`clip-relay-webview.exe`**，两者 100% 共享 `relay-core` 核心与 `%APPDATA%\clip-relay\relay.db` 数据库，支持关闭重开精准恢复上次选中项，可随时无缝切换。
+          - **SQLite 自动缩容、单文件退出与强杀防锁**：删除/清空自动回收空闲页并截断 WAL，正常关闭按需回收空闲页并清理 `-wal`/`-shm` 只留单个紧凑 `relay.db`，内置 `busy_timeout = 5000ms` 保障命令行强杀重启零冲突。
+          - **全仓安全与性能优化**：启用 `fat LTO` + 热路径分级编译优化（CPUI 单文件仅 **~7.95 MB**）；新增 ZIP 解压体积配额防 OOM、保留策略保护刚入库条目、自动捕获与剪贴板读写原子互斥、VS Code 异步可取消打包与 JetBrains 零 ReadLock 阻塞读取。
 
           ### 附件说明
           - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 主力版 + WebView 备选版 + 浏览器扩展 + 双 IDE 插件）
@@ -126,6 +150,7 @@ jobs:
           - `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包
           - `clip-relay-vscode-${VER}.vsix`：VS Code 插件安装包
           - `clip-relay-jetbrains-${VER}.zip`：JetBrains 全系列插件安装包
+          - `SHA256SUMS.txt`：全部发布附件的 SHA-256 校验和清单
           EOF
           sed -i "s/\${GITHUB_REF_NAME}/${GITHUB_REF_NAME}/g; s/\${VER}/${VER}/g" release-notes.md
           gh release create "${GITHUB_REF_NAME}" assets/* \

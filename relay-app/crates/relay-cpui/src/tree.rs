@@ -39,10 +39,13 @@ struct DirNode<'a> {
     full_path: String,
     dirs: BTreeMap<String, DirNode<'a>>,
     files: Vec<(String, &'a ArchiveEntryMeta)>,
+    checked_count: usize,
+    total_count: usize,
 }
 
 impl<'a> DirNode<'a> {
-    fn collect_counts(&self, unchecked: &HashSet<&str>) -> (usize, usize) {
+    /// Single bottom-up O(N) pass to compute checked/total counts for every directory.
+    fn compute_counts(&mut self, unchecked: &HashSet<&str>) -> (usize, usize) {
         let mut checked = 0usize;
         let mut total = 0usize;
         for (_, meta) in &self.files {
@@ -51,11 +54,13 @@ impl<'a> DirNode<'a> {
                 checked += 1;
             }
         }
-        for sub in self.dirs.values() {
-            let (sc, st) = sub.collect_counts(unchecked);
+        for sub in self.dirs.values_mut() {
+            let (sc, st) = sub.compute_counts(unchecked);
             checked += sc;
             total += st;
         }
+        self.checked_count = checked;
+        self.total_count = total;
         (checked, total)
     }
 
@@ -67,7 +72,8 @@ impl<'a> DirNode<'a> {
         out: &mut Vec<FlatTreeRow>,
     ) {
         for (dir_name, dir_node) in &self.dirs {
-            let (checked_count, total_count) = dir_node.collect_counts(unchecked);
+            let checked_count = dir_node.checked_count;
+            let total_count = dir_node.total_count;
             let check_state = if checked_count == 0 {
                 CheckState::None
             } else if checked_count == total_count {
@@ -145,12 +151,15 @@ pub fn build_flat_tree_rows(
                     full_path: next_path,
                     dirs: BTreeMap::new(),
                     files: Vec::new(),
+                    checked_count: 0,
+                    total_count: 0,
                 });
         }
         let file_name = parts.last().copied().unwrap_or(entry.path.as_str()).to_string();
         cur.files.push((file_name, entry));
     }
 
+    root.compute_counts(&unchecked);
     let mut out = Vec::new();
     root.flatten(0, &unchecked, collapsed_dirs, &mut out);
     out
