@@ -186,8 +186,41 @@ pub fn sanitize_suggested_filename(raw: &str, is_plain_text: bool) -> String {
             "clip-relay-item".to_string()
         };
     }
-    if is_plain_text && !cleaned.contains('.') {
-        cleaned.push_str(".txt");
+    if is_plain_text {
+        let has_text_ext = cleaned
+            .rsplit_once('.')
+            .map(|(_, ext)| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "txt"
+                        | "md"
+                        | "json"
+                        | "log"
+                        | "yaml"
+                        | "yml"
+                        | "toml"
+                        | "xml"
+                        | "csv"
+                        | "html"
+                        | "htm"
+                        | "css"
+                        | "js"
+                        | "ts"
+                        | "rs"
+                        | "py"
+                        | "go"
+                        | "java"
+                        | "kt"
+                        | "sh"
+                        | "sql"
+                        | "ini"
+                        | "conf"
+                )
+            })
+            .unwrap_or(false);
+        if !has_text_ext {
+            cleaned.push_str(".txt");
+        }
     }
     cleaned
 }

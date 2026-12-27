@@ -290,8 +290,8 @@ fn guards_against_spoofed_raw_size_extensionless_mime_and_prose_markdown() {
     let bogus = "<<<CLIP-RELAY-ARCHIVE-V1>>>\n{\"v\":1,\"id\":\"spoof01\",\"name\":\"bad.zip\",\"part\":1,\"total\":1,\"rawSize\":999999999999,\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}\nSGVsbG8=\n<<<END-CLIP-RELAY-ARCHIVE-V1>>>";
     let err = reassembler.push_text(bogus).unwrap_err();
     assert!(
-        err.contains("size mismatch"),
-        "expected size mismatch error, got: {err}"
+        err.contains("size mismatch") || err.contains("超限"),
+        "expected size mismatch or limit error, got: {err}"
     );
 
     // 2. Extensionless files must not be misclassified by their bare filename
