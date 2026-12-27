@@ -1,0 +1,2064 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod highlight;
+mod theme;
+mod tree;
+mod worker;
+
+use chrono::{Local, TimeZone};
+use cpui::{
+    App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Shortcut,
+    Style, Ui, Waker, Window,
+};
+use highlight::{tokenize_code_line, TokenKind};
+use relay_core::protocol::{format_bytes, is_image_path};
+use relay_core::storage::{default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use theme::{appearance_from_mode, zinc_dark, zinc_light, SyntaxPalette};
+use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow, FlatTreeRowKind};
+use worker::{
+    decode_bitmap_from_bytes, persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
+    spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_preview, spawn_save_item,
+    spawn_save_settings, toggle_dir_unchecked, AppEvent, PreviewLoaded, SharedCore,
+    SnapshotPayload,
+};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+const TRANSPARENT: Color = Color::hex(0x000000).alpha(0.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterKind {
+    All,
+    Archive,
+    Image,
+    Text,
+}
+
+impl FilterKind {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "archive" => Self::Archive,
+            "image" => Self::Image,
+            "text" => Self::Text,
+            _ => Self::All,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Archive => "archive",
+            Self::Image => "image",
+            Self::Text => "text",
+        }
+    }
+
+    fn matches(self, kind: ItemKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Archive => matches!(kind, ItemKind::Archive | ItemKind::Code | ItemKind::File),
+            Self::Image => kind == ItemKind::Image,
+            Self::Text => kind == ItemKind::Text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    fn from_settings(s: &RelaySettings) -> Self {
+        match s.theme_mode.as_deref() {
+            Some("light") => Self::Light,
+            Some("dark") => Self::Dark,
+            Some("system") => Self::System,
+            _ => {
+                if s.dark_mode {
+                    Self::System
+                } else {
+                    Self::Light
+                }
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn to_appearance(self) -> Appearance {
+        match self {
+            Self::System => Appearance::System,
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+        }
+    }
+}
+
+struct MultipartState {
+    archive_name: String,
+    parts: Vec<String>,
+    copied_parts: HashSet<usize>,
+    last_copied_idx: usize,
+}
+
+struct PendingToast {
+    text: String,
+    is_error: bool,
+}
+
+struct ClipRelayApp {
+    core: Arc<SharedCore>,
+    tx: Sender<AppEvent>,
+    rx: Receiver<AppEvent>,
+    waker: Option<Waker>,
+    watcher_started: bool,
+
+    // Persistent & mirrored state
+    items: Vec<RelayItemMeta>,
+    stats: StorageStats,
+    settings: RelaySettings,
+    theme_choice: ThemeChoice,
+    filter_kind: FilterKind,
+
+    // UI interaction state
+    selected_id: Option<String>,
+    checked_ids: HashSet<String>,
+    search_query: String,
+    tree_filter: String,
+    collapsed_dirs: HashSet<String>,
+    sidebar_width: f32,
+    tree_pane_height: f32,
+    latest_normal_size: Option<(f32, f32)>,
+
+    // Caches
+    app_logo: Option<Bitmap>,
+    thumb_cache: HashMap<String, Bitmap>,
+    tree_cache_sig: (String, String, u64),
+    tree_version: u64,
+    cached_tree_rows: Vec<FlatTreeRow>,
+
+    // Active preview
+    preview_seq: u64,
+    active_preview: Option<PreviewLoaded>,
+    image_actual_size: bool,
+
+    // Status, feedback & modals
+    multipart: Option<MultipartState>,
+    status_text: String,
+    status_is_error: bool,
+    busy_count: usize,
+    pending_toasts: Vec<PendingToast>,
+    pending_save_item_id: Option<String>,
+    pending_appearance: Option<Appearance>,
+    pending_always_on_top: Option<bool>,
+    focus_search_requested: bool,
+
+    // Settings dialog editing fields (u32 for CPUI NumberInput)
+    set_max_archive_mb: u32,
+    set_chunk_size_mb: u32,
+    set_max_items: u32,
+    set_max_total_mb: u32,
+}
+
+impl ClipRelayApp {
+    fn new(core: Arc<SharedCore>, initial_settings: RelaySettings) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (items, stats) = core
+            .with_db(|db| Ok((db.list_items()?, db.stats()?)))
+            .unwrap_or_else(|_| (Vec::new(), StorageStats::default()));
+
+        let theme_choice = ThemeChoice::from_settings(&initial_settings);
+        let filter_kind = FilterKind::from_str(&initial_settings.filter_kind);
+        let selected_id = initial_settings
+            .selected_item_id
+            .clone()
+            .filter(|id| items.iter().any(|it| it.id == *id))
+            .or_else(|| items.first().map(|it| it.id.clone()));
+
+        let mut app = Self {
+            core,
+            tx,
+            rx,
+            waker: None,
+            watcher_started: false,
+            items,
+            stats,
+            set_max_archive_mb: initial_settings.max_archive_mb.clamp(5, 500) as u32,
+            set_chunk_size_mb: initial_settings.chunk_size_mb.clamp(1, 50) as u32,
+            set_max_items: initial_settings.max_items.clamp(10, 5000) as u32,
+            set_max_total_mb: initial_settings.max_total_mb.clamp(50, 20_000) as u32,
+            settings: initial_settings,
+            theme_choice,
+            filter_kind,
+            selected_id,
+            checked_ids: HashSet::new(),
+            search_query: String::new(),
+            tree_filter: String::new(),
+            collapsed_dirs: HashSet::new(),
+            sidebar_width: 300.0,
+            tree_pane_height: 230.0,
+            latest_normal_size: None,
+            app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
+            thumb_cache: HashMap::new(),
+            tree_cache_sig: (String::new(), String::new(), u64::MAX),
+            tree_version: 0,
+            cached_tree_rows: Vec::new(),
+            preview_seq: 0,
+            active_preview: None,
+            image_actual_size: false,
+            multipart: None,
+            status_text: "就绪 · 粘贴入站 (Ctrl+V) 或拖入文件/文件夹，点「复制送入 AI」(Enter) 快进快出"
+                .to_string(),
+            status_is_error: false,
+            busy_count: 0,
+            pending_toasts: Vec::new(),
+            pending_save_item_id: None,
+            pending_appearance: None,
+            pending_always_on_top: None,
+            focus_search_requested: false,
+        };
+        app.sync_thumb_cache();
+        app.request_default_preview_for_selected();
+        app
+    }
+
+    fn selected_item(&self) -> Option<&RelayItemMeta> {
+        let id = self.selected_id.as_deref()?;
+        self.items.iter().find(|it| it.id == id)
+    }
+
+    fn sync_thumb_cache(&mut self) {
+        let active_shas: HashSet<String> = self
+            .items
+            .iter()
+            .filter(|it| it.thumb_png.is_some())
+            .map(|it| it.blob_sha256.clone())
+            .collect();
+        self.thumb_cache.retain(|k, _| active_shas.contains(k));
+        for item in &self.items {
+            if let Some(png) = &item.thumb_png {
+                if !self.thumb_cache.contains_key(&item.blob_sha256) {
+                    if let Some((bmp, _)) = decode_bitmap_from_bytes(png) {
+                        self.thumb_cache.insert(item.blob_sha256.clone(), bmp);
+                    }
+                }
+            }
+        }
+    }
+
+    fn filtered_item_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                if !self.filter_kind.matches(it.kind) {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                if it.title.to_lowercase().contains(&q)
+                    || it.preview_text.to_lowercase().contains(&q)
+                {
+                    return true;
+                }
+                it.manifest
+                    .iter()
+                    .any(|m| m.path.to_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn ensure_tree_cache(&mut self) {
+        let Some(item) = self.selected_item() else {
+            self.cached_tree_rows.clear();
+            return;
+        };
+        let sig = (item.id.clone(), self.tree_filter.clone(), self.tree_version);
+        if self.tree_cache_sig == sig {
+            return;
+        }
+        self.cached_tree_rows = build_flat_tree_rows(
+            &item.manifest,
+            &item.unchecked_paths,
+            &self.collapsed_dirs,
+            &self.tree_filter,
+        );
+        self.tree_cache_sig = sig;
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                AppEvent::Snapshot(snap) => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.apply_snapshot(snap);
+                }
+                AppEvent::ExportDone(out) => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.status_text = out.status.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: out.status,
+                        is_error: false,
+                    });
+                    if out.parts.len() > 1 {
+                        let mut copied = HashSet::new();
+                        copied.insert(0);
+                        self.multipart = Some(MultipartState {
+                            archive_name: out.archive_name,
+                            parts: out.parts,
+                            copied_parts: copied,
+                            last_copied_idx: 0,
+                        });
+                    } else {
+                        self.multipart = None;
+                    }
+                }
+                AppEvent::Preview(preview) => {
+                    if preview.seq == self.preview_seq
+                        && self.selected_id.as_deref() == Some(preview.item_id.as_str())
+                    {
+                        self.image_actual_size = false;
+                        self.active_preview = Some(preview);
+                    }
+                }
+                AppEvent::Message {
+                    text,
+                    is_error,
+                    toast,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.status_text = text.clone();
+                    self.status_is_error = is_error;
+                    if toast {
+                        self.pending_toasts.push(PendingToast { text, is_error });
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, snap: SnapshotPayload) {
+        self.items = snap.items;
+        self.stats = snap.stats;
+        self.sync_thumb_cache();
+
+        let valid_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
+        self.checked_ids.retain(|id| valid_ids.contains(id.as_str()));
+
+        let mut selection_changed = false;
+        if let Some(sel) = snap.select_id {
+            if valid_ids.contains(sel.as_str()) {
+                self.selected_id = Some(sel.clone());
+                self.settings.selected_item_id = Some(sel);
+                self.collapsed_dirs.clear();
+                self.tree_filter.clear();
+                self.tree_version = self.tree_version.wrapping_add(1);
+                selection_changed = true;
+                self.save_settings_async(false);
+            }
+        } else if self
+            .selected_id
+            .as_deref()
+            .map(|id| !valid_ids.contains(id))
+            .unwrap_or(true)
+        {
+            self.selected_id = self.items.first().map(|i| i.id.clone());
+            self.collapsed_dirs.clear();
+            self.tree_filter.clear();
+            self.tree_version = self.tree_version.wrapping_add(1);
+            selection_changed = true;
+        }
+
+        if let Some(status) = snap.status {
+            self.status_text = status.clone();
+            self.status_is_error = snap.is_error;
+            if snap.toast || snap.is_error {
+                self.pending_toasts.push(PendingToast {
+                    text: status,
+                    is_error: snap.is_error,
+                });
+            }
+        }
+
+        if selection_changed {
+            self.request_default_preview_for_selected();
+        }
+    }
+
+    fn select_item(&mut self, id: String) {
+        if self.selected_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.selected_id = Some(id.clone());
+        self.settings.selected_item_id = Some(id);
+        self.collapsed_dirs.clear();
+        self.tree_filter.clear();
+        self.tree_version = self.tree_version.wrapping_add(1);
+        self.active_preview = None;
+        self.save_settings_async(false);
+        self.request_default_preview_for_selected();
+    }
+
+    fn request_preview(&mut self, item_id: String, entry_path: String) {
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        let seq = self.preview_seq;
+        spawn_load_preview(
+            Arc::clone(&self.core),
+            seq,
+            item_id,
+            entry_path,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn request_default_preview_for_selected(&mut self) {
+        let Some(item) = self.selected_item().cloned() else {
+            self.active_preview = None;
+            return;
+        };
+        match item.kind {
+            ItemKind::Image => self.request_preview(item.id, item.title),
+            ItemKind::Text => self.request_preview(item.id, "text".to_string()),
+            ItemKind::Archive | ItemKind::Code => {
+                if let Some(first) = item.manifest.first() {
+                    self.request_preview(item.id, first.path.clone());
+                } else {
+                    self.active_preview = None;
+                }
+            }
+            ItemKind::File => {
+                self.active_preview = None;
+            }
+        }
+    }
+
+    fn trigger_paste_ingest(&mut self) {
+        self.busy_count += 1;
+        self.status_text = "正在读取剪贴板并入库…".to_string();
+        self.status_is_error = false;
+        spawn_ingest_clipboard(Arc::clone(&self.core), self.tx.clone(), self.waker.clone());
+    }
+
+    fn trigger_ingest_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.busy_count += 1;
+        self.status_text = format!("正在打包入库 {} 项…", paths.len());
+        self.status_is_error = false;
+        spawn_ingest_paths(
+            Arc::clone(&self.core),
+            paths,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn trigger_export_ai(&mut self, explicit_ids: Option<Vec<String>>) {
+        let ids = if let Some(list) = explicit_ids {
+            list
+        } else if !self.checked_ids.is_empty() {
+            self.items
+                .iter()
+                .filter(|it| self.checked_ids.contains(&it.id))
+                .map(|it| it.id.clone())
+                .collect()
+        } else if let Some(sel) = &self.selected_id {
+            vec![sel.clone()]
+        } else if let Some(first) = self.items.first() {
+            vec![first.id.clone()]
+        } else {
+            Vec::new()
+        };
+
+        if ids.is_empty() {
+            self.status_text = "请先粘贴或拖入至少 1 条记录".to_string();
+            self.status_is_error = true;
+            self.pending_toasts.push(PendingToast {
+                text: self.status_text.clone(),
+                is_error: true,
+            });
+            return;
+        }
+
+        self.busy_count += 1;
+        self.status_text = if ids.len() > 1 {
+            format!("正在合并打包 {} 项并写入剪贴板…", ids.len())
+        } else {
+            "正在编码并写入剪贴板…".to_string()
+        };
+        self.status_is_error = false;
+        spawn_export_ai(
+            Arc::clone(&self.core),
+            ids,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn save_settings_async(&mut self, enforce_retention: bool) {
+        let mut s = self.settings.clone();
+        if let Some((w, h)) = self.latest_normal_size {
+            s.window_width = w;
+            s.window_height = h;
+        }
+        s.theme_mode = Some(self.theme_choice.as_str().to_string());
+        s.dark_mode = self.theme_choice != ThemeChoice::Light;
+        s.filter_kind = self.filter_kind.as_str().to_string();
+        s.selected_item_id = self.selected_id.clone();
+        s.max_archive_mb = self.set_max_archive_mb.clamp(5, 500) as usize;
+        s.chunk_size_mb = self.set_chunk_size_mb.clamp(1, 50) as usize;
+        s.max_items = self.set_max_items.clamp(10, 5000) as usize;
+        s.max_total_mb = self.set_max_total_mb.clamp(50, 20_000) as usize;
+        self.settings = s.clone();
+        spawn_save_settings(
+            Arc::clone(&self.core),
+            s,
+            enforce_retention,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
+            item.unchecked_paths = next.clone();
+            self.tree_version = self.tree_version.wrapping_add(1);
+            persist_unchecked_async(Arc::clone(&self.core), item_id.to_string(), next);
+        }
+    }
+
+    fn toggle_pin(&mut self, item_id: &str) {
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
+            let next = !item.pinned;
+            item.pinned = next;
+            if next {
+                self.stats.pinned_items += 1;
+            } else {
+                self.stats.pinned_items = self.stats.pinned_items.saturating_sub(1);
+            }
+            self.items.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            persist_pinned_async(Arc::clone(&self.core), item_id.to_string(), next);
+        }
+    }
+
+    fn render_title_bar(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let insets = ui.title_bar_insets();
+        let bar_height = insets.height.max(44.0);
+        let export_label = if self.checked_ids.len() > 1 {
+            format!("合并送入 AI ({})", self.checked_ids.len())
+        } else {
+            "复制送入 AI".to_string()
+        };
+        let can_export = !self.items.is_empty();
+        let auto_on = self.settings.auto_capture;
+        let pin_on = self.settings.always_on_top;
+        let is_dark = t.is_dark();
+
+        ui.row()
+            .w_fill()
+            .h(bar_height)
+            .pl(insets.left + 12.0)
+            .pr(insets.right + 10.0)
+            .gap(8)
+            .bg(t.surface)
+            .drag_window()
+            .children(|ui| {
+                // Brand
+                ui.row().gap(7).children(|ui| {
+                    if let Some(logo) = &self.app_logo {
+                        ui.image(logo).size(20, 20);
+                    }
+                    ui.text("ClipRelay").font_semibold();
+                });
+
+                ui.vertical_separator();
+
+                // Side-by-side quick relay actions ("快进快出")
+                if ui
+                    .button("粘贴入站")
+                    .icon(IconName::Clipboard)
+                    .outline()
+                    .tooltip("从剪贴板粘贴入站 (Ctrl+V)")
+                    .clicked()
+                {
+                    self.trigger_paste_ingest();
+                }
+
+                if ui
+                    .button(export_label)
+                    .icon(IconName::Zap)
+                    .primary()
+                    .disabled(!can_export)
+                    .tooltip("编码当前选中或勾选条目并复制到剪贴板送入 AI (Enter)")
+                    .clicked()
+                {
+                    self.trigger_export_ai(None);
+                }
+
+                // Add folder / files dropdown
+                let add_btn = ui
+                    .button("添加")
+                    .icon(IconName::Plus)
+                    .icon_end(IconName::ChevronDown)
+                    .outline()
+                    .response();
+                ui.dropdown_menu(&add_btn).children(|ui| {
+                    if ui
+                        .menu_item("选择整个文件夹…")
+                        .icon(IconName::FolderPlus)
+                        .clicked()
+                    {
+                        ui.show_file_dialog(
+                            "pick-folder",
+                            FileDialog::open_folder().title("选择要打包入库的文件夹"),
+                        );
+                    }
+                    if ui
+                        .menu_item("选择单个或多个文件…")
+                        .icon(IconName::FilePlus)
+                        .clicked()
+                    {
+                        ui.show_file_dialog(
+                            "pick-files",
+                            FileDialog::open_files().title("选择要入库的文件"),
+                        );
+                    }
+                });
+
+                ui.spacer();
+
+                // Utility controls
+                let auto_btn = if auto_on {
+                    ui.button("自动捕获")
+                        .icon(IconName::Sync)
+                        .primary()
+                        .small()
+                        .tooltip("正在后台自动捕获剪贴板变化（点击关闭）")
+                } else {
+                    ui.button("自动捕获")
+                        .icon(IconName::Sync)
+                        .ghost()
+                        .small()
+                        .tooltip("开启后自动监听并入库剪贴板新内容")
+                };
+                if auto_btn.clicked() {
+                    self.settings.auto_capture = !self.settings.auto_capture;
+                    self.save_settings_async(false);
+                }
+
+                let pin_btn = if pin_on {
+                    ui.button("置顶")
+                        .icon(IconName::Pin)
+                        .icon_only()
+                        .primary()
+                        .small()
+                        .tooltip("取消窗口置顶")
+                } else {
+                    ui.button("置顶")
+                        .icon(IconName::Pin)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip("窗口置顶")
+                };
+                if pin_btn.clicked() {
+                    self.settings.always_on_top = !self.settings.always_on_top;
+                    self.pending_always_on_top = Some(self.settings.always_on_top);
+                    self.save_settings_async(false);
+                }
+
+                if ui
+                    .button("清空未置顶")
+                    .icon(IconName::Trash)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("清空所有未置顶记录（保留置顶项并立即缩容数据库）")
+                    .clicked()
+                {
+                    self.busy_count += 1;
+                    spawn_clear_unpinned(
+                        Arc::clone(&self.core),
+                        self.tx.clone(),
+                        self.waker.clone(),
+                    );
+                }
+
+                let theme_icon = if is_dark {
+                    IconName::Sun
+                } else {
+                    IconName::Moon
+                };
+                if ui
+                    .button("切换主题")
+                    .icon(theme_icon)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("切换亮/暗主题（可在设置中恢复跟随系统）")
+                    .clicked()
+                {
+                    self.theme_choice = if is_dark {
+                        ThemeChoice::Light
+                    } else {
+                        ThemeChoice::Dark
+                    };
+                    self.pending_appearance = Some(self.theme_choice.to_appearance());
+                    self.save_settings_async(false);
+                }
+
+                if ui
+                    .button("设置")
+                    .icon(IconName::Settings)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("打开存储、分片与外观设置")
+                    .clicked()
+                {
+                    ui.open_dialog("settings");
+                }
+            });
+        ui.separator();
+    }
+
+    fn render_multipart_bar(&mut self, ui: &mut Ui<'_>) {
+        let Some(mp) = &self.multipart else {
+            return;
+        };
+        let t = ui.theme();
+        let total = mp.parts.len();
+        let archive_name = mp.archive_name.clone();
+        let last_idx = mp.last_copied_idx;
+        let copied_snapshot = mp.copied_parts.clone();
+        let mut copy_idx: Option<usize> = None;
+        let mut dismiss = false;
+
+        ui.row()
+            .w_fill()
+            .px(12)
+            .py(6)
+            .gap(8)
+            .bg(t.muted)
+            .children(|ui| {
+                ui.icon(IconName::Layers).size(14).text_color(t.foreground);
+                ui.text(format!("多分片传输 · {archive_name} ({total} 片)"))
+                    .text_sm()
+                    .font_medium();
+                ui.flow().w_fill().gap(4).children(|ui| {
+                    for idx in 0..total {
+                        let done = copied_snapshot.contains(&idx);
+                        let active = idx == last_idx;
+                        let label = if done {
+                            format!("✓ 第 {} 片", idx + 1)
+                        } else {
+                            format!("第 {} 片", idx + 1)
+                        };
+                        let btn = if active {
+                            ui.button(label).primary().small()
+                        } else {
+                            ui.button(label).outline().small()
+                        };
+                        if btn.clicked() {
+                            copy_idx = Some(idx);
+                        }
+                    }
+                });
+                if ui
+                    .button("关闭")
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .clicked()
+                {
+                    dismiss = true;
+                }
+            });
+        ui.separator();
+
+        if let Some(idx) = copy_idx {
+            if let Some(mp_mut) = &mut self.multipart {
+                if let Some(part_text) = mp_mut.parts.get(idx).cloned() {
+                    mp_mut.copied_parts.insert(idx);
+                    mp_mut.last_copied_idx = idx;
+                    self.busy_count += 1;
+                    spawn_copy_part(
+                        Arc::clone(&self.core),
+                        idx,
+                        total,
+                        part_text,
+                        self.tx.clone(),
+                        self.waker.clone(),
+                    );
+                }
+            }
+        }
+        if dismiss {
+            self.multipart = None;
+        }
+    }
+
+    fn render_sidebar(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+        let filtered = self.filtered_item_indices();
+
+        ui.column()
+            .fill()
+            .bg(t.surface)
+            .children(|ui| {
+                // Search & filter bar
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(8)
+                    .children(|ui| {
+                        let search_resp = ui
+                            .text_input(&mut self.search_query)
+                            .placeholder("搜索队列标题 / 路径… (Ctrl+F)")
+                            .icon(IconName::Search)
+                            .clearable()
+                            .small()
+                            .w_fill()
+                            .response();
+                        if search_resp.focused() {
+                            *any_input_focused = true;
+                        }
+                        if self.focus_search_requested {
+                            self.focus_search_requested = false;
+                            ui.focus(&search_resp);
+                        }
+
+                        let mut filter = self.filter_kind;
+                        let changed = ui.segmented(&mut filter).small().w_fill().children(|g| {
+                            g.item(FilterKind::All, "全部");
+                            g.item(FilterKind::Archive, "归档");
+                            g.item(FilterKind::Image, "图片");
+                            g.item(FilterKind::Text, "文本");
+                        });
+                        if changed {
+                            self.filter_kind = filter;
+                            self.save_settings_async(false);
+                        }
+                    });
+                ui.separator();
+
+                // Multi-select combo banner
+                if self.checked_ids.len() > 1 {
+                    let count = self.checked_ids.len();
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(6)
+                        .gap(6)
+                        .bg(t.muted)
+                        .children(|ui| {
+                            ui.text(format!("已勾选 {count} 项组合打包"))
+                                .text_sm()
+                                .font_medium();
+                            ui.spacer();
+                            if ui.button("取消多选").ghost().small().clicked() {
+                                self.checked_ids.clear();
+                            }
+                        });
+                    ui.separator();
+                }
+
+                // Virtualized queue list
+                if filtered.is_empty() {
+                    ui.column().fill().center().p(16).children(|ui| {
+                        ui.empty(if self.items.is_empty() {
+                            "暂无中转记录"
+                        } else {
+                            "无匹配结果"
+                        })
+                        .icon(IconName::Inbox)
+                        .description(if self.items.is_empty() {
+                            "按 Ctrl+V 粘贴或拖入文件/文件夹"
+                        } else {
+                            "试试清除筛选条件或搜索词"
+                        });
+                    });
+                } else {
+                    let mut action_select: Option<String> = None;
+                    let mut action_export: Option<String> = None;
+                    let mut action_toggle_check: Option<String> = None;
+                    let mut action_pin: Option<String> = None;
+                    let mut action_delete: Option<String> = None;
+
+                    ui.list(filtered.len())
+                        .row_height(66.0)
+                        .fill()
+                        .show(|ui, row_idx| {
+                            let item_idx = filtered[row_idx];
+                            let item = &self.items[item_idx];
+                            let is_selected = self.selected_id.as_deref() == Some(item.id.as_str());
+                            let is_checked = self.checked_ids.contains(&item.id);
+                            let card_bg = if is_selected {
+                                t.muted
+                            } else {
+                                TRANSPARENT
+                            };
+                            let card_border = if is_selected {
+                                t.border_strong
+                            } else {
+                                TRANSPARENT
+                            };
+
+                            ui.key(&item.id, |ui| {
+                                ui.column().w_fill().px(8).py(3).children(|ui| {
+                                    let (_, card_resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(60)
+                                        .px(8)
+                                        .py(6)
+                                        .gap(8)
+                                        .bg(card_bg)
+                                        .border(1, card_border)
+                                        .rounded_md()
+                                        .hover(|s| s.bg(t.muted))
+                                        .children_with_response(|ui| {
+                                            let mut chk = is_checked;
+                                            if ui.checkbox(&mut chk, "").changed() {
+                                                action_toggle_check = Some(item.id.clone());
+                                            }
+
+                                            // Thumbnail or kind icon
+                                            if let Some(bmp) = self.thumb_cache.get(&item.blob_sha256)
+                                            {
+                                                ui.image(bmp).size(32, 32);
+                                            } else {
+                                                ui.row()
+                                                    .size(30, 30)
+                                                    .center()
+                                                    .bg(t.background)
+                                                    .border(1, t.border)
+                                                    .rounded_sm()
+                                                    .children(|ui| {
+                                                        ui.icon(kind_icon(item.kind))
+                                                            .size(15)
+                                                            .text_color(t.muted_foreground);
+                                                    });
+                                            }
+
+                                            // Title & subtitle
+                                            ui.column().w_fill().gap(2).children(|ui| {
+                                                ui.row().w_fill().gap(5).children(|ui| {
+                                                    ui.text(&item.title)
+                                                        .font_medium()
+                                                        .truncate()
+                                                        .w_fill();
+                                                    if item.pinned {
+                                                        ui.icon(IconName::Pin)
+                                                            .size(11)
+                                                            .text_color(t.foreground);
+                                                    }
+                                                });
+                                                ui.text(format!(
+                                                    "{} · {} · {}",
+                                                    kind_label(item.kind),
+                                                    format_bytes(item.raw_size),
+                                                    format_short_time(item.updated_at)
+                                                ))
+                                                .text_sm()
+                                                .muted()
+                                                .truncate()
+                                                .w_fill();
+                                            });
+
+                                            // Compact pin / delete actions
+                                            ui.row().gap(2).children(|ui| {
+                                                if ui
+                                                    .button("置顶")
+                                                    .icon(if item.pinned {
+                                                        IconName::PinOff
+                                                    } else {
+                                                        IconName::Pin
+                                                    })
+                                                    .icon_only()
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip(if item.pinned {
+                                                        "取消置顶"
+                                                    } else {
+                                                        "置顶此条"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    action_pin = Some(item.id.clone());
+                                                }
+                                                if ui
+                                                    .button("删除")
+                                                    .icon(IconName::Trash)
+                                                    .icon_only()
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip("删除此条")
+                                                    .clicked()
+                                                {
+                                                    action_delete = Some(item.id.clone());
+                                                }
+                                            });
+                                        });
+
+                                    if card_resp.double_clicked() {
+                                        action_export = Some(item.id.clone());
+                                    } else if card_resp.clicked() {
+                                        action_select = Some(item.id.clone());
+                                    }
+                                });
+                            });
+                        });
+
+                    if let Some(id) = action_toggle_check {
+                        if !self.checked_ids.remove(&id) {
+                            self.checked_ids.insert(id);
+                        }
+                    } else if let Some(id) = action_pin {
+                        self.toggle_pin(&id);
+                    } else if let Some(id) = action_delete {
+                        self.checked_ids.remove(&id);
+                        self.busy_count += 1;
+                        spawn_delete_item(
+                            Arc::clone(&self.core),
+                            id,
+                            self.tx.clone(),
+                            self.waker.clone(),
+                        );
+                    } else if let Some(id) = action_export {
+                        self.select_item(id.clone());
+                        self.trigger_export_ai(Some(vec![id]));
+                    } else if let Some(id) = action_select {
+                        self.select_item(id);
+                    }
+                }
+            });
+    }
+
+    fn render_inspector(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+
+        // Multi-item combo mode
+        if self.checked_ids.len() > 1 {
+            let targets: Vec<RelayItemMeta> = self
+                .items
+                .iter()
+                .filter(|it| self.checked_ids.contains(&it.id))
+                .cloned()
+                .collect();
+            ui.column().fill().p(16).gap(12).children(|ui| {
+                ui.row().gap(8).children(|ui| {
+                    ui.badge("组合打包");
+                    ui.heading(format!("多条混合封装模式（已选 {} 项）", targets.len()));
+                });
+                ui.text("目录归档保留原始相对层级，截图/单文件归入 attachments/，文本笔记归入 notes/，点击顶部「合并送入 AI」一次导出。")
+                    .text_sm()
+                    .muted();
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().gap(6).children(|ui| {
+                        for it in &targets {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(8)
+                                .gap(8)
+                                .bg(t.surface)
+                                .border(1, t.border)
+                                .rounded_md()
+                                .children(|ui| {
+                                    ui.badge(kind_label(it.kind));
+                                    ui.text(&it.title).font_medium().truncate().w_fill();
+                                    ui.text(format!(
+                                        "{} 文件 · {}",
+                                        it.file_count,
+                                        format_bytes(it.raw_size)
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                        }
+                    });
+                });
+            });
+            return;
+        }
+
+        let Some(item) = self.selected_item().cloned() else {
+            ui.column().fill().center().p(24).children(|ui| {
+                ui.empty("准备就绪 · 快进快出")
+                    .icon(IconName::Upload)
+                    .description("点击顶部「粘贴入站」(Ctrl+V) 或直接拖入文件夹/图片，然后按 Enter 一键送入 AI");
+            });
+            return;
+        };
+
+        // Top item header
+        let media_note = if item.media_count > 0 {
+            format!("（含 {} 媒体/非文本）", item.media_count)
+        } else {
+            String::new()
+        };
+
+        ui.column().fill().children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(16)
+                .py(10)
+                .gap(10)
+                .bg(t.background)
+                .children(|ui| {
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            ui.badge(kind_label(item.kind));
+                            ui.heading(&item.title).truncate().w_fill();
+                        });
+                        ui.text(format!(
+                            "{} · {} 文件{} · 更新于 {}",
+                            format_bytes(item.raw_size),
+                            item.file_count,
+                            media_note,
+                            format_short_time(item.updated_at)
+                        ))
+                        .text_sm()
+                        .muted();
+                    });
+
+                    ui.row().gap(6).children(|ui| {
+                        if ui
+                            .button("原生复制")
+                            .icon(IconName::Copy)
+                            .outline()
+                            .small()
+                            .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
+                            .clicked()
+                        {
+                            self.busy_count += 1;
+                            spawn_copy_native(
+                                Arc::clone(&self.core),
+                                item.id.clone(),
+                                self.tx.clone(),
+                                self.waker.clone(),
+                            );
+                        }
+                        if ui
+                            .button("另存为")
+                            .icon(IconName::Save)
+                            .outline()
+                            .small()
+                            .tooltip("另存原始文件或归档到磁盘")
+                            .clicked()
+                        {
+                            self.pending_save_item_id = Some(item.id.clone());
+                            ui.show_file_dialog(
+                                "save-item",
+                                FileDialog::save_file()
+                                    .title("另存为")
+                                    .file_name(&item.title),
+                            );
+                        }
+                    });
+                });
+            ui.separator();
+
+            match item.kind {
+                ItemKind::Archive | ItemKind::Code => {
+                    self.ensure_tree_cache();
+                    let mut pane_h = self.tree_pane_height;
+                    ui.resizable(&mut pane_h)
+                        .vertical()
+                        .min(120.0)
+                        .max(520.0)
+                        .first(|ui| {
+                            self.render_archive_tree_pane(ui, &item, any_input_focused);
+                        })
+                        .second(|ui| {
+                            self.render_preview_pane(ui);
+                        });
+                    self.tree_pane_height = pane_h;
+                }
+                ItemKind::Image | ItemKind::Text => {
+                    self.render_preview_pane(ui);
+                }
+                ItemKind::File => {
+                    ui.column().fill().p(16).gap(10).children(|ui| {
+                        ui.card().w_fill().gap(8).children(|ui| {
+                            kv_row(ui, "文件名", &item.title);
+                            kv_row(ui, "MIME 类型", &item.mime);
+                            kv_row(ui, "原始体积", &format_bytes(item.raw_size));
+                            ui.separator();
+                            ui.text("点击顶部「复制送入 AI」(Enter) 即可封装为无损纯文本载荷，在浏览器扩展中还原为原始文件附件。")
+                                .text_sm()
+                                .muted();
+                        });
+                    });
+                }
+            }
+        });
+    }
+
+    fn render_archive_tree_pane(
+        &mut self,
+        ui: &mut Ui<'_>,
+        item: &RelayItemMeta,
+        any_input_focused: &mut bool,
+    ) {
+        let t = ui.theme();
+        let total_files = item.manifest.len();
+        let selected_files = total_files.saturating_sub(item.unchecked_paths.len());
+        let sensitive_count = item.manifest.iter().filter(|m| m.is_sensitive).count();
+        let has_collapsed = !self.collapsed_dirs.is_empty();
+
+        let mut next_unchecked: Option<Vec<String>> = None;
+        let mut toggle_collapse_dir: Option<String> = None;
+        let mut preview_file_path: Option<String> = None;
+
+        ui.column().fill().children(|ui| {
+            // Tree toolbar
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(6)
+                .gap(6)
+                .bg(t.surface)
+                .children(|ui| {
+                    let filter_resp = ui
+                        .text_input(&mut self.tree_filter)
+                        .placeholder("筛选归档内路径…")
+                        .icon(IconName::Filter)
+                        .clearable()
+                        .small()
+                        .w(210)
+                        .response();
+                    if filter_resp.focused() {
+                        *any_input_focused = true;
+                    }
+
+                    if ui.button("全选").outline().small().clicked() {
+                        next_unchecked = Some(Vec::new());
+                    }
+                    if ui.button("反选").outline().small().clicked() {
+                        let cur: HashSet<&str> =
+                            item.unchecked_paths.iter().map(String::as_str).collect();
+                        let inv: Vec<String> = item
+                            .manifest
+                            .iter()
+                            .filter(|m| !cur.contains(m.path.as_str()))
+                            .map(|m| m.path.clone())
+                            .collect();
+                        next_unchecked = Some(inv);
+                    }
+                    if ui
+                        .button(if has_collapsed {
+                            "全部展开"
+                        } else {
+                            "全部折叠"
+                        })
+                        .icon(if has_collapsed {
+                            IconName::ExpandAll
+                        } else {
+                            IconName::CollapseAll
+                        })
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        if has_collapsed {
+                            self.collapsed_dirs.clear();
+                        } else {
+                            self.collapsed_dirs = collect_all_dir_paths(&item.manifest);
+                        }
+                        self.tree_version = self.tree_version.wrapping_add(1);
+                    }
+                    if sensitive_count > 0
+                        && ui
+                            .button(format!("排除敏感 ({sensitive_count})"))
+                            .icon(IconName::Shield)
+                            .danger()
+                            .small()
+                            .clicked()
+                    {
+                        let mut set: HashSet<String> =
+                            item.unchecked_paths.iter().cloned().collect();
+                        for m in &item.manifest {
+                            if m.is_sensitive {
+                                set.insert(m.path.clone());
+                            }
+                        }
+                        next_unchecked = Some(set.into_iter().collect());
+                    }
+
+                    ui.spacer();
+                    ui.text(format!("已选 {selected_files}/{total_files} 文件"))
+                        .text_sm()
+                        .muted()
+                        .tabular_nums(true);
+                });
+            ui.separator();
+
+            // Virtualized directory tree rows (scroll state natively preserved by CPUI!)
+            let active_preview_path = self
+                .active_preview
+                .as_ref()
+                .filter(|p| p.item_id == item.id)
+                .map(|p| p.entry_path.as_str())
+                .unwrap_or("");
+            let rows = &self.cached_tree_rows;
+
+            if rows.is_empty() {
+                ui.column().fill().center().p(12).children(|ui| {
+                    ui.text("没有匹配的归档路径").text_sm().muted();
+                });
+            } else {
+                ui.list(rows.len())
+                    .row_height(26.0)
+                    .fill()
+                    .show(|ui, idx| {
+                        let row = &rows[idx];
+                        let indent = 8.0 + (row.depth as f32) * 16.0;
+                        match &row.kind {
+                            FlatTreeRowKind::Dir {
+                                full_path,
+                                collapsed,
+                                checked_count,
+                                total_count,
+                                check_state,
+                            } => {
+                                let (_, resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(26)
+                                    .pl(indent)
+                                    .pr(12)
+                                    .gap(6)
+                                    .hover(|s| s.bg(t.muted))
+                                    .children_with_response(|ui| {
+                                        ui.icon(if *collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .size(12)
+                                        .text_color(t.muted_foreground);
+
+                                        let mut chk = *check_state == CheckState::All;
+                                        let mixed = *check_state == CheckState::Mixed;
+                                        if ui
+                                            .checkbox(&mut chk, "")
+                                            .indeterminate(mixed)
+                                            .changed()
+                                        {
+                                            next_unchecked = Some(toggle_dir_unchecked(
+                                                &item.manifest,
+                                                &item.unchecked_paths,
+                                                full_path,
+                                                chk,
+                                            ));
+                                        }
+
+                                        ui.icon(if *collapsed {
+                                            IconName::Folder
+                                        } else {
+                                            IconName::FolderOpen
+                                        })
+                                        .size(14)
+                                        .text_color(t.muted_foreground);
+
+                                        ui.text(&row.name).font_medium().truncate().w_fill();
+                                        ui.text(format!("{checked_count}/{total_count}"))
+                                            .text_sm()
+                                            .muted()
+                                            .tabular_nums(true);
+                                    });
+                                if resp.clicked() {
+                                    toggle_collapse_dir = Some(full_path.clone());
+                                }
+                            }
+                            FlatTreeRowKind::File {
+                                full_path,
+                                size,
+                                checked,
+                                is_binary,
+                                is_media,
+                                is_sensitive,
+                            } => {
+                                let is_active = active_preview_path == full_path;
+                                let row_bg = if is_active {
+                                    t.muted
+                                } else {
+                                    TRANSPARENT
+                                };
+                                let (_, resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(26)
+                                    .pl(indent + 18.0)
+                                    .pr(12)
+                                    .gap(6)
+                                    .bg(row_bg)
+                                    .hover(|s| s.bg(t.muted))
+                                    .children_with_response(|ui| {
+                                        let mut chk = *checked;
+                                        if ui.checkbox(&mut chk, "").changed() {
+                                            let mut set: HashSet<String> =
+                                                item.unchecked_paths.iter().cloned().collect();
+                                            if chk {
+                                                set.remove(full_path);
+                                            } else {
+                                                set.insert(full_path.clone());
+                                            }
+                                            next_unchecked = Some(set.into_iter().collect());
+                                        }
+
+                                        let icon_name = if is_image_path(full_path) {
+                                            IconName::FileImage
+                                        } else if full_path.to_lowercase().ends_with(".pdf") {
+                                            IconName::FileText
+                                        } else if *is_binary || *is_media {
+                                            IconName::FileBinary
+                                        } else {
+                                            IconName::FileCode
+                                        };
+                                        ui.icon(icon_name)
+                                            .size(14)
+                                            .text_color(t.muted_foreground);
+
+                                        ui.text(&row.name).truncate().w_fill();
+                                        if *is_sensitive {
+                                            ui.badge("敏感").danger();
+                                        }
+                                        ui.text(format_bytes(*size))
+                                            .text_sm()
+                                            .muted()
+                                            .tabular_nums(true);
+                                    });
+                                if resp.clicked() {
+                                    preview_file_path = Some(full_path.clone());
+                                }
+                            }
+                        }
+                    });
+            }
+        });
+
+        if let Some(next) = next_unchecked {
+            self.update_unchecked(&item.id, next);
+        }
+        if let Some(dir) = toggle_collapse_dir {
+            if !self.collapsed_dirs.remove(&dir) {
+                self.collapsed_dirs.insert(dir);
+            }
+            self.tree_version = self.tree_version.wrapping_add(1);
+        }
+        if let Some(path) = preview_file_path {
+            self.request_preview(item.id.clone(), path);
+        }
+    }
+
+    fn render_preview_pane(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let Some(p) = &self.active_preview else {
+            ui.column().fill().center().p(16).children(|ui| {
+                ui.text("点击上方目录树中的任意文件即可实时预览代码或图片")
+                    .text_sm()
+                    .muted();
+            });
+            return;
+        };
+
+        let is_image = p.is_image;
+        let entry_path = p.entry_path.clone();
+        let lang = p.lang.clone();
+        let truncated = p.truncated;
+        let dims = p.image_dims;
+        let line_count = p.text_lines.len();
+
+        ui.column().fill().children(|ui| {
+            // Preview header bar
+            ui.separator();
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(6)
+                .gap(8)
+                .bg(t.surface)
+                .children(|ui| {
+                    ui.icon(if is_image {
+                        IconName::Image
+                    } else {
+                        IconName::FileCode
+                    })
+                    .size(13)
+                    .text_color(t.muted_foreground);
+                    ui.text(&entry_path)
+                        .text_sm()
+                        .font_medium()
+                        .truncate()
+                        .w_fill();
+
+                    if is_image {
+                        if let Some((w, h)) = dims {
+                            ui.text(format!("{w} × {h}"))
+                                .text_sm()
+                                .muted()
+                                .tabular_nums(true);
+                        }
+                        if ui
+                            .button(if self.image_actual_size {
+                                "适应窗口"
+                            } else {
+                                "100% 原图"
+                            })
+                            .icon(if self.image_actual_size {
+                                IconName::ZoomOut
+                            } else {
+                                IconName::ZoomIn
+                            })
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            self.image_actual_size = !self.image_actual_size;
+                        }
+                    } else {
+                        if !lang.is_empty() {
+                            ui.badge(&lang);
+                        }
+                        ui.text(format!("{line_count} 行"))
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
+                    }
+                });
+            ui.separator();
+
+            // Preview body
+            if is_image {
+                let bmp_opt = self.active_preview.as_ref().and_then(|x| x.bitmap.as_ref());
+                if let Some(bmp) = bmp_opt {
+                    let (bw, bh) = bmp.size();
+                    let actual = self.image_actual_size;
+                    let mut toggle_zoom = false;
+                    ui.scroll().both_axes().fill().p(12).children(|ui| {
+                        let resp = if actual {
+                            ui.image(bmp).size(bw as f32, bh as f32).response()
+                        } else {
+                            let max_w = (ui.available_width() - 24.0).clamp(160.0, 900.0);
+                            let scale = (max_w / (bw.max(1) as f32)).min(1.0);
+                            ui.image(bmp)
+                                .size((bw as f32) * scale, (bh as f32) * scale)
+                                .response()
+                        };
+                        if resp.clicked() {
+                            toggle_zoom = true;
+                        }
+                    });
+                    if toggle_zoom {
+                        self.image_actual_size = !self.image_actual_size;
+                    }
+                } else {
+                    ui.column().fill().center().p(16).children(|ui| {
+                        ui.text("图片解码失败，原图字节仍无损保留在归档中")
+                            .text_sm()
+                            .muted();
+                    });
+                }
+            } else {
+                let palette = SyntaxPalette::for_theme(&t);
+                let lines = &self.active_preview.as_ref().unwrap().text_lines;
+                let highlight_enabled = lines.len() <= 1500;
+                let ln_digits = lines.len().max(1).to_string().len().max(3);
+                let ln_width = (ln_digits as f32) * 8.0 + 14.0;
+
+                if truncated {
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .py(4)
+                        .bg(t.muted)
+                        .children(|ui| {
+                            ui.text("预览已截断前 80 KB，完整原始文件无损保留在归档中")
+                                .text_sm()
+                                .muted();
+                        });
+                    ui.separator();
+                }
+
+                ui.list(lines.len())
+                    .row_height(19.0)
+                    .fill()
+                    .show(|ui, idx| {
+                        let line_str = &lines[idx];
+                        ui.row().w_fill().h(19).px(8).gap(8).children(|ui| {
+                            ui.text(format!("{}", idx + 1))
+                                .mono()
+                                .text_sm()
+                                .muted()
+                                .tabular_nums(true)
+                                .w(ln_width);
+                            if highlight_enabled {
+                                ui.rich_text::<()>(|rt| {
+                                    if line_str.is_empty() {
+                                        rt.text(" ").mono();
+                                    } else {
+                                        for (seg, kind) in tokenize_code_line(line_str, &lang) {
+                                            let color = match kind {
+                                                TokenKind::Comment => palette.comment,
+                                                TokenKind::String => palette.string,
+                                                TokenKind::Keyword => palette.keyword,
+                                                TokenKind::TypeName => palette.type_name,
+                                                TokenKind::Number => palette.number,
+                                                TokenKind::Normal => palette.normal,
+                                            };
+                                            rt.text(seg).mono().text_color(color);
+                                        }
+                                    }
+                                })
+                                .text_size(12.0)
+                                .selectable()
+                                .w_fill();
+                            } else {
+                                ui.text(if line_str.is_empty() { " " } else { line_str })
+                                    .mono()
+                                    .text_size(12.0)
+                                    .selectable()
+                                    .w_fill();
+                            }
+                        });
+                    });
+            }
+        });
+    }
+
+    fn render_status_bar(&self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .h(26)
+            .px(12)
+            .gap(8)
+            .bg(t.surface)
+            .children(|ui| {
+                if self.busy_count > 0 {
+                    ui.spinner().size(12);
+                }
+                let status_color = if self.status_is_error {
+                    t.danger
+                } else {
+                    t.muted_foreground
+                };
+                ui.text(&self.status_text)
+                    .text_sm()
+                    .text_color(status_color)
+                    .truncate()
+                    .w_fill();
+                ui.text(format!(
+                    "{} 条 ({} 置顶) · 原始 {} / 磁盘 {} · CPUI",
+                    self.stats.total_items,
+                    self.stats.pinned_items,
+                    format_bytes(self.stats.total_raw_bytes),
+                    format_bytes(self.stats.total_stored_bytes),
+                ))
+                .text_sm()
+                .muted()
+                .tabular_nums(true);
+            });
+    }
+
+    fn render_settings_dialog(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let db_path_str = self.core.db_path.display().to_string();
+        let mut save_regular = false;
+        let mut save_with_retention = false;
+        let mut close_now = false;
+
+        ui.dialog("settings").title("ClipRelay 设置").children(|ui| {
+            ui.column().w(420).gap(12).children(|ui| {
+                // Theme selector
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("外观主题").text_sm().font_medium();
+                    let mut tc = self.theme_choice;
+                    if ui.segmented(&mut tc).w_fill().children(|g| {
+                        g.item(ThemeChoice::System, "跟随系统");
+                        g.item(ThemeChoice::Light, "亮色");
+                        g.item(ThemeChoice::Dark, "暗色");
+                    }) {
+                        self.theme_choice = tc;
+                        self.pending_appearance = Some(tc.to_appearance());
+                        save_regular = true;
+                    }
+                });
+
+                // Numeric limits
+                ui.row().w_fill().gap(10).children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text("单包最大上限 (MB)").text_sm().muted();
+                        let resp = ui
+                            .number_input(&mut self.set_max_archive_mb, 5..=500)
+                            .step(5)
+                            .small()
+                            .response();
+                        if resp.focused() {
+                            *any_input_focused = true;
+                        }
+                        if resp.changed() {
+                            save_regular = true;
+                        }
+                    });
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text("自动分片阈值 (MB)").text_sm().muted();
+                        let resp = ui
+                            .number_input(&mut self.set_chunk_size_mb, 1..=50)
+                            .step(1)
+                            .small()
+                            .response();
+                        if resp.focused() {
+                            *any_input_focused = true;
+                        }
+                        if resp.changed() {
+                            save_regular = true;
+                        }
+                    });
+                });
+
+                ui.row().w_fill().gap(10).children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text("历史最多保留条数").text_sm().muted();
+                        let resp = ui
+                            .number_input(&mut self.set_max_items, 10..=5000)
+                            .step(10)
+                            .small()
+                            .response();
+                        if resp.focused() {
+                            *any_input_focused = true;
+                        }
+                        if resp.changed() {
+                            save_with_retention = true;
+                        }
+                    });
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text("总磁盘上限 (MB)").text_sm().muted();
+                        let resp = ui
+                            .number_input(&mut self.set_max_total_mb, 50..=20_000)
+                            .step(50)
+                            .small()
+                            .response();
+                        if resp.focused() {
+                            *any_input_focused = true;
+                        }
+                        if resp.changed() {
+                            save_with_retention = true;
+                        }
+                    });
+                });
+
+                if ui
+                    .switch(
+                        &mut self.settings.exclude_sensitive_by_default,
+                        "入库时默认取消勾选 .env / 私钥等敏感文件",
+                    )
+                    .changed()
+                {
+                    save_regular = true;
+                }
+
+                ui.separator();
+
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("SQLite 数据库位置（与 WebView 版共用同一数据）")
+                        .text_sm()
+                        .muted();
+                    ui.text(&db_path_str).mono().text_sm().selectable();
+                });
+
+                ui.row().w_fill().justify_end().children(|ui| {
+                    if ui.button("完成").primary().clicked() {
+                        close_now = true;
+                    }
+                });
+            });
+        });
+
+        if close_now {
+            ui.close_dialog("settings");
+        }
+        if save_with_retention {
+            self.save_settings_async(true);
+        } else if save_regular {
+            self.save_settings_async(false);
+        }
+    }
+}
+
+impl App for ClipRelayApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if self.waker.is_none() {
+            self.waker = Some(app.waker());
+        }
+        if !self.watcher_started {
+            self.watcher_started = true;
+            spawn_auto_capture_thread(
+                Arc::clone(&self.core),
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+        self.drain_events();
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        self.core.close_cleanly(self.latest_normal_size);
+        true
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if self.waker.is_none() {
+            self.waker = Some(ui.waker());
+        }
+        self.drain_events();
+
+        // Track normal (non-maximized) window geometry for persistence on exit
+        if !ui.window_maximized() {
+            let (w, h) = ui.window_size();
+            if w >= 600.0 && h >= 400.0 {
+                self.latest_normal_size = Some((w, h));
+            }
+        }
+
+        // Apply pending appearance / always-on-top changes
+        if let Some(app_mode) = self.pending_appearance.take() {
+            ui.set_appearance(app_mode);
+        }
+        if let Some(on_top) = self.pending_always_on_top.take() {
+            ui.set_always_on_top(on_top);
+        }
+
+        // Emit queued toasts
+        for toast in self.pending_toasts.drain(..) {
+            if toast.is_error {
+                ui.toast(&toast.text).danger();
+            } else {
+                ui.toast(&toast.text).success();
+            }
+        }
+
+        // Handle OS file drag-and-drop
+        let dropped: Vec<std::path::PathBuf> = ui.dropped_files().to_vec();
+        if !dropped.is_empty() {
+            self.trigger_ingest_paths(dropped);
+        }
+
+        // Handle asynchronous native file dialog results
+        if let Some(paths) = ui.file_dialog_result("pick-folder").map(|s| s.to_vec()) {
+            self.trigger_ingest_paths(paths);
+        }
+        if let Some(paths) = ui.file_dialog_result("pick-files").map(|s| s.to_vec()) {
+            self.trigger_ingest_paths(paths);
+        }
+        if let Some([target]) = ui.file_dialog_result("save-item") {
+            let target_path = target.clone();
+            if let Some(item_id) = self.pending_save_item_id.take() {
+                self.busy_count += 1;
+                spawn_save_item(
+                    Arc::clone(&self.core),
+                    item_id,
+                    target_path,
+                    self.tx.clone(),
+                    self.waker.clone(),
+                );
+            }
+        }
+
+        let mut any_input_focused = false;
+        let t = ui.theme();
+
+        ui.column().fill().bg(t.background).children(|ui| {
+            self.render_title_bar(ui);
+
+            if ui.files_hovering() {
+                ui.row()
+                    .w_fill()
+                    .px(16)
+                    .py(8)
+                    .gap(8)
+                    .bg(t.accent)
+                    .children(|ui| {
+                        ui.icon(IconName::Upload)
+                            .size(16)
+                            .text_color(t.accent_foreground);
+                        ui.text("松开鼠标，立即将文件或完整项目文件夹无损打包入库")
+                            .font_medium()
+                            .text_color(t.accent_foreground);
+                    });
+            }
+
+            self.render_multipart_bar(ui);
+
+            // Main resizable split: queue sidebar + inspector
+            let mut sidebar_w = self.sidebar_width;
+            ui.container(Style::row().fill()).children(|ui| {
+                ui.resizable(&mut sidebar_w)
+                    .min(240.0)
+                    .max(460.0)
+                    .first(|ui| {
+                        self.render_sidebar(ui, &mut any_input_focused);
+                    })
+                    .second(|ui| {
+                        self.render_inspector(ui, &mut any_input_focused);
+                    });
+            });
+            self.sidebar_width = sidebar_w;
+
+            self.render_status_bar(ui);
+        });
+
+        self.render_settings_dialog(ui, &mut any_input_focused);
+
+        // Global shortcuts (never hijack active text/number inputs or settings modal)
+        let settings_open = ui.is_dialog_open("settings");
+        if !settings_open {
+            if ui.shortcut_pressed(Shortcut::command('f')) {
+                self.focus_search_requested = true;
+            } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
+                self.trigger_paste_ingest();
+            } else if !any_input_focused && ui.take_key(Key::Enter) {
+                self.trigger_export_ai(None);
+            } else if ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
+                self.checked_ids.clear();
+            }
+        }
+    }
+}
+
+fn kv_row(ui: &mut Ui<'_>, label: &str, value: &str) {
+    ui.row().w_fill().gap(10).children(|ui| {
+        ui.text(label).text_sm().muted().w(90);
+        ui.text(value).font_medium().selectable().w_fill();
+    });
+}
+
+fn kind_label(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Archive => "归档",
+        ItemKind::Code => "代码",
+        ItemKind::Image => "图片",
+        ItemKind::Text => "文本",
+        ItemKind::File => "文件",
+    }
+}
+
+fn kind_icon(kind: ItemKind) -> IconName {
+    match kind {
+        ItemKind::Archive => IconName::Archive,
+        ItemKind::Code => IconName::Code,
+        ItemKind::Image => IconName::Image,
+        ItemKind::Text => IconName::FileText,
+        ItemKind::File => IconName::File,
+    }
+}
+
+fn format_short_time(ms: i64) -> String {
+    match Local.timestamp_millis_opt(ms).single() {
+        Some(dt) => dt.format("%m-%d %H:%M").to_string(),
+        None => "--:--".to_string(),
+    }
+}
+
+fn main() -> Result<(), cpui::Error> {
+    let db_path = default_db_path();
+    let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
+    let initial_settings = db.load_settings();
+    let core = SharedCore::new(db_path, db, initial_settings.auto_capture);
+
+    let w = initial_settings.window_width.clamp(740.0, 2400.0);
+    let h = initial_settings.window_height.clamp(460.0, 1600.0);
+    let appearance = appearance_from_mode(
+        initial_settings.theme_mode.as_deref(),
+        initial_settings.dark_mode,
+    );
+
+    let mut opts = Options::new("ClipRelay — 全媒体高速中转站")
+        .size(w, h)
+        .min_size(740.0, 460.0)
+        .centered()
+        .integrated_title_bar(true)
+        .always_on_top(initial_settings.always_on_top)
+        .themes(zinc_light(), zinc_dark())
+        .appearance(appearance);
+
+    if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
+        opts = opts.icon(icon_bmp);
+    }
+
+    let app = ClipRelayApp::new(core, initial_settings);
+    cpui::run(opts, app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{Context, Offscreen};
+    use relay_core::ingest::ingest_text;
+    use relay_core::protocol::ArchiveReassembler;
+
+    #[test]
+    fn renders_empty_archive_and_combo_frames_offscreen_without_panic() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_test.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        // Populate 2 sample items (BlockClip archive + plain text)
+        let bc = "File: src/app.rs\n```rust\n#[derive(Debug)]\npub struct Demo { pub id: u32 }\n```\n\nFile: docs/readme.md\n```md\n# Hello ClipRelay CPUI\n```\n";
+        let _ = ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code");
+        let _ = ingest_text(&mut db, &mut ra, "测试普通文本条目".to_string(), &settings)
+            .expect("ingest text");
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+
+        // Render dark theme frame with populated archive + tree + code preview
+        let mut target = Offscreen::new(960.0, 660.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_dark());
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        assert_eq!((snap.width, snap.height), (960, 660));
+        assert!(!snap.pixels.is_empty());
+
+        // Render multi-select combo view in light theme
+        for item in &app.items {
+            app.checked_ids.insert(item.id.clone());
+        }
+        let mut ctx_light = Context::new(zinc_light());
+        ctx_light.frame(&mut target, &mut app);
+
+        // Clean shutdown must leave a single compact DB file
+        app.core.close_cleanly(Some((960.0, 660.0)));
+        assert!(!tmp.path().join("cpui_test.db-wal").exists());
+        assert!(!tmp.path().join("cpui_test.db-shm").exists());
+    }
+}

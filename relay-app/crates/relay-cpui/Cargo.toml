@@ -1,0 +1,22 @@
+[package]
+name = "relay-cpui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lightweight pure-CPU desktop edition of ClipRelay powered by CPUI (zero WebView2, zero GPU)"
+
+[[bin]]
+name = "clip-relay"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+cpui = { version = "0.4.3", features = ["jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+relay-core = { path = "../relay-core" }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3.19"

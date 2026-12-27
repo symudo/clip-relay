@@ -46,7 +46,7 @@ jobs:
           path: dist-release/*
 
   build-rust-win:
-    name: Build Windows clip-relay.exe
+    name: Build Windows clip-relay.exe & clip-relay-webview.exe
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -54,12 +54,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "relay-app -> target"
-      - run: cargo test --manifest-path relay-app/Cargo.toml
-      - run: cargo build --manifest-path relay-app/Cargo.toml --release
+      - run: cargo test --manifest-path relay-app/Cargo.toml --workspace
+      - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-webview
       - uses: actions/upload-artifact@v4
         with:
           name: release-rust-win
-          path: relay-app/target/release/clip-relay.exe
+          path: |
+            relay-app/target/release/clip-relay.exe
+            relay-app/target/release/clip-relay-webview.exe
 
   publish:
     name: Publish GitHub Release
@@ -79,6 +81,7 @@ jobs:
           BUNDLE="all-in-one"
           mkdir -p "$BUNDLE/chrome-extension" "$BUNDLE/firefox-extension" "$BUNDLE/vscode" "$BUNDLE/jetbrains"
           cp assets/clip-relay.exe "$BUNDLE/"
+          cp assets/clip-relay-webview.exe "$BUNDLE/"
           unzip -q assets/clip-relay-chrome-extension.zip -d "$BUNDLE/chrome-extension"
           unzip -q assets/clip-relay-firefox-extension.zip -d "$BUNDLE/firefox-extension"
           cp assets/*.vsix "$BUNDLE/vscode/"
@@ -87,7 +90,9 @@ jobs:
           ClipRelay 全媒体高速中转套件（代码 / 图片 / PDF / 完整项目目录树）
           ==================================================================
 
-          1. 启动中转站：直接双击运行 clip-relay.exe（绿色单文件免安装，复用 Windows 内置 WebView2，点 × 彻底退出不常驻，数据实时存 %APPDATA%\clip-relay\relay.db）。
+          1. 启动中转站：
+             - 推荐主力版：直接双击 clip-relay.exe（Rust + CPUI 纯 CPU 渲染，零 WebView2、零 GPU、极低内存、秒开不闪，点 × 彻底退出不常驻）。
+             - WebView 备选版：clip-relay-webview.exe（Rust + Tauri v2，与主力版无缝共用 %APPDATA%\clip-relay\relay.db）。
           2. 加载浏览器扩展：
              - Chrome / Edge：打开 chrome://extensions -> 开启开发者模式 -> 加载已解压的扩展程序 -> 选择 chrome-extension 文件夹。
              - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
@@ -108,16 +113,16 @@ jobs:
           全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + Tauri v2 单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
 
           ### 本次版本亮点
-          - **目录树交互体验优化**：点击目录树文件预览、勾选文件/目录、展开/折叠子目录或切换图片缩放时改为局部更新，**彻底修复目录树滚动条跳回顶部的问题**，同时避免重复重绘代码高亮区。
-          - **SQLite 数据库自动缩容与单文件干净退出**：
-            - 删除/清空条目后自动回收空闲页（空库执行 `VACUUM`，非空执行全量 `incremental_vacuum`）并执行 `wal_checkpoint(TRUNCATE)`，彻底解决列表清空后 `relay.db-wal` 仍占用大量空间的问题；
-            - 关闭窗口时显式收尾并关闭 SQLite 连接，自动清除 `-wal` / `-shm` 临时文件，磁盘只保留紧凑的单文件 `relay.db`；
-            - 增加 `busy_timeout = 5000ms`，保障命令行 `taskkill /F` 强杀后毫秒级立刻重启进程的数据完整性与零锁冲突启动。
-          - **现代极简桌面端与全链路修复**（继承 v1.1.0 全部升级）：Rust + Tauri v2 零框架 shadcn/ui Zinc UI、无边框自定义标题栏、不常驻退出及全仓审查修复。
+          - **新增 CPUI 极致性能主力版 (`clip-relay.exe`)，同仓双版本并存**：
+            - 基于 **Rust + CPUI 0.4.3 纯 CPU 软件渲染**，**零 WebView2 子进程、零 GPU/DX12 驱动依赖**，低配机极速冷启动、极低内存、缩放零闪烁；
+            - 1:1 复刻 shadcn/ui Zinc 亮/暗主题、一体式自定义无边框标题栏、并排「粘贴入站 + 复制送入 AI」快进快出工具栏、虚拟滚动三态目录树（原地不回顶）、语言感知代码高亮与图片缩放预览；
+            - 原 Tauri v2 版保留为 **`clip-relay-webview.exe`**，两者 100% 共享 `relay-core` 核心与 `%APPDATA%\clip-relay\relay.db` 数据库，可随时无缝切换。
+          - **SQLite 自动缩容、单文件退出与强杀防锁**：删除/清空自动回收空闲页并截断 WAL，正常关闭自动清理 `-wal`/`-shm`，内置 `busy_timeout = 5000ms` 保障命令行强杀重启零冲突。
 
           ### 附件说明
-          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含全部组件与使用说明）
-          - `clip-relay.exe`：Windows 独立单文件中转站（4 MB 级单文件，复用系统 WebView2）
+          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 主力版 + WebView 备选版 + 浏览器扩展 + 双 IDE 插件）
+          - `clip-relay.exe`：Windows **CPUI 极致性能主力版**（零 WebView2、零 GPU）
+          - `clip-relay-webview.exe`：Windows **Tauri v2 WebView 备选版**
           - `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包
           - `clip-relay-vscode-${VER}.vsix`：VS Code 插件安装包
           - `clip-relay-jetbrains-${VER}.zip`：JetBrains 全系列插件安装包

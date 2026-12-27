@@ -1,0 +1,730 @@
+use cpui::{Bitmap, Waker};
+use relay_core::clipboard::{
+    clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
+    write_clipboard_text, ClipboardPayload,
+};
+use relay_core::ingest::{
+    build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
+    save_item_to_disk, TextIngestOutcome,
+};
+use relay_core::protocol::{format_bytes, ArchiveReassembler};
+use relay_core::storage::{
+    ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct SharedCore {
+    pub db_path: PathBuf,
+    pub db: Mutex<Option<RelayDb>>,
+    pub reassembler: Mutex<ArchiveReassembler>,
+    pub clip_io_lock: Mutex<()>,
+    pub last_clip_seq: AtomicU32,
+    pub auto_capture: AtomicBool,
+    pub shutting_down: AtomicBool,
+}
+
+impl SharedCore {
+    pub fn new(db_path: PathBuf, db: RelayDb, initial_auto_capture: bool) -> Arc<Self> {
+        Arc::new(Self {
+            db_path,
+            db: Mutex::new(Some(db)),
+            reassembler: Mutex::new(ArchiveReassembler::default()),
+            clip_io_lock: Mutex::new(()),
+            last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
+            auto_capture: AtomicBool::new(initial_auto_capture),
+            shutting_down: AtomicBool::new(false),
+        })
+    }
+
+    pub fn with_db<F, R>(&self, f: F) -> Result<R, String>
+    where
+        F: FnOnce(&mut RelayDb) -> Result<R, String>,
+    {
+        let mut guard = self.db.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let db = guard.as_mut().ok_or_else(|| "数据库已关闭".to_string())?;
+        f(db)
+    }
+
+    pub fn close_cleanly(&self, latest_window_size: Option<(f32, f32)>) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.auto_capture.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.db.lock() {
+            if let Some(db) = guard.take() {
+                if let Some((w, h)) = latest_window_size {
+                    let mut s = db.load_settings();
+                    s.window_width = w;
+                    s.window_height = h;
+                    let _ = db.save_settings(&s);
+                }
+                db.prepare_clean_close();
+                drop(db);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotPayload {
+    pub items: Vec<RelayItemMeta>,
+    pub stats: StorageStats,
+    pub select_id: Option<String>,
+    pub status: Option<String>,
+    pub is_error: bool,
+    pub toast: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportOutcome {
+    pub archive_name: String,
+    pub parts: Vec<String>,
+    pub status: String,
+}
+
+pub struct PreviewLoaded {
+    pub seq: u64,
+    pub item_id: String,
+    pub entry_path: String,
+    pub is_image: bool,
+    pub text_lines: Vec<String>,
+    pub bitmap: Option<Bitmap>,
+    pub image_dims: Option<(u32, u32)>,
+    pub lang: String,
+    pub truncated: bool,
+}
+
+pub enum AppEvent {
+    Snapshot(SnapshotPayload),
+    ExportDone(ExportOutcome),
+    Preview(PreviewLoaded),
+    Message { text: String, is_error: bool, toast: bool },
+}
+
+pub fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<(Bitmap, (u32, u32))> {
+    if let Ok(bmp) = Bitmap::from_png(bytes) {
+        let sz = bmp.size();
+        return Some((bmp, sz));
+    }
+    if let Ok(bmp) = Bitmap::from_jpeg(bytes) {
+        let sz = bmp.size();
+        return Some((bmp, sz));
+    }
+    if let Ok(bmp) = Bitmap::from_webp(bytes) {
+        let sz = bmp.size();
+        return Some((bmp, sz));
+    }
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let rgba = decoded.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let bmp = Bitmap::from_rgba(w, h, rgba.into_raw())?;
+    Some((bmp, (w, h)))
+}
+
+fn build_snapshot(
+    db: &RelayDb,
+    select_id: Option<String>,
+    status: Option<String>,
+    is_error: bool,
+    toast: bool,
+) -> Result<SnapshotPayload, String> {
+    Ok(SnapshotPayload {
+        items: db.list_items()?,
+        stats: db.stats()?,
+        select_id,
+        status,
+        is_error,
+        toast,
+    })
+}
+
+pub fn ingest_clipboard_sync(core: &SharedCore, toast: bool) -> Result<SnapshotPayload, String> {
+    let payload = read_system_clipboard()?;
+    core.with_db(|db| {
+        let settings = db.load_settings();
+        match payload {
+            ClipboardPayload::Files(paths) => {
+                let (item, skipped) = ingest_paths(db, &paths, &settings)?;
+                let msg = format!(
+                    "已入库 {} ({} 文件 · {}){}",
+                    item.title,
+                    item.file_count,
+                    format_bytes(item.raw_size),
+                    if skipped > 0 {
+                        format!(" · 跳过 {skipped} 个不可读项")
+                    } else {
+                        String::new()
+                    }
+                );
+                build_snapshot(db, Some(item.id), Some(msg), false, toast)
+            }
+            ClipboardPayload::Image {
+                width,
+                height,
+                rgba,
+            } => {
+                let item = ingest_clipboard_image(db, width, height, rgba, &settings)?;
+                let msg = format!(
+                    "已捕获截图 {} ({width}×{height} · {})",
+                    item.title,
+                    format_bytes(item.raw_size)
+                );
+                build_snapshot(db, Some(item.id), Some(msg), false, toast)
+            }
+            ClipboardPayload::Text(text) => {
+                let mut reassembler = core
+                    .reassembler
+                    .lock()
+                    .map_err(|_| "分片拼装器锁异常".to_string())?;
+                match ingest_text(db, &mut reassembler, text, &settings)? {
+                    TextIngestOutcome::Stored(item) => {
+                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
+                        build_snapshot(db, Some(item.id), Some(msg), false, toast)
+                    }
+                    TextIngestOutcome::PartialPart {
+                        name,
+                        received,
+                        total,
+                    } => build_snapshot(
+                        db,
+                        None,
+                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
+                        false,
+                        toast,
+                    ),
+                }
+            }
+            ClipboardPayload::Empty => {
+                build_snapshot(db, None, Some("剪贴板为空".to_string()), false, toast)
+            }
+        }
+    })
+}
+
+fn send_event(tx: &Sender<AppEvent>, waker: &Option<Waker>, ev: AppEvent) {
+    let _ = tx.send(ev);
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+pub fn spawn_auto_capture_thread(
+    core: Arc<SharedCore>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("clip-relay-auto-capture".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(350));
+            if core.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            if !core.auto_capture.load(Ordering::SeqCst) {
+                continue;
+            }
+            let should_ingest = {
+                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = clipboard_sequence_number();
+                let prev = core.last_clip_seq.load(Ordering::SeqCst);
+                if seq != 0 && seq != prev {
+                    core.last_clip_seq.store(seq, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_ingest && !core.shutting_down.load(Ordering::SeqCst) {
+                match ingest_clipboard_sync(&core, false) {
+                    Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+                    Err(err) => send_event(
+                        &tx,
+                        &waker,
+                        AppEvent::Message {
+                            text: err,
+                            is_error: true,
+                            toast: true,
+                        },
+                    ),
+                }
+            }
+        });
+}
+
+pub fn spawn_ingest_clipboard(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
+    std::thread::spawn(move || match ingest_clipboard_sync(&core, true) {
+        Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+        Err(err) => send_event(
+            &tx,
+            &waker,
+            AppEvent::Message {
+                text: err,
+                is_error: true,
+                toast: true,
+            },
+        ),
+    });
+}
+
+pub fn spawn_ingest_paths(
+    core: Arc<SharedCore>,
+    paths: Vec<PathBuf>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let settings = db.load_settings();
+            let (item, skipped) = ingest_paths(db, &paths, &settings)?;
+            let msg = format!(
+                "已打包入库 {} ({} 文件 · {}){}",
+                item.title,
+                item.file_count,
+                format_bytes(item.raw_size),
+                if skipped > 0 {
+                    format!(" · 跳过 {skipped} 个不可读项")
+                } else {
+                    String::new()
+                }
+            );
+            build_snapshot(db, Some(item.id), Some(msg), false, true)
+        });
+        match res {
+            Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_export_ai(
+    core: Arc<SharedCore>,
+    item_ids: Vec<String>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = (|| -> Result<ExportOutcome, String> {
+            let payload = core.with_db(|db| {
+                let settings = db.load_settings();
+                let mut targets = Vec::with_capacity(item_ids.len());
+                for id in &item_ids {
+                    if let Some(meta) = db.get_item_meta(id)? {
+                        targets.push(meta);
+                    }
+                }
+                if targets.is_empty() {
+                    return Err("未找到要导出的条目".to_string());
+                }
+                let chunk_bytes = settings.chunk_size_mb.max(1) * 1024 * 1024;
+                build_outbound_payload(db, &targets, chunk_bytes)
+            })?;
+            let first = payload.parts.first().cloned().unwrap_or_default();
+            {
+                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = write_clipboard_text(&first)?;
+                core.last_clip_seq.store(seq, Ordering::SeqCst);
+            }
+            let total = payload.parts.len();
+            let status = if payload.is_plain_text {
+                format!(
+                    "已复制纯文本到剪贴板 ({} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注",
+                    first.chars().count()
+                )
+            } else if total == 1 {
+                format!(
+                    "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
+                    payload.archive_name,
+                    payload.file_count,
+                    format_bytes(first.len())
+                )
+            } else {
+                format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
+            };
+            Ok(ExportOutcome {
+                archive_name: payload.archive_name,
+                parts: payload.parts,
+                status,
+            })
+        })();
+        match res {
+            Ok(out) => send_event(&tx, &waker, AppEvent::ExportDone(out)),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_copy_part(
+    core: Arc<SharedCore>,
+    idx: usize,
+    total: usize,
+    text: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = {
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            write_clipboard_text(&text).map(|seq| {
+                core.last_clip_seq.store(seq, Ordering::SeqCst);
+                format!(
+                    "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
+                    idx + 1,
+                    total,
+                    format_bytes(text.len())
+                )
+            })
+        };
+        match res {
+            Ok(msg) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: msg,
+                    is_error: false,
+                    toast: true,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_copy_native(
+    core: Arc<SharedCore>,
+    item_id: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        enum NativeData {
+            Image(Vec<u8>, String),
+            Text(String, String),
+        }
+        let res = (|| -> Result<String, String> {
+            let data = core.with_db(|db| {
+                let item = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "条目不存在".to_string())?;
+                match item.kind {
+                    ItemKind::Image => {
+                        let bytes = db.get_item_bytes(&item.id)?;
+                        Ok(NativeData::Image(
+                            bytes,
+                            format!("已按原生位图复制 {}", item.title),
+                        ))
+                    }
+                    ItemKind::Text => {
+                        let bytes = db.get_item_bytes(&item.id)?;
+                        let s = String::from_utf8_lossy(&bytes).into_owned();
+                        Ok(NativeData::Text(
+                            s,
+                            format!("已按纯文本复制 {}", item.title),
+                        ))
+                    }
+                    _ => {
+                        let settings = db.load_settings();
+                        let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
+                        let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
+                        let first = payload.parts.first().cloned().unwrap_or_default();
+                        Ok(NativeData::Text(
+                            first,
+                            format!("已复制 {} 的传输信封到剪贴板", item.title),
+                        ))
+                    }
+                }
+            })?;
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            match data {
+                NativeData::Image(bytes, status) => {
+                    let seq = write_clipboard_png_as_image(&bytes)?;
+                    core.last_clip_seq.store(seq, Ordering::SeqCst);
+                    Ok(status)
+                }
+                NativeData::Text(text, status) => {
+                    let seq = write_clipboard_text(&text)?;
+                    core.last_clip_seq.store(seq, Ordering::SeqCst);
+                    Ok(status)
+                }
+            }
+        })();
+        match res {
+            Ok(msg) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: msg,
+                    is_error: false,
+                    toast: true,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_save_item(
+    core: Arc<SharedCore>,
+    item_id: String,
+    target: PathBuf,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let item = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let len = save_item_to_disk(db, &item, &target)?;
+            Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
+        });
+        match res {
+            Ok(msg) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: msg,
+                    is_error: false,
+                    toast: true,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_load_preview(
+    core: Arc<SharedCore>,
+    seq: u64,
+    item_id: String,
+    entry_path: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let item = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let (bytes, is_image, lang) = load_entry_preview(db, &item, &entry_path)?;
+            if is_image || item.kind == ItemKind::Image {
+                let decoded = decode_bitmap_from_bytes(&bytes);
+                let (bitmap, image_dims) = match decoded {
+                    Some((b, d)) => (Some(b), Some(d)),
+                    None => (None, None),
+                };
+                return Ok(PreviewLoaded {
+                    seq,
+                    item_id,
+                    entry_path,
+                    is_image: true,
+                    text_lines: Vec::new(),
+                    bitmap,
+                    image_dims,
+                    lang,
+                    truncated: false,
+                });
+            }
+            const MAX_PREVIEW_BYTES: usize = 80_000;
+            let truncated = bytes.len() > MAX_PREVIEW_BYTES;
+            let slice = if truncated {
+                &bytes[..MAX_PREVIEW_BYTES]
+            } else {
+                &bytes
+            };
+            let text = String::from_utf8_lossy(slice);
+            let text_lines = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
+            Ok(PreviewLoaded {
+                seq,
+                item_id,
+                entry_path,
+                is_image: false,
+                text_lines,
+                bitmap: None,
+                image_dims: None,
+                lang,
+                truncated,
+            })
+        });
+        match res {
+            Ok(preview) => send_event(&tx, &waker, AppEvent::Preview(preview)),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: false,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_delete_item(
+    core: Arc<SharedCore>,
+    item_id: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            db.delete_item(&item_id)?;
+            build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
+        });
+        match res {
+            Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let n = db.clear_unpinned()?;
+            build_snapshot(
+                db,
+                None,
+                Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
+                false,
+                true,
+            )
+        });
+        match res {
+            Ok(snap) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_save_settings(
+    core: Arc<SharedCore>,
+    settings: RelaySettings,
+    enforce_retention: bool,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    if settings.auto_capture && !core.auto_capture.load(Ordering::SeqCst) {
+        let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        core.last_clip_seq
+            .store(clipboard_sequence_number(), Ordering::SeqCst);
+    }
+    core.auto_capture.store(settings.auto_capture, Ordering::SeqCst);
+
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            db.save_settings(&settings)?;
+            if enforce_retention {
+                let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
+                if evicted > 0 {
+                    return build_snapshot(db, None, None, false, false).map(Some);
+                }
+            }
+            Ok(None)
+        });
+        match res {
+            Ok(Some(snap)) => send_event(&tx, &waker, AppEvent::Snapshot(snap)),
+            Ok(None) => {}
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn persist_pinned_async(core: Arc<SharedCore>, item_id: String, pinned: bool) {
+    std::thread::spawn(move || {
+        let _ = core.with_db(|db| db.set_pinned(&item_id, pinned));
+    });
+}
+
+pub fn persist_unchecked_async(core: Arc<SharedCore>, item_id: String, unchecked: Vec<String>) {
+    std::thread::spawn(move || {
+        let _ = core.with_db(|db| db.set_unchecked_paths(&item_id, &unchecked));
+    });
+}
+
+pub fn toggle_dir_unchecked(
+    manifest: &[relay_core::protocol::ArchiveEntryMeta],
+    current: &[String],
+    dir_path: &str,
+    check_all: bool,
+) -> Vec<String> {
+    let prefix = format!("{dir_path}/");
+    let mut set: HashSet<String> = current.iter().cloned().collect();
+    for m in manifest {
+        if m.path.starts_with(&prefix) {
+            if check_all {
+                set.remove(&m.path);
+            } else {
+                set.insert(m.path.clone());
+            }
+        }
+    }
+    set.into_iter().collect()
+}

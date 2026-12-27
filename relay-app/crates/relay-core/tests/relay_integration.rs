@@ -1,13 +1,13 @@
-use clip_relay::ingest::{
+use relay_core::ingest::{
     build_outbound_payload, encode_rgba_to_png, ingest_clipboard_image, ingest_paths, ingest_text,
     TextIngestOutcome,
 };
-use clip_relay::protocol::{
+use relay_core::protocol::{
     build_zip_from_entries, decode_single_part_archive, encode_archive_parts,
     extract_all_zip_entries, infer_mime, inspect_zip_bytes, is_sensitive_path,
     parse_blockclip_text, sha256_hex, ArchiveReassembler, ZipBuildEntry,
 };
-use clip_relay::storage::{ItemKind, RelayDb, RelaySettings};
+use relay_core::storage::{ItemKind, RelayDb, RelaySettings};
 use std::time::Instant;
 
 fn sample_png_bytes() -> Vec<u8> {
@@ -241,7 +241,7 @@ fn performance_and_dedup_stress_test() {
 #[test]
 fn verifies_cross_language_golden_archive_vector() {
     let vector_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../protocol/vectors/golden-archive.txt");
+        .join("../../../protocol/vectors/golden-archive.txt");
 
     // Generate vector if missing, then verify roundtrip strictly
     if !vector_path.exists() {

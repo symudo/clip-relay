@@ -1,16 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::Engine;
-use clip_relay::clipboard::{
+use relay_core::clipboard::{
     clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
     write_clipboard_text, ClipboardPayload,
 };
-use clip_relay::ingest::{
+use relay_core::ingest::{
     build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
     save_item_to_disk, TextIngestOutcome,
 };
-use clip_relay::protocol::{format_bytes, infer_mime, ArchiveEntryMeta, ArchiveReassembler};
-use clip_relay::storage::{
+use relay_core::protocol::{format_bytes, infer_mime, ArchiveEntryMeta, ArchiveReassembler};
+use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
 };
 use serde::Serialize;
