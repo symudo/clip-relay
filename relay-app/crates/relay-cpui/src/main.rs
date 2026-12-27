@@ -12,37 +12,53 @@ use cpui::{
 };
 use highlight::{tokenize_code_line, TokenKind};
 use relay_core::protocol::{format_bytes, is_image_path};
-use relay_core::storage::{default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats};
+use relay_core::storage::{
+    default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use theme::{appearance_from_mode, zinc_dark, zinc_light, SyntaxPalette};
+use theme::{appearance_from_mode, zinc_dark, zinc_light, SemanticPalette, SyntaxPalette};
 use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow, FlatTreeRowKind};
 use worker::{
-    decode_bitmap_from_bytes, persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
-    spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_preview, spawn_save_item,
-    spawn_save_settings, toggle_dir_unchecked, AppEvent, PreviewLoaded, SharedCore,
-    SnapshotPayload,
+    decode_bitmap_from_bytes, persist_pinned_async, persist_unchecked_async,
+    spawn_auto_capture_thread, spawn_clear_unpinned, spawn_copy_native, spawn_copy_part,
+    spawn_delete_item, spawn_export_ai, spawn_ingest_clipboard, spawn_ingest_paths,
+    spawn_load_preview, spawn_save_item, spawn_save_settings, toggle_dir_unchecked, AppEvent,
+    PreviewLoaded, SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 const TRANSPARENT: Color = Color::hex(0x000000).alpha(0.0);
 
+/// 与 Tauri WebView 版完全一致的 6 项快捷筛选
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterKind {
     All,
     Archive,
     Image,
+    File,
     Text,
+    Pinned,
 }
 
 impl FilterKind {
+    const ALL: [Self; 6] = [
+        Self::All,
+        Self::Archive,
+        Self::Image,
+        Self::File,
+        Self::Text,
+        Self::Pinned,
+    ];
+
     fn from_str(s: &str) -> Self {
         match s {
             "archive" => Self::Archive,
             "image" => Self::Image,
+            "file" => Self::File,
             "text" => Self::Text,
+            "pinned" => Self::Pinned,
             _ => Self::All,
         }
     }
@@ -52,16 +68,31 @@ impl FilterKind {
             Self::All => "all",
             Self::Archive => "archive",
             Self::Image => "image",
+            Self::File => "file",
             Self::Text => "text",
+            Self::Pinned => "pinned",
         }
     }
 
-    fn matches(self, kind: ItemKind) -> bool {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Archive => "归档",
+            Self::Image => "图片",
+            Self::File => "文件",
+            Self::Text => "文本",
+            Self::Pinned => "置顶",
+        }
+    }
+
+    fn matches(self, item: &RelayItemMeta) -> bool {
         match self {
             Self::All => true,
-            Self::Archive => matches!(kind, ItemKind::Archive | ItemKind::Code | ItemKind::File),
-            Self::Image => kind == ItemKind::Image,
-            Self::Text => kind == ItemKind::Text,
+            Self::Archive => matches!(item.kind, ItemKind::Archive | ItemKind::Code),
+            Self::Image => item.kind == ItemKind::Image,
+            Self::File => item.kind == ItemKind::File,
+            Self::Text => item.kind == ItemKind::Text,
+            Self::Pinned => item.pinned,
         }
     }
 }
@@ -164,6 +195,7 @@ struct ClipRelayApp {
     pending_appearance: Option<Appearance>,
     pending_always_on_top: Option<bool>,
     focus_search_requested: bool,
+    open_settings_requested: bool,
 
     // Settings dialog editing fields (u32 for CPUI NumberInput)
     set_max_archive_mb: u32,
@@ -207,8 +239,8 @@ impl ClipRelayApp {
             search_query: String::new(),
             tree_filter: String::new(),
             collapsed_dirs: HashSet::new(),
-            sidebar_width: 300.0,
-            tree_pane_height: 230.0,
+            sidebar_width: 318.0,
+            tree_pane_height: 248.0,
             latest_normal_size: None,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
             thumb_cache: HashMap::new(),
@@ -219,8 +251,7 @@ impl ClipRelayApp {
             active_preview: None,
             image_actual_size: false,
             multipart: None,
-            status_text: "就绪 · 粘贴入站 (Ctrl+V) 或拖入文件/文件夹，点「复制送入 AI」(Enter) 快进快出"
-                .to_string(),
+            status_text: "就绪 · 按 Ctrl+V 粘贴入站，按 Enter 复制送入 AI".to_string(),
             status_is_error: false,
             busy_count: 0,
             pending_toasts: Vec::new(),
@@ -228,6 +259,7 @@ impl ClipRelayApp {
             pending_appearance: None,
             pending_always_on_top: None,
             focus_search_requested: false,
+            open_settings_requested: false,
         };
         app.sync_thumb_cache();
         app.request_default_preview_for_selected();
@@ -237,6 +269,10 @@ impl ClipRelayApp {
     fn selected_item(&self) -> Option<&RelayItemMeta> {
         let id = self.selected_id.as_deref()?;
         self.items.iter().find(|it| it.id == id)
+    }
+
+    fn count_for_filter(&self, filter: FilterKind) -> usize {
+        self.items.iter().filter(|it| filter.matches(it)).count()
     }
 
     fn sync_thumb_cache(&mut self) {
@@ -264,7 +300,7 @@ impl ClipRelayApp {
             .iter()
             .enumerate()
             .filter(|(_, it)| {
-                if !self.filter_kind.matches(it.kind) {
+                if !self.filter_kind.matches(it) {
                     return false;
                 }
                 if q.is_empty() {
@@ -563,45 +599,46 @@ impl ClipRelayApp {
         }
     }
 
+    /// 顶部栏（1:1 复刻 shadcn/ui Zinc 通透风格：品牌 + 并排快进快出双主按钮 + 右侧精简工具组）
     fn render_title_bar(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let insets = ui.title_bar_insets();
-        let bar_height = insets.height.max(44.0);
+        let bar_height = insets.height.max(48.0);
         let export_label = if self.checked_ids.len() > 1 {
-            format!("合并送入 AI ({})", self.checked_ids.len())
+            format!("合并 {} 项送入 AI  Enter", self.checked_ids.len())
         } else {
-            "复制送入 AI".to_string()
+            "复制送入 AI  Enter".to_string()
         };
         let can_export = !self.items.is_empty();
-        let auto_on = self.settings.auto_capture;
         let pin_on = self.settings.always_on_top;
         let is_dark = t.is_dark();
 
         ui.row()
             .w_fill()
             .h(bar_height)
-            .pl(insets.left + 12.0)
+            .pl(insets.left + 14.0)
             .pr(insets.right + 10.0)
             .gap(8)
-            .bg(t.surface)
+            .items_center()
+            .bg(t.background)
             .drag_window()
             .children(|ui| {
                 // Brand
-                ui.row().gap(7).children(|ui| {
+                ui.row().gap(8).items_center().children(|ui| {
                     if let Some(logo) = &self.app_logo {
-                        ui.image(logo).size(20, 20);
+                        ui.image(logo).size(22, 22);
                     }
-                    ui.text("ClipRelay").font_semibold();
+                    ui.text("ClipRelay").text_size(14.5).font_semibold();
                 });
 
                 ui.vertical_separator();
 
                 // Side-by-side quick relay actions ("快进快出")
                 if ui
-                    .button("粘贴入站")
-                    .icon(IconName::Clipboard)
+                    .button("粘贴入站  Ctrl+V")
+                    .icon(IconName::Download)
                     .outline()
-                    .tooltip("从剪贴板粘贴入站 (Ctrl+V)")
+                    .tooltip("从系统剪贴板读取文件夹/文件/截图/代码/文本并作为独立项入库 (Ctrl+V)")
                     .clicked()
                 {
                     self.trigger_paste_ingest();
@@ -609,26 +646,31 @@ impl ClipRelayApp {
 
                 if ui
                     .button(export_label)
-                    .icon(IconName::Zap)
+                    .icon(IconName::Upload)
                     .primary()
                     .disabled(!can_export)
-                    .tooltip("编码当前选中或勾选条目并复制到剪贴板送入 AI (Enter)")
+                    .tooltip("将当前选中项（或勾选的多项组合）无损打包复制到剪贴板送入 AI (Enter)")
                     .clicked()
                 {
                     self.trigger_export_ai(None);
                 }
 
-                // Add folder / files dropdown
+                ui.spacer();
+
+                // Right compact utility controls (matching Tauri topbar cleanly)
                 let add_btn = ui
                     .button("添加")
                     .icon(IconName::Plus)
                     .icon_end(IconName::ChevronDown)
                     .outline()
+                    .small()
+                    .tooltip("从本地磁盘添加文件夹或文件")
                     .response();
                 ui.dropdown_menu(&add_btn).children(|ui| {
                     if ui
-                        .menu_item("选择整个文件夹…")
+                        .menu_item("选择项目文件夹")
                         .icon(IconName::FolderPlus)
+                        .description("自动遵循 .gitignore 保留完整目录层级")
                         .clicked()
                     {
                         ui.show_file_dialog(
@@ -637,8 +679,9 @@ impl ClipRelayApp {
                         );
                     }
                     if ui
-                        .menu_item("选择单个或多个文件…")
+                        .menu_item("选择任意文件")
                         .icon(IconName::FilePlus)
+                        .description("支持图片、PDF、Office 及任意二进制")
                         .clicked()
                     {
                         ui.show_file_dialog(
@@ -648,63 +691,25 @@ impl ClipRelayApp {
                     }
                 });
 
-                ui.spacer();
-
-                // Utility controls
-                let auto_btn = if auto_on {
-                    ui.button("自动捕获")
-                        .icon(IconName::Sync)
-                        .primary()
-                        .small()
-                        .tooltip("正在后台自动捕获剪贴板变化（点击关闭）")
-                } else {
-                    ui.button("自动捕获")
-                        .icon(IconName::Sync)
-                        .ghost()
-                        .small()
-                        .tooltip("开启后自动监听并入库剪贴板新内容")
-                };
-                if auto_btn.clicked() {
-                    self.settings.auto_capture = !self.settings.auto_capture;
-                    self.save_settings_async(false);
-                }
-
                 let pin_btn = if pin_on {
-                    ui.button("置顶")
+                    ui.button("窗口总在最前")
                         .icon(IconName::Pin)
                         .icon_only()
                         .primary()
                         .small()
-                        .tooltip("取消窗口置顶")
+                        .tooltip("取消窗口总在最前")
                 } else {
-                    ui.button("置顶")
+                    ui.button("窗口总在最前")
                         .icon(IconName::Pin)
                         .icon_only()
                         .ghost()
                         .small()
-                        .tooltip("窗口置顶")
+                        .tooltip("窗口总在最前")
                 };
                 if pin_btn.clicked() {
                     self.settings.always_on_top = !self.settings.always_on_top;
                     self.pending_always_on_top = Some(self.settings.always_on_top);
                     self.save_settings_async(false);
-                }
-
-                if ui
-                    .button("清空未置顶")
-                    .icon(IconName::Trash)
-                    .icon_only()
-                    .ghost()
-                    .small()
-                    .tooltip("清空所有未置顶记录（保留置顶项并立即缩容数据库）")
-                    .clicked()
-                {
-                    self.busy_count += 1;
-                    spawn_clear_unpinned(
-                        Arc::clone(&self.core),
-                        self.tx.clone(),
-                        self.waker.clone(),
-                    );
                 }
 
                 let theme_icon = if is_dark {
@@ -718,7 +723,7 @@ impl ClipRelayApp {
                     .icon_only()
                     .ghost()
                     .small()
-                    .tooltip("切换亮/暗主题（可在设置中恢复跟随系统）")
+                    .tooltip("切换深色 / 浅色主题（设置中可恢复跟随系统）")
                     .clicked()
                 {
                     self.theme_choice = if is_dark {
@@ -736,7 +741,7 @@ impl ClipRelayApp {
                     .icon_only()
                     .ghost()
                     .small()
-                    .tooltip("打开存储、分片与外观设置")
+                    .tooltip("管理本地 SQLite 存储策略、分片大小与外观主题")
                     .clicked()
                 {
                     ui.open_dialog("settings");
@@ -745,162 +750,169 @@ impl ClipRelayApp {
         ui.separator();
     }
 
-    fn render_multipart_bar(&mut self, ui: &mut Ui<'_>) {
-        let Some(mp) = &self.multipart else {
-            return;
-        };
-        let t = ui.theme();
-        let total = mp.parts.len();
-        let archive_name = mp.archive_name.clone();
-        let last_idx = mp.last_copied_idx;
-        let copied_snapshot = mp.copied_parts.clone();
-        let mut copy_idx: Option<usize> = None;
-        let mut dismiss = false;
-
-        ui.row()
-            .w_fill()
-            .px(12)
-            .py(6)
-            .gap(8)
-            .bg(t.muted)
-            .children(|ui| {
-                ui.icon(IconName::Layers).size(14).text_color(t.foreground);
-                ui.text(format!("多分片传输 · {archive_name} ({total} 片)"))
-                    .text_sm()
-                    .font_medium();
-                ui.flow().w_fill().gap(4).children(|ui| {
-                    for idx in 0..total {
-                        let done = copied_snapshot.contains(&idx);
-                        let active = idx == last_idx;
-                        let label = if done {
-                            format!("✓ 第 {} 片", idx + 1)
-                        } else {
-                            format!("第 {} 片", idx + 1)
-                        };
-                        let btn = if active {
-                            ui.button(label).primary().small()
-                        } else {
-                            ui.button(label).outline().small()
-                        };
-                        if btn.clicked() {
-                            copy_idx = Some(idx);
-                        }
-                    }
-                });
-                if ui
-                    .button("关闭")
-                    .icon(IconName::Close)
-                    .icon_only()
-                    .ghost()
-                    .small()
-                    .clicked()
-                {
-                    dismiss = true;
-                }
-            });
-        ui.separator();
-
-        if let Some(idx) = copy_idx {
-            if let Some(mp_mut) = &mut self.multipart {
-                if let Some(part_text) = mp_mut.parts.get(idx).cloned() {
-                    mp_mut.copied_parts.insert(idx);
-                    mp_mut.last_copied_idx = idx;
-                    self.busy_count += 1;
-                    spawn_copy_part(
-                        Arc::clone(&self.core),
-                        idx,
-                        total,
-                        part_text,
-                        self.tx.clone(),
-                        self.waker.clone(),
-                    );
-                }
-            }
-        }
-        if dismiss {
-            self.multipart = None;
-        }
-    }
-
+    /// 左侧中转队列栏（搜索 + 6 项带计数快捷筛选 + 多选横幅 + 卡片式队列 + 底脚自动捕获/清未置顶）
     fn render_sidebar(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
+        let sem = SemanticPalette::for_theme(&t);
         let filtered = self.filtered_item_indices();
+        let counts: [usize; 6] = [
+            self.count_for_filter(FilterKind::All),
+            self.count_for_filter(FilterKind::Archive),
+            self.count_for_filter(FilterKind::Image),
+            self.count_for_filter(FilterKind::File),
+            self.count_for_filter(FilterKind::Text),
+            self.count_for_filter(FilterKind::Pinned),
+        ];
 
         ui.column()
             .fill()
-            .bg(t.surface)
+            .bg(sem.sidebar_bg)
             .children(|ui| {
-                // Search & filter bar
-                ui.column()
-                    .w_fill()
-                    .p(10)
-                    .gap(8)
-                    .children(|ui| {
-                        let search_resp = ui
-                            .text_input(&mut self.search_query)
-                            .placeholder("搜索队列标题 / 路径… (Ctrl+F)")
-                            .icon(IconName::Search)
-                            .clearable()
-                            .small()
-                            .w_fill()
-                            .response();
-                        if search_resp.focused() {
-                            *any_input_focused = true;
-                        }
-                        if self.focus_search_requested {
-                            self.focus_search_requested = false;
-                            ui.focus(&search_resp);
-                        }
-
-                        let mut filter = self.filter_kind;
-                        let changed = ui.segmented(&mut filter).small().w_fill().children(|g| {
-                            g.item(FilterKind::All, "全部");
-                            g.item(FilterKind::Archive, "归档");
-                            g.item(FilterKind::Image, "图片");
-                            g.item(FilterKind::Text, "文本");
-                        });
-                        if changed {
-                            self.filter_kind = filter;
-                            self.save_settings_async(false);
-                        }
-                    });
-                ui.separator();
-
-                // Multi-select combo banner
-                if self.checked_ids.len() > 1 {
-                    let count = self.checked_ids.len();
-                    ui.row()
+                // Top search + 6-way segmented filter grid + combo banner
+                ui.column().w_fill().p(10).gap(8).children(|ui| {
+                    let search_resp = ui
+                        .text_input(&mut self.search_query)
+                        .placeholder("搜索队列条目或归档路径… (Ctrl+F)")
+                        .icon(IconName::Search)
+                        .clearable()
+                        .small()
                         .w_fill()
-                        .px(10)
-                        .py(6)
-                        .gap(6)
+                        .response();
+                    if search_resp.focused() {
+                        *any_input_focused = true;
+                    }
+                    if self.focus_search_requested {
+                        self.focus_search_requested = false;
+                        ui.focus(&search_resp);
+                    }
+
+                    // 6-item quick filter bar with live counts (3x2 shadcn segmented box)
+                    let mut picked_filter: Option<FilterKind> = None;
+                    ui.grid_cols(3)
+                        .w_fill()
+                        .p(3)
+                        .gap(3)
                         .bg(t.muted)
+                        .rounded_md()
                         .children(|ui| {
-                            ui.text(format!("已勾选 {count} 项组合打包"))
-                                .text_sm()
-                                .font_medium();
-                            ui.spacer();
-                            if ui.button("取消多选").ghost().small().clicked() {
-                                self.checked_ids.clear();
+                            for (i, fk) in FilterKind::ALL.iter().copied().enumerate() {
+                                let active = self.filter_kind == fk;
+                                let cnt = counts[i];
+                                let bg = if active { t.background } else { TRANSPARENT };
+                                let border = if active { t.border } else { TRANSPARENT };
+                                let fg = if active {
+                                    t.foreground
+                                } else {
+                                    t.muted_foreground
+                                };
+                                let (_, resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .h(26)
+                                    .px(6)
+                                    .gap(4)
+                                    .center()
+                                    .bg(bg)
+                                    .border(1, border)
+                                    .rounded_sm()
+                                    .hover(|s| {
+                                        if active {
+                                            s
+                                        } else {
+                                            s.bg(t.background.alpha(0.5))
+                                        }
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.text(fk.label())
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(fg);
+                                        ui.text(format!("{cnt}"))
+                                            .text_size(10.5)
+                                            .text_color(t.muted_foreground)
+                                            .tabular_nums(true);
+                                    });
+                                if resp.clicked() && !active {
+                                    picked_filter = Some(fk);
+                                }
                             }
                         });
-                    ui.separator();
-                }
+                    if let Some(fk) = picked_filter {
+                        self.filter_kind = fk;
+                        self.save_settings_async(false);
+                    }
+
+                    // High-contrast multi-select combo banner
+                    if !self.checked_ids.is_empty() {
+                        let count = self.checked_ids.len();
+                        let mut clear_checked = false;
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(6)
+                            .gap(6)
+                            .items_center()
+                            .justify_between()
+                            .bg(t.accent)
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.text(format!("已勾选 {count} 项组合打包"))
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(t.accent_foreground);
+                                let (_, clear_resp) = ui
+                                    .row()
+                                    .px(6)
+                                    .py(2)
+                                    .rounded_sm()
+                                    .hover(|s| s.bg(t.accent_foreground.alpha(0.14)))
+                                    .children_with_response(|ui| {
+                                        ui.text("取消多选")
+                                            .text_sm()
+                                            .text_color(t.accent_foreground);
+                                    });
+                                if clear_resp.clicked() {
+                                    clear_checked = true;
+                                }
+                            });
+                        if clear_checked {
+                            self.checked_ids.clear();
+                        }
+                    }
+                });
+                ui.separator();
 
                 // Virtualized queue list
                 if filtered.is_empty() {
-                    ui.column().fill().center().p(16).children(|ui| {
-                        ui.empty(if self.items.is_empty() {
-                            "暂无中转记录"
+                    ui.column().fill().center().p(20).gap(10).children(|ui| {
+                        ui.row()
+                            .size(44, 44)
+                            .center()
+                            .bg(t.muted)
+                            .border(1, t.border)
+                            .rounded_lg()
+                            .children(|ui| {
+                                ui.icon(if self.items.is_empty() {
+                                    IconName::Upload
+                                } else {
+                                    IconName::Search
+                                })
+                                .size(20)
+                                .text_color(t.foreground);
+                            });
+                        ui.text(if self.items.is_empty() {
+                            "中转队列为空"
                         } else {
-                            "无匹配结果"
+                            "无匹配条目"
                         })
-                        .icon(IconName::Inbox)
-                        .description(if self.items.is_empty() {
-                            "按 Ctrl+V 粘贴或拖入文件/文件夹"
+                        .font_semibold();
+                        ui.text(if self.items.is_empty() {
+                            "按 Ctrl+V 粘贴剪贴板，或直接拖入项目文件夹 / 图片 / PDF"
                         } else {
-                            "试试清除筛选条件或搜索词"
-                        });
+                            "试试切换上方筛选分类或清空搜索词"
+                        })
+                        .text_sm()
+                        .muted();
                     });
                 } else {
                     let mut action_select: Option<String> = None;
@@ -910,33 +922,42 @@ impl ClipRelayApp {
                     let mut action_delete: Option<String> = None;
 
                     ui.list(filtered.len())
-                        .row_height(66.0)
+                        .row_height(68.0)
                         .fill()
                         .show(|ui, row_idx| {
                             let item_idx = filtered[row_idx];
                             let item = &self.items[item_idx];
-                            let is_selected = self.selected_id.as_deref() == Some(item.id.as_str());
+                            let is_selected =
+                                self.selected_id.as_deref() == Some(item.id.as_str());
                             let is_checked = self.checked_ids.contains(&item.id);
-                            let card_bg = if is_selected {
-                                t.muted
+                            let card_bg = if is_selected { t.muted } else { sem.card_bg };
+                            let card_border = if is_selected { t.ring } else { t.border };
+                            let sub_meta = if item.file_count > 1 {
+                                format!(
+                                    "{} 文件 · {} · {}",
+                                    item.file_count,
+                                    format_bytes(item.raw_size),
+                                    format_short_time(item.updated_at)
+                                )
                             } else {
-                                TRANSPARENT
-                            };
-                            let card_border = if is_selected {
-                                t.border_strong
-                            } else {
-                                TRANSPARENT
+                                format!(
+                                    "{} · {} · {}",
+                                    kind_label(item.kind),
+                                    format_bytes(item.raw_size),
+                                    format_short_time(item.updated_at)
+                                )
                             };
 
                             ui.key(&item.id, |ui| {
-                                ui.column().w_fill().px(8).py(3).children(|ui| {
+                                ui.column().w_fill().px(10).py(3).children(|ui| {
                                     let (_, card_resp) = ui
                                         .row()
                                         .w_fill()
-                                        .h(60)
-                                        .px(8)
-                                        .py(6)
+                                        .h(62)
+                                        .px(9)
+                                        .py(7)
                                         .gap(8)
+                                        .items_center()
                                         .bg(card_bg)
                                         .border(1, card_border)
                                         .rounded_md()
@@ -947,79 +968,92 @@ impl ClipRelayApp {
                                                 action_toggle_check = Some(item.id.clone());
                                             }
 
-                                            // Thumbnail or kind icon
-                                            if let Some(bmp) = self.thumb_cache.get(&item.blob_sha256)
+                                            // Thumbnail or kind icon box
+                                            if let Some(bmp) =
+                                                self.thumb_cache.get(&item.blob_sha256)
                                             {
-                                                ui.image(bmp).size(32, 32);
+                                                ui.image(bmp).size(34, 34);
                                             } else {
                                                 ui.row()
-                                                    .size(30, 30)
+                                                    .size(34, 34)
                                                     .center()
-                                                    .bg(t.background)
+                                                    .bg(t.muted)
                                                     .border(1, t.border)
                                                     .rounded_sm()
                                                     .children(|ui| {
                                                         ui.icon(kind_icon(item.kind))
-                                                            .size(15)
-                                                            .text_color(t.muted_foreground);
+                                                            .size(16)
+                                                            .text_color(t.foreground);
                                                     });
                                             }
 
                                             // Title & subtitle
                                             ui.column().w_fill().gap(2).children(|ui| {
-                                                ui.row().w_fill().gap(5).children(|ui| {
-                                                    ui.text(&item.title)
-                                                        .font_medium()
-                                                        .truncate()
-                                                        .w_fill();
-                                                    if item.pinned {
-                                                        ui.icon(IconName::Pin)
-                                                            .size(11)
-                                                            .text_color(t.foreground);
-                                                    }
-                                                });
-                                                ui.text(format!(
-                                                    "{} · {} · {}",
-                                                    kind_label(item.kind),
-                                                    format_bytes(item.raw_size),
-                                                    format_short_time(item.updated_at)
-                                                ))
-                                                .text_sm()
-                                                .muted()
-                                                .truncate()
-                                                .w_fill();
+                                                ui.text(&item.title)
+                                                    .font_semibold()
+                                                    .truncate()
+                                                    .w_fill();
+                                                ui.text(sub_meta)
+                                                    .text_size(11.0)
+                                                    .muted()
+                                                    .tabular_nums(true)
+                                                    .truncate()
+                                                    .w_fill();
                                             });
 
-                                            // Compact pin / delete actions
-                                            ui.row().gap(2).children(|ui| {
+                                            // 3 quick card actions matching Tauri: Export / Pin / Delete
+                                            ui.row().gap(1).items_center().children(|ui| {
                                                 if ui
-                                                    .button("置顶")
-                                                    .icon(if item.pinned {
-                                                        IconName::PinOff
-                                                    } else {
-                                                        IconName::Pin
-                                                    })
+                                                    .button("一键送入 AI")
+                                                    .icon(IconName::Zap)
                                                     .icon_only()
                                                     .ghost()
                                                     .small()
-                                                    .tooltip(if item.pinned {
+                                                    .tooltip("一键复制此项送入 AI")
+                                                    .clicked()
+                                                {
+                                                    action_export = Some(item.id.clone());
+                                                }
+                                                let (_, pin_resp) = ui
+                                                    .row()
+                                                    .size(24, 24)
+                                                    .center()
+                                                    .rounded_sm()
+                                                    .hover(|s| s.bg(t.background))
+                                                    .children_with_response(|ui| {
+                                                        ui.icon(IconName::Star)
+                                                            .size(13)
+                                                            .text_color(if item.pinned {
+                                                                sem.amber_fg
+                                                            } else {
+                                                                t.muted_foreground
+                                                            });
+                                                    });
+                                                ui.tooltip(
+                                                    &pin_resp,
+                                                    if item.pinned {
                                                         "取消置顶"
                                                     } else {
-                                                        "置顶此条"
-                                                    })
-                                                    .clicked()
-                                                {
+                                                        "置顶（永不自动淘汰）"
+                                                    },
+                                                );
+                                                if pin_resp.clicked() {
                                                     action_pin = Some(item.id.clone());
                                                 }
-                                                if ui
-                                                    .button("删除")
-                                                    .icon(IconName::Trash)
-                                                    .icon_only()
-                                                    .ghost()
-                                                    .small()
-                                                    .tooltip("删除此条")
-                                                    .clicked()
-                                                {
+
+                                                let (_, del_resp) = ui
+                                                    .row()
+                                                    .size(24, 24)
+                                                    .center()
+                                                    .rounded_sm()
+                                                    .hover(|s| s.bg(sem.red_bg))
+                                                    .children_with_response(|ui| {
+                                                        ui.icon(IconName::Close)
+                                                            .size(13)
+                                                            .text_color(t.muted_foreground);
+                                                    });
+                                                ui.tooltip(&del_resp, "删除");
+                                                if del_resp.clicked() {
                                                     action_delete = Some(item.id.clone());
                                                 }
                                             });
@@ -1056,177 +1090,388 @@ impl ClipRelayApp {
                         self.select_item(id);
                     }
                 }
-            });
-    }
 
-    fn render_inspector(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
-        let t = ui.theme();
-
-        // Multi-item combo mode
-        if self.checked_ids.len() > 1 {
-            let targets: Vec<RelayItemMeta> = self
-                .items
-                .iter()
-                .filter(|it| self.checked_ids.contains(&it.id))
-                .cloned()
-                .collect();
-            ui.column().fill().p(16).gap(12).children(|ui| {
-                ui.row().gap(8).children(|ui| {
-                    ui.badge("组合打包");
-                    ui.heading(format!("多条混合封装模式（已选 {} 项）", targets.len()));
-                });
-                ui.text("目录归档保留原始相对层级，截图/单文件归入 attachments/，文本笔记归入 notes/，点击顶部「合并送入 AI」一次导出。")
-                    .text_sm()
-                    .muted();
-                ui.scroll().fill().children(|ui| {
-                    ui.column().w_fill().gap(6).children(|ui| {
-                        for it in &targets {
-                            ui.row()
-                                .w_fill()
-                                .px(12)
-                                .py(8)
-                                .gap(8)
-                                .bg(t.surface)
-                                .border(1, t.border)
-                                .rounded_md()
-                                .children(|ui| {
-                                    ui.badge(kind_label(it.kind));
-                                    ui.text(&it.title).font_medium().truncate().w_fill();
-                                    ui.text(format!(
-                                        "{} 文件 · {}",
-                                        it.file_count,
-                                        format_bytes(it.raw_size)
-                                    ))
-                                    .text_sm()
-                                    .muted();
-                                });
+                // Sidebar footer: Auto-capture pill toggle + Clear unpinned (1:1 with Tauri)
+                ui.separator();
+                let auto_on = self.settings.auto_capture;
+                let mut toggle_auto = false;
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        let pill_bg = if auto_on {
+                            sem.emerald_bg
+                        } else {
+                            t.background
+                        };
+                        let pill_border = if auto_on {
+                            sem.emerald_border
+                        } else {
+                            t.border
+                        };
+                        let pill_fg = if auto_on {
+                            sem.emerald_fg
+                        } else {
+                            t.muted_foreground
+                        };
+                        let (_, pill_resp) = ui
+                            .row()
+                            .h(26)
+                            .px(10)
+                            .gap(6)
+                            .items_center()
+                            .bg(pill_bg)
+                            .border(1, pill_border)
+                            .rounded_full()
+                            .hover(|s| {
+                                if auto_on {
+                                    s
+                                } else {
+                                    s.bg(t.muted)
+                                }
+                            })
+                            .children_with_response(|ui| {
+                                ui.container(
+                                    Style::row().size(6, 6).rounded(3).bg(pill_fg),
+                                );
+                                ui.text(if auto_on {
+                                    "自动捕获: 开"
+                                } else {
+                                    "自动捕获: 关"
+                                })
+                                .text_sm()
+                                .font_medium()
+                                .text_color(pill_fg);
+                            });
+                        ui.tooltip(
+                            &pill_resp,
+                            "开启后自动捕获系统剪贴板的新复制内容与截图（默认关闭）",
+                        );
+                        if pill_resp.clicked() {
+                            toggle_auto = true;
                         }
-                    });
-                });
-            });
-            return;
-        }
 
-        let Some(item) = self.selected_item().cloned() else {
-            ui.column().fill().center().p(24).children(|ui| {
-                ui.empty("准备就绪 · 快进快出")
-                    .icon(IconName::Upload)
-                    .description("点击顶部「粘贴入站」(Ctrl+V) 或直接拖入文件夹/图片，然后按 Enter 一键送入 AI");
-            });
-            return;
-        };
-
-        // Top item header
-        let media_note = if item.media_count > 0 {
-            format!("（含 {} 媒体/非文本）", item.media_count)
-        } else {
-            String::new()
-        };
-
-        ui.column().fill().children(|ui| {
-            ui.row()
-                .w_fill()
-                .px(16)
-                .py(10)
-                .gap(10)
-                .bg(t.background)
-                .children(|ui| {
-                    ui.column().w_fill().gap(3).children(|ui| {
-                        ui.row().w_fill().gap(8).children(|ui| {
-                            ui.badge(kind_label(item.kind));
-                            ui.heading(&item.title).truncate().w_fill();
-                        });
-                        ui.text(format!(
-                            "{} · {} 文件{} · 更新于 {}",
-                            format_bytes(item.raw_size),
-                            item.file_count,
-                            media_note,
-                            format_short_time(item.updated_at)
-                        ))
-                        .text_sm()
-                        .muted();
-                    });
-
-                    ui.row().gap(6).children(|ui| {
                         if ui
-                            .button("原生复制")
-                            .icon(IconName::Copy)
-                            .outline()
+                            .button("清未置顶")
+                            .icon(IconName::Trash)
+                            .ghost()
                             .small()
-                            .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
+                            .tooltip("清空所有未置顶记录（保留置顶项并立即缩容数据库）")
                             .clicked()
                         {
                             self.busy_count += 1;
-                            spawn_copy_native(
+                            spawn_clear_unpinned(
                                 Arc::clone(&self.core),
-                                item.id.clone(),
                                 self.tx.clone(),
                                 self.waker.clone(),
                             );
                         }
-                        if ui
-                            .button("另存为")
-                            .icon(IconName::Save)
-                            .outline()
-                            .small()
-                            .tooltip("另存原始文件或归档到磁盘")
-                            .clicked()
-                        {
-                            self.pending_save_item_id = Some(item.id.clone());
-                            ui.show_file_dialog(
-                                "save-item",
-                                FileDialog::save_file()
-                                    .title("另存为")
-                                    .file_name(&item.title),
-                            );
+                    });
+                if toggle_auto {
+                    self.settings.auto_capture = !self.settings.auto_capture;
+                    self.save_settings_async(false);
+                }
+            });
+    }
+
+    /// 右侧顶部多分片传输条（带进度计数 + 逐片按钮 + 「复制下一片」主按钮）
+    fn render_multipart_panel(&mut self, ui: &mut Ui<'_>) {
+        let Some(mp) = &self.multipart else {
+            return;
+        };
+        let t = ui.theme();
+        let total = mp.parts.len();
+        let archive_name = mp.archive_name.clone();
+        let last_idx = mp.last_copied_idx;
+        let next_idx = (last_idx + 1) % total;
+        let copied_snapshot = mp.copied_parts.clone();
+        let mut copy_idx: Option<usize> = None;
+        let mut dismiss = false;
+
+        ui.column().w_fill().px(18).pt(12).children(|ui| {
+            ui.row()
+                .w_fill()
+                .px(12)
+                .py(8)
+                .gap(8)
+                .items_center()
+                .bg(t.muted)
+                .border(1, t.border)
+                .rounded_lg()
+                .children(|ui| {
+                    ui.icon(IconName::Layers).size(14).text_color(t.foreground);
+                    ui.text(format!(
+                        "分片传输（{archive_name} · {}/{total} 已复制）",
+                        copied_snapshot.len()
+                    ))
+                    .text_sm()
+                    .font_semibold();
+
+                    ui.flow().w_fill().gap(4).children(|ui| {
+                        for idx in 0..total {
+                            let done = copied_snapshot.contains(&idx);
+                            let active = idx == last_idx;
+                            let label = if done {
+                                format!("✓ 片 {}", idx + 1)
+                            } else {
+                                format!("片 {}", idx + 1)
+                            };
+                            let btn = if active {
+                                ui.button(label).primary().small()
+                            } else {
+                                ui.button(label).outline().small()
+                            };
+                            if btn.clicked() {
+                                copy_idx = Some(idx);
+                            }
                         }
                     });
-                });
-            ui.separator();
 
-            match item.kind {
-                ItemKind::Archive | ItemKind::Code => {
-                    self.ensure_tree_cache();
-                    let mut pane_h = self.tree_pane_height;
-                    ui.resizable(&mut pane_h)
-                        .vertical()
-                        .min(120.0)
-                        .max(520.0)
-                        .first(|ui| {
-                            self.render_archive_tree_pane(ui, &item, any_input_focused);
-                        })
-                        .second(|ui| {
-                            self.render_preview_pane(ui);
-                        });
-                    self.tree_pane_height = pane_h;
-                }
-                ItemKind::Image | ItemKind::Text => {
-                    self.render_preview_pane(ui);
-                }
-                ItemKind::File => {
-                    ui.column().fill().p(16).gap(10).children(|ui| {
-                        ui.card().w_fill().gap(8).children(|ui| {
-                            kv_row(ui, "文件名", &item.title);
-                            kv_row(ui, "MIME 类型", &item.mime);
-                            kv_row(ui, "原始体积", &format_bytes(item.raw_size));
-                            ui.separator();
-                            ui.text("点击顶部「复制送入 AI」(Enter) 即可封装为无损纯文本载荷，在浏览器扩展中还原为原始文件附件。")
-                                .text_sm()
-                                .muted();
-                        });
-                    });
+                    if ui
+                        .button(format!("复制下一片 ({}/{total})", next_idx + 1))
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        copy_idx = Some(next_idx);
+                    }
+
+                    if ui
+                        .button("关闭")
+                        .icon(IconName::Close)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        dismiss = true;
+                    }
+                });
+        });
+
+        if let Some(idx) = copy_idx {
+            if let Some(mp_mut) = &mut self.multipart {
+                if let Some(part_text) = mp_mut.parts.get(idx).cloned() {
+                    mp_mut.copied_parts.insert(idx);
+                    mp_mut.last_copied_idx = idx;
+                    self.busy_count += 1;
+                    spawn_copy_part(
+                        Arc::clone(&self.core),
+                        idx,
+                        total,
+                        part_text,
+                        self.tx.clone(),
+                        self.waker.clone(),
+                    );
                 }
             }
+        }
+        if dismiss {
+            self.multipart = None;
+        }
+    }
+
+    fn render_inspector(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+        let sem = SemanticPalette::for_theme(&t);
+
+        ui.column().fill().bg(t.background).children(|ui| {
+            self.render_multipart_panel(ui);
+
+            // Multi-item combo mode
+            if self.checked_ids.len() > 1 {
+                let targets: Vec<RelayItemMeta> = self
+                    .items
+                    .iter()
+                    .filter(|it| self.checked_ids.contains(&it.id))
+                    .cloned()
+                    .collect();
+                ui.column().fill().px(20).py(16).gap(12).children(|ui| {
+                    ui.row().gap(8).items_center().children(|ui| {
+                        ui.badge("组合打包");
+                        ui.heading(format!("多条混合封装模式（已选 {} 项）", targets.len()));
+                    });
+                    ui.text("目录归档保留原始相对层级，截图/单文件自动归入 attachments/，文本笔记归入 notes/，点击顶部「合并送入 AI」一次导出。")
+                        .text_sm()
+                        .muted();
+                    ui.separator();
+                    ui.scroll().fill().children(|ui| {
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            for it in &targets {
+                                ui.row()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(10)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(sem.card_bg)
+                                    .border(1, t.border)
+                                    .rounded_md()
+                                    .children(|ui| {
+                                        ui.badge(kind_label(it.kind));
+                                        ui.text(&it.title).font_medium().truncate().w_fill();
+                                        ui.text(format!(
+                                            "{} 文件 · {}",
+                                            it.file_count,
+                                            format_bytes(it.raw_size)
+                                        ))
+                                        .text_sm()
+                                        .muted()
+                                        .tabular_nums(true);
+                                    });
+                            }
+                        });
+                    });
+                });
+                return;
+            }
+
+            let Some(item) = self.selected_item().cloned() else {
+                ui.column().fill().center().p(24).gap(10).children(|ui| {
+                    ui.row()
+                        .size(52, 52)
+                        .center()
+                        .bg(t.muted)
+                        .border(1, t.border)
+                        .rounded_lg()
+                        .children(|ui| {
+                            ui.icon(IconName::Upload)
+                                .size(22)
+                                .text_color(t.foreground);
+                        });
+                    ui.text("准备就绪 · 快进快出")
+                        .text_size(14.5)
+                        .font_semibold();
+                    ui.text("点击顶部「粘贴入站」(Ctrl+V) 或直接拖入文件夹/图片，然后点「复制送入 AI」(Enter) 即可一气呵成")
+                        .text_sm()
+                        .muted();
+                });
+                return;
+            };
+
+            let media_note = if item.media_count > 0 {
+                format!("（含 {} 媒体/非文本）", item.media_count)
+            } else {
+                String::new()
+            };
+
+            ui.column().fill().px(20).pt(14).pb(12).gap(12).children(|ui| {
+                // Item header
+                ui.row()
+                    .w_fill()
+                    .gap(12)
+                    .items_center()
+                    .children(|ui| {
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.badge(kind_label(item.kind));
+                                ui.heading(&item.title).truncate().w_fill();
+                            });
+                            ui.text(format!(
+                                "{} · {} 文件{} · 更新于 {}",
+                                format_bytes(item.raw_size),
+                                item.file_count,
+                                media_note,
+                                format_short_time(item.updated_at)
+                            ))
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
+                        });
+
+                        ui.row().gap(6).items_center().children(|ui| {
+                            if ui
+                                .button("原生复制")
+                                .icon(IconName::Copy)
+                                .outline()
+                                .small()
+                                .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
+                                .clicked()
+                            {
+                                self.busy_count += 1;
+                                spawn_copy_native(
+                                    Arc::clone(&self.core),
+                                    item.id.clone(),
+                                    self.tx.clone(),
+                                    self.waker.clone(),
+                                );
+                            }
+                            if ui
+                                .button("另存为")
+                                .icon(IconName::Save)
+                                .outline()
+                                .small()
+                                .tooltip("另存原始文件或归档到磁盘")
+                                .clicked()
+                            {
+                                self.pending_save_item_id = Some(item.id.clone());
+                                ui.show_file_dialog(
+                                    "save-item",
+                                    FileDialog::save_file()
+                                        .title("另存为")
+                                        .file_name(&item.title),
+                                );
+                            }
+                        });
+                    });
+
+                ui.separator();
+
+                // Main inspector body
+                match item.kind {
+                    ItemKind::Archive | ItemKind::Code => {
+                        self.ensure_tree_cache();
+                        let mut pane_h = self.tree_pane_height;
+                        ui.resizable(&mut pane_h)
+                            .vertical()
+                            .min(130.0)
+                            .max(520.0)
+                            .first(|ui| {
+                                ui.column().fill().pb(4).children(|ui| {
+                                    self.render_archive_tree_card(ui, &item, any_input_focused);
+                                });
+                            })
+                            .second(|ui| {
+                                ui.column().fill().pt(4).children(|ui| {
+                                    self.render_preview_card(ui);
+                                });
+                            });
+                        self.tree_pane_height = pane_h;
+                    }
+                    ItemKind::Image | ItemKind::Text => {
+                        self.render_preview_card(ui);
+                    }
+                    ItemKind::File => {
+                        ui.column().fill().children(|ui| {
+                            ui.card().w_fill().gap(10).children(|ui| {
+                                kv_row(ui, "文件名", &item.title);
+                                kv_row(ui, "MIME 类型", &item.mime);
+                                kv_row(ui, "原始体积", &format_bytes(item.raw_size));
+                                ui.separator();
+                                ui.text("点击顶部「复制送入 AI」(Enter) 即可封装为无损纯文本载荷，在浏览器扩展中还原为原始文件附件。")
+                                    .text_sm()
+                                    .muted();
+                            });
+                        });
+                    }
+                }
+            });
         });
     }
 
-    fn render_archive_tree_pane(
+    /// 目录树独立圆角卡片（对齐 Tauri `.tree-section` 视觉，带柔和「排除敏感」按钮）
+    fn render_archive_tree_card(
         &mut self,
         ui: &mut Ui<'_>,
         item: &RelayItemMeta,
         any_input_focused: &mut bool,
     ) {
         let t = ui.theme();
+        let sem = SemanticPalette::for_theme(&t);
         let total_files = item.manifest.len();
         let selected_files = total_files.saturating_sub(item.unchecked_paths.len());
         let sensitive_count = item.manifest.iter().filter(|m| m.is_sensitive).count();
@@ -1236,233 +1481,266 @@ impl ClipRelayApp {
         let mut toggle_collapse_dir: Option<String> = None;
         let mut preview_file_path: Option<String> = None;
 
-        ui.column().fill().children(|ui| {
-            // Tree toolbar
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(6)
-                .gap(6)
-                .bg(t.surface)
-                .children(|ui| {
-                    let filter_resp = ui
-                        .text_input(&mut self.tree_filter)
-                        .placeholder("筛选归档内路径…")
-                        .icon(IconName::Filter)
-                        .clearable()
-                        .small()
-                        .w(210)
-                        .response();
-                    if filter_resp.focused() {
-                        *any_input_focused = true;
-                    }
-
-                    if ui.button("全选").outline().small().clicked() {
-                        next_unchecked = Some(Vec::new());
-                    }
-                    if ui.button("反选").outline().small().clicked() {
-                        let cur: HashSet<&str> =
-                            item.unchecked_paths.iter().map(String::as_str).collect();
-                        let inv: Vec<String> = item
-                            .manifest
-                            .iter()
-                            .filter(|m| !cur.contains(m.path.as_str()))
-                            .map(|m| m.path.clone())
-                            .collect();
-                        next_unchecked = Some(inv);
-                    }
-                    if ui
-                        .button(if has_collapsed {
-                            "全部展开"
-                        } else {
-                            "全部折叠"
-                        })
-                        .icon(if has_collapsed {
-                            IconName::ExpandAll
-                        } else {
-                            IconName::CollapseAll
-                        })
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        if has_collapsed {
-                            self.collapsed_dirs.clear();
-                        } else {
-                            self.collapsed_dirs = collect_all_dir_paths(&item.manifest);
-                        }
-                        self.tree_version = self.tree_version.wrapping_add(1);
-                    }
-                    if sensitive_count > 0
-                        && ui
-                            .button(format!("排除敏感 ({sensitive_count})"))
-                            .icon(IconName::Shield)
-                            .danger()
+        ui.column()
+            .fill()
+            .bg(sem.card_bg)
+            .border(1, t.border)
+            .rounded_lg()
+            .children(|ui| {
+                // Tree toolbar with graceful wrapping
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .bg(t.surface)
+                    .children(|ui| {
+                        let filter_resp = ui
+                            .text_input(&mut self.tree_filter)
+                            .placeholder("筛选归档内路径…")
+                            .icon(IconName::Filter)
+                            .clearable()
                             .small()
-                            .clicked()
-                    {
-                        let mut set: HashSet<String> =
-                            item.unchecked_paths.iter().cloned().collect();
-                        for m in &item.manifest {
-                            if m.is_sensitive {
-                                set.insert(m.path.clone());
-                            }
+                            .w(200)
+                            .response();
+                        if filter_resp.focused() {
+                            *any_input_focused = true;
                         }
-                        next_unchecked = Some(set.into_iter().collect());
-                    }
 
-                    ui.spacer();
-                    ui.text(format!("已选 {selected_files}/{total_files} 文件"))
-                        .text_sm()
-                        .muted()
-                        .tabular_nums(true);
-                });
-            ui.separator();
-
-            // Virtualized directory tree rows (scroll state natively preserved by CPUI!)
-            let active_preview_path = self
-                .active_preview
-                .as_ref()
-                .filter(|p| p.item_id == item.id)
-                .map(|p| p.entry_path.as_str())
-                .unwrap_or("");
-            let rows = &self.cached_tree_rows;
-
-            if rows.is_empty() {
-                ui.column().fill().center().p(12).children(|ui| {
-                    ui.text("没有匹配的归档路径").text_sm().muted();
-                });
-            } else {
-                ui.list(rows.len())
-                    .row_height(26.0)
-                    .fill()
-                    .show(|ui, idx| {
-                        let row = &rows[idx];
-                        let indent = 8.0 + (row.depth as f32) * 16.0;
-                        match &row.kind {
-                            FlatTreeRowKind::Dir {
-                                full_path,
-                                collapsed,
-                                checked_count,
-                                total_count,
-                                check_state,
-                            } => {
-                                let (_, resp) = ui
+                        ui.flow().w_fill().gap(6).children(|ui| {
+                            if ui.button("全选").outline().small().clicked() {
+                                next_unchecked = Some(Vec::new());
+                            }
+                            if ui.button("反选").outline().small().clicked() {
+                                let cur: HashSet<&str> =
+                                    item.unchecked_paths.iter().map(String::as_str).collect();
+                                let inv: Vec<String> = item
+                                    .manifest
+                                    .iter()
+                                    .filter(|m| !cur.contains(m.path.as_str()))
+                                    .map(|m| m.path.clone())
+                                    .collect();
+                                next_unchecked = Some(inv);
+                            }
+                            if ui
+                                .button(if has_collapsed {
+                                    "全部展开"
+                                } else {
+                                    "全部折叠"
+                                })
+                                .icon(if has_collapsed {
+                                    IconName::ExpandAll
+                                } else {
+                                    IconName::CollapseAll
+                                })
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                if has_collapsed {
+                                    self.collapsed_dirs.clear();
+                                } else {
+                                    self.collapsed_dirs = collect_all_dir_paths(&item.manifest);
+                                }
+                                self.tree_version = self.tree_version.wrapping_add(1);
+                            }
+                            if sensitive_count > 0 {
+                                let (_, sens_resp) = ui
                                     .row()
-                                    .w_fill()
                                     .h(26)
-                                    .pl(indent)
-                                    .pr(12)
-                                    .gap(6)
-                                    .hover(|s| s.bg(t.muted))
+                                    .px(9)
+                                    .gap(5)
+                                    .items_center()
+                                    .bg(sem.red_bg)
+                                    .border(1, sem.red_border)
+                                    .rounded_sm()
+                                    .hover(|s| s.bg(t.danger.alpha(0.22)))
                                     .children_with_response(|ui| {
-                                        ui.icon(if *collapsed {
-                                            IconName::ChevronRight
-                                        } else {
-                                            IconName::ChevronDown
-                                        })
-                                        .size(12)
-                                        .text_color(t.muted_foreground);
-
-                                        let mut chk = *check_state == CheckState::All;
-                                        let mixed = *check_state == CheckState::Mixed;
-                                        if ui
-                                            .checkbox(&mut chk, "")
-                                            .indeterminate(mixed)
-                                            .changed()
-                                        {
-                                            next_unchecked = Some(toggle_dir_unchecked(
-                                                &item.manifest,
-                                                &item.unchecked_paths,
-                                                full_path,
-                                                chk,
-                                            ));
-                                        }
-
-                                        ui.icon(if *collapsed {
-                                            IconName::Folder
-                                        } else {
-                                            IconName::FolderOpen
-                                        })
-                                        .size(14)
-                                        .text_color(t.muted_foreground);
-
-                                        ui.text(&row.name).font_medium().truncate().w_fill();
-                                        ui.text(format!("{checked_count}/{total_count}"))
+                                        ui.icon(IconName::Shield)
+                                            .size(12)
+                                            .text_color(sem.red_fg);
+                                        ui.text(format!("排除敏感 ({sensitive_count})"))
                                             .text_sm()
-                                            .muted()
-                                            .tabular_nums(true);
+                                            .font_medium()
+                                            .text_color(sem.red_fg);
                                     });
-                                if resp.clicked() {
-                                    toggle_collapse_dir = Some(full_path.clone());
+                                if sens_resp.clicked() {
+                                    let mut set: HashSet<String> =
+                                        item.unchecked_paths.iter().cloned().collect();
+                                    for m in &item.manifest {
+                                        if m.is_sensitive {
+                                            set.insert(m.path.clone());
+                                        }
+                                    }
+                                    next_unchecked = Some(set.into_iter().collect());
                                 }
                             }
-                            FlatTreeRowKind::File {
-                                full_path,
-                                size,
-                                checked,
-                                is_binary,
-                                is_media,
-                                is_sensitive,
-                            } => {
-                                let is_active = active_preview_path == full_path;
-                                let row_bg = if is_active {
-                                    t.muted
-                                } else {
-                                    TRANSPARENT
-                                };
-                                let (_, resp) = ui
-                                    .row()
-                                    .w_fill()
-                                    .h(26)
-                                    .pl(indent + 18.0)
-                                    .pr(12)
-                                    .gap(6)
-                                    .bg(row_bg)
-                                    .hover(|s| s.bg(t.muted))
-                                    .children_with_response(|ui| {
-                                        let mut chk = *checked;
-                                        if ui.checkbox(&mut chk, "").changed() {
-                                            let mut set: HashSet<String> =
-                                                item.unchecked_paths.iter().cloned().collect();
-                                            if chk {
-                                                set.remove(full_path);
-                                            } else {
-                                                set.insert(full_path.clone());
-                                            }
-                                            next_unchecked = Some(set.into_iter().collect());
-                                        }
+                        });
 
-                                        let icon_name = if is_image_path(full_path) {
-                                            IconName::FileImage
-                                        } else if full_path.to_lowercase().ends_with(".pdf") {
-                                            IconName::FileText
-                                        } else if *is_binary || *is_media {
-                                            IconName::FileBinary
-                                        } else {
-                                            IconName::FileCode
-                                        };
-                                        ui.icon(icon_name)
+                        ui.text(format!("已选 {selected_files}/{total_files} 文件"))
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
+                    });
+                ui.separator();
+
+                // Virtualized directory tree rows (scroll state natively preserved by CPUI)
+                let active_preview_path = self
+                    .active_preview
+                    .as_ref()
+                    .filter(|p| p.item_id == item.id)
+                    .map(|p| p.entry_path.as_str())
+                    .unwrap_or("");
+                let rows = &self.cached_tree_rows;
+
+                if rows.is_empty() {
+                    ui.column().fill().center().p(12).children(|ui| {
+                        ui.text("没有匹配的归档路径").text_sm().muted();
+                    });
+                } else {
+                    ui.list(rows.len())
+                        .row_height(27.0)
+                        .fill()
+                        .show(|ui, idx| {
+                            let row = &rows[idx];
+                            let indent = 10.0 + (row.depth as f32) * 16.0;
+                            match &row.kind {
+                                FlatTreeRowKind::Dir {
+                                    full_path,
+                                    collapsed,
+                                    checked_count,
+                                    total_count,
+                                    check_state,
+                                } => {
+                                    let (_, resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(27)
+                                        .pl(indent)
+                                        .pr(12)
+                                        .gap(6)
+                                        .items_center()
+                                        .hover(|s| s.bg(t.muted))
+                                        .children_with_response(|ui| {
+                                            ui.icon(if *collapsed {
+                                                IconName::ChevronRight
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .size(12)
+                                            .text_color(t.muted_foreground);
+
+                                            let mut chk = *check_state == CheckState::All;
+                                            let mixed = *check_state == CheckState::Mixed;
+                                            if ui
+                                                .checkbox(&mut chk, "")
+                                                .indeterminate(mixed)
+                                                .changed()
+                                            {
+                                                next_unchecked = Some(toggle_dir_unchecked(
+                                                    &item.manifest,
+                                                    &item.unchecked_paths,
+                                                    full_path,
+                                                    chk,
+                                                ));
+                                            }
+
+                                            ui.icon(if *collapsed {
+                                                IconName::Folder
+                                            } else {
+                                                IconName::FolderOpen
+                                            })
                                             .size(14)
                                             .text_color(t.muted_foreground);
 
-                                        ui.text(&row.name).truncate().w_fill();
-                                        if *is_sensitive {
-                                            ui.badge("敏感").danger();
-                                        }
-                                        ui.text(format_bytes(*size))
-                                            .text_sm()
-                                            .muted()
-                                            .tabular_nums(true);
-                                    });
-                                if resp.clicked() {
-                                    preview_file_path = Some(full_path.clone());
+                                            ui.text(&row.name)
+                                                .font_medium()
+                                                .truncate()
+                                                .w_fill();
+                                            ui.text(format!("{checked_count}/{total_count}"))
+                                                .text_sm()
+                                                .muted()
+                                                .tabular_nums(true);
+                                        });
+                                    if resp.clicked() {
+                                        toggle_collapse_dir = Some(full_path.clone());
+                                    }
+                                }
+                                FlatTreeRowKind::File {
+                                    full_path,
+                                    size,
+                                    checked,
+                                    is_binary,
+                                    is_media,
+                                    is_sensitive,
+                                } => {
+                                    let is_active = active_preview_path == full_path;
+                                    let row_bg = if is_active { t.muted } else { TRANSPARENT };
+                                    let (_, resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(27)
+                                        .pl(indent + 18.0)
+                                        .pr(12)
+                                        .gap(6)
+                                        .items_center()
+                                        .bg(row_bg)
+                                        .hover(|s| s.bg(t.muted))
+                                        .children_with_response(|ui| {
+                                            let mut chk = *checked;
+                                            if ui.checkbox(&mut chk, "").changed() {
+                                                let mut set: HashSet<String> =
+                                                    item.unchecked_paths.iter().cloned().collect();
+                                                if chk {
+                                                    set.remove(full_path);
+                                                } else {
+                                                    set.insert(full_path.clone());
+                                                }
+                                                next_unchecked = Some(set.into_iter().collect());
+                                            }
+
+                                            let icon_name = if is_image_path(full_path) {
+                                                IconName::FileImage
+                                            } else if full_path.to_lowercase().ends_with(".pdf") {
+                                                IconName::FileText
+                                            } else if *is_binary || *is_media {
+                                                IconName::FileBinary
+                                            } else {
+                                                IconName::FileCode
+                                            };
+                                            ui.icon(icon_name)
+                                                .size(14)
+                                                .text_color(t.muted_foreground);
+
+                                            ui.text(&row.name).truncate().w_fill();
+                                            if *is_sensitive {
+                                                ui.row()
+                                                    .px(6)
+                                                    .py(1)
+                                                    .bg(sem.red_bg)
+                                                    .border(1, sem.red_border)
+                                                    .rounded_sm()
+                                                    .children(|ui| {
+                                                        ui.text("敏感")
+                                                            .text_size(10.5)
+                                                            .font_medium()
+                                                            .text_color(sem.red_fg);
+                                                    });
+                                            }
+                                            ui.text(format_bytes(*size))
+                                                .text_sm()
+                                                .muted()
+                                                .tabular_nums(true);
+                                        });
+                                    if resp.clicked() {
+                                        preview_file_path = Some(full_path.clone());
+                                    }
                                 }
                             }
-                        }
-                    });
-            }
-        });
+                        });
+                }
+            });
 
         if let Some(next) = next_unchecked {
             self.update_unchecked(&item.id, next);
@@ -1478,179 +1756,199 @@ impl ClipRelayApp {
         }
     }
 
-    fn render_preview_pane(&mut self, ui: &mut Ui<'_>) {
+    /// 预览区独立圆角卡片（代码高亮可划词复制 / 图片自适应与原图切换）
+    fn render_preview_card(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
-        let Some(p) = &self.active_preview else {
-            ui.column().fill().center().p(16).children(|ui| {
-                ui.text("点击上方目录树中的任意文件即可实时预览代码或图片")
-                    .text_sm()
-                    .muted();
-            });
-            return;
-        };
+        let sem = SemanticPalette::for_theme(&t);
 
-        let is_image = p.is_image;
-        let entry_path = p.entry_path.clone();
-        let lang = p.lang.clone();
-        let truncated = p.truncated;
-        let dims = p.image_dims;
-        let line_count = p.text_lines.len();
+        ui.column()
+            .fill()
+            .bg(sem.card_bg)
+            .border(1, t.border)
+            .rounded_lg()
+            .children(|ui| {
+                let Some(p) = &self.active_preview else {
+                    ui.column().fill().center().p(16).children(|ui| {
+                        ui.text("点击上方目录树中的任意文件即可实时预览代码或图片")
+                            .text_sm()
+                            .muted();
+                    });
+                    return;
+                };
 
-        ui.column().fill().children(|ui| {
-            // Preview header bar
-            ui.separator();
-            ui.row()
-                .w_fill()
-                .px(12)
-                .py(6)
-                .gap(8)
-                .bg(t.surface)
-                .children(|ui| {
-                    ui.icon(if is_image {
-                        IconName::Image
-                    } else {
-                        IconName::FileCode
-                    })
-                    .size(13)
-                    .text_color(t.muted_foreground);
-                    ui.text(&entry_path)
-                        .text_sm()
-                        .font_medium()
-                        .truncate()
-                        .w_fill();
+                let is_image = p.is_image;
+                let entry_path = p.entry_path.clone();
+                let lang = p.lang.clone();
+                let truncated = p.truncated;
+                let dims = p.image_dims;
+                let line_count = p.text_lines.len();
 
-                    if is_image {
-                        if let Some((w, h)) = dims {
-                            ui.text(format!("{w} × {h}"))
+                // Preview card header
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(7)
+                    .gap(8)
+                    .items_center()
+                    .bg(t.surface)
+                    .children(|ui| {
+                        ui.icon(if is_image {
+                            IconName::Image
+                        } else {
+                            IconName::FileCode
+                        })
+                        .size(13)
+                        .text_color(t.muted_foreground);
+                        ui.text(&entry_path)
+                            .text_sm()
+                            .font_medium()
+                            .truncate()
+                            .w_fill();
+
+                        if is_image {
+                            if let Some((w, h)) = dims {
+                                ui.text(format!("{w} × {h}"))
+                                    .text_sm()
+                                    .muted()
+                                    .tabular_nums(true);
+                            }
+                            if ui
+                                .button(if self.image_actual_size {
+                                    "适应窗口"
+                                } else {
+                                    "100% 原图"
+                                })
+                                .icon(if self.image_actual_size {
+                                    IconName::ZoomOut
+                                } else {
+                                    IconName::ZoomIn
+                                })
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                self.image_actual_size = !self.image_actual_size;
+                            }
+                        } else {
+                            if !lang.is_empty() {
+                                ui.badge(&lang);
+                            }
+                            ui.text(format!("{line_count} 行"))
                                 .text_sm()
                                 .muted()
                                 .tabular_nums(true);
                         }
-                        if ui
-                            .button(if self.image_actual_size {
-                                "适应窗口"
+                    });
+                ui.separator();
+
+                // Preview body
+                if is_image {
+                    let bmp_opt = self.active_preview.as_ref().and_then(|x| x.bitmap.as_ref());
+                    if let Some(bmp) = bmp_opt {
+                        let (bw, bh) = bmp.size();
+                        let actual = self.image_actual_size;
+                        let mut toggle_zoom = false;
+                        ui.scroll().both_axes().fill().p(14).children(|ui| {
+                            let resp = if actual {
+                                ui.image(bmp).size(bw as f32, bh as f32).response()
                             } else {
-                                "100% 原图"
-                            })
-                            .icon(if self.image_actual_size {
-                                IconName::ZoomOut
-                            } else {
-                                IconName::ZoomIn
-                            })
-                            .outline()
-                            .small()
-                            .clicked()
-                        {
+                                let max_w = (ui.available_width() - 28.0).clamp(160.0, 920.0);
+                                let scale = (max_w / (bw.max(1) as f32)).min(1.0);
+                                ui.image(bmp)
+                                    .size((bw as f32) * scale, (bh as f32) * scale)
+                                    .response()
+                            };
+                            if resp.clicked() {
+                                toggle_zoom = true;
+                            }
+                        });
+                        if toggle_zoom {
                             self.image_actual_size = !self.image_actual_size;
                         }
                     } else {
-                        if !lang.is_empty() {
-                            ui.badge(&lang);
-                        }
-                        ui.text(format!("{line_count} 行"))
-                            .text_sm()
-                            .muted()
-                            .tabular_nums(true);
-                    }
-                });
-            ui.separator();
-
-            // Preview body
-            if is_image {
-                let bmp_opt = self.active_preview.as_ref().and_then(|x| x.bitmap.as_ref());
-                if let Some(bmp) = bmp_opt {
-                    let (bw, bh) = bmp.size();
-                    let actual = self.image_actual_size;
-                    let mut toggle_zoom = false;
-                    ui.scroll().both_axes().fill().p(12).children(|ui| {
-                        let resp = if actual {
-                            ui.image(bmp).size(bw as f32, bh as f32).response()
-                        } else {
-                            let max_w = (ui.available_width() - 24.0).clamp(160.0, 900.0);
-                            let scale = (max_w / (bw.max(1) as f32)).min(1.0);
-                            ui.image(bmp)
-                                .size((bw as f32) * scale, (bh as f32) * scale)
-                                .response()
-                        };
-                        if resp.clicked() {
-                            toggle_zoom = true;
-                        }
-                    });
-                    if toggle_zoom {
-                        self.image_actual_size = !self.image_actual_size;
-                    }
-                } else {
-                    ui.column().fill().center().p(16).children(|ui| {
-                        ui.text("图片解码失败，原图字节仍无损保留在归档中")
-                            .text_sm()
-                            .muted();
-                    });
-                }
-            } else {
-                let palette = SyntaxPalette::for_theme(&t);
-                let lines = &self.active_preview.as_ref().unwrap().text_lines;
-                let highlight_enabled = lines.len() <= 1500;
-                let ln_digits = lines.len().max(1).to_string().len().max(3);
-                let ln_width = (ln_digits as f32) * 8.0 + 14.0;
-
-                if truncated {
-                    ui.row()
-                        .w_fill()
-                        .px(12)
-                        .py(4)
-                        .bg(t.muted)
-                        .children(|ui| {
-                            ui.text("预览已截断前 80 KB，完整原始文件无损保留在归档中")
+                        ui.column().fill().center().p(16).children(|ui| {
+                            ui.text("图片解码失败，原图字节仍无损保留在归档中")
                                 .text_sm()
                                 .muted();
                         });
-                    ui.separator();
-                }
+                    }
+                } else {
+                    let palette = SyntaxPalette::for_theme(&t);
+                    let lines = &self.active_preview.as_ref().unwrap().text_lines;
+                    let highlight_enabled = lines.len() <= 1500;
+                    let ln_digits = lines.len().max(1).to_string().len().max(3);
+                    let ln_width = (ln_digits as f32) * 8.0 + 16.0;
 
-                ui.list(lines.len())
-                    .row_height(19.0)
-                    .fill()
-                    .show(|ui, idx| {
-                        let line_str = &lines[idx];
-                        ui.row().w_fill().h(19).px(8).gap(8).children(|ui| {
-                            ui.text(format!("{}", idx + 1))
-                                .mono()
-                                .text_sm()
-                                .muted()
-                                .tabular_nums(true)
-                                .w(ln_width);
-                            if highlight_enabled {
-                                ui.rich_text::<()>(|rt| {
-                                    if line_str.is_empty() {
-                                        rt.text(" ").mono();
+                    if truncated {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(5)
+                            .bg(t.muted)
+                            .children(|ui| {
+                                ui.text("预览已截断前 80 KB，完整原始文件无损保留在归档中")
+                                    .text_sm()
+                                    .muted();
+                            });
+                        ui.separator();
+                    }
+
+                    ui.list(lines.len())
+                        .row_height(20.0)
+                        .fill()
+                        .show(|ui, idx| {
+                            let line_str = &lines[idx];
+                            ui.row()
+                                .w_fill()
+                                .h(20)
+                                .px(10)
+                                .gap(10)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(format!("{}", idx + 1))
+                                        .mono()
+                                        .text_sm()
+                                        .muted()
+                                        .tabular_nums(true)
+                                        .w(ln_width);
+                                    if highlight_enabled {
+                                        ui.rich_text::<()>(|rt| {
+                                            if line_str.is_empty() {
+                                                rt.text(" ").mono();
+                                            } else {
+                                                for (seg, kind) in
+                                                    tokenize_code_line(line_str, &lang)
+                                                {
+                                                    let color = match kind {
+                                                        TokenKind::Comment => palette.comment,
+                                                        TokenKind::String => palette.string,
+                                                        TokenKind::Keyword => palette.keyword,
+                                                        TokenKind::TypeName => palette.type_name,
+                                                        TokenKind::Number => palette.number,
+                                                        TokenKind::Normal => palette.normal,
+                                                    };
+                                                    rt.text(seg).mono().text_color(color);
+                                                }
+                                            }
+                                        })
+                                        .text_size(12.0)
+                                        .selectable()
+                                        .w_fill();
                                     } else {
-                                        for (seg, kind) in tokenize_code_line(line_str, &lang) {
-                                            let color = match kind {
-                                                TokenKind::Comment => palette.comment,
-                                                TokenKind::String => palette.string,
-                                                TokenKind::Keyword => palette.keyword,
-                                                TokenKind::TypeName => palette.type_name,
-                                                TokenKind::Number => palette.number,
-                                                TokenKind::Normal => palette.normal,
-                                            };
-                                            rt.text(seg).mono().text_color(color);
-                                        }
+                                        ui.text(if line_str.is_empty() {
+                                            " "
+                                        } else {
+                                            line_str
+                                        })
+                                        .mono()
+                                        .text_size(12.0)
+                                        .selectable()
+                                        .w_fill();
                                     }
-                                })
-                                .text_size(12.0)
-                                .selectable()
-                                .w_fill();
-                            } else {
-                                ui.text(if line_str.is_empty() { " " } else { line_str })
-                                    .mono()
-                                    .text_size(12.0)
-                                    .selectable()
-                                    .w_fill();
-                            }
+                                });
                         });
-                    });
-            }
-        });
+                }
+            });
     }
 
     fn render_status_bar(&self, ui: &mut Ui<'_>) {
@@ -1658,9 +1956,10 @@ impl ClipRelayApp {
         ui.separator();
         ui.row()
             .w_fill()
-            .h(26)
-            .px(12)
+            .h(28)
+            .px(14)
             .gap(8)
+            .items_center()
             .bg(t.surface)
             .children(|ui| {
                 if self.busy_count > 0 {
@@ -1677,11 +1976,11 @@ impl ClipRelayApp {
                     .truncate()
                     .w_fill();
                 ui.text(format!(
-                    "{} 条 ({} 置顶) · 原始 {} / 磁盘 {} · CPUI",
+                    "{} 条 ({} 置顶) · 占用 {} / 原始 {} · CPUI",
                     self.stats.total_items,
                     self.stats.pinned_items,
-                    format_bytes(self.stats.total_raw_bytes),
                     format_bytes(self.stats.total_stored_bytes),
+                    format_bytes(self.stats.total_raw_bytes),
                 ))
                 .text_sm()
                 .muted()
@@ -1689,96 +1988,110 @@ impl ClipRelayApp {
             });
     }
 
+    /// 设置弹窗（严格使用 `w_fill()` 铺满 CPUI Dialog 512px 内容区，左右对称居中 + 左标签/右控件整齐表单）
     fn render_settings_dialog(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
         let db_path_str = self.core.db_path.display().to_string();
         let mut save_regular = false;
         let mut save_with_retention = false;
         let mut close_now = false;
 
-        ui.dialog("settings").title("ClipRelay 设置").children(|ui| {
-            ui.column().w(420).gap(12).children(|ui| {
-                // Theme selector
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("外观主题").text_sm().font_medium();
-                    let mut tc = self.theme_choice;
-                    if ui.segmented(&mut tc).w_fill().children(|g| {
-                        g.item(ThemeChoice::System, "跟随系统");
-                        g.item(ThemeChoice::Light, "亮色");
-                        g.item(ThemeChoice::Dark, "暗色");
-                    }) {
-                        self.theme_choice = tc;
-                        self.pending_appearance = Some(tc.to_appearance());
-                        save_regular = true;
-                    }
-                });
+        ui.dialog("settings").title("设置").children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
+                ui.text("管理本地 SQLite 存储策略、分片大小与外观主题")
+                    .text_sm()
+                    .muted();
 
-                // Numeric limits
-                ui.row().w_fill().gap(10).children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("单包最大上限 (MB)").text_sm().muted();
-                        let resp = ui
-                            .number_input(&mut self.set_max_archive_mb, 5..=500)
-                            .step(5)
-                            .small()
-                            .response();
-                        if resp.focused() {
-                            *any_input_focused = true;
-                        }
-                        if resp.changed() {
-                            save_regular = true;
-                        }
+                // Database path card (full-width balanced)
+                ui.column()
+                    .w_fill()
+                    .px(12)
+                    .py(10)
+                    .gap(4)
+                    .bg(t.muted)
+                    .border(1, t.border)
+                    .rounded_md()
+                    .children(|ui| {
+                        ui.text("本地 SQLite WAL 数据库（与 WebView 版无缝共用）")
+                            .text_size(11.0)
+                            .muted();
+                        ui.text(&db_path_str)
+                            .mono()
+                            .text_sm()
+                            .selectable()
+                            .w_fill();
                     });
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("自动分片阈值 (MB)").text_sm().muted();
-                        let resp = ui
-                            .number_input(&mut self.set_chunk_size_mb, 1..=50)
-                            .step(1)
-                            .small()
-                            .response();
-                        if resp.focused() {
-                            *any_input_focused = true;
-                        }
-                        if resp.changed() {
-                            save_regular = true;
-                        }
-                    });
-                });
 
-                ui.row().w_fill().gap(10).children(|ui| {
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("历史最多保留条数").text_sm().muted();
-                        let resp = ui
-                            .number_input(&mut self.set_max_items, 10..=5000)
-                            .step(10)
-                            .small()
-                            .response();
-                        if resp.focused() {
-                            *any_input_focused = true;
-                        }
-                        if resp.changed() {
-                            save_with_retention = true;
-                        }
+                // Appearance setting row
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.text("外观主题").font_medium();
+                        let mut tc = self.theme_choice;
+                        ui.column().w(240).children(|ui| {
+                            if ui.segmented(&mut tc).small().w_fill().children(|g| {
+                                g.item(ThemeChoice::System, "跟随系统");
+                                g.item(ThemeChoice::Light, "浅色");
+                                g.item(ThemeChoice::Dark, "深色");
+                            }) {
+                                self.theme_choice = tc;
+                                self.pending_appearance = Some(tc.to_appearance());
+                                save_regular = true;
+                            }
+                        });
                     });
-                    ui.column().w_fill().gap(4).children(|ui| {
-                        ui.text("总磁盘上限 (MB)").text_sm().muted();
-                        let resp = ui
-                            .number_input(&mut self.set_max_total_mb, 50..=20_000)
-                            .step(50)
-                            .small()
-                            .response();
-                        if resp.focused() {
-                            *any_input_focused = true;
-                        }
-                        if resp.changed() {
-                            save_with_retention = true;
-                        }
-                    });
-                });
+
+                // Numeric setting rows (uniform right-aligned inputs, matching Tauri & notepadcp)
+                if setting_number_row(
+                    ui,
+                    "单归档体积上限 (MB)",
+                    &mut self.set_max_archive_mb,
+                    5..=500,
+                    5,
+                    any_input_focused,
+                ) {
+                    save_regular = true;
+                }
+                if setting_number_row(
+                    ui,
+                    "自动分片阈值 (MB)",
+                    &mut self.set_chunk_size_mb,
+                    1..=50,
+                    1,
+                    any_input_focused,
+                ) {
+                    save_regular = true;
+                }
+                if setting_number_row(
+                    ui,
+                    "历史最多保留条数",
+                    &mut self.set_max_items,
+                    10..=5000,
+                    10,
+                    any_input_focused,
+                ) {
+                    save_with_retention = true;
+                }
+                if setting_number_row(
+                    ui,
+                    "单库最大总容量 (MB)",
+                    &mut self.set_max_total_mb,
+                    50..=20_000,
+                    50,
+                    any_input_focused,
+                ) {
+                    save_with_retention = true;
+                }
+
+                ui.separator();
 
                 if ui
                     .switch(
                         &mut self.settings.exclude_sensitive_by_default,
-                        "入库时默认取消勾选 .env / 私钥等敏感文件",
+                        "入库归档时默认取消勾选敏感文件（.env / 私钥 / 凭证）",
                     )
                     .changed()
                 {
@@ -1787,18 +2100,15 @@ impl ClipRelayApp {
 
                 ui.separator();
 
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("SQLite 数据库位置（与 WebView 版共用同一数据）")
-                        .text_sm()
-                        .muted();
-                    ui.text(&db_path_str).mono().text_sm().selectable();
-                });
-
-                ui.row().w_fill().justify_end().children(|ui| {
-                    if ui.button("完成").primary().clicked() {
-                        close_now = true;
-                    }
-                });
+                ui.row()
+                    .w_fill()
+                    .justify_end()
+                    .gap(8)
+                    .children(|ui| {
+                        if ui.button("完成").primary().small().clicked() {
+                            close_now = true;
+                        }
+                    });
             });
         });
 
@@ -1839,6 +2149,11 @@ impl App for ClipRelayApp {
             self.waker = Some(ui.waker());
         }
         self.drain_events();
+
+        if self.open_settings_requested {
+            self.open_settings_requested = false;
+            ui.open_dialog("settings");
+        }
 
         // Track normal (non-maximized) window geometry for persistence on exit
         if !ui.window_maximized() {
@@ -1904,24 +2219,23 @@ impl App for ClipRelayApp {
                     .px(16)
                     .py(8)
                     .gap(8)
+                    .items_center()
                     .bg(t.accent)
                     .children(|ui| {
                         ui.icon(IconName::Upload)
                             .size(16)
                             .text_color(t.accent_foreground);
-                        ui.text("松开鼠标，立即将文件或完整项目文件夹无损打包入库")
+                        ui.text("松开鼠标，立即将文件或完整项目文件夹作为独立项无损入库")
                             .font_medium()
                             .text_color(t.accent_foreground);
                     });
             }
 
-            self.render_multipart_bar(ui);
-
             // Main resizable split: queue sidebar + inspector
             let mut sidebar_w = self.sidebar_width;
             ui.container(Style::row().fill()).children(|ui| {
                 ui.resizable(&mut sidebar_w)
-                    .min(240.0)
+                    .min(256.0)
                     .max(460.0)
                     .first(|ui| {
                         self.render_sidebar(ui, &mut any_input_focused);
@@ -1953,8 +2267,40 @@ impl App for ClipRelayApp {
     }
 }
 
+fn setting_number_row(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+    step: u32,
+    any_input_focused: &mut bool,
+) -> bool {
+    let mut changed = false;
+    ui.row()
+        .w_fill()
+        .items_center()
+        .justify_between()
+        .gap(12)
+        .children(|ui| {
+            ui.text(label).font_medium();
+            let resp = ui
+                .number_input(value, range)
+                .step(step)
+                .small()
+                .w(128)
+                .response();
+            if resp.focused() {
+                *any_input_focused = true;
+            }
+            if resp.changed() {
+                changed = true;
+            }
+        });
+    changed
+}
+
 fn kv_row(ui: &mut Ui<'_>, label: &str, value: &str) {
-    ui.row().w_fill().gap(10).children(|ui| {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text(label).text_sm().muted().w(90);
         ui.text(value).font_medium().selectable().w_fill();
     });
@@ -2025,39 +2371,55 @@ mod tests {
     use relay_core::protocol::ArchiveReassembler;
 
     #[test]
-    fn renders_empty_archive_and_combo_frames_offscreen_without_panic() {
+    fn filters_all_six_categories_and_renders_centered_dialog_offscreen() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("cpui_test.db");
         let mut db = RelayDb::open_path(&db_path).expect("open db");
         let mut ra = ArchiveReassembler::default();
         let settings = RelaySettings::default();
 
-        // Populate 2 sample items (BlockClip archive + plain text)
-        let bc = "File: src/app.rs\n```rust\n#[derive(Debug)]\npub struct Demo { pub id: u32 }\n```\n\nFile: docs/readme.md\n```md\n# Hello ClipRelay CPUI\n```\n";
+        // Populate sample code archive + plain text, pin the text item
+        let bc = "File: src/app.rs\n```rust\n#[derive(Debug)]\npub struct Demo { pub id: u32 }\n```\n\nFile: src/.env\n```dotenv\nSECRET=123\n```\n";
         let _ = ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code");
-        let _ = ingest_text(&mut db, &mut ra, "测试普通文本条目".to_string(), &settings)
-            .expect("ingest text");
+        let text_item = match ingest_text(&mut db, &mut ra, "测试普通文本条目".to_string(), &settings)
+            .expect("ingest text")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.set_pinned(&text_item.id, true).expect("pin");
 
         let core = SharedCore::new(db_path, db, false);
         let mut app = ClipRelayApp::new(core, settings);
 
-        // Render dark theme frame with populated archive + tree + code preview
-        let mut target = Offscreen::new(960.0, 660.0, 1.0).expect("offscreen");
-        let mut ctx = Context::new(zinc_dark());
-        ctx.frame(&mut target, &mut app);
-        let snap = target.snapshot();
-        assert_eq!((snap.width, snap.height), (960, 660));
-        assert!(!snap.pixels.is_empty());
+        // Verify 6-category filter counts align with Tauri edition
+        assert_eq!(app.count_for_filter(FilterKind::All), 2);
+        assert_eq!(app.count_for_filter(FilterKind::Archive), 1);
+        assert_eq!(app.count_for_filter(FilterKind::Text), 1);
+        assert_eq!(app.count_for_filter(FilterKind::Pinned), 1);
+        assert_eq!(app.count_for_filter(FilterKind::Image), 0);
+        assert_eq!(app.count_for_filter(FilterKind::File), 0);
 
-        // Render multi-select combo view in light theme
+        // Render main window in dark & light themes
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx_dark = Context::new(zinc_dark());
+        ctx_dark.frame(&mut target, &mut app);
+        assert_eq!((target.snapshot().width, target.snapshot().height), (1060, 680));
+
+        // Open settings dialog and render frames in light theme
+        app.open_settings_requested = true;
+        let mut ctx_light = Context::new(zinc_light());
+        ctx_light.frame(&mut target, &mut app);
+        ctx_light.frame(&mut target, &mut app);
+
+        // Multi-select combo render
         for item in &app.items {
             app.checked_ids.insert(item.id.clone());
         }
-        let mut ctx_light = Context::new(zinc_light());
-        ctx_light.frame(&mut target, &mut app);
+        ctx_dark.frame(&mut target, &mut app);
 
         // Clean shutdown must leave a single compact DB file
-        app.core.close_cleanly(Some((960.0, 660.0)));
+        app.core.close_cleanly(Some((1060.0, 680.0)));
         assert!(!tmp.path().join("cpui_test.db-wal").exists());
         assert!(!tmp.path().join("cpui_test.db-shm").exists());
     }
