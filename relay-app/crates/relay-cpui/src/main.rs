@@ -195,6 +195,7 @@ struct ClipRelayApp {
     pending_always_on_top: Option<bool>,
     focus_search_requested: bool,
     open_settings_requested: bool,
+    scroll_to_selected: bool,
 
     // Settings dialog editing fields (u32 for CPUI NumberInput)
     set_max_archive_mb: u32,
@@ -259,6 +260,7 @@ impl ClipRelayApp {
             pending_always_on_top: None,
             focus_search_requested: false,
             open_settings_requested: false,
+            scroll_to_selected: true,
         };
         app.sync_thumb_cache();
         app.request_default_preview_for_selected();
@@ -394,30 +396,48 @@ impl ClipRelayApp {
         self.sync_thumb_cache();
 
         let valid_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
-        self.checked_ids.retain(|id| valid_ids.contains(id.as_str()));
 
         let mut selection_changed = false;
         if let Some(sel) = snap.select_id {
             if valid_ids.contains(sel.as_str()) {
+                // New item pasted or dropped -> clear stale multi-select & ensure visible in list
+                self.checked_ids.clear();
+                if let Some(new_item) = self.items.iter().find(|i| i.id == sel) {
+                    if !self.filter_kind.matches(new_item) {
+                        self.filter_kind = FilterKind::All;
+                    }
+                    if !self.search_query.trim().is_empty() {
+                        self.search_query.clear();
+                    }
+                }
                 self.selected_id = Some(sel.clone());
                 self.settings.selected_item_id = Some(sel);
                 self.collapsed_dirs.clear();
                 self.tree_filter.clear();
                 self.tree_version = self.tree_version.wrapping_add(1);
+                self.scroll_to_selected = true;
+                selection_changed = true;
+                self.save_settings_async(false);
+            } else {
+                self.checked_ids.retain(|id| valid_ids.contains(id.as_str()));
+            }
+        } else {
+            self.checked_ids.retain(|id| valid_ids.contains(id.as_str()));
+            if self
+                .selected_id
+                .as_deref()
+                .map(|id| !valid_ids.contains(id))
+                .unwrap_or(true)
+            {
+                self.selected_id = self.items.first().map(|i| i.id.clone());
+                self.settings.selected_item_id = self.selected_id.clone();
+                self.collapsed_dirs.clear();
+                self.tree_filter.clear();
+                self.tree_version = self.tree_version.wrapping_add(1);
+                self.scroll_to_selected = true;
                 selection_changed = true;
                 self.save_settings_async(false);
             }
-        } else if self
-            .selected_id
-            .as_deref()
-            .map(|id| !valid_ids.contains(id))
-            .unwrap_or(true)
-        {
-            self.selected_id = self.items.first().map(|i| i.id.clone());
-            self.collapsed_dirs.clear();
-            self.tree_filter.clear();
-            self.tree_version = self.tree_version.wrapping_add(1);
-            selection_changed = true;
         }
 
         if let Some(status) = snap.status {
@@ -548,7 +568,7 @@ impl ClipRelayApp {
         );
     }
 
-    fn save_settings_async(&mut self, enforce_retention: bool) {
+    fn current_persisted_settings(&self) -> RelaySettings {
         let mut s = self.settings.clone();
         if let Some((w, h)) = self.latest_normal_size {
             s.window_width = w;
@@ -562,6 +582,11 @@ impl ClipRelayApp {
         s.chunk_size_mb = self.set_chunk_size_mb.clamp(1, 50) as usize;
         s.max_items = self.set_max_items.clamp(10, 5000) as usize;
         s.max_total_mb = self.set_max_total_mb.clamp(50, 20_000) as usize;
+        s
+    }
+
+    fn save_settings_async(&mut self, enforce_retention: bool) {
+        let s = self.current_persisted_settings();
         self.settings = s.clone();
         spawn_save_settings(
             Arc::clone(&self.core),
@@ -996,7 +1021,8 @@ impl ClipRelayApp {
                     let mut action_pin: Option<String> = None;
                     let mut action_delete: Option<String> = None;
 
-                    ui.list(filtered.len())
+                    let list_resp = ui
+                        .list(filtered.len())
                         .row_height(74.0)
                         .fill()
                         .show(|ui, row_idx| {
@@ -1007,6 +1033,11 @@ impl ClipRelayApp {
                             let is_checked = self.checked_ids.contains(&item.id);
                             let card_bg = if is_selected { t.muted } else { sem.card_bg };
                             let card_border = if is_selected { t.ring } else { t.border };
+                            let indicator_color = if is_selected {
+                                t.accent
+                            } else {
+                                t.accent.alpha(0.0)
+                            };
                             let sub_meta = if item.file_count > 1 {
                                 format!(
                                     "{} 文件 · {} · {}",
@@ -1029,15 +1060,24 @@ impl ClipRelayApp {
                                         .row()
                                         .w_fill()
                                         .h(68)
-                                        .px(10)
+                                        .pl(6)
+                                        .pr(10)
                                         .py(8)
                                         .gap(8)
                                         .items_center()
                                         .bg(card_bg)
-                                        .border(1, card_border)
+                                        .border(if is_selected { 1.5 } else { 1.0 }, card_border)
                                         .rounded_md()
                                         .hover(|s| s.bg(t.muted))
                                         .children_with_response(|ui| {
+                                            // Prominent left selection indicator bar
+                                            ui.container(
+                                                Style::column()
+                                                    .size(3, 36)
+                                                    .rounded(2)
+                                                    .bg(indicator_color),
+                                            );
+
                                             let mut chk = is_checked;
                                             if ui.checkbox(&mut chk, "").changed() {
                                                 action_toggle_check = Some(item.id.clone());
@@ -1168,6 +1208,18 @@ impl ClipRelayApp {
                                 });
                             });
                         });
+
+                    if self.scroll_to_selected {
+                        self.scroll_to_selected = false;
+                        if let Some(sel) = self.selected_id.as_deref() {
+                            if let Some(row_idx) = filtered
+                                .iter()
+                                .position(|&item_idx| self.items[item_idx].id == sel)
+                            {
+                                ui.scroll_to_row(&list_resp, row_idx);
+                            }
+                        }
+                    }
 
                     if let Some(id) = action_toggle_check {
                         if !self.checked_ids.remove(&id) {
@@ -2261,7 +2313,7 @@ impl App for ClipRelayApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         // Critical: quit event loop immediately once main window closes (never leave background process!)
         if app.windows().is_empty() {
-            self.core.close_cleanly(self.latest_normal_size);
+            self.core.close_cleanly(self.current_persisted_settings());
             app.quit();
             return;
         }
@@ -2280,7 +2332,7 @@ impl App for ClipRelayApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        self.core.close_cleanly(self.latest_normal_size);
+        self.core.close_cleanly(self.current_persisted_settings());
         true
     }
 
@@ -2567,9 +2619,35 @@ mod tests {
         }
         ctx_dark.frame(&mut target, &mut app);
 
-        // Clean shutdown must leave a single compact DB file
-        app.core.close_cleanly(Some((1060.0, 680.0)));
+        // Simulate pasting a new item while on an unrelated filter & with stale multi-select
+        app.filter_kind = FilterKind::Image;
+        app.search_query = "unrelated".to_string();
+        let new_id = app.items[1].id.clone();
+        app.apply_snapshot(SnapshotPayload {
+            items: app.items.clone(),
+            stats: app.stats.clone(),
+            select_id: Some(new_id.clone()),
+            status: Some("已入库".to_string()),
+            is_error: false,
+            toast: true,
+        });
+        assert_eq!(app.selected_id.as_deref(), Some(new_id.as_str()));
+        assert!(app.checked_ids.is_empty());
+        assert_eq!(app.filter_kind, FilterKind::All);
+        assert!(app.search_query.is_empty());
+
+        // Clean shutdown must persist selected_item_id and leave a single compact DB file
+        app.latest_normal_size = Some((1060.0, 680.0));
+        app.core.close_cleanly(app.current_persisted_settings());
         assert!(!tmp.path().join("cpui_test.db-wal").exists());
         assert!(!tmp.path().join("cpui_test.db-shm").exists());
+
+        // Reopen DB & app -> previously selected item must be restored!
+        let db2 = RelayDb::open_path(&db_path).expect("reopen db");
+        let s2 = db2.load_settings();
+        assert_eq!(s2.selected_item_id.as_deref(), Some(new_id.as_str()));
+        let core2 = SharedCore::new(db_path, db2, false);
+        let app2 = ClipRelayApp::new(core2, s2);
+        assert_eq!(app2.selected_id.as_deref(), Some(new_id.as_str()));
     }
 }

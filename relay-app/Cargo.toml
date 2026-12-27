@@ -11,9 +11,41 @@ version = "1.2.0"
 edition = "2021"
 license = "MIT"
 
+# Tuned following DEEIX-AI/Winc's official CPUI benchmark profile:
+# keep rendering & codec hot paths at opt-level = 2 while shrinking cold deps with "s".
 [profile.release]
-opt-level = "s"
+opt-level = 2
 lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.cpui-render]
+opt-level = 2
+
+[profile.release.package.png]
+opt-level = 2
+
+[profile.release.package.fdeflate]
+opt-level = 2
+
+[profile.release.package.zune-jpeg]
+opt-level = 2
+
+[profile.release.package.image-webp]
+opt-level = 2
+
+[profile.release.package.zstd]
+opt-level = 2
+
+[profile.release.package.zip]
+opt-level = 2
+
+[profile.release.package.sha2]
+opt-level = 2
+
+[profile.release.package.base64]
+opt-level = 2

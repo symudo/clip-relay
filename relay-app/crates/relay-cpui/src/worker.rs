@@ -50,17 +50,12 @@ impl SharedCore {
         f(db)
     }
 
-    pub fn close_cleanly(&self, latest_window_size: Option<(f32, f32)>) {
+    pub fn close_cleanly(&self, final_settings: RelaySettings) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.auto_capture.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.db.lock() {
             if let Some(db) = guard.take() {
-                if let Some((w, h)) = latest_window_size {
-                    let mut s = db.load_settings();
-                    s.window_width = w;
-                    s.window_height = h;
-                    let _ = db.save_settings(&s);
-                }
+                let _ = db.save_settings(&final_settings);
                 db.prepare_clean_close();
                 drop(db);
             }

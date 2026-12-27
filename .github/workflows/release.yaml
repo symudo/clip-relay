@@ -13,18 +13,18 @@ jobs:
     name: Build Extension & IDE Plugins
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
           version: 10.14.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
       - run: pnpm run test:ts && pnpm run build:all -- --production
       - run: cd ide-plugins/vscode && ../../node_modules/.bin/vsce package --no-dependencies
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
@@ -40,7 +40,7 @@ jobs:
           (cd browser-extension/dist/firefox && zip -qr ../../../dist-release/clip-relay-firefox-extension.zip .)
           cp ide-plugins/vscode/*.vsix dist-release/
           cp ide-plugins/jetbrains/build/distributions/*.zip dist-release/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-ts-ide
           path: dist-release/*
@@ -49,14 +49,14 @@ jobs:
     name: Build Windows clip-relay.exe & clip-relay-webview.exe
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "relay-app -> target"
       - run: cargo test --manifest-path relay-app/Cargo.toml --workspace
       - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-webview
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-rust-win
           path: |
@@ -68,11 +68,11 @@ jobs:
     needs: [build-ts-ide, build-rust-win]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-ts-ide
           path: assets
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: release-rust-win
           path: assets

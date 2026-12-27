@@ -613,6 +613,9 @@ body {
 .queue-card.selected {
   border-color: hsl(var(--ring));
   background: hsl(var(--accent));
+  box-shadow:
+    inset 3px 0 0 hsl(var(--primary)),
+    var(--shadow-xs);
 }
 
 .queue-check {

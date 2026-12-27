@@ -776,6 +776,22 @@
 
     let selectionChanged = false
     if (snap.selectId && validIds.has(snap.selectId)) {
+      const target = state.items.find((i) => i.id === snap.selectId)
+      if (target) {
+        const curFilter = state.settings.filter_kind
+        const matchesFilter =
+          curFilter === 'all' ||
+          (curFilter === 'archive' && (target.kind === 'archive' || target.kind === 'code')) ||
+          (curFilter === 'pinned' && target.pinned) ||
+          target.kind === curFilter
+        if (!matchesFilter) {
+          state.settings.filter_kind = 'all'
+        }
+        if (state.searchQuery.trim()) {
+          state.searchQuery = ''
+          el.searchInput.value = ''
+        }
+      }
       state.selectedId = snap.selectId
       state.settings.selected_item_id = snap.selectId
       state.collapsedDirs.clear()
@@ -784,9 +800,11 @@
       persistSettings(false)
     } else if (!state.selectedId || !validIds.has(state.selectedId)) {
       state.selectedId = state.items[0] ? state.items[0].id : null
+      state.settings.selected_item_id = state.selectedId
       state.collapsedDirs.clear()
       state.treeFilter = ''
       selectionChanged = true
+      persistSettings(false)
     }
 
     if (snap.status) {
@@ -798,6 +816,8 @@
 
     renderAll()
     if (selectionChanged) {
+      const selCard = el.queueList.querySelector('.queue-card.selected')
+      if (selCard) selCard.scrollIntoView({ block: 'nearest' })
       requestDefaultPreviewForSelected()
     }
   }
