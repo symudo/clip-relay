@@ -29,7 +29,6 @@ use worker::{
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
-const TRANSPARENT: Color = Color::hex(0x000000).alpha(0.0);
 
 /// 与 Tauri WebView 版完全一致的 6 项快捷筛选
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,11 +598,10 @@ impl ClipRelayApp {
         }
     }
 
-    /// 顶部栏（1:1 复刻 shadcn/ui Zinc 通透风格：品牌 + 并排快进快出双主按钮 + 右侧精简工具组）
+    /// 顶部栏（无边框自定义标题栏：品牌 + 并排快进快出双主按钮 + 右侧高频工具键 + 自绘窗口三键）
     fn render_title_bar(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
-        let insets = ui.title_bar_insets();
-        let bar_height = insets.height.max(48.0);
+        let bar_height = 50.0;
         let export_label = if self.checked_ids.len() > 1 {
             format!("合并 {} 项送入 AI  Enter", self.checked_ids.len())
         } else {
@@ -612,12 +610,16 @@ impl ClipRelayApp {
         let can_export = !self.items.is_empty();
         let pin_on = self.settings.always_on_top;
         let is_dark = t.is_dark();
+        let maximized = ui.window_maximized();
+        let mut do_min = false;
+        let mut do_max = false;
+        let mut do_close = false;
 
         ui.row()
             .w_fill()
             .h(bar_height)
-            .pl(insets.left + 14.0)
-            .pr(insets.right + 10.0)
+            .pl(14.0)
+            .pr(8.0)
             .gap(8)
             .items_center()
             .bg(t.background)
@@ -657,13 +659,12 @@ impl ClipRelayApp {
 
                 ui.spacer();
 
-                // Right compact utility controls (matching Tauri topbar cleanly)
+                // Right utility controls (larger, clearer hit targets)
                 let add_btn = ui
                     .button("添加")
                     .icon(IconName::Plus)
                     .icon_end(IconName::ChevronDown)
                     .outline()
-                    .small()
                     .tooltip("从本地磁盘添加文件夹或文件")
                     .response();
                 ui.dropdown_menu(&add_btn).children(|ui| {
@@ -696,14 +697,12 @@ impl ClipRelayApp {
                         .icon(IconName::Pin)
                         .icon_only()
                         .primary()
-                        .small()
                         .tooltip("取消窗口总在最前")
                 } else {
                     ui.button("窗口总在最前")
                         .icon(IconName::Pin)
                         .icon_only()
-                        .ghost()
-                        .small()
+                        .outline()
                         .tooltip("窗口总在最前")
                 };
                 if pin_btn.clicked() {
@@ -721,8 +720,7 @@ impl ClipRelayApp {
                     .button("切换主题")
                     .icon(theme_icon)
                     .icon_only()
-                    .ghost()
-                    .small()
+                    .outline()
                     .tooltip("切换深色 / 浅色主题（设置中可恢复跟随系统）")
                     .clicked()
                 {
@@ -739,15 +737,83 @@ impl ClipRelayApp {
                     .button("设置")
                     .icon(IconName::Settings)
                     .icon_only()
-                    .ghost()
-                    .small()
+                    .outline()
                     .tooltip("管理本地 SQLite 存储策略、分片大小与外观主题")
                     .clicked()
                 {
                     ui.open_dialog("settings");
                 }
+
+                ui.vertical_separator();
+
+                // Custom shadcn window controls (Minimize / Maximize-Restore / Close)
+                ui.row().gap(2).items_center().children(|ui| {
+                    let (_, min_resp) = ui
+                        .row()
+                        .size(34, 30)
+                        .center()
+                        .bg(t.muted.alpha(0.0))
+                        .rounded_sm()
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Minus)
+                                .size(14)
+                                .text_color(t.muted_foreground);
+                        });
+                    ui.tooltip(&min_resp, "最小化");
+                    if min_resp.clicked() {
+                        do_min = true;
+                    }
+
+                    let (_, max_resp) = ui
+                        .row()
+                        .size(34, 30)
+                        .center()
+                        .bg(t.muted.alpha(0.0))
+                        .rounded_sm()
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            ui.icon(if maximized {
+                                IconName::WindowRestore
+                            } else {
+                                IconName::WindowMaximize
+                            })
+                            .size(13)
+                            .text_color(t.muted_foreground);
+                        });
+                    ui.tooltip(&max_resp, if maximized { "向下还原" } else { "最大化" });
+                    if max_resp.clicked() {
+                        do_max = true;
+                    }
+
+                    let sem = SemanticPalette::for_theme(&t);
+                    let (_, close_resp) = ui
+                        .row()
+                        .size(34, 30)
+                        .center()
+                        .bg(sem.red_bg.alpha(0.0))
+                        .rounded_sm()
+                        .hover(|s| s.bg(sem.red_bg))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Close)
+                                .size(14)
+                                .text_color(sem.red_fg);
+                        });
+                    ui.tooltip(&close_resp, "关闭（彻底退出）");
+                    if close_resp.clicked() {
+                        do_close = true;
+                    }
+                });
             });
         ui.separator();
+
+        if do_min {
+            ui.minimize_window();
+        } else if do_max {
+            ui.set_window_maximized(!maximized);
+        } else if do_close {
+            ui.request_close();
+        }
     }
 
     /// 左侧中转队列栏（搜索 + 6 项带计数快捷筛选 + 多选横幅 + 卡片式队列 + 底脚自动捕获/清未置顶）
@@ -786,7 +852,7 @@ impl ClipRelayApp {
                         ui.focus(&search_resp);
                     }
 
-                    // 6-item quick filter bar with live counts (3x2 shadcn segmented box)
+                    // 6-item quick filter bar with live counts (same-hue alpha prevents dark flash on hover!)
                     let mut picked_filter: Option<FilterKind> = None;
                     ui.grid_cols(3)
                         .w_fill()
@@ -798,8 +864,16 @@ impl ClipRelayApp {
                             for (i, fk) in FilterKind::ALL.iter().copied().enumerate() {
                                 let active = self.filter_kind == fk;
                                 let cnt = counts[i];
-                                let bg = if active { t.background } else { TRANSPARENT };
-                                let border = if active { t.border } else { TRANSPARENT };
+                                let bg = if active {
+                                    t.background
+                                } else {
+                                    t.background.alpha(0.0)
+                                };
+                                let border = if active {
+                                    t.border
+                                } else {
+                                    t.border.alpha(0.0)
+                                };
                                 let fg = if active {
                                     t.foreground
                                 } else {
@@ -808,7 +882,7 @@ impl ClipRelayApp {
                                 let (_, resp) = ui
                                     .row()
                                     .w_fill()
-                                    .h(26)
+                                    .h(28)
                                     .px(6)
                                     .gap(4)
                                     .center()
@@ -819,7 +893,7 @@ impl ClipRelayApp {
                                         if active {
                                             s
                                         } else {
-                                            s.bg(t.background.alpha(0.5))
+                                            s.bg(t.background.alpha(0.65))
                                         }
                                     })
                                     .children_with_response(|ui| {
@@ -828,7 +902,7 @@ impl ClipRelayApp {
                                             .font_medium()
                                             .text_color(fg);
                                         ui.text(format!("{cnt}"))
-                                            .text_size(10.5)
+                                            .text_size(11.0)
                                             .text_color(t.muted_foreground)
                                             .tabular_nums(true);
                                     });
@@ -862,10 +936,11 @@ impl ClipRelayApp {
                                     .text_color(t.accent_foreground);
                                 let (_, clear_resp) = ui
                                     .row()
-                                    .px(6)
-                                    .py(2)
+                                    .px(8)
+                                    .py(3)
+                                    .bg(t.accent_foreground.alpha(0.0))
                                     .rounded_sm()
-                                    .hover(|s| s.bg(t.accent_foreground.alpha(0.14)))
+                                    .hover(|s| s.bg(t.accent_foreground.alpha(0.16)))
                                     .children_with_response(|ui| {
                                         ui.text("取消多选")
                                             .text_sm()
@@ -922,7 +997,7 @@ impl ClipRelayApp {
                     let mut action_delete: Option<String> = None;
 
                     ui.list(filtered.len())
-                        .row_height(68.0)
+                        .row_height(74.0)
                         .fill()
                         .show(|ui, row_idx| {
                             let item_idx = filtered[row_idx];
@@ -953,9 +1028,9 @@ impl ClipRelayApp {
                                     let (_, card_resp) = ui
                                         .row()
                                         .w_fill()
-                                        .h(62)
-                                        .px(9)
-                                        .py(7)
+                                        .h(68)
+                                        .px(10)
+                                        .py(8)
                                         .gap(8)
                                         .items_center()
                                         .bg(card_bg)
@@ -972,10 +1047,10 @@ impl ClipRelayApp {
                                             if let Some(bmp) =
                                                 self.thumb_cache.get(&item.blob_sha256)
                                             {
-                                                ui.image(bmp).size(34, 34);
+                                                ui.image(bmp).size(36, 36);
                                             } else {
                                                 ui.row()
-                                                    .size(34, 34)
+                                                    .size(36, 36)
                                                     .center()
                                                     .bg(t.muted)
                                                     .border(1, t.border)
@@ -988,45 +1063,66 @@ impl ClipRelayApp {
                                             }
 
                                             // Title & subtitle
-                                            ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.column().w_fill().gap(3).children(|ui| {
                                                 ui.text(&item.title)
                                                     .font_semibold()
                                                     .truncate()
                                                     .w_fill();
                                                 ui.text(sub_meta)
-                                                    .text_size(11.0)
+                                                    .text_size(11.5)
                                                     .muted()
                                                     .tabular_nums(true)
                                                     .truncate()
                                                     .w_fill();
                                             });
 
-                                            // 3 quick card actions matching Tauri: Export / Pin / Delete
-                                            ui.row().gap(1).items_center().children(|ui| {
-                                                if ui
-                                                    .button("一键送入 AI")
-                                                    .icon(IconName::Zap)
-                                                    .icon_only()
-                                                    .ghost()
-                                                    .small()
-                                                    .tooltip("一键复制此项送入 AI")
-                                                    .clicked()
-                                                {
+                                            // 3 prominent high-frequency action buttons (Export / Pin / Delete)
+                                            ui.row().gap(4).items_center().children(|ui| {
+                                                let (_, exp_resp) = ui
+                                                    .row()
+                                                    .size(28, 28)
+                                                    .center()
+                                                    .bg(t.background)
+                                                    .border(1, t.border)
+                                                    .rounded_sm()
+                                                    .hover(|s| {
+                                                        s.bg(t.muted).border(1, t.border_strong)
+                                                    })
+                                                    .children_with_response(|ui| {
+                                                        ui.icon(IconName::Zap)
+                                                            .size(14)
+                                                            .text_color(t.foreground);
+                                                    });
+                                                ui.tooltip(&exp_resp, "一键复制此项送入 AI");
+                                                if exp_resp.clicked() {
                                                     action_export = Some(item.id.clone());
                                                 }
+
+                                                let pin_bg = if item.pinned {
+                                                    sem.amber_fg.alpha(0.14)
+                                                } else {
+                                                    t.background
+                                                };
+                                                let pin_border = if item.pinned {
+                                                    sem.amber_fg.alpha(0.45)
+                                                } else {
+                                                    t.border
+                                                };
                                                 let (_, pin_resp) = ui
                                                     .row()
-                                                    .size(24, 24)
+                                                    .size(28, 28)
                                                     .center()
+                                                    .bg(pin_bg)
+                                                    .border(1, pin_border)
                                                     .rounded_sm()
-                                                    .hover(|s| s.bg(t.background))
+                                                    .hover(|s| s.bg(t.muted))
                                                     .children_with_response(|ui| {
                                                         ui.icon(IconName::Star)
-                                                            .size(13)
+                                                            .size(14)
                                                             .text_color(if item.pinned {
                                                                 sem.amber_fg
                                                             } else {
-                                                                t.muted_foreground
+                                                                t.foreground
                                                             });
                                                     });
                                                 ui.tooltip(
@@ -1043,16 +1139,21 @@ impl ClipRelayApp {
 
                                                 let (_, del_resp) = ui
                                                     .row()
-                                                    .size(24, 24)
+                                                    .size(28, 28)
                                                     .center()
+                                                    .bg(t.background)
+                                                    .border(1, t.border)
                                                     .rounded_sm()
-                                                    .hover(|s| s.bg(sem.red_bg))
+                                                    .hover(|s| {
+                                                        s.bg(sem.red_bg)
+                                                            .border(1, sem.red_border)
+                                                    })
                                                     .children_with_response(|ui| {
-                                                        ui.icon(IconName::Close)
-                                                            .size(13)
+                                                        ui.icon(IconName::Trash)
+                                                            .size(14)
                                                             .text_color(t.muted_foreground);
                                                     });
-                                                ui.tooltip(&del_resp, "删除");
+                                                ui.tooltip(&del_resp, "删除此项");
                                                 if del_resp.clicked() {
                                                     action_delete = Some(item.id.clone());
                                                 }
@@ -1383,12 +1484,11 @@ impl ClipRelayApp {
                             .tabular_nums(true);
                         });
 
-                        ui.row().gap(6).items_center().children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
                             if ui
                                 .button("原生复制")
                                 .icon(IconName::Copy)
                                 .outline()
-                                .small()
                                 .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
                                 .clicked()
                             {
@@ -1404,7 +1504,6 @@ impl ClipRelayApp {
                                 .button("另存为")
                                 .icon(IconName::Save)
                                 .outline()
-                                .small()
                                 .tooltip("另存原始文件或归档到磁盘")
                                 .clicked()
                             {
@@ -1621,6 +1720,7 @@ impl ClipRelayApp {
                                         .pr(12)
                                         .gap(6)
                                         .items_center()
+                                        .bg(t.muted.alpha(0.0))
                                         .hover(|s| s.bg(t.muted))
                                         .children_with_response(|ui| {
                                             ui.icon(if *collapsed {
@@ -1676,7 +1776,11 @@ impl ClipRelayApp {
                                     is_sensitive,
                                 } => {
                                     let is_active = active_preview_path == full_path;
-                                    let row_bg = if is_active { t.muted } else { TRANSPARENT };
+                                    let row_bg = if is_active {
+                                        t.muted
+                                    } else {
+                                        t.muted.alpha(0.0)
+                                    };
                                     let (_, resp) = ui
                                         .row()
                                         .w_fill()
@@ -1988,7 +2092,7 @@ impl ClipRelayApp {
             });
     }
 
-    /// 设置弹窗（严格使用 `w_fill()` 铺满 CPUI Dialog 512px 内容区，左右对称居中 + 左标签/右控件整齐表单）
+    /// 设置弹窗（自带右上角关闭 `×` + 严格居中全宽布局 + 大号清晰「完成」按钮）
     fn render_settings_dialog(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
         let db_path_str = self.core.db_path.display().to_string();
@@ -1996,11 +2100,41 @@ impl ClipRelayApp {
         let mut save_with_retention = false;
         let mut close_now = false;
 
-        ui.dialog("settings").title("设置").children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
-                ui.text("管理本地 SQLite 存储策略、分片大小与外观主题")
-                    .text_sm()
-                    .muted();
+        ui.dialog("settings").children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
+                // Custom dialog header with clear title, description, and top-right close button (×)
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.heading("设置");
+                            ui.text("管理本地 SQLite 存储策略、分片大小与外观主题")
+                                .text_sm()
+                                .muted();
+                        });
+                        let (_, x_resp) = ui
+                            .row()
+                            .size(30, 30)
+                            .center()
+                            .bg(t.muted.alpha(0.0))
+                            .border(1, t.border)
+                            .rounded_sm()
+                            .hover(|s| s.bg(t.muted))
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Close)
+                                    .size(14)
+                                    .text_color(t.foreground);
+                            });
+                        ui.tooltip(&x_resp, "关闭设置 (Esc)");
+                        if x_resp.clicked() {
+                            close_now = true;
+                        }
+                    });
+
+                ui.separator();
 
                 // Database path card (full-width balanced)
                 ui.column()
@@ -2105,7 +2239,7 @@ impl ClipRelayApp {
                     .justify_end()
                     .gap(8)
                     .children(|ui| {
-                        if ui.button("完成").primary().small().clicked() {
+                        if ui.button("完成").primary().w(104).clicked() {
                             close_now = true;
                         }
                     });
@@ -2125,6 +2259,12 @@ impl ClipRelayApp {
 
 impl App for ClipRelayApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
+        // Critical: quit event loop immediately once main window closes (never leave background process!)
+        if app.windows().is_empty() {
+            self.core.close_cleanly(self.latest_normal_size);
+            app.quit();
+            return;
+        }
         if self.waker.is_none() {
             self.waker = Some(app.waker());
         }
@@ -2209,8 +2349,17 @@ impl App for ClipRelayApp {
 
         let mut any_input_focused = false;
         let t = ui.theme();
+        let outer_border = if ui.window_maximized() {
+            t.border.alpha(0.0)
+        } else {
+            t.border
+        };
 
-        ui.column().fill().bg(t.background).children(|ui| {
+        ui.column()
+            .fill()
+            .bg(t.background)
+            .border(1, outer_border)
+            .children(|ui| {
             self.render_title_bar(ui);
 
             if ui.files_hovering() {
@@ -2350,7 +2499,7 @@ fn main() -> Result<(), cpui::Error> {
         .size(w, h)
         .min_size(740.0, 460.0)
         .centered()
-        .integrated_title_bar(true)
+        .decorations(false)
         .always_on_top(initial_settings.always_on_top)
         .themes(zinc_light(), zinc_dark())
         .appearance(appearance);
