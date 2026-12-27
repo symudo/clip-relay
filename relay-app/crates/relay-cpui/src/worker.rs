@@ -50,9 +50,13 @@ impl SharedCore {
         f(db)
     }
 
-    pub fn close_cleanly(&self, final_settings: RelaySettings) {
+    pub fn mark_shutting_down(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.auto_capture.store(false, Ordering::SeqCst);
+    }
+
+    pub fn close_cleanly(&self, final_settings: RelaySettings) {
+        self.mark_shutting_down();
         if let Ok(mut guard) = self.db.lock() {
             if let Some(db) = guard.take() {
                 let _ = db.save_settings(&final_settings);

@@ -7,8 +7,8 @@ mod worker;
 
 use chrono::{Local, TimeZone};
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Shortcut,
-    Style, Ui, Waker, Window,
+    App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Locale, Options,
+    Shortcut, Style, Ui, Waker, Window,
 };
 use highlight::{tokenize_code_line, TokenKind};
 use relay_core::protocol::{format_bytes, is_image_path};
@@ -2332,7 +2332,9 @@ impl App for ClipRelayApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        self.core.close_cleanly(self.current_persisted_settings());
+        // Only signal background workers here so the OS window hides/destroys immediately;
+        // actual SQLite flush + WAL truncate runs right after in `update()` once no window is open.
+        self.core.mark_shutting_down();
         true
     }
 
@@ -2534,6 +2536,12 @@ fn format_short_time(ms: i64) -> String {
     }
 }
 
+fn app_locale() -> Locale {
+    let mut locale = Locale::zh_cn();
+    locale.copy = "复制";
+    locale
+}
+
 fn main() -> Result<(), cpui::Error> {
     let db_path = default_db_path();
     let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
@@ -2554,7 +2562,8 @@ fn main() -> Result<(), cpui::Error> {
         .decorations(false)
         .always_on_top(initial_settings.always_on_top)
         .themes(zinc_light(), zinc_dark())
-        .appearance(appearance);
+        .appearance(appearance)
+        .locale(app_locale());
 
     if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
         opts = opts.icon(icon_bmp);
@@ -2635,6 +2644,12 @@ mod tests {
         assert!(app.checked_ids.is_empty());
         assert_eq!(app.filter_kind, FilterKind::All);
         assert!(app.search_query.is_empty());
+
+        // Verify built-in Chinese locale covers stepper tooltips & Windows-idiomatic copy label
+        let loc = app_locale();
+        assert_eq!(loc.decrease, "减少");
+        assert_eq!(loc.increase, "增加");
+        assert_eq!(loc.copy, "复制");
 
         // Clean shutdown must persist selected_item_id and leave a single compact DB file
         app.latest_normal_size = Some((1060.0, 680.0));

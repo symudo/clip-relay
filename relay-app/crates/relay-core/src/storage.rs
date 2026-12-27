@@ -537,11 +537,20 @@ impl RelayDb {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 
-    /// Flush & shrink free space and truncate WAL before explicitly dropping the connection.
+    /// Flush & shrink free space (only when freed pages actually exist) and truncate WAL
+    /// before explicitly dropping the connection.
     /// Dropping the final `RelayDb` right afterward triggers `sqlite3_close`, which removes
     /// the `-wal` and `-shm` sidecar files so only a compact `relay.db` remains on disk.
     pub fn prepare_clean_close(&self) {
-        self.reclaim_space();
+        let freelist: i64 = self
+            .conn
+            .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
+            .unwrap_or(0);
+        if freelist > 0 {
+            self.reclaim_space();
+        } else {
+            let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
     }
 
     fn gc_orphan_blobs(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
