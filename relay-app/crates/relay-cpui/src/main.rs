@@ -2590,7 +2590,7 @@ mod tests {
         };
         db.set_pinned(&text_item.id, true).expect("pin");
 
-        let core = SharedCore::new(db_path, db, false);
+        let core = SharedCore::new(db_path.clone(), db, false);
         let mut app = ClipRelayApp::new(core, settings);
 
         // Verify 6-category filter counts align with Tauri edition
