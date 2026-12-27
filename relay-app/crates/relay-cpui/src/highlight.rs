@@ -175,9 +175,17 @@ pub fn tokenize_code_line<'a>(line: &'a str, lang: &str) -> Vec<(&'a str, TokenK
                 j += 1;
             }
             // For single quotes: require a matching closing quote on the same line, and in Rust
-            // only match short char literals ('a', '\n', '\u{...}') so lifetimes ('a, 'static) stay normal.
+            // only match real char literals ('x', '\n', '\x7f', '\u{...}') so lifetimes ('a, 'static) stay normal.
             let accept = if quote == b'\'' {
-                closed && (!is_rust || (j - start <= 12 && j - start >= 3))
+                if !closed || j < start + 3 {
+                    false
+                } else if is_rust {
+                    let inner = &line[start + 1..j - 1];
+                    inner.chars().count() == 1
+                        || (inner.starts_with('\\') && inner.len() <= 10 && !inner.contains(' '))
+                } else {
+                    true
+                }
             } else {
                 true
             };
