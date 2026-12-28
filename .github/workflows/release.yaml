@@ -122,6 +122,7 @@ jobs:
              - VS Code：扩展面板右上角「...」-> 从 VSIX 安装 -> 选择 vscode\*.vsix（快捷键 Alt+Shift+A 复制完整归档）。
              - JetBrains：Settings -> Plugins -> Install Plugin from Disk -> 选择 jetbrains\*.zip（快捷键 Alt+Shift+A 复制完整归档）。
           EOF
+          sed -i 's/^          //' "$BUNDLE/Windows免构建全家桶使用说明.txt"
           (cd "$BUNDLE" && zip -qr "../assets/clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip" .)
           (cd assets && sha256sum * > SHA256SUMS.txt)
           ls -lh assets/
@@ -136,15 +137,24 @@ jobs:
           全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + CPUI 主力版 & Tauri v2 备选版双单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
 
           ### 本次版本亮点
-          - **新增 CPUI 极致性能主力版 (`clip-relay.exe`)，同仓双版本并存**：
-            - 基于 **Rust + CPUI 0.4.3 纯 CPU 软件渲染**，**零 WebView2 子进程、零 GPU/DX12 驱动依赖**，低配机极速冷启动、极低内存、缩放与悬停零闪烁，关窗毫秒级瞬隐且零进程残留；
-            - 1:1 复刻 shadcn/ui Zinc 亮/暗主题、一体式自定义无边框标题栏、全框架简体中文本地化、并排「粘贴入站 + 复制送入 AI」快进快出工具栏、6 项带计数快捷筛选、虚拟滚动三态目录树（原地不回顶）、语言感知代码高亮与图片缩放预览；
-            - 原 Tauri v2 版保留为 **`clip-relay-webview.exe`**，两者 100% 共享 `relay-core` 核心与 `%APPDATA%\clip-relay\relay.db` 数据库，支持关闭重开精准恢复上次选中项，可随时无缝切换。
-          - **SQLite 自动缩容、单文件退出与强杀防锁**：删除/清空自动回收空闲页并截断 WAL，正常关闭按需回收空闲页并清理 `-wal`/`-shm` 只留单个紧凑 `relay.db`，内置 `busy_timeout = 5000ms` 保障命令行强杀重启零冲突。
-          - **全仓安全与性能优化**：启用 `fat LTO` + 热路径分级编译优化（CPUI 单文件仅 **~7.95 MB**）；新增 ZIP 解压体积配额防 OOM、保留策略保护刚入库条目、自动捕获与剪贴板读写原子互斥、VS Code 异步可取消打包与 JetBrains 零 ReadLock 阻塞读取。
+
+          #### 1. 桌面端显示清晰度、视觉细节与深浅色丝滑过渡
+          - **CPUI 主力版字体锐化与字号三档开关**：全面改用整数像素字号激活 Windows TrueType 渲染微调，加深浅/暗主题次要文字对比度；设置页新增「界面字号」（紧凑 / 标准 / 舒适，推荐 125% 缩放屏），即时切换并持久化。
+          - **双版本深浅色自然过渡**：WebView 版基于 View Transitions API 实现顶栏按钮源点圆形光波扩散与全局柔和 Crossfade（自动尊重系统「减弱动态效果」）；CPUI 版消除语义色板半空硬切，与框架原生 `theme_fade` 同步连续渐变。
+          - **预览区与布局体验升级**：双版本内容预览区均支持自由跨行拖选、`Ctrl+A/C`、双向滚动与「自动换行」一键切换；自动记忆左侧栏宽度、目录树高度与自动换行状态；左侧列表按类型固定图标显示。
+          - **交互细节修复**：修复 CPUI 暗色模式删除按钮悬停闪烁与顶栏添加菜单左上角白边，柔化输入框聚焦外框；WebView 版按钮图标采用偶数整像素与 `geometricPrecision` 消除锯齿，分隔条换用 Windows 原生高清 `ew-resize` 矢量指针与居中抓手。
+
+          #### 2. 全链路转换与还原可靠性加固
+          - **`.gitignore` 与压缩后体积口径**：无 `.git` 目录的文件夹同样生效 `.gitignore` 过滤；桌面端与双 IDE 插件先过滤后按**压缩后归档体积**校验上限（扫描期自动预留 4× 原始缓冲），避免被未压缩源码误拦。
+          - **零解压直拷导出与大载荷支持**：SQLite Zstd 解压上限升至 512 MB 匹配 UI 设置；单归档部分勾选导出与「另存为」改用 ZIP 零解压流式直拷（绕开 128 MB 限制且不泄露已取消勾选的敏感文件）；多片归档阻止原生复制静默截断，修复自动捕获启动竞态。
+          - **浏览器扩展持久化与大文件流式注入**：彻底修复侧边栏配置关闭重开丢失的问题；大载荷（>16 MB）按 12 MB 分块流式传输突破 Chrome 64 MiB IPC 上限；增强 GB18030 无损文本解码、SVG 伴生视觉附件拆分、解析期间粘贴防误灌输入框、动态超时与多文件批量注入。
+
+          #### 3. IDE 插件统一命名与保真增强（VS Code & JetBrains）
+          - 全插件菜单、设置分组、状态栏与通知统一更名为 **ClipRelay**（向下兼容旧配置读取）；最大体积上限设为 `0` 真正生效（不限体积）。
+          - 未修改文件直读磁盘原始字节完整保留非 UTF-8 编码、BOM 与 CRLF，未保存文档优先读编辑器内存最新内容；完善工作区外相对路径保护与暂存栈多语言注释兼容。
 
           ### 附件说明
-          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 主力版 + WebView 备选版 + 浏览器扩展 + 双 IDE 插件）
+          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 主力版 + WebView 备选版 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）
           - `clip-relay.exe`：Windows **CPUI 极致性能主力版**（零 WebView2、零 GPU）
           - `clip-relay-webview.exe`：Windows **Tauri v2 WebView 备选版**
           - `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包
@@ -152,7 +162,7 @@ jobs:
           - `clip-relay-jetbrains-${VER}.zip`：JetBrains 全系列插件安装包
           - `SHA256SUMS.txt`：全部发布附件的 SHA-256 校验和清单
           EOF
-          sed -i "s/\${GITHUB_REF_NAME}/${GITHUB_REF_NAME}/g; s/\${VER}/${VER}/g" release-notes.md
+          sed -i "s/^          //; s/\${GITHUB_REF_NAME}/${GITHUB_REF_NAME}/g; s/\${VER}/${VER}/g" release-notes.md
           gh release create "${GITHUB_REF_NAME}" assets/* \
             -R "${GITHUB_REPOSITORY}" \
             --title "ClipRelay ${GITHUB_REF_NAME}" \
