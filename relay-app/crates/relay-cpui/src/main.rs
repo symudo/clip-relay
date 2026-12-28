@@ -2719,6 +2719,17 @@ mod tests {
             assert_eq!(lt.font_size_sm.fract(), 0.0);
             assert_eq!(lt.font_size_heading.fract(), 0.0);
         }
+        // SemanticPalette must crossfade smoothly with intermediate theme_fade frames (no midpoint snap)
+        let lt_sem = SemanticPalette::for_theme(&zinc_light());
+        let dk_sem = SemanticPalette::for_theme(&zinc_dark());
+        let mid_theme = cpui::Theme {
+            background: Color::hex(0x808080),
+            surface: Color::hex(0x7a7a7a),
+            ..zinc_light()
+        };
+        let mid_sem = SemanticPalette::for_theme(&mid_theme);
+        assert!(mid_sem.red_bg.r < lt_sem.red_bg.r && mid_sem.red_bg.r > dk_sem.red_bg.r);
+        assert_eq!(mid_sem.red_bg.a, 1.0);
         app.core.close_cleanly(app.current_persisted_settings());
         assert!(!tmp.path().join("cpui_test.db-wal").exists());
         assert!(!tmp.path().join("cpui_test.db-shm").exists());

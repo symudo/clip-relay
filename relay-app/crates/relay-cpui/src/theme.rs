@@ -79,6 +79,7 @@ pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
         control_height_lg: ch_lg,
         row_height: rh,
         spacing: 8.0,
+        motion: 0.18,
         ..base
     }
 }
@@ -123,6 +124,7 @@ pub fn zinc_dark_for(preset: FontScalePreset) -> Theme {
         control_height_lg: ch_lg,
         row_height: rh,
         spacing: 8.0,
+        motion: 0.18,
         ..base
     }
 }
@@ -170,37 +172,72 @@ pub struct SemanticPalette {
 }
 
 impl SemanticPalette {
+    const LIGHT: Self = Self {
+        emerald_bg: Color::hex(0xecfdf5),
+        emerald_border: Color::hex(0xa7f3d0),
+        emerald_fg: Color::hex(0x047857),
+        amber_bg: Color::hex(0xfffbeb),
+        amber_border: Color::hex(0xfde68a),
+        amber_fg: Color::hex(0xb45309),
+        red_bg: Color::hex(0xfef2f2),
+        red_hover: Color::hex(0xfee2e2),
+        red_border: Color::hex(0xfecaca),
+        red_fg: Color::hex(0xb91c1c),
+        sidebar_bg: Color::hex(0xfafafa),
+        card_bg: Color::hex(0xffffff),
+    };
+
+    const DARK: Self = Self {
+        emerald_bg: Color::hex(0x0d2620),
+        emerald_border: Color::hex(0x164e3e),
+        emerald_fg: Color::hex(0x34d399),
+        amber_bg: Color::hex(0x282112),
+        amber_border: Color::hex(0x5c4617),
+        amber_fg: Color::hex(0xfbbf24),
+        red_bg: Color::hex(0x2a1215),
+        red_hover: Color::hex(0x3c181d),
+        red_border: Color::hex(0x5b1f24),
+        red_fg: Color::hex(0xf87171),
+        sidebar_bg: Color::hex(0x111113),
+        card_bg: Color::hex(0x09090b),
+    };
+
+    /// Follow CPUI's built-in `theme_fade` continuously so semantic buttons, sidebar, and cards
+    /// crossfade in lockstep with `Theme` instead of hard-snapping at the midpoint luminance.
     pub fn for_theme(theme: &Theme) -> Self {
-        if theme.is_dark() {
-            Self {
-                emerald_bg: Color::hex(0x0d2620),
-                emerald_border: Color::hex(0x164e3e),
-                emerald_fg: Color::hex(0x34d399),
-                amber_bg: Color::hex(0x282112),
-                amber_border: Color::hex(0x5c4617),
-                amber_fg: Color::hex(0xfbbf24),
-                red_bg: Color::hex(0x2a1215),
-                red_hover: Color::hex(0x3c181d),
-                red_border: Color::hex(0x5b1f24),
-                red_fg: Color::hex(0xf87171),
-                sidebar_bg: Color::hex(0x111113),
-                card_bg: Color::hex(0x09090b),
-            }
-        } else {
-            Self {
-                emerald_bg: Color::hex(0xecfdf5),
-                emerald_border: Color::hex(0xa7f3d0),
-                emerald_fg: Color::hex(0x047857),
-                amber_bg: Color::hex(0xfffbeb),
-                amber_border: Color::hex(0xfde68a),
-                amber_fg: Color::hex(0xb45309),
-                red_bg: Color::hex(0xfef2f2),
-                red_hover: Color::hex(0xfee2e2),
-                red_border: Color::hex(0xfecaca),
-                red_fg: Color::hex(0xb91c1c),
-                sidebar_bg: Color::hex(0xfafafa),
-                card_bg: Color::hex(0xffffff),
-            }
+        const LIGHT_BG_LUM: f32 = 1.0; // #ffffff
+        const DARK_BG_LUM: f32 = 0.0359; // #09090b
+        let bg_lum = 0.2126 * theme.background.r
+            + 0.7152 * theme.background.g
+            + 0.0722 * theme.background.b;
+        let t = ((LIGHT_BG_LUM - bg_lum) / (LIGHT_BG_LUM - DARK_BG_LUM)).clamp(0.0, 1.0);
+        if t <= 0.001 {
+            return Self {
+                sidebar_bg: theme.surface,
+                card_bg: theme.background,
+                ..Self::LIGHT
+            };
+        }
+        if t >= 0.999 {
+            return Self {
+                sidebar_bg: theme.surface,
+                card_bg: theme.background,
+                ..Self::DARK
+            };
+        }
+        Self {
+            emerald_bg: Self::LIGHT.emerald_bg.mix(Self::DARK.emerald_bg, t),
+            emerald_border: Self::LIGHT.emerald_border.mix(Self::DARK.emerald_border, t),
+            emerald_fg: Self::LIGHT.emerald_fg.mix(Self::DARK.emerald_fg, t),
+            amber_bg: Self::LIGHT.amber_bg.mix(Self::DARK.amber_bg, t),
+            amber_border: Self::LIGHT.amber_border.mix(Self::DARK.amber_border, t),
+            amber_fg: Self::LIGHT.amber_fg.mix(Self::DARK.amber_fg, t),
+            red_bg: Self::LIGHT.red_bg.mix(Self::DARK.red_bg, t),
+            red_hover: Self::LIGHT.red_hover.mix(Self::DARK.red_hover, t),
+            red_border: Self::LIGHT.red_border.mix(Self::DARK.red_border, t),
+            red_fg: Self::LIGHT.red_fg.mix(Self::DARK.red_fg, t),
+            sidebar_bg: theme.surface,
+            card_bg: theme.background,
         }
     }
 }
