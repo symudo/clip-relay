@@ -3,6 +3,8 @@
   const invoke = tauri.core.invoke
   const listen = tauri.event.listen
   const systemDarkMedia = window.matchMedia('(prefers-color-scheme: dark)')
+  const reducedMotionMedia = window.matchMedia('(prefers-reduced-motion: reduce)')
+  const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]')
 
   const ICONS = {
     zap: '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" /></svg>',
@@ -187,9 +189,86 @@
     const theme = effectiveTheme()
     const isDark = theme === 'dark'
     document.documentElement.dataset.theme = theme
+    if (colorSchemeMeta) {
+      colorSchemeMeta.setAttribute('content', state.settings.theme_mode || 'light dark')
+    }
     el.themeSun.classList.toggle('hidden', !isDark)
     el.themeMoon.classList.toggle('hidden', isDark)
     el.btnTheme.title = isDark ? '切换为浅色主题' : '切换为深色主题'
+  }
+
+  let activeThemeTransition = null
+
+  function applyThemeWithTransition(originEl) {
+    const prevTheme = document.documentElement.dataset.theme
+    const nextTheme = effectiveTheme()
+    if (prevTheme === nextTheme || reducedMotionMedia.matches || typeof document.startViewTransition !== 'function') {
+      applyTheme()
+      return
+    }
+
+    if (activeThemeTransition) {
+      try {
+        activeThemeTransition.skipTransition?.()
+      } catch {}
+      activeThemeTransition = null
+    }
+
+    const root = document.documentElement
+    root.classList.remove('theme-circle-transition', 'theme-fade-transition')
+
+    if (originEl && typeof originEl.getBoundingClientRect === 'function') {
+      const rect = originEl.getBoundingClientRect()
+      const x = rect.left + rect.width / 2
+      const y = rect.top + rect.height / 2
+      const maxRadius = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y))
+
+      root.classList.add('theme-circle-transition')
+      try {
+        const transition = document.startViewTransition(() => {
+          applyTheme()
+        })
+        activeThemeTransition = transition
+        transition.ready
+          .then(() => {
+            root.animate(
+              {
+                clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${maxRadius}px at ${x}px ${y}px)`]
+              },
+              {
+                duration: 380,
+                easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+                pseudoElement: '::view-transition-new(root)'
+              }
+            )
+          })
+          .catch(() => {})
+        transition.finished.finally(() => {
+          root.classList.remove('theme-circle-transition')
+          if (activeThemeTransition === transition) activeThemeTransition = null
+        })
+      } catch {
+        root.classList.remove('theme-circle-transition')
+        applyTheme()
+      }
+      return
+    }
+
+    // 设置弹窗或系统深浅色自动变化时采用柔和全局交叉淡入淡出
+    root.classList.add('theme-fade-transition')
+    try {
+      const transition = document.startViewTransition(() => {
+        applyTheme()
+      })
+      activeThemeTransition = transition
+      transition.finished.finally(() => {
+        root.classList.remove('theme-fade-transition')
+        if (activeThemeTransition === transition) activeThemeTransition = null
+      })
+    } catch {
+      root.classList.remove('theme-fade-transition')
+      applyTheme()
+    }
   }
 
   function syncControls() {
@@ -1000,19 +1079,19 @@
       if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap, { toastOnSuccess: true })
     })
 
-    // 顶栏深浅主题一键切换（手动覆盖并记住）
+    // 顶栏深浅主题一键切换（风格 A：从按钮中心圆形光波丝滑扩散）
     el.btnTheme.addEventListener('click', () => {
       const next = effectiveTheme() === 'dark' ? 'light' : 'dark'
       state.settings.theme_mode = next
       state.settings.dark_mode = next === 'dark'
-      applyTheme()
+      applyThemeWithTransition(el.btnTheme)
       persistSettings(false)
     })
 
-    // 系统主题变化时实时响应（仅当处于跟随系统模式）
+    // 系统主题变化时实时响应（仅当处于跟随系统模式，柔和淡入淡出）
     systemDarkMedia.addEventListener('change', () => {
       if (!state.settings.theme_mode) {
-        applyTheme()
+        applyThemeWithTransition(null)
       }
     })
 
@@ -1026,7 +1105,7 @@
       const val = el.setThemeMode.value
       state.settings.theme_mode = val === 'system' ? null : val
       state.settings.dark_mode = effectiveTheme() === 'dark'
-      applyTheme()
+      applyThemeWithTransition(null)
       persistSettings(false)
     })
 
@@ -1266,12 +1345,23 @@
       }
     })
 
-    // 侧栏拖拽调宽（松手自动持久化）
+    // 侧栏拖拽调宽（原生高清 ew-resize 光标全程锁定 + 松手自动持久化）
     let resizing = false
     let latestSidebarWidth = null
+    const stopResizing = () => {
+      if (!resizing) return
+      resizing = false
+      el.sidebarResizer.classList.remove('dragging')
+      document.body.classList.remove('is-resizing-x')
+      if (latestSidebarWidth !== null && state.settings) {
+        state.settings.sidebar_width = latestSidebarWidth
+        persistSettings(false)
+      }
+    }
     el.sidebarResizer.addEventListener('mousedown', (ev) => {
       resizing = true
       el.sidebarResizer.classList.add('dragging')
+      document.body.classList.add('is-resizing-x')
       ev.preventDefault()
     })
     window.addEventListener('mousemove', (ev) => {
@@ -1280,15 +1370,8 @@
       latestSidebarWidth = w
       el.sidebar.style.width = `${w}px`
     })
-    window.addEventListener('mouseup', () => {
-      if (!resizing) return
-      resizing = false
-      el.sidebarResizer.classList.remove('dragging')
-      if (latestSidebarWidth !== null && state.settings) {
-        state.settings.sidebar_width = latestSidebarWidth
-        persistSettings(false)
-      }
-    })
+    window.addEventListener('mouseup', stopResizing)
+    window.addEventListener('blur', stopResizing)
 
     // 全局键盘快捷键
     window.addEventListener('keydown', (ev) => {

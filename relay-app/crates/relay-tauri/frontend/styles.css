@@ -1,5 +1,6 @@
 /* shadcn/ui Zinc Design System (aligned with ui.nite07.com/cases/shadcn) */
 :root {
+  color-scheme: light dark;
   --background: 0 0% 100%;
   --foreground: 240 10% 3.9%;
   --card: 0 0% 100%;
@@ -41,7 +42,12 @@
   --red-fg: #b91c1c;
 }
 
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
 html[data-theme="dark"] {
+  color-scheme: dark;
   --background: 240 10% 3.9%;
   --foreground: 0 0% 98%;
   --card: 240 10% 3.9%;
@@ -119,26 +125,30 @@ body {
   border: none;
 }
 
-/* 矢量图标 */
+/* 矢量图标（对齐 24px 网格的整数偶数尺寸 + geometricPrecision，消除 Windows 低中 DPI 锯齿） */
 .ic {
-  width: 15px;
-  height: 15px;
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  shape-rendering: geometricPrecision;
+  flex-shrink: 0;
+}
+
+.ic-xs {
+  display: block;
+  width: 14px;
+  height: 14px;
   fill: none;
   stroke: currentColor;
   stroke-width: 1.85;
   stroke-linecap: round;
   stroke-linejoin: round;
-  flex-shrink: 0;
-}
-
-.ic-xs {
-  width: 13px;
-  height: 13px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  shape-rendering: geometricPrecision;
   flex-shrink: 0;
 }
 
@@ -256,7 +266,7 @@ body {
 }
 
 .btn:active:not(:disabled) {
-  transform: translateY(0.5px);
+  transform: translateY(1px);
 }
 
 .btn kbd {
@@ -425,8 +435,9 @@ body {
 }
 
 .resizer-v {
-  width: 5px;
-  cursor: col-resize;
+  position: relative;
+  width: 6px;
+  cursor: ew-resize;
   background: transparent;
   border-left: 1px solid hsl(var(--sidebar-border));
   flex-shrink: 0;
@@ -435,10 +446,44 @@ body {
     border-color 0.14s ease;
 }
 
+.resizer-v::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 28px;
+  border-radius: 99px;
+  background: hsl(var(--muted-foreground) / 0.55);
+  transform: translate(-50%, -50%) scaleY(0.6);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 0.16s ease,
+    transform 0.16s ease,
+    background 0.16s ease;
+}
+
 .resizer-v:hover,
 .resizer-v.dragging {
   background: hsl(var(--muted));
   border-left-color: hsl(var(--ring));
+}
+
+.resizer-v:hover::after,
+.resizer-v.dragging::after {
+  opacity: 1;
+  transform: translate(-50%, -50%) scaleY(1);
+}
+
+.resizer-v.dragging::after {
+  background: hsl(var(--foreground) / 0.7);
+}
+
+body.is-resizing-x,
+body.is-resizing-x * {
+  cursor: ew-resize !important;
+  user-select: none !important;
 }
 
 .sidebar-top {
@@ -1540,4 +1585,33 @@ body {
 .hidden,
 [hidden] {
   display: none;
+}
+
+/* 深浅色自然过渡：View Transitions API（风格 A 源点圆形扩散 + 设置/系统切换柔和交叉淡入淡出） */
+html.theme-circle-transition::view-transition-old(root),
+html.theme-circle-transition::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html.theme-circle-transition::view-transition-old(root) {
+  z-index: 1;
+}
+
+html.theme-circle-transition::view-transition-new(root) {
+  z-index: 9999;
+}
+
+html.theme-fade-transition::view-transition-old(root),
+html.theme-fade-transition::view-transition-new(root) {
+  animation-duration: 240ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
 }
