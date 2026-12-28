@@ -6,6 +6,18 @@ export interface SerializedInjectFile {
   dataBase64: string
 }
 
+export interface SerializedInjectChunk {
+  transferId: string
+  fileIndex: number
+  fileCount: number
+  chunkIndex: number
+  totalChunks: number
+  fileName: string
+  mimeType: string
+  dataBase64: string
+  sourceLabel?: string
+}
+
 export type BgRequest =
   | {
       type: 'bg:injectFiles'
@@ -13,6 +25,10 @@ export type BgRequest =
       sourceLabel?: string
       tabId?: number
     }
+  | ({
+      type: 'bg:injectFileChunk'
+      tabId?: number
+    } & SerializedInjectChunk)
   | { type: 'bg:injectTextAsFile'; text: string; fileName?: string; ext?: string; tabId?: number }
   | { type: 'bg:getSettings' }
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
@@ -24,6 +40,9 @@ export type ContentRequest =
       files: SerializedInjectFile[]
       sourceLabel?: string
     }
+  | ({
+      type: 'cs:injectFileChunk'
+    } & SerializedInjectChunk)
   | { type: 'cs:triggerClipboardAsFile'; customName?: string; restoreMode?: RestoreMode }
   | { type: 'cs:ping' }
 
@@ -32,5 +51,7 @@ export interface ContentInjectResponse {
   siteId?: string
   strategy?: string
   injectedCount?: number
+  failedCount?: number
+  accepted?: boolean
   error?: string
 }

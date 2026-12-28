@@ -1,8 +1,9 @@
+import * as path from 'node:path'
 import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import * as vscode from 'vscode'
 import { DEFAULT_ARCHIVE_MAX_BYTES, encodeArchiveParts } from '../../../protocol/ts/archiveEnvelope'
-import { normalizePath } from '../../../protocol/ts/blockclipParser'
+import { getCommentBlock, normalizePath } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, inferArchiveFileName } from '../../../protocol/ts/fileNaming'
 import { buildZipArchive, type ZipInputEntry } from '../../../protocol/ts/zipBuilder'
 import { detectBinaryBytes, isMediaPath } from '../../../protocol/ts/zipReader'
@@ -19,10 +20,39 @@ export interface ArchiveExportResult {
   zipBytesLength: number
 }
 
-function getRelativePathForUri(uri: vscode.Uri): string {
-  const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
-  const rel = vscode.workspace.asRelativePath(uri, multiRoot)
-  return normalizePath(rel || uri.fsPath.split(/[/\\]/).pop() || 'file.bin')
+function computeCommonParentDir(uris: vscode.Uri[]): string | null {
+  const dirs = uris.filter((u) => u.fsPath).map((u) => path.dirname(u.fsPath).replace(/\\/g, '/').replace(/\/+$/, ''))
+  if (dirs.length === 0) return null
+  if (dirs.length === 1) return dirs[0]
+  let parts = dirs[0].split('/')
+  for (let i = 1; i < dirs.length; i++) {
+    const segs = dirs[i].split('/')
+    let k = 0
+    while (k < parts.length && k < segs.length && normalizePathKey(parts[k]) === normalizePathKey(segs[k])) {
+      k++
+    }
+    parts = parts.slice(0, k)
+    if (parts.length === 0) return null
+  }
+  return parts.join('/') || null
+}
+
+function getRelativePathForUri(uri: vscode.Uri, fallbackRootDir: string | null): string {
+  const folder = vscode.workspace.getWorkspaceFolder(uri)
+  if (folder) {
+    const multiRoot = (vscode.workspace.workspaceFolders?.length ?? 0) > 1
+    const rel = vscode.workspace.asRelativePath(uri, multiRoot)
+    return normalizePath(rel || path.basename(uri.fsPath) || 'file.bin')
+  }
+  const normalizedFs = (uri.fsPath || '').replace(/\\/g, '/')
+  if (fallbackRootDir) {
+    const rootNorm = normalizePathKey(fallbackRootDir)
+    const fileNorm = normalizePathKey(normalizedFs)
+    if (fileNorm.startsWith(`${rootNorm}/`) && normalizedFs.length > fallbackRootDir.length + 1) {
+      return normalizePath(normalizedFs.slice(fallbackRootDir.length + 1))
+    }
+  }
+  return normalizePath(path.basename(uri.fsPath || uri.path) || 'file.bin')
 }
 
 async function readUriBytesDirtyFirst(
@@ -36,7 +66,9 @@ async function readUriBytesDirtyFirst(
     (d) =>
       d.uri.toString() === targetStr || (d.uri.scheme === uri.scheme && normalizePathKey(d.uri.fsPath) === targetKey)
   )
-  if (openDoc) {
+  // Only read in-memory editor text when unsaved (dirty); saved files read lossless disk bytes
+  // so non-UTF-8 encodings, UTF-8 BOM, and original CRLF/LF line endings are never altered.
+  if (openDoc?.isDirty) {
     const bytes = new TextEncoder().encode(openDoc.getText())
     if (bytes.byteLength > remainingBytes) {
       throw new Error(overflowMessage)
@@ -77,9 +109,12 @@ export async function exportUrisAsArchiveEnvelope(
   const scanBudget = enforceLimit ? maxBytes * 4 : Number.MAX_SAFE_INTEGER
   const overflowMsg = `过滤 .gitignore 后待打包内容超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
 
+  const outsideUris = uris.filter((u) => !vscode.workspace.getWorkspaceFolder(u))
+  const fallbackRootDir = outsideUris.length > 1 ? computeCommonParentDir(outsideUris) : null
+
   for (const uri of uris) {
     if (token?.isCancellationRequested) return null
-    const rel = getRelativePathForUri(uri)
+    const rel = getRelativePathForUri(uri, fallbackRootDir)
     if (!rel || seen.has(rel)) continue
     const remaining = enforceLimit ? scanBudget - runningRaw : Number.MAX_SAFE_INTEGER
     const bytes = await readUriBytesDirtyFirst(uri, remaining, overflowMsg)
@@ -150,7 +185,11 @@ export async function exportStackItemsAsArchiveEnvelope(
     if (!rel) continue
 
     if (item.isSnippet && typeof item.snippetContent === 'string') {
-      const header = item.lineRange ? `// Snippet (${item.lineRange})\n` : ''
+      const ext = (rel.split('/').pop() || '').split('.').pop()?.toLowerCase() || ''
+      const header =
+        item.lineRange && ext !== 'json'
+          ? `${getCommentBlock(rel, item.language || ext, `Snippet (${item.lineRange})`)}\n`
+          : ''
       const text = `${header}${item.snippetContent}`
       const existing = snippetBuckets.get(rel) ?? []
       existing.push(text)
@@ -160,10 +199,12 @@ export async function exportStackItemsAsArchiveEnvelope(
         throw new Error(overflowMsg)
       }
     } else {
-      const remaining = enforceLimit ? scanBudget - runningRaw : Number.MAX_SAFE_INTEGER
+      const prevBytes = binaryEntries.get(rel)
+      const effectiveRunning = runningRaw - (prevBytes?.byteLength ?? 0)
+      const remaining = enforceLimit ? scanBudget - effectiveRunning : Number.MAX_SAFE_INTEGER
       const bytes = await readUriBytesDirtyFirst(item.uri, remaining, overflowMsg)
       if (!bytes) continue
-      runningRaw += bytes.byteLength
+      runningRaw = effectiveRunning + bytes.byteLength
       binaryEntries.set(rel, bytes)
     }
   }

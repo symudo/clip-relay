@@ -82,6 +82,22 @@ object ArchiveEnvelopePacker {
         return sb.toString()
     }
 
+    private fun makeUniquePath(cleanPath: String, seen: MutableSet<String>): String {
+        if (seen.add(cleanPath)) return cleanPath
+        val slash = cleanPath.lastIndexOf('/')
+        val dir = if (slash >= 0) cleanPath.substring(0, slash) else ""
+        val file = if (slash >= 0) cleanPath.substring(slash + 1) else cleanPath
+        val dot = file.lastIndexOf('.')
+        val stem = if (dot > 0) file.substring(0, dot) else file
+        val ext = if (dot > 0) file.substring(dot) else ""
+        for (i in 2..9999) {
+            val candidateFile = "${stem}_$i$ext"
+            val candidate = if (dir.isNotEmpty()) "$dir/$candidateFile" else candidateFile
+            if (seen.add(candidate)) return candidate
+        }
+        return cleanPath
+    }
+
     fun packToEnvelope(
         entries: List<ArchivePackEntry>,
         archiveName: String,
@@ -96,13 +112,14 @@ object ArchiveEnvelopePacker {
             for (entry in entries) {
                 onEntry?.invoke()
                 val cleanPath = normalizeRelativePath(entry.relativePath)
-                if (cleanPath.isEmpty() || !seen.add(cleanPath)) continue
-                val ze = ZipEntry(cleanPath)
+                if (cleanPath.isEmpty()) continue
+                val uniquePath = makeUniquePath(cleanPath, seen)
+                val ze = ZipEntry(uniquePath)
                 zos.putNextEntry(ze)
                 zos.write(entry.bytes)
                 zos.closeEntry()
                 fileCount++
-                if (entry.isMedia || isMediaOrBinaryPath(cleanPath) || MarkdownFormatter.isBinaryBytes(entry.bytes)) {
+                if (entry.isMedia || isMediaOrBinaryPath(uniquePath) || MarkdownFormatter.isBinaryBytes(entry.bytes)) {
                     mediaCount++
                 }
             }

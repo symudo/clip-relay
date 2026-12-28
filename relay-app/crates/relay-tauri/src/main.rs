@@ -503,6 +503,13 @@ async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<Stri
                     let settings = db.load_settings();
                     let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
                     let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
+                    if payload.parts.len() > 1 {
+                        return Err(format!(
+                            "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
+                            item.title,
+                            payload.parts.len()
+                        ));
+                    }
                     let first = payload.parts.first().cloned().unwrap_or_default();
                     Ok(NativeCopyData::Text(
                         first,
@@ -698,13 +705,16 @@ async fn update_settings(
 
     let core = Arc::clone(&state.core);
     let turning_on_auto = auto_capture && !core.auto_capture.load(Ordering::SeqCst);
-    core.auto_capture.store(auto_capture, Ordering::SeqCst);
+    if !auto_capture {
+        core.auto_capture.store(false, Ordering::SeqCst);
+    }
 
     tauri::async_runtime::spawn_blocking(move || {
         if turning_on_auto {
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             core.last_clip_seq
                 .store(clipboard_sequence_number(), Ordering::SeqCst);
+            core.auto_capture.store(true, Ordering::SeqCst);
         }
         let mut settings = settings;
         if let Ok(pending) = core.pending_window_size.lock() {

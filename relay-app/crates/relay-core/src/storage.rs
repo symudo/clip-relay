@@ -70,6 +70,10 @@ fn default_tree_pane_height() -> f32 {
     248.0
 }
 
+fn default_font_scale_preset() -> String {
+    "standard".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
@@ -90,6 +94,8 @@ pub struct RelaySettings {
     pub tree_pane_height: f32,
     #[serde(default)]
     pub preview_word_wrap: bool,
+    #[serde(default = "default_font_scale_preset")]
+    pub font_scale_preset: String,
     pub filter_kind: String,
     pub selected_item_id: Option<String>,
 }
@@ -111,6 +117,7 @@ impl Default for RelaySettings {
             sidebar_width: default_sidebar_width(),
             tree_pane_height: default_tree_pane_height(),
             preview_word_wrap: false,
+            font_scale_preset: default_font_scale_preset(),
             filter_kind: "all".to_string(),
             selected_item_id: None,
         }
@@ -425,7 +432,8 @@ impl RelayDb {
             .map_err(|e| format!("Load blob {sha256} failed: {e}"))?;
 
         if compression == "zstd" {
-            const MAX_DECOMPRESSED_BLOB_BYTES: usize = 256 * 1024 * 1024;
+            // Must stay >= max UI archive limit (500 MB) and aligned with MAX_REASSEMBLY_RAW_BYTES (512 MB)
+            const MAX_DECOMPRESSED_BLOB_BYTES: usize = 512 * 1024 * 1024 + 1024;
             let bound = (raw_size.max(0) as usize)
                 .saturating_add(1024)
                 .min(MAX_DECOMPRESSED_BLOB_BYTES);

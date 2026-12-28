@@ -113,8 +113,8 @@ function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string):
   setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }
 
-function updateMultipartBanner(): void {
-  const pending = reassembler.getPending()
+function updateMultipartBanner(activeId?: string): void {
+  const pending = reassembler.getPending(activeId) || reassembler.getPending()
   const banner = $('multipart-banner')
   if (!pending) {
     banner.classList.add('hidden')
@@ -266,7 +266,7 @@ function itemTypeIcon(item: WorkbenchItem): string {
 function syncWorkbenchSummary(): void {
   const checked = items.filter((i) => !uncheckedIds.has(i.id))
   const totalBytes = checked.reduce((sum, i) => sum + i.bytes.byteLength, 0)
-  const mediaCount = checked.filter((i) => i.isBinary).length
+  const mediaCount = checked.filter((i) => i.isMedia).length
 
   $('pack-count-label').textContent =
     `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` (含 ${mediaCount} 媒体)` : ''} · ${formatBytes(totalBytes)}`
@@ -351,6 +351,9 @@ function renderFileList(): void {
   }
 }
 
+const DIRECT_IPC_MAX_RAW_BYTES = 16 * 1024 * 1024
+const IPC_CHUNK_RAW_BYTES = 12 * 1024 * 1024
+
 async function injectAttachmentsIntoActiveTab(
   attachments: Array<{ fileName: string; mimeType: string; bytes: Uint8Array }>,
   summary: string,
@@ -363,30 +366,66 @@ async function injectAttachmentsIntoActiveTab(
     return true
   }
   try {
-    const injectRes = await sendRuntimeMessage<{
+    let injectRes: {
       ok: boolean
       injectedCount?: number
+      failedCount?: number
       strategy?: string
       error?: string
-    }>({
-      type: 'bg:injectFiles',
-      sourceLabel,
-      files: attachments.map((a) => ({
-        fileName: a.fileName,
-        mimeType: a.mimeType,
-        dataBase64: bytesToBase64(a.bytes)
-      }))
-    })
+    }
+
+    if (totalBytes <= DIRECT_IPC_MAX_RAW_BYTES) {
+      injectRes = await sendRuntimeMessage({
+        type: 'bg:injectFiles',
+        sourceLabel,
+        files: attachments.map((a) => ({
+          fileName: a.fileName,
+          mimeType: a.mimeType,
+          dataBase64: bytesToBase64(a.bytes)
+        }))
+      })
+    } else {
+      // Stream large payloads in <=12 MB raw (~16 MB Base64) chunks to stay far below Chrome's 64 MiB IPC ceiling
+      const transferId = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+      injectRes = { ok: false, error: '分片注入未完成' }
+      for (let fileIndex = 0; fileIndex < attachments.length; fileIndex++) {
+        const att = attachments[fileIndex]
+        const totalChunks = Math.max(1, Math.ceil(att.bytes.byteLength / IPC_CHUNK_RAW_BYTES))
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          const start = chunkIndex * IPC_CHUNK_RAW_BYTES
+          const slice = att.bytes.subarray(start, Math.min(att.bytes.byteLength, start + IPC_CHUNK_RAW_BYTES))
+          injectRes = await sendRuntimeMessage({
+            type: 'bg:injectFileChunk',
+            transferId,
+            fileIndex,
+            fileCount: attachments.length,
+            chunkIndex,
+            totalChunks,
+            fileName: att.fileName,
+            mimeType: att.mimeType,
+            dataBase64: bytesToBase64(slice),
+            sourceLabel
+          })
+          if (!injectRes?.ok) break
+        }
+        if (!injectRes?.ok) break
+      }
+    }
+
     if (injectRes?.ok) {
+      const okCount = injectRes.injectedCount ?? attachments.length
+      const partialNote =
+        injectRes.failedCount && injectRes.failedCount > 0 ? `（失败 ${injectRes.failedCount} 个）` : ''
       setStatus(
-        `✅ 已注入 ${summary}（${injectRes.injectedCount ?? attachments.length} 个附件 · ${formatBytes(totalBytes)} · ${injectRes.strategy || 'auto'}）`
+        `✅ 已注入 ${summary}（${okCount}/${attachments.length} 个附件${partialNote} · ${formatBytes(totalBytes)} · ${injectRes.strategy || 'auto'}）`
       )
       return true
     }
     setStatus(`⚠️ 页面未接受注入：${injectRes?.error || '请刷新 AI 网页后重试'}`)
     return false
-  } catch {
-    setStatus('⚠️ 当前页面未接受注入（请先打开并刷新 Gemini / ChatGPT / WorkBuddy 网页后重试）')
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err)
+    setStatus(`⚠️ 注入失败：${detail || '请先打开并刷新 AI 网页后重试'}`)
     return false
   }
 }
@@ -413,7 +452,6 @@ async function handleWorkbenchExport(downloadOnly: boolean): Promise<void> {
     }))
     const canReuseRawZip =
       settings.restoreMode === 'zip' &&
-      !customName &&
       lastArchiveSource !== null &&
       chosen.length === lastArchiveSource.initialCount &&
       items.length === lastArchiveSource.initialCount
@@ -472,7 +510,7 @@ async function handleClipboardQuickInject(): Promise<void> {
     // 1. CR-ARCHIVE-V1 envelope (single-part or multi-part)
     if (probeArchiveEnvelope(txt).match) {
       const progress = await reassembler.pushText(txt)
-      updateMultipartBanner()
+      updateMultipartBanner(progress.id)
       if (!progress.complete || !progress.zipBytes) {
         setStatus(
           `📦 已接收分片 ${progress.receivedParts.length}/${progress.total} (${progress.name})，请复制下一片后再点此按钮`
@@ -491,31 +529,33 @@ async function handleClipboardQuickInject(): Promise<void> {
       return
     }
 
-    // 2. Classic BlockClip text
-    const parsed = parseBlockClipText(txt)
-    let merged = mergeParsedFiles(parsed)
-    if (merged.length > 0) {
-      if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
-      if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
-      if (merged.length === 0) {
-        setStatus('剪贴板中仅有敏感/占位文件，请点「📋 读入工作台」手动勾选')
+    // 2. Classic BlockClip text (guard against ordinary logs/prose mentioning `File:`)
+    if (estimateBlockClipForChat(txt, 1).match) {
+      const parsed = parseBlockClipText(txt)
+      let merged = mergeParsedFiles(parsed)
+      if (merged.length > 0) {
+        if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
+        if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
+        if (merged.length === 0) {
+          setStatus('剪贴板中仅有敏感/占位文件，请点「📋 读入工作台」手动勾选')
+          return
+        }
+        const enc = new TextEncoder()
+        const extracted: ExtractedZipFile[] = merged.map((m) => ({
+          relativePath: m.relativePath,
+          bytes: enc.encode(m.content),
+          isBinary: m.isBinary,
+          isMedia: m.isBinary,
+          isSensitive: m.isSensitive,
+          mimeType: 'text/plain',
+          language: m.language,
+          textContent: m.content
+        }))
+        const customName = $<HTMLInputElement>('pack-custom-name').value.trim()
+        const restored = await buildRestoreAttachments(extracted, settings.restoreMode, customName)
+        await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'BlockClip')
         return
       }
-      const enc = new TextEncoder()
-      const extracted: ExtractedZipFile[] = merged.map((m) => ({
-        relativePath: m.relativePath,
-        bytes: enc.encode(m.content),
-        isBinary: m.isBinary,
-        isMedia: m.isBinary,
-        isSensitive: m.isSensitive,
-        mimeType: 'text/plain',
-        language: m.language,
-        textContent: m.content
-      }))
-      const customName = $<HTMLInputElement>('pack-custom-name').value.trim()
-      const restored = await buildRestoreAttachments(extracted, settings.restoreMode, customName)
-      await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'BlockClip')
-      return
     }
 
     // 3. Plain text fallback -> file attachment

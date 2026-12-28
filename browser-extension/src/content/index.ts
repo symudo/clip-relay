@@ -34,8 +34,8 @@ function insertPlainTextIntoEditor(editor: HTMLElement | null, text: string): vo
   }
 }
 
-function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: string): void {
-  if (!editor || !pastedText) return
+function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: string): boolean {
+  if (!editor || !pastedText) return false
   const normPasted = pastedText.replace(/\r\n/g, '\n')
 
   if (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) {
@@ -50,12 +50,13 @@ function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: stri
       editor.value = `${val.slice(0, idx)}${val.slice(idx + len)}`
       editor.selectionStart = editor.selectionEnd = idx
       editor.dispatchEvent(new Event('input', { bubbles: true }))
+      return true
     }
-    return
+    return false
   }
 
   const currentNorm = (editor.innerText || editor.textContent || '').replace(/\r\n/g, '\n').trim()
-  if (!currentNorm) return
+  if (!currentNorm) return false
   editor.focus()
 
   if (currentNorm === normPasted.trim()) {
@@ -68,13 +69,13 @@ function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: stri
         sel.addRange(range)
         if (document.execCommand('delete')) {
           editor.dispatchEvent(new Event('input', { bubbles: true }))
-          return
+          return true
         }
       }
     } catch {}
     editor.textContent = ''
     editor.dispatchEvent(new Event('input', { bubbles: true }))
-    return
+    return true
   }
 
   try {
@@ -83,9 +84,11 @@ function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: stri
       const afterNorm = (editor.innerText || editor.textContent || '').replace(/\r\n/g, '\n').trim()
       if (afterNorm.length < beforeLen) {
         editor.dispatchEvent(new Event('input', { bubbles: true }))
+        return true
       }
     }
   } catch {}
+  return false
 }
 
 export function initContentScript(): void {
@@ -96,6 +99,22 @@ export function initContentScript(): void {
   const overlay = new LazyOverlay()
   const reassembler = new ArchivePartReassembler()
   let busy = false
+  let decodingArchive = false
+
+  interface PendingChunkedTransfer {
+    updatedAt: number
+    fileCount: number
+    sourceLabel: string
+    files: Map<number, { fileName: string; mimeType: string; totalChunks: number; chunks: Map<number, Uint8Array> }>
+  }
+  const chunkTransfers = new Map<string, PendingChunkedTransfer>()
+
+  function pruneExpiredTransfers(): void {
+    const now = Date.now()
+    for (const [id, tx] of chunkTransfers) {
+      if (now - tx.updatedAt > 120_000) chunkTransfers.delete(id)
+    }
+  }
 
   async function rememberStrategy(strategy: 'paste' | 'input' | 'drop'): Promise<void> {
     try {
@@ -126,13 +145,26 @@ export function initContentScript(): void {
       if (res.ok) {
         if (res.strategy) void rememberStrategy(res.strategy)
         const totalSize = files.reduce((sum, f) => sum + f.size, 0)
-        const desc = files.length === 1 ? files[0].name : `${files.length} 个附件`
-        overlay.showToast(`✅ ${label}: ${desc} (${formatBytes(totalSize)})`, 'success', 3000)
+        const injectedCount = res.injectedCount ?? files.length
+        const failedCount = res.failedCount ?? Math.max(0, files.length - injectedCount)
+        const desc =
+          files.length === 1
+            ? files[0].name
+            : failedCount > 0
+              ? `成功 ${injectedCount} / 共 ${files.length} 个附件`
+              : `${injectedCount} 个附件`
+        overlay.showToast(
+          `${failedCount > 0 ? '⚠️' : '✅'} ${label}: ${desc} (${formatBytes(totalSize)})`,
+          failedCount > 0 ? 'info' : 'success',
+          failedCount > 0 ? 4000 : 3000
+        )
         return {
           ok: true,
           siteId: adapter.id,
           strategy: res.strategy,
-          injectedCount: res.injectedCount ?? files.length
+          injectedCount,
+          failedCount,
+          ...(failedCount > 0 && res.error ? { error: res.error } : {})
         }
       }
       overlay.showToast(`⚠️ ${res.error || '未能挂载附件'}`, 'error', 3600)
@@ -143,6 +175,11 @@ export function initContentScript(): void {
   }
 
   async function decodeAndDeliverArchiveText(rawText: string, modeOverride?: RestoreMode): Promise<boolean> {
+    if (decodingArchive || busy) {
+      overlay.showToast('正在解码或挂载上一批附件，请稍候再粘贴…', 'info', 2200)
+      return false
+    }
+    decodingArchive = true
     try {
       const settings = await loadSettings()
       const mode = modeOverride ?? settings.restoreMode
@@ -168,12 +205,15 @@ export function initContentScript(): void {
         ) as ArrayBuffer
         return new File([buf], att.fileName, { type: att.mimeType })
       })
+      decodingArchive = false
       const res = await deliverFilesWithFeedback(files, restored.summary)
       return res.ok
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       overlay.showToast(`❌ 归档解码失败: ${msg}`, 'error', 4000)
       return false
+    } finally {
+      decodingArchive = false
     }
   }
 
@@ -211,9 +251,9 @@ export function initContentScript(): void {
       return new File([buf], att.fileName, { type: att.mimeType })
     })
 
-    if (editorToClean) removePastedTextFromEditor(editorToClean, rawText)
+    const removed = editorToClean ? removePastedTextFromEditor(editorToClean, rawText) : false
     const res = await deliverFilesWithFeedback(files, restored.summary)
-    if (!res.ok && editorToClean) insertPlainTextIntoEditor(editorToClean, rawText)
+    if (!res.ok && editorToClean && removed) insertPlainTextIntoEditor(editorToClean, rawText)
     return res.ok
   }
 
@@ -258,7 +298,7 @@ export function initContentScript(): void {
   window.addEventListener(
     'paste',
     (e: ClipboardEvent) => {
-      if (isDispatchingSyntheticEvent() || busy) return
+      if (isDispatchingSyntheticEvent()) return
       const cd = e.clipboardData
       if (!cd) return
 
@@ -278,15 +318,22 @@ export function initContentScript(): void {
         (target && editor.contains(target))
       if (!inEditor) return
 
-      // 1. CR-ARCHIVE-V1 envelope -> ALWAYS intercept & decode into real File attachment(s)!
+      // 1. CR-ARCHIVE-V1 envelope -> ALWAYS intercept even while busy so Base64 never floods the chat input!
       const archiveProbe = probeArchiveEnvelope(text)
       if (archiveProbe.match) {
         e.preventDefault()
         e.stopPropagation()
         e.stopImmediatePropagation()
-        void decodeAndDeliverArchiveText(text, cachedSettings.restoreMode)
+        if (busy || decodingArchive) {
+          overlay.showToast('正在处理上一批附件，请稍候再粘贴下一片…', 'info', 2200)
+          return
+        }
+        // Do not pass cachedSettings.restoreMode here so decodeAndDeliverArchiveText uses fresh loadSettings()
+        void decodeAndDeliverArchiveText(text)
         return
       }
+
+      if (busy || decodingArchive) return
 
       // 2. Classic BlockClip multi-file markdown
       const bcProbe = estimateBlockClipForChat(text)
@@ -352,15 +399,92 @@ export function initContentScript(): void {
     }
 
     if (msg.type === 'cs:injectFiles') {
-      const files = msg.files.map((item) => {
-        const bytes = base64ToBytes(item.dataBase64)
-        const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-        return new File([buf], item.fileName, { type: item.mimeType || getMimeType(item.fileName) })
-      })
-      const label = msg.sourceLabel ? `${msg.sourceLabel} 已注入` : '已注入附件'
-      const promise = deliverFilesWithFeedback(files, label)
+      const promise = (async (): Promise<ContentInjectResponse> => {
+        try {
+          const files = msg.files.map((item) => {
+            const bytes = base64ToBytes(item.dataBase64)
+            const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+            return new File([buf], item.fileName, { type: item.mimeType || getMimeType(item.fileName) })
+          })
+          const label = msg.sourceLabel ? `${msg.sourceLabel} 已注入` : '已注入附件'
+          return await deliverFilesWithFeedback(files, label)
+        } catch (err) {
+          return { ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) }
+        }
+      })()
       if (useFirefoxPromise) return promise
-      void promise.then(sendResponse)
+      void promise.then(sendResponse, (err) => {
+        sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
+      })
+      return true
+    }
+
+    if (msg.type === 'cs:injectFileChunk') {
+      const promise = (async (): Promise<ContentInjectResponse> => {
+        try {
+          pruneExpiredTransfers()
+          let tx = chunkTransfers.get(msg.transferId)
+          if (!tx) {
+            tx = {
+              updatedAt: Date.now(),
+              fileCount: msg.fileCount,
+              sourceLabel: msg.sourceLabel || 'ClipRelay',
+              files: new Map()
+            }
+            chunkTransfers.set(msg.transferId, tx)
+          }
+          tx.updatedAt = Date.now()
+          let fileSlot = tx.files.get(msg.fileIndex)
+          if (!fileSlot) {
+            fileSlot = {
+              fileName: msg.fileName,
+              mimeType: msg.mimeType || getMimeType(msg.fileName),
+              totalChunks: msg.totalChunks,
+              chunks: new Map()
+            }
+            tx.files.set(msg.fileIndex, fileSlot)
+          }
+          fileSlot.chunks.set(msg.chunkIndex, base64ToBytes(msg.dataBase64))
+
+          // Check whether all files and all chunks in this transfer have arrived
+          if (tx.files.size < tx.fileCount) {
+            return { ok: true, accepted: true, siteId: adapter.id }
+          }
+          for (let fi = 0; fi < tx.fileCount; fi++) {
+            const slot = tx.files.get(fi)
+            if (!slot || slot.chunks.size < slot.totalChunks) {
+              return { ok: true, accepted: true, siteId: adapter.id }
+            }
+          }
+
+          chunkTransfers.delete(msg.transferId)
+          const assembledFiles: File[] = []
+          for (let fi = 0; fi < tx.fileCount; fi++) {
+            const slot = tx.files.get(fi)!
+            let totalLen = 0
+            for (let ci = 0; ci < slot.totalChunks; ci++) {
+              totalLen += slot.chunks.get(ci)!.byteLength
+            }
+            const merged = new Uint8Array(totalLen)
+            let off = 0
+            for (let ci = 0; ci < slot.totalChunks; ci++) {
+              const part = slot.chunks.get(ci)!
+              merged.set(part, off)
+              off += part.byteLength
+            }
+            assembledFiles.push(new File([merged.buffer], slot.fileName, { type: slot.mimeType }))
+          }
+          const label = tx.sourceLabel ? `${tx.sourceLabel} 已注入` : '已注入附件'
+          return await deliverFilesWithFeedback(assembledFiles, label)
+        } catch (err) {
+          chunkTransfers.delete(msg.transferId)
+          return { ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) }
+        }
+      })()
+      if (useFirefoxPromise) return promise
+      void promise.then(sendResponse, (err) => {
+        sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
+      })
       return true
     }
 
@@ -376,10 +500,12 @@ export function initContentScript(): void {
             const ok = await decodeAndDeliverArchiveText(text, msg.restoreMode)
             return { ok, siteId: adapter.id }
           }
-          const parsed = parseBlockClipText(text)
+          const isBlockClip = estimateBlockClipForChat(text, 1).match
+          const parsed = isBlockClip ? parseBlockClipText(text) : []
+          const settings = await loadSettings()
           const ok =
             parsed.length > 0
-              ? await packBlockClipTextAndDeliver(text, msg.restoreMode || cachedSettings.restoreMode)
+              ? await packBlockClipTextAndDeliver(text, msg.restoreMode || settings.restoreMode)
               : await deliverPlainTextAsFile(text, msg.customName || '')
           return { ok, siteId: adapter.id }
         } catch (err) {
@@ -389,7 +515,9 @@ export function initContentScript(): void {
         }
       })()
       if (useFirefoxPromise) return promise
-      void promise.then(sendResponse)
+      void promise.then(sendResponse, (err) => {
+        sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
+      })
       return true
     }
 

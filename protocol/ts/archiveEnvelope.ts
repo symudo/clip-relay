@@ -415,7 +415,14 @@ export class ArchivePartReassembler {
   }
 
   public getPending(id?: string): ReassemblyProgress | null {
-    const entry = id ? this.pending.get(id) : this.pending.values().next().value
+    let entry = id ? this.pending.get(id) : undefined
+    if (!entry && !id) {
+      for (const candidate of this.pending.values()) {
+        if (!entry || candidate.updatedAt >= entry.updatedAt) {
+          entry = candidate
+        }
+      }
+    }
     if (!entry) return null
     return {
       id: entry.header.id,

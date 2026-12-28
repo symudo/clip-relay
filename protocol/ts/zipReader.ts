@@ -255,6 +255,22 @@ function decodeUtf8(bytes: Uint8Array): string {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
 }
 
+function decodeTextStrictWithFallback(bytes: Uint8Array): string | null {
+  if (typeof TextDecoder !== 'undefined') {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    } catch {
+      // Fallback to GB18030 (superset of GBK / GB2312) for legacy Windows source files
+      try {
+        return new TextDecoder('gb18030', { fatal: true }).decode(bytes)
+      } catch {
+        return null
+      }
+    }
+  }
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
+}
+
 export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptions = {}): Promise<ExtractedZipFile[]> {
   if (zipBytes.byteLength < 22) {
     throw new Error('ZIP buffer too small')
@@ -280,6 +296,9 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
   const totalEntries = view.getUint16(eocdPos + 10, true)
   const centralSize = view.getUint32(eocdPos + 12, true)
   const centralOffset = view.getUint32(eocdPos + 16, true)
+  if (totalEntries === 0xffff || centralSize === 0xffffffff || centralOffset === 0xffffffff) {
+    throw new Error('暂不支持 ZIP64 超大归档格式，请分批打包或在 4GB/65535 文件以内使用')
+  }
   if (centralOffset + centralSize > zipBytes.byteLength) {
     throw new Error('Invalid ZIP: central directory out of bounds')
   }
@@ -287,6 +306,7 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
   const customInflate = options.inflateRaw
   const verifyCrc = options.verifyCrc !== false
   const out: ExtractedZipFile[] = []
+  const seenPaths = new Set<string>()
   let totalExtractedBytes = 0
 
   let cursor = centralOffset
@@ -294,6 +314,7 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     if (cursor + 46 > zipBytes.byteLength || view.getUint32(cursor, true) !== 0x02014b50) {
       throw new Error(`Invalid ZIP central directory header at entry ${i}`)
     }
+    const flags = view.getUint16(cursor + 8, true)
     const method = view.getUint16(cursor + 10, true)
     const expectedCrc = view.getUint32(cursor + 16, true)
     const compSize = view.getUint32(cursor + 20, true)
@@ -301,15 +322,26 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     const nameLen = view.getUint16(cursor + 28, true)
     const extraLen = view.getUint16(cursor + 30, true)
     const commentLen = view.getUint16(cursor + 32, true)
+    const externalAttr = view.getUint32(cursor + 38, true)
     const localHeaderOffset = view.getUint32(cursor + 42, true)
 
     const rawName = decodeUtf8(zipBytes.subarray(cursor + 46, cursor + 46 + nameLen))
     cursor += 46 + nameLen + extraLen + commentLen
 
-    // Skip explicit directory entries
-    if (rawName.endsWith('/')) continue
+    // Skip explicit directory entries (both POSIX '/' and Windows '\', plus DOS directory attribute)
+    if (rawName.endsWith('/') || rawName.endsWith('\\') || ((externalAttr & 0x10) !== 0 && uncompSize === 0)) {
+      continue
+    }
     const relativePath = normalizePath(rawName)
-    if (!relativePath) continue
+    if (!relativePath || seenPaths.has(relativePath)) continue
+    seenPaths.add(relativePath)
+
+    if ((flags & 0x0001) !== 0) {
+      throw new Error(`暂不支持读取加密 ZIP 条目：${relativePath}`)
+    }
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
+      throw new Error(`暂不支持 ZIP64 条目：${relativePath}`)
+    }
 
     if (localHeaderOffset + 30 > zipBytes.byteLength || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
       throw new Error(`Invalid ZIP local file header for ${relativePath}`)
@@ -355,7 +387,17 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
       throw new Error(`ZIP CRC32 mismatch for ${relativePath}`)
     }
 
-    const isBinary = detectBinaryBytes(relativePath, rawBytes)
+    let isBinary = detectBinaryBytes(relativePath, rawBytes)
+    let decodedText: string | undefined
+    if (!isBinary) {
+      const text = decodeTextStrictWithFallback(rawBytes)
+      if (text === null) {
+        // Unrecognized non-UTF8 / non-GB18030 encoding: keep lossless raw bytes as binary attachment
+        isBinary = true
+      } else {
+        decodedText = text
+      }
+    }
     const isMedia = isMediaPath(relativePath) || isBinary
     const mimeType = inferMimeFromPath(relativePath)
     const language = inferLanguageFromPath(relativePath)
@@ -368,7 +410,7 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
       isSensitive: isSensitivePath(relativePath),
       mimeType: isBinary ? mimeType : mimeType === 'application/octet-stream' ? 'text/plain' : mimeType,
       language,
-      ...(!isBinary ? { textContent: decodeUtf8(rawBytes) } : {})
+      ...(!isBinary && decodedText !== undefined ? { textContent: decodedText } : {})
     })
   }
 

@@ -14,6 +14,8 @@ import {
   probeArchiveEnvelope,
   sha256HexSync
 } from '../protocol/ts/archiveEnvelope'
+import { parseBlockClipText } from '../protocol/ts/blockclipParser'
+import { inferArchiveFileName } from '../protocol/ts/fileNaming'
 import { buildZipArchive } from '../protocol/ts/zipBuilder'
 import { readZipArchive } from '../protocol/ts/zipReader'
 
@@ -283,5 +285,73 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     } finally {
       ;(globalThis as any).chrome = prevChrome
     }
+  })
+
+  it('decodes GB18030 text losslessly, keeps SVG as companion media, and reuses prebuilt ZIP with customName', async () => {
+    // GBK bytes for "中文测试": 0xD6 0xD0 0xCE 0xC4 0xB2 0xE2 0xCA 0xD4
+    const gbkBytes = new Uint8Array([0xd6, 0xd0, 0xce, 0xc4, 0xb2, 0xe2, 0xca, 0xd4])
+    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    const built = await buildZipArchive(
+      [
+        { relativePath: 'legacy/readme.txt', content: gbkBytes },
+        { relativePath: 'assets/icon.svg', content: svgBytes }
+      ],
+      { deflateRaw: nodeDeflate }
+    )
+    const extracted = await readZipArchive(built.bytes, { inflateRaw: nodeInflate })
+    const txtEntry = extracted.find((e) => e.relativePath === 'legacy/readme.txt')
+    assert.ok(txtEntry)
+    assert.equal(txtEntry.isBinary, false)
+    assert.equal(txtEntry.textContent, '中文测试')
+
+    // zip mode with customName must reuse exact prebuilt bytes & sanitize filename
+    const zipRestored = await buildRestoreAttachments(extracted, 'zip', 'my:custom/pack.md', built.bytes, 'orig.zip')
+    assert.equal(zipRestored.attachments.length, 1)
+    assert.equal(zipRestored.attachments[0].bytes, built.bytes)
+    assert.equal(zipRestored.attachments[0].fileName, 'my_custom_pack.zip')
+
+    // hybrid_md mode must consistently split SVG as companion media attachment
+    const hybrid = await buildRestoreAttachments(extracted, 'hybrid_md', 'bundle.zip')
+    assert.equal(hybrid.attachments.length, 2)
+    assert.equal(hybrid.attachments[0].fileName, 'bundle.md')
+    assert.equal(hybrid.attachments[1].fileName, 'icon.svg')
+    assert.equal(inferArchiveFileName(['a.ts'], '.md', 'foo.zip').fileName, 'foo.md')
+  })
+
+  it('cancels dangling File: header on ordinary prose and returns most-recent pending reassembly', async () => {
+    const proseLog = [
+      'Error in File: config.yaml',
+      'File: config.yaml',
+      'Some ordinary log explanation line that is not a code block',
+      '```json',
+      '{"ok":true}',
+      '```'
+    ].join('\n')
+    assert.equal(parseBlockClipText(proseLog).length, 0)
+
+    const makeNoise = (seed: number, len: number) => {
+      const out = new Uint8Array(len)
+      let x = seed >>> 0
+      for (let i = 0; i < len; i++) {
+        x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+        out[i] = (x >>> 24) & 0xff
+      }
+      return out
+    }
+    const zipA = await buildZipArchive([{ relativePath: 'a.bin', content: makeNoise(1, 140_000) }], {
+      deflateRaw: nodeDeflate
+    })
+    const zipB = await buildZipArchive([{ relativePath: 'b.bin', content: makeNoise(2, 140_000) }], {
+      deflateRaw: nodeDeflate
+    })
+    const partsA = await encodeArchiveParts(zipA.bytes, { name: 'alpha.zip', partRawBytes: 64 * 1024 })
+    const partsB = await encodeArchiveParts(zipB.bytes, { name: 'beta.zip', partRawBytes: 64 * 1024 })
+    assert.ok(partsA.parts.length >= 2 && partsB.parts.length >= 2)
+    const ra = new ArchivePartReassembler()
+    await ra.pushText(partsA.parts[0])
+    await new Promise((r) => setTimeout(r, 10))
+    await ra.pushText(partsB.parts[0])
+    const latest = ra.getPending()
+    assert.equal(latest?.name, 'beta.zip')
   })
 })

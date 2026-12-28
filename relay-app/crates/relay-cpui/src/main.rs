@@ -18,7 +18,11 @@ use relay_core::storage::{
 use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use theme::{appearance_from_mode, zinc_dark, zinc_light, SemanticPalette};
+use theme::{
+    appearance_from_mode, zinc_dark_for, zinc_light_for, FontScalePreset, SemanticPalette,
+};
+#[cfg(test)]
+use theme::{zinc_dark, zinc_light};
 use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow, FlatTreeRowKind};
 use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
@@ -160,6 +164,7 @@ struct ClipRelayApp {
     stats: StorageStats,
     settings: RelaySettings,
     theme_choice: ThemeChoice,
+    font_scale: FontScalePreset,
     filter_kind: FilterKind,
 
     // UI interaction state
@@ -196,6 +201,7 @@ struct ClipRelayApp {
     pending_toasts: Vec<PendingToast>,
     pending_save_item_id: Option<String>,
     pending_appearance: Option<Appearance>,
+    pending_font_scale: Option<FontScalePreset>,
     pending_always_on_top: Option<bool>,
     focus_search_requested: bool,
     open_settings_requested: bool,
@@ -216,6 +222,7 @@ impl ClipRelayApp {
             .unwrap_or_else(|_| (Vec::new(), StorageStats::default()));
 
         let theme_choice = ThemeChoice::from_settings(&initial_settings);
+        let font_scale = FontScalePreset::from_str(&initial_settings.font_scale_preset);
         let filter_kind = FilterKind::from_str(&initial_settings.filter_kind);
         let selected_id = initial_settings
             .selected_item_id
@@ -241,6 +248,7 @@ impl ClipRelayApp {
             set_max_total_mb: initial_settings.max_total_mb.clamp(50, 20_000) as u32,
             settings: initial_settings,
             theme_choice,
+            font_scale,
             filter_kind,
             selected_id,
             checked_ids: HashSet::new(),
@@ -269,6 +277,7 @@ impl ClipRelayApp {
             pending_toasts: Vec::new(),
             pending_save_item_id: None,
             pending_appearance: None,
+            pending_font_scale: None,
             pending_always_on_top: None,
             focus_search_requested: false,
             open_settings_requested: false,
@@ -599,6 +608,7 @@ impl ClipRelayApp {
         s.sidebar_width = self.sidebar_width.clamp(256.0, 460.0);
         s.tree_pane_height = self.tree_pane_height.clamp(130.0, 520.0);
         s.preview_word_wrap = self.preview_word_wrap;
+        s.font_scale_preset = self.font_scale.as_str().to_string();
         s.theme_mode = Some(self.theme_choice.as_str().to_string());
         s.dark_mode = self.theme_choice != ThemeChoice::Light;
         s.filter_kind = self.filter_kind.as_str().to_string();
@@ -681,7 +691,7 @@ impl ClipRelayApp {
                     if let Some(logo) = &self.app_logo {
                         ui.image(logo).size(22, 22);
                     }
-                    ui.text("ClipRelay").text_size(14.5).font_semibold();
+                    ui.text("ClipRelay").text_size(t.font_size_heading).font_semibold();
                 });
 
                 ui.vertical_separator();
@@ -946,7 +956,7 @@ impl ClipRelayApp {
                                             .font_medium()
                                             .text_color(fg);
                                         ui.text(format!("{cnt}"))
-                                            .text_size(11.0)
+                                            .text_sm()
                                             .text_color(t.muted_foreground)
                                             .tabular_nums(true);
                                     });
@@ -1122,7 +1132,7 @@ impl ClipRelayApp {
                                                     .truncate()
                                                     .w_fill();
                                                 ui.text(sub_meta)
-                                                    .text_size(11.5)
+                                                    .text_sm()
                                                     .muted()
                                                     .tabular_nums(true)
                                                     .truncate()
@@ -1513,7 +1523,7 @@ impl ClipRelayApp {
                                 .text_color(t.foreground);
                         });
                     ui.text("准备就绪 · 快进快出")
-                        .text_size(14.5)
+                        .text_size(t.font_size_heading)
                         .font_semibold();
                     ui.text("点击顶部「粘贴入站」(Ctrl+V) 或直接拖入文件夹/图片，然后点「复制送入 AI」(Enter) 即可一气呵成")
                         .text_sm()
@@ -1648,7 +1658,13 @@ impl ClipRelayApp {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         let total_files = item.manifest.len();
-        let selected_files = total_files.saturating_sub(item.unchecked_paths.len());
+        let unchecked_set: HashSet<&str> =
+            item.unchecked_paths.iter().map(String::as_str).collect();
+        let selected_files = item
+            .manifest
+            .iter()
+            .filter(|m| !unchecked_set.contains(m.path.as_str()))
+            .count();
         let sensitive_count = item.manifest.iter().filter(|m| m.is_sensitive).count();
         let has_collapsed = !self.collapsed_dirs.is_empty();
 
@@ -1908,7 +1924,7 @@ impl ClipRelayApp {
                                                     .rounded_sm()
                                                     .children(|ui| {
                                                         ui.text("敏感")
-                                                            .text_size(10.5)
+                                                            .text_sm()
                                                             .font_medium()
                                                             .text_color(sem.red_fg);
                                                     });
@@ -2204,7 +2220,7 @@ impl ClipRelayApp {
                     .rounded_md()
                     .children(|ui| {
                         ui.text("本地 SQLite WAL 数据库（与 WebView 版无缝共用）")
-                            .text_size(11.0)
+                            .text_sm()
                             .muted();
                         ui.text(&db_path_str)
                             .mono()
@@ -2230,6 +2246,33 @@ impl ClipRelayApp {
                             }) {
                                 self.theme_choice = tc;
                                 self.pending_appearance = Some(tc.to_appearance());
+                                save_regular = true;
+                            }
+                        });
+                    });
+
+                // Font clarity & size preset (integer logical pixels for crisp Windows Hinting)
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().gap(2).children(|ui| {
+                            ui.text("界面字号").font_medium();
+                            ui.text("均采用整像素对齐；125% 缩放屏推荐「清晰」")
+                                .text_sm()
+                                .muted();
+                        });
+                        let mut fs = self.font_scale;
+                        ui.column().w(240).children(|ui| {
+                            if ui.segmented(&mut fs).small().w_fill().children(|g| {
+                                g.item(FontScalePreset::Compact, "紧凑");
+                                g.item(FontScalePreset::Standard, "标准");
+                                g.item(FontScalePreset::Comfort, "清晰");
+                            }) {
+                                self.font_scale = fs;
+                                self.pending_font_scale = Some(fs);
                                 save_regular = true;
                             }
                         });
@@ -2362,9 +2405,12 @@ impl App for ClipRelayApp {
             }
         }
 
-        // Apply pending appearance / always-on-top changes
+        // Apply pending appearance / font-scale / always-on-top changes
         if let Some(app_mode) = self.pending_appearance.take() {
             ui.set_appearance(app_mode);
+        }
+        if let Some(preset) = self.pending_font_scale.take() {
+            ui.set_themes(zinc_light_for(preset), zinc_dark_for(preset));
         }
         if let Some(on_top) = self.pending_always_on_top.take() {
             ui.set_always_on_top(on_top);
@@ -2559,6 +2605,7 @@ fn main() -> Result<(), cpui::Error> {
         initial_settings.theme_mode.as_deref(),
         initial_settings.dark_mode,
     );
+    let font_scale = FontScalePreset::from_str(&initial_settings.font_scale_preset);
 
     let mut opts = Options::new("ClipRelay — 全媒体高速中转站")
         .size(w, h)
@@ -2566,7 +2613,7 @@ fn main() -> Result<(), cpui::Error> {
         .centered()
         .decorations(false)
         .always_on_top(initial_settings.always_on_top)
-        .themes(zinc_light(), zinc_dark())
+        .themes(zinc_light_for(font_scale), zinc_dark_for(font_scale))
         .appearance(appearance)
         .locale(app_locale());
 
@@ -2656,27 +2703,40 @@ mod tests {
         assert_eq!(loc.increase, "增加");
         assert_eq!(loc.copy, "复制");
 
-        // Clean shutdown must persist selected_item_id, pane ratios, and wrap mode
+        // Clean shutdown must persist selected_item_id, pane ratios, font preset, and wrap mode
         app.latest_normal_size = Some((1060.0, 680.0));
         app.sidebar_width = 360.0;
         app.tree_pane_height = 310.0;
         app.preview_word_wrap = true;
+        app.font_scale = FontScalePreset::Comfort;
+        for preset in [
+            FontScalePreset::Compact,
+            FontScalePreset::Standard,
+            FontScalePreset::Comfort,
+        ] {
+            let lt = zinc_light_for(preset);
+            assert_eq!(lt.font_size.fract(), 0.0);
+            assert_eq!(lt.font_size_sm.fract(), 0.0);
+            assert_eq!(lt.font_size_heading.fract(), 0.0);
+        }
         app.core.close_cleanly(app.current_persisted_settings());
         assert!(!tmp.path().join("cpui_test.db-wal").exists());
         assert!(!tmp.path().join("cpui_test.db-shm").exists());
 
-        // Reopen DB & app -> previously selected item and layout ratios must be restored!
+        // Reopen DB & app -> previously selected item, font preset, and layout ratios must be restored!
         let db2 = RelayDb::open_path(&db_path).expect("reopen db");
         let s2 = db2.load_settings();
         assert_eq!(s2.selected_item_id.as_deref(), Some(new_id.as_str()));
         assert!((s2.sidebar_width - 360.0).abs() < 0.1);
         assert!((s2.tree_pane_height - 310.0).abs() < 0.1);
         assert!(s2.preview_word_wrap);
+        assert_eq!(s2.font_scale_preset, "comfort");
         let core2 = SharedCore::new(db_path, db2, false);
         let app2 = ClipRelayApp::new(core2, s2);
         assert_eq!(app2.selected_id.as_deref(), Some(new_id.as_str()));
         assert!((app2.sidebar_width - 360.0).abs() < 0.1);
         assert!((app2.tree_pane_height - 310.0).abs() < 0.1);
         assert!(app2.preview_word_wrap);
+        assert_eq!(app2.font_scale, FontScalePreset::Comfort);
     }
 }

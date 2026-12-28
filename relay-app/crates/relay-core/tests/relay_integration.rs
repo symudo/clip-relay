@@ -488,3 +488,63 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     assert!(!ingested.manifest.iter().any(|m| m.path.contains("huge.bin")));
     assert!(!ingested.manifest.iter().any(|m| m.path.contains("dump.giant")));
 }
+
+#[test]
+fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
+    use relay_core::ingest::save_item_to_disk;
+    use relay_core::protocol::parse_blockclip_text;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("filter_save.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // 1. Archive with .env unchecked by default -> both outbound export and Save-to-Disk must exclude .env via raw stream copy
+    let (zip_bytes, _) = build_zip_from_entries(&[
+        ZipBuildEntry {
+            relative_path: "src/app.rs".to_string(),
+            bytes: b"fn main() {}\n".to_vec(),
+        },
+        ZipBuildEntry {
+            relative_path: ".env".to_string(),
+            bytes: b"API_KEY=secret\n".to_vec(),
+        },
+    ])
+    .unwrap();
+    let parts = encode_archive_parts(&zip_bytes, "DEMO.ZIP", Some(2), Some(0), 6 * 1024 * 1024);
+    let stored = match ingest_text(&mut db, &mut ra, parts[0].clone(), &settings).expect("ingest") {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    assert!(stored.unchecked_paths.contains(&".env".to_string()));
+
+    let outbound = build_outbound_payload(&db, &[stored.clone()], 6 * 1024 * 1024).expect("export");
+    assert_eq!(outbound.archive_name, "DEMO.zip");
+    let exported_entries = extract_all_zip_entries(outbound.raw_zip_bytes.as_ref().unwrap()).unwrap();
+    assert_eq!(exported_entries.len(), 1);
+    assert_eq!(exported_entries[0].relative_path, "src/app.rs");
+
+    let saved_path = tmp.path().join("saved_filtered.zip");
+    save_item_to_disk(&db, &stored, &saved_path).expect("save filtered zip");
+    let saved_bytes = std::fs::read(&saved_path).unwrap();
+    let saved_entries = extract_all_zip_entries(&saved_bytes).unwrap();
+    assert_eq!(saved_entries.len(), 1);
+    assert_eq!(saved_entries[0].relative_path, "src/app.rs");
+
+    // 2. Stray markdown code fence containing `File:` examples must not be misparsed as BlockClip
+    let md_with_examples = "说明如下：\n\n````markdown\nFile: a.rs\n```rs\nfn a() {}\n```\nFile: b.rs\n```rs\nfn b() {}\n```\n````\n";
+    assert!(parse_blockclip_text(md_with_examples).is_empty());
+
+    // 3. Parenthesized filename must not be truncated; `(Lines 1-10)` must be stripped case-insensitively
+    let bc_paren = "File: docs/chart (linear).md (Lines 1-10)\n```md\n# Chart\n```\n";
+    let parsed_paren = parse_blockclip_text(bc_paren);
+    assert_eq!(parsed_paren.len(), 1);
+    assert_eq!(parsed_paren[0].relative_path, "docs/chart (linear).md");
+
+    // 4. Sensitive path rules match TS side: examples excluded, xml/properties credentials included
+    assert!(!is_sensitive_path("config/credentials.example.json"));
+    assert!(is_sensitive_path("config/secrets.xml"));
+    assert!(is_sensitive_path("config/credentials.properties"));
+    assert!(!is_sensitive_path("src/secret_helper.ts"));
+}

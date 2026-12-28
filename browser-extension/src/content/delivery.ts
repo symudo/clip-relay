@@ -25,6 +25,7 @@ export interface DeliverFileResult {
   ok: boolean
   strategy?: DeliveryChannel
   injectedCount?: number
+  failedCount?: number
   error?: string
 }
 
@@ -38,6 +39,35 @@ function escapeCssAttr(str: string): string {
   return str.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
 
+const TEXT_LIKE_EXTS = new Set([
+  '.txt',
+  '.md',
+  '.markdown',
+  '.json',
+  '.csv',
+  '.tsv',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.ini',
+  '.log',
+  '.html',
+  '.htm',
+  '.css',
+  '.js',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.py',
+  '.rs',
+  '.go',
+  '.java',
+  '.kt',
+  '.sql',
+  '.sh'
+])
+
 function buildFileAcceptMatch(input: HTMLInputElement, file: File): boolean {
   if (input.disabled || input.webkitdirectory || input.hasAttribute('webkitdirectory')) return false
   const accept = (input.accept || '').toLowerCase().trim()
@@ -48,23 +78,21 @@ function buildFileAcceptMatch(input: HTMLInputElement, file: File): boolean {
     .filter(Boolean)
   if (parts.length === 0) return true
 
-  const ext = `.${(file.name.split('.').pop() || '').toLowerCase()}`
+  const dotIdx = file.name.lastIndexOf('.')
+  const ext = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : ''
   const mime = (file.type || '').toLowerCase()
+  const isTextLike = mime.startsWith('text/') || TEXT_LIKE_EXTS.has(ext)
 
   for (const p of parts) {
     if (p === '*' || p === '*/*') return true
-    if (p === ext) return true
+    if (ext && p === ext) return true
     if (mime && p === mime) return true
     if (mime && p.endsWith('/*') && mime.startsWith(p.slice(0, -1))) return true
     if (ext === '.zip' && (p.includes('zip') || p.includes('compressed') || p === 'application/*')) return true
-    if (ext !== '.zip' && p.startsWith('text/')) return true
+    if (isTextLike && p.startsWith('text/')) return true
   }
 
-  const allMedia = parts.every(
-    (p) =>
-      /^(image|audio|video)\//.test(p) || /\.(png|jpe?g|gif|webp|avif|heic|bmp|mp4|mov|webm|mp3|wav|m4a|ogg)$/.test(p)
-  )
-  return !allMedia
+  return false
 }
 
 export function pickBestFileInput(
@@ -97,9 +125,10 @@ export function pickBestFileInput(
     if (input.multiple) score += 2
     if (!accept) score += 2
     if (accept === '*' || accept.includes('*/*')) score += 2
-    if (file.name.endsWith('.zip') && accept.includes('zip')) score += 4
+    const lowerName = file.name.toLowerCase()
+    if (lowerName.endsWith('.zip') && accept.includes('zip')) score += 4
     if (file.type.startsWith('image/') && accept.includes('image')) score += 4
-    if (!file.name.endsWith('.zip') && (accept.includes('text') || accept.includes('.md') || accept.includes('.txt'))) {
+    if (!lowerName.endsWith('.zip') && (accept.includes('text') || accept.includes('.md') || accept.includes('.txt'))) {
       score += 3
     }
     if (input.closest('[role="dialog"]')) score -= 5
@@ -112,10 +141,14 @@ export function pickBestFileInput(
   return bestScore >= 1 ? best : null
 }
 
-function createDataTransferWithFile(file: File): DataTransfer {
+function createDataTransferWithFiles(files: File[]): DataTransfer {
   const dt = new DataTransfer()
-  dt.items.add(file)
+  for (const f of files) dt.items.add(f)
   return dt
+}
+
+function createDataTransferWithFile(file: File): DataTransfer {
+  return createDataTransferWithFiles([file])
 }
 
 function releaseDataTransfer(dt: DataTransfer | null): void {
@@ -196,16 +229,20 @@ function dispatchDropChannel(target: HTMLElement, file: File): { ok: boolean; re
   }
 }
 
-function dispatchInputChannel(
+function dispatchInputChannelMany(
   scope: HTMLElement | null,
-  file: File,
+  files: File[],
   doc: Document
 ): { ok: boolean; release: () => void } {
-  const input = pickBestFileInput(scope, file, doc)
+  if (files.length === 0) return { ok: false, release: () => {} }
+  const input = pickBestFileInput(scope, files[0], doc)
   if (!input) return { ok: false, release: () => {} }
+  if (files.length > 1 && (!input.multiple || !files.every((f) => buildFileAcceptMatch(input, f)))) {
+    return { ok: false, release: () => {} }
+  }
   let dt: DataTransfer | null = null
   try {
-    dt = createDataTransferWithFile(file)
+    dt = createDataTransferWithFiles(files)
     const filesSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'files')?.set
     if (filesSetter) {
       filesSetter.call(input, dt.files)
@@ -223,6 +260,14 @@ function dispatchInputChannel(
     releaseDataTransfer(dt)
     return { ok: false, release: () => {} }
   }
+}
+
+function dispatchInputChannel(
+  scope: HTMLElement | null,
+  file: File,
+  doc: Document
+): { ok: boolean; release: () => void } {
+  return dispatchInputChannelMany(scope, [file], doc)
 }
 
 function isExcludedNode(node: Element, editor: HTMLElement | null, allowInsideEditor = false): boolean {
@@ -357,6 +402,11 @@ export function buildChannelOrder(
   return ordered
 }
 
+function computeDynamicTimeoutMs(sizeBytes: number, explicit?: number): number {
+  if (typeof explicit === 'number') return explicit
+  return Math.min(5000, 1200 + Math.floor(sizeBytes / (1024 * 1024)) * 120)
+}
+
 export async function deliverFileToPage(options: DeliverFileOptions): Promise<DeliverFileResult> {
   const doc = options.doc ?? document
   const { adapter, file, uploadMode, preferredChannel } = options
@@ -369,8 +419,8 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
   }
 
   const channels = buildChannelOrder(uploadMode, adapter.defaultOrder, preferredChannel)
-  const primaryTimeout = options.verifyTimeoutMs ?? 1200
-  const fallbackTimeout = Math.min(primaryTimeout, 700)
+  const primaryTimeout = computeDynamicTimeoutMs(file.size, options.verifyTimeoutMs)
+  const fallbackTimeout = Math.min(primaryTimeout, Math.max(700, Math.floor(primaryTimeout * 0.6)))
 
   for (let i = 0; i < channels.length; i++) {
     const channel = channels[i]
@@ -422,22 +472,45 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
     })
   }
 
+  const doc = options.doc ?? document
+  const { adapter, uploadMode, preferredChannel } = options
+  const editor = adapter.findEditor(doc)
+  const scope = adapter.findUploadScope(editor, doc)
+
+  // Fast batch path when `input` channel is active/preferred and the page exposes a multi-file input accepting all files
+  const channels = buildChannelOrder(uploadMode, adapter.defaultOrder, preferredChannel)
+  if (channels[0] === 'input') {
+    const totalSize = files.reduce((s, f) => s + f.size, 0)
+    const watchMs = computeDynamicTimeoutMs(totalSize, options.verifyTimeoutMs)
+    const watcher = waitForAttachmentConfirmation(scope, adapter, files[0].name, editor, watchMs)
+    const attempt = dispatchInputChannelMany(scope, files, doc)
+    if (attempt.ok) {
+      setTimeout(() => attempt.release(), 5000)
+      const confirmed = await watcher.promise
+      if (confirmed || uploadMode !== 'auto') {
+        return { ok: true, strategy: 'input', injectedCount: files.length, failedCount: 0 }
+      }
+    } else {
+      watcher.cancel()
+    }
+  }
+
   // Deliver sequentially using the confirmed winning channel from file #1 so sites that only read dt.files[0] receive every attachment cleanly!
-  let winningChannel = options.preferredChannel
+  let winningChannel = preferredChannel
   let injectedCount = 0
   let lastError: string | undefined
 
   for (let i = 0; i < files.length; i++) {
     if (i > 0) {
-      await new Promise((r) => setTimeout(r, 180))
+      await new Promise((r) => setTimeout(r, 220))
     }
     const res = await deliverFileToPage({
-      adapter: options.adapter,
+      adapter,
       file: files[i],
-      uploadMode: options.uploadMode,
+      uploadMode,
       preferredChannel: winningChannel,
       verifyTimeoutMs: options.verifyTimeoutMs,
-      doc: options.doc
+      doc
     })
     if (res.ok) {
       injectedCount++
@@ -447,12 +520,15 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
     }
   }
 
+  const failedCount = files.length - injectedCount
   if (injectedCount > 0) {
     return {
       ok: true,
       strategy: winningChannel,
-      injectedCount
+      injectedCount,
+      failedCount,
+      ...(failedCount > 0 && lastError ? { error: lastError } : {})
     }
   }
-  return { ok: false, injectedCount: 0, error: lastError || '多文件注入失败' }
+  return { ok: false, injectedCount: 0, failedCount: files.length, error: lastError || '多文件注入失败' }
 }

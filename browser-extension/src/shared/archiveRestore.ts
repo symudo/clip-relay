@@ -53,18 +53,16 @@ export async function buildRestoreAttachments(
     throw new Error('没有可导出的文件')
   }
 
-  const textFiles = files.filter((f) => !f.isBinary)
-  const mediaFiles = files.filter((f) => f.isBinary)
+  const textFiles = files.filter((f) => !f.isMedia)
+  const mediaFiles = files.filter((f) => f.isMedia)
 
   if (mode === 'zip') {
-    if (prebuiltZipBytes && !customName) {
-      const name = prebuiltZipName?.toLowerCase().endsWith('.zip')
-        ? prebuiltZipName
-        : inferArchiveFileName(
-            files.map((f) => f.relativePath),
-            '.zip',
-            prebuiltZipName || ''
-          ).fileName
+    if (prebuiltZipBytes) {
+      const { fileName: name } = inferArchiveFileName(
+        files.map((f) => f.relativePath),
+        '.zip',
+        customName || prebuiltZipName || ''
+      )
       return {
         attachments: [{ fileName: name, mimeType: 'application/zip', bytes: prebuiltZipBytes }],
         summary: `完整目录树 ZIP (${files.length} 文件${mediaFiles.length > 0 ? `，含 ${mediaFiles.length} 媒体/非文本` : ''})`,
@@ -112,7 +110,7 @@ export async function buildRestoreAttachments(
       relativePath: f.relativePath,
       language: f.language,
       content: f.textContent ?? '',
-      isBinary: f.isBinary
+      isBinary: f.isMedia
     }))
     let mdText = buildSingleMarkdownText(mdItems, 'ClipRelay Bundle')
     if (mediaWithNames.length > 0) {
@@ -165,7 +163,7 @@ export async function restoreZipBytesToAttachments(
   if (filtered.length === 0) {
     throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入工作台手动勾选）')
   }
-  const canReusePrebuilt = mode === 'zip' && filtered.length === allEntries.length && !customName
+  const canReusePrebuilt = mode === 'zip' && filtered.length === allEntries.length
   return buildRestoreAttachments(
     filtered,
     mode,

@@ -20,6 +20,52 @@ const ZIP_MAX_ENTRIES = 65535
 const ZIP_MAX_UINT32 = 0xffffffff
 const SHARED_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
 
+const ALREADY_COMPRESSED_EXTS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'gif',
+  'webp',
+  'avif',
+  'heic',
+  'mp3',
+  'aac',
+  'ogg',
+  'flac',
+  'm4a',
+  'mp4',
+  'webm',
+  'mkv',
+  'mov',
+  'zip',
+  'gz',
+  'tgz',
+  'bz2',
+  'xz',
+  '7z',
+  'rar',
+  'zst',
+  'pdf',
+  'docx',
+  'xlsx',
+  'pptx',
+  'odt',
+  'ods',
+  'odp',
+  'jar',
+  'war',
+  'apk',
+  'woff',
+  'woff2'
+])
+
+function isAlreadyCompressedPath(relPath: string): boolean {
+  const base = relPath.split('/').pop() || ''
+  const dot = base.lastIndexOf('.')
+  if (dot < 0) return false
+  return ALREADY_COMPRESSED_EXTS.has(base.slice(dot + 1).toLowerCase())
+}
+
 function encodeUtf8Bytes(str: string): Uint8Array {
   if (SHARED_ENCODER) return SHARED_ENCODER.encode(str)
   const buf = Buffer.from(str, 'utf8')
@@ -121,7 +167,7 @@ export async function buildZipArchive(
 
     let method = 0 // STORE
     let payload = rawBytes
-    if (rawBytes.byteLength >= 32) {
+    if (rawBytes.byteLength >= 32 && !isAlreadyCompressedPath(item.path)) {
       const deflated = await deflateFn(rawBytes)
       if (deflated && deflated.byteLength < rawBytes.byteLength) {
         method = 8 // DEFLATE

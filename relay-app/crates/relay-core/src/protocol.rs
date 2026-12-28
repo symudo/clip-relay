@@ -128,16 +128,24 @@ pub fn normalize_rel_path(raw: &str) -> String {
 pub fn is_sensitive_path(rel_path: &str) -> bool {
     let lower = rel_path.to_lowercase();
     let base = lower.rsplit('/').next().unwrap_or("");
+    let safe_markers = [
+        ".example",
+        ".sample",
+        ".template",
+        ".dist",
+        ".mock",
+        ".test.",
+        ".spec.",
+    ];
     if base == ".env" || base.starts_with(".env.") {
-        let safe_suffixes = [".example", ".sample", ".template", ".dist"];
-        return !safe_suffixes.iter().any(|suf| base.ends_with(suf));
+        return !safe_markers.iter().any(|m| base.contains(m));
     }
     let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     if matches!(
         ext,
         "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx"
     ) {
-        return true;
+        return !safe_markers.iter().any(|m| base.contains(m));
     }
     if matches!(
         base,
@@ -156,11 +164,37 @@ pub fn is_sensitive_path(rel_path: &str) -> bool {
         || base.contains("credential")
         || base.contains("private_key")
         || base.contains("private-key"))
-        && (ext.is_empty()
-            || matches!(
-                ext,
-                "json" | "yaml" | "yml" | "toml" | "ini" | "txt" | "conf" | "cfg" | "env"
-            ))
+        && !safe_markers.iter().any(|m| base.contains(m))
+        && !matches!(
+            ext,
+            "ts" | "tsx"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "py"
+                | "go"
+                | "rs"
+                | "java"
+                | "kt"
+                | "kts"
+                | "c"
+                | "cc"
+                | "cpp"
+                | "h"
+                | "hpp"
+                | "cs"
+                | "php"
+                | "rb"
+                | "swift"
+                | "scala"
+                | "vue"
+                | "svelte"
+                | "md"
+                | "html"
+                | "css"
+                | "scss"
+        )
     {
         return true;
     }
@@ -523,6 +557,7 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
     let reader = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
     let mut metas = Vec::with_capacity(archive.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len());
     let mut sample = [0u8; 8192];
 
     for i in 0..archive.len() {
@@ -533,7 +568,7 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
             continue;
         }
         let clean = normalize_rel_path(file.name());
-        if clean.is_empty() {
+        if clean.is_empty() || !seen.insert(clean.clone()) {
             continue;
         }
         let size = file.size() as usize;
@@ -611,9 +646,18 @@ pub fn extract_zip_entry_limited(
 }
 
 pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, String> {
+    let empty: HashSet<&str> = HashSet::new();
+    extract_all_zip_entries_filtered(zip_bytes, &empty)
+}
+
+pub fn extract_all_zip_entries_filtered(
+    zip_bytes: &[u8],
+    skip_paths: &HashSet<&str>,
+) -> Result<Vec<ZipBuildEntry>, String> {
     let reader = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
     let mut entries = Vec::with_capacity(archive.len().min(4096));
+    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
     let mut total_extracted = 0usize;
     for i in 0..archive.len() {
         let file = archive
@@ -623,7 +667,7 @@ pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, S
             continue;
         }
         let clean = normalize_rel_path(file.name());
-        if clean.is_empty() {
+        if clean.is_empty() || !seen.insert(clean.clone()) || skip_paths.contains(clean.as_str()) {
             continue;
         }
         let remaining = DEFAULT_MAX_EXTRACT_BYTES.saturating_sub(total_extracted);
@@ -646,6 +690,60 @@ pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, S
         });
     }
     Ok(entries)
+}
+
+/// Filter a ZIP archive by copying only checked entries' raw compressed streams directly
+/// (zero decompression, zero recompression, never trips the 128 MB decompressed guard).
+/// Returns `(filtered_zip_bytes, kept_file_count, kept_media_count)`.
+pub fn filter_zip_raw_copy(
+    zip_bytes: &[u8],
+    skip_paths: &HashSet<&str>,
+    manifest: &[ArchiveEntryMeta],
+) -> Result<(Vec<u8>, usize, usize), String> {
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let media_lookup: HashMap<&str, bool> = manifest
+        .iter()
+        .map(|m| (m.path.as_str(), m.is_media))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
+    let mut buf = Cursor::new(Vec::with_capacity(zip_bytes.len().min(4 * 1024 * 1024)));
+    let mut kept_files = 0usize;
+    let mut kept_media = 0usize;
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        for i in 0..archive.len() {
+            let file = archive
+                .by_index(i)
+                .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+            if file.is_dir() {
+                continue;
+            }
+            let clean = normalize_rel_path(file.name());
+            if clean.is_empty() || !seen.insert(clean.clone()) || skip_paths.contains(clean.as_str())
+            {
+                continue;
+            }
+            let is_media = media_lookup
+                .get(clean.as_str())
+                .copied()
+                .unwrap_or_else(|| is_media_path(&clean));
+            writer
+                .raw_copy_file_rename(file, &clean)
+                .map_err(|e| format!("zip raw_copy failed for {clean}: {e}"))?;
+            kept_files += 1;
+            if is_media {
+                kept_media += 1;
+            }
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("zip finish failed: {e}"))?;
+    }
+    if kept_files == 0 {
+        return Err("当前没有勾选任何可导出的文件".to_string());
+    }
+    Ok((buf.into_inner(), kept_files, kept_media))
 }
 
 pub fn encode_archive_parts(
@@ -870,6 +968,60 @@ impl ArchiveReassembler {
     }
 }
 
+fn strip_line_range_suffix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.ends_with(')') {
+        return trimmed;
+    }
+    let Some(open_idx) = trimmed.rfind(" (") else {
+        return trimmed;
+    };
+    let inside = &trimmed[open_idx + 2..trimmed.len() - 1];
+    let lower = inside.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("lines ") {
+        r
+    } else if let Some(r) = lower.strip_prefix("line ") {
+        r
+    } else {
+        return trimmed;
+    };
+    let rest = rest.trim();
+    if !rest.is_empty()
+        && rest.chars().any(|c| c.is_ascii_digit())
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',' | ' ' | ':'))
+    {
+        trimmed[..open_idx].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    let leading_spaces = line.len() - trimmed.len();
+    if leading_spaces <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+        let ch = trimmed.chars().next()?;
+        let count = trimmed.chars().take_while(|&c| c == ch).count();
+        let info = &trimmed[count..];
+        if !(ch == '`' && info.contains('`')) {
+            return Some((ch, count));
+        }
+    }
+    None
+}
+
+fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let leading_spaces = line.len() - trimmed.len();
+    leading_spaces <= 3
+        && trimmed.len() >= fence_len
+        && trimmed.chars().all(|c| c == fence_char || c.is_whitespace())
+        && trimmed.trim_end().chars().all(|c| c == fence_char)
+        && trimmed.trim_end().len() >= fence_len
+}
+
 /// Lightweight BlockClip text parser (`File: path/to/file\n```lang\n...\n````)
 /// so classic BlockClip text pasted into ClipRelay turns into a real inspectable file tree.
 pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
@@ -880,6 +1032,7 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
 
     let mut current_path: Option<String> = None;
     let mut in_fence = false;
+    let mut in_stray_fence = false;
     let mut fence_char = '`';
     let mut fence_len = 3usize;
     let mut body_lines: Vec<String> = Vec::new();
@@ -888,14 +1041,7 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
 
     for line in lines {
         if in_fence {
-            let trimmed = line.trim_start_matches(' ');
-            let leading_spaces = line.len() - trimmed.len();
-            if leading_spaces <= 3
-                && trimmed.len() >= fence_len
-                && trimmed.chars().all(|c| c == fence_char || c.is_whitespace())
-                && trimmed.trim_end().chars().all(|c| c == fence_char)
-                && trimmed.trim_end().len() >= fence_len
-            {
+            if is_fence_close(line, fence_char, fence_len) {
                 if let Some(p) = current_path.take() {
                     let content = body_lines.join("\n");
                     code_chars += content.trim().chars().count();
@@ -914,19 +1060,22 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
             continue;
         }
 
+        if in_stray_fence {
+            if is_fence_close(line, fence_char, fence_len) {
+                in_stray_fence = false;
+            } else {
+                prose_chars += line.trim().chars().count();
+            }
+            continue;
+        }
+
         // Check `File: <path>` header
         if let Some(rest) = line
             .strip_prefix("File:")
             .or_else(|| line.strip_prefix("file:"))
             .or_else(|| line.strip_prefix("FILE:"))
         {
-            let trimmed = rest.trim();
-            // Strip optional `(lines 1-20)` suffix
-            let path_part = if let Some(paren_idx) = trimmed.rfind(" (line") {
-                trimmed[..paren_idx].trim()
-            } else {
-                trimmed
-            };
+            let path_part = strip_line_range_suffix(rest);
             let norm = normalize_rel_path(path_part);
             if !norm.is_empty() {
                 current_path = Some(norm);
@@ -942,23 +1091,21 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
             continue;
         }
 
-        // Check fence start only when immediately following a `File:` header (with optional blank lines)
-        if current_path.is_some() {
-            let trimmed = line.trim_start_matches(' ');
-            let leading_spaces = line.len() - trimmed.len();
-            if leading_spaces <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-                let ch = trimmed.chars().next().unwrap();
-                let count = trimmed.chars().take_while(|&c| c == ch).count();
-                let info = &trimmed[count..];
-                if !(ch == '`' && info.contains('`')) {
-                    fence_char = ch;
-                    fence_len = count;
-                    in_fence = true;
-                    body_lines.clear();
-                    continue;
-                }
+        if let Some((ch, count)) = parse_fence_open(line) {
+            fence_char = ch;
+            fence_len = count;
+            if current_path.is_some() {
+                in_fence = true;
+                body_lines.clear();
+            } else {
+                // Consume stray fenced block so `File:` examples inside Markdown docs are never misparsed
+                in_stray_fence = true;
             }
-            // Any non-blank, non-fence prose line cancels the pending `File:` header
+            continue;
+        }
+
+        // Any non-blank, non-fence prose line cancels the pending `File:` header
+        if current_path.is_some() {
             current_path = None;
         }
 

@@ -59,12 +59,14 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                         val rel = ArchiveEnvelopePacker.normalizeRelativePath(item.relativePath)
                         if (rel.isEmpty()) continue
                         if (item.isSnippet && item.snippetContent != null) {
-                            val header = item.lineRange?.let { "// Snippet ($it)\n" } ?: ""
+                            val header = item.lineRange?.let { formatSnippetHeader(rel, it) } ?: ""
                             val body = "$header${item.snippetContent}"
                             runningBytes += body.toByteArray(StandardCharsets.UTF_8).size
                             snippets.getOrPut(rel) { mutableListOf() }.add(body)
                         } else {
-                            val remaining = if (enforceLimit) (rawScanLimit - runningBytes).coerceAtLeast(0L) else Long.MAX_VALUE
+                            val prevSize = wholeFiles[rel]?.size?.toLong() ?: 0L
+                            val effectiveRunning = runningBytes - prevSize
+                            val remaining = if (enforceLimit) (rawScanLimit - effectiveRunning).coerceAtLeast(0L) else Long.MAX_VALUE
                             val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file, remaining)
                             if (bytes === CopyAsArchiveAction.SIZE_LIMIT_EXCEEDED) {
                                 CopyAsArchiveAction.notify(
@@ -75,7 +77,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                                 return
                             }
                             if (bytes == null) continue
-                            runningBytes += bytes.size
+                            runningBytes = effectiveRunning + bytes.size
                             wholeFiles[rel] = bytes
                         }
                         if (enforceLimit && runningBytes > rawScanLimit) {
@@ -137,5 +139,22 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                 }
             }
         })
+    }
+
+    private fun formatSnippetHeader(relPath: String, lineRange: String): String {
+        val ext = relPath.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+        return when (ext) {
+            "json" -> ""
+            "py", "sh", "bash", "zsh", "yml", "yaml", "toml", "rb", "pl", "r", "ps1", "dockerfile", "ini", "cfg" ->
+                "# Snippet ($lineRange)\n"
+            "html", "htm", "xml", "svg", "vue", "svelte", "md" ->
+                "<!-- Snippet ($lineRange) -->\n"
+            "sql", "lua", "hs" ->
+                "-- Snippet ($lineRange)\n"
+            "css", "less" ->
+                "/* Snippet ($lineRange) */\n"
+            else ->
+                "// Snippet ($lineRange)\n"
+        }
     }
 }

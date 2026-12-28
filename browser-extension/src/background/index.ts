@@ -48,10 +48,25 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
         return {
           ok: res.ok,
           injectedCount: res.injectedCount ?? msg.files.length,
+          failedCount: res.failedCount,
           strategy: res.strategy,
           siteId: res.siteId,
           error: res.error
         }
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      }
+    }
+
+    case 'bg:injectFileChunk': {
+      try {
+        const tabId = await resolveTargetTabId(msg.tabId)
+        await ensureContentScriptOnTab(tabId)
+        const { tabId: _tabId, type: _type, ...chunkPayload } = msg
+        return await sendTabMessage<ContentInjectResponse>(tabId, {
+          type: 'cs:injectFileChunk',
+          ...chunkPayload
+        })
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }

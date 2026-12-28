@@ -520,6 +520,13 @@ pub fn spawn_copy_native(
                         let settings = db.load_settings();
                         let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
                         let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
+                        if payload.parts.len() > 1 {
+                            return Err(format!(
+                                "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
+                                item.title,
+                                payload.parts.len()
+                            ));
+                        }
                         let first = payload.parts.first().cloned().unwrap_or_default();
                         Ok(NativeData::Text(
                             first,
@@ -771,14 +778,19 @@ pub fn spawn_save_settings(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    let turning_on_auto = settings.auto_capture && !core.auto_capture.load(Ordering::SeqCst);
-    core.auto_capture.store(settings.auto_capture, Ordering::SeqCst);
+    let want_auto = settings.auto_capture;
+    let turning_on_auto = want_auto && !core.auto_capture.load(Ordering::SeqCst);
+    if !want_auto {
+        core.auto_capture.store(false, Ordering::SeqCst);
+    }
 
     std::thread::spawn(move || {
         if turning_on_auto {
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             core.last_clip_seq
                 .store(clipboard_sequence_number(), Ordering::SeqCst);
+            // Enable auto_capture ONLY after last_clip_seq is synchronized under clip_io_lock
+            core.auto_capture.store(true, Ordering::SeqCst);
         }
         let res = core.with_db(|db| {
             db.save_settings(&settings)?;

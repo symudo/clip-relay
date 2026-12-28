@@ -81,6 +81,7 @@ export function buildSingleMarkdownText(items: MarkdownPackItem[], workspaceTitl
     .filter((item) => item.relativePath.length > 0)
 
   const tree = buildDirectoryTreeText(normalized.map((i) => i.relativePath))
+  const treeFence = buildAdaptiveBacktickFence(tree)
   const sections: string[] = [
     `# ${workspaceTitle}`,
     '',
@@ -88,9 +89,9 @@ export function buildSingleMarkdownText(items: MarkdownPackItem[], workspaceTitl
     '',
     '## Directory Tree',
     '',
-    '```text',
+    `${treeFence}text`,
     tree,
-    '```',
+    treeFence,
     '',
     '## Files',
     ''
@@ -104,7 +105,7 @@ export function buildSingleMarkdownText(items: MarkdownPackItem[], workspaceTitl
     }
     const body = item.content.replace(/\r\n?/g, '\n')
     const fence = buildAdaptiveBacktickFence(body)
-    const lang = (item.language || '').trim()
+    const lang = (item.language || '').replace(/[`\s]+/g, '')
     sections.push(`${fence}${lang}`, body, fence, '')
   }
 

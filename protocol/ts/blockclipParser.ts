@@ -353,12 +353,25 @@ export function parseBlockClipText(rawText: string): ParsedBlockFile[] {
         codeLines = []
         continue
       }
-      if (line.trim() === '---') {
+      const trimmedLine = line.trim()
+      if (trimmedLine === '') {
+        continue
+      }
+      if (trimmedLine === '---') {
         const upcoming = nextNonEmptyLine(i + 1)
         if (matchFenceStart(upcoming)) continue
         currentFile.isBinary = true
         finalizeCurrentFile()
+        continue
       }
+      // Explicit binary placeholder lines produced by BlockClip/IDE exporters
+      if (/^\[binary\b/i.test(trimmedLine) || /^>\s*\*\(binary\b/i.test(trimmedLine)) {
+        currentFile.isBinary = true
+        finalizeCurrentFile()
+        continue
+      }
+      // Ordinary prose/log line between `File:` and any distant fence cancels the pending header
+      currentFile = null
     } else {
       const strayFence = matchFenceStart(line)
       if (strayFence) {

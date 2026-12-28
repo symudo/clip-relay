@@ -131,8 +131,8 @@ export function inferArchiveFileName(
   const { timeStem } = nextTimeStamps(now)
   const cleanCustom = sanitizeBaseName(customName)
   if (cleanCustom) {
-    const normalized = cleanCustom.toLowerCase().endsWith(ext) ? cleanCustom : `${cleanCustom}${ext}`
-    return { fileName: normalized, timeStem }
+    const stripped = cleanCustom.replace(/\.(zip|md)$/i, '') || cleanCustom
+    return { fileName: `${stripped}${ext}`, timeStem }
   }
 
   const cleanWs = sanitizeBaseName(workspaceName)
