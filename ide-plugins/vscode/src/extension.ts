@@ -50,9 +50,16 @@ const DEFAULT_IGNORES = [
 ]
 
 function getMaxContentConfig(): { sizeMB: number; maxLength: number } {
-  const raw = vscode.workspace
-    .getConfiguration('blockClip')
-    .get<number>('maxContentSizeMB', DEFAULT_MAX_CONTENT_SIZE_MB)
+  const newCfg = vscode.workspace.getConfiguration('clipRelay')
+  const inspected = newCfg.inspect<number>('maxContentSizeMB')
+  const hasNewSetting =
+    inspected !== undefined &&
+    (inspected.globalValue !== undefined ||
+      inspected.workspaceValue !== undefined ||
+      inspected.workspaceFolderValue !== undefined)
+  const raw = hasNewSetting
+    ? newCfg.get<number>('maxContentSizeMB', DEFAULT_MAX_CONTENT_SIZE_MB)
+    : vscode.workspace.getConfiguration('blockClip').get<number>('maxContentSizeMB', DEFAULT_MAX_CONTENT_SIZE_MB)
   const sizeMB = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MAX_CONTENT_SIZE_MB
   return { sizeMB, maxLength: resolveMaxContentLength(sizeMB) }
 }
@@ -1147,7 +1154,8 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       const { sizeMB } = getMaxContentConfig()
-      const maxBytes = sizeMB > 0 ? sizeMB * 1024 * 1024 : 50 * 1024 * 1024
+      // 0 = unlimited; positive value caps the final packed archive size (MB)
+      const maxBytes = sizeMB > 0 ? sizeMB * 1024 * 1024 : 0
 
       await vscode.window.withProgress(
         {
@@ -1189,7 +1197,8 @@ export function activate(context: vscode.ExtensionContext) {
         return
       }
       const { sizeMB } = getMaxContentConfig()
-      const maxBytes = sizeMB > 0 ? sizeMB * 1024 * 1024 : 50 * 1024 * 1024
+      // 0 = unlimited; positive value caps the final packed archive size (MB)
+      const maxBytes = sizeMB > 0 ? sizeMB * 1024 * 1024 : 0
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,

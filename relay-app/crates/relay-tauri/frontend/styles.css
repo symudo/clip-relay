@@ -1154,6 +1154,11 @@ body {
   color: hsl(var(--foreground));
 }
 
+.code-table.wrap-lines .code-src {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .tok-kw {
   color: var(--tok-kw);
 }

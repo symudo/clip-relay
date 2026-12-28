@@ -306,9 +306,7 @@
         const ki = KIND_INFO[item.kind] || KIND_INFO.text
         const isSelected = item.id === state.selectedId
         const isChecked = state.checkedIds.has(item.id)
-        const mediaVisual = item.thumbDataUrl
-          ? `<img class="queue-thumb" src="${item.thumbDataUrl}" alt="" />`
-          : `<div class="queue-kind-icon">${ki.icon}</div>`
+        const mediaVisual = `<div class="queue-kind-icon">${ki.icon}</div>`
         const subMeta = `${item.fileCount > 1 ? `${item.fileCount} 文件` : escapeHtml(item.mime)} · ${formatBytes(item.rawSize)} · ${formatTime(item.updatedAt)}`
         return `
           <div class="queue-card${isSelected ? ' selected' : ''}" data-item-id="${escapeHtml(item.id)}">
@@ -503,6 +501,7 @@
         return `<tr><td class="code-ln">${i + 1}</td><td class="code-src">${rendered || ' '}</td></tr>`
       })
       .join('')
+    const wrapEnabled = Boolean(state.settings?.preview_word_wrap)
     const truncHtml = p.truncated
       ? '<div class="truncated-note">预览已截断前 80 KB，完整原始文件无损保留在归档中</div>'
       : ''
@@ -514,10 +513,11 @@
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
             ${p.lang ? `<span class="preview-lang">${escapeHtml(p.lang)}</span>` : ''}
             <span class="tabular">${lines.length} 行</span>
+            <button class="btn ${wrapEnabled ? 'btn-primary' : 'btn-outline'} btn-xs" id="btn-toggle-wrap" type="button">自动换行</button>
           </div>
         </div>
         <div class="code-scroll">
-          <table class="code-table"><tbody>${rowsHtml}</tbody></table>
+          <table class="code-table${wrapEnabled ? ' wrap-lines' : ''}"><tbody>${rowsHtml}</tbody></table>
           ${truncHtml}
         </div>
       </div>
@@ -1163,6 +1163,13 @@
         return
       }
 
+      if (ev.target.id === 'btn-toggle-wrap') {
+        state.settings.preview_word_wrap = !state.settings.preview_word_wrap
+        renderPreviewOnly()
+        persistSettings(false)
+        return
+      }
+
       if (!item || (item.kind !== 'archive' && item.kind !== 'code')) return
 
       if (ev.target.id === 'btn-tree-all') {
@@ -1259,8 +1266,9 @@
       }
     })
 
-    // 侧栏拖拽调宽
+    // 侧栏拖拽调宽（松手自动持久化）
     let resizing = false
+    let latestSidebarWidth = null
     el.sidebarResizer.addEventListener('mousedown', (ev) => {
       resizing = true
       el.sidebarResizer.classList.add('dragging')
@@ -1269,12 +1277,17 @@
     window.addEventListener('mousemove', (ev) => {
       if (!resizing) return
       const w = Math.min(480, Math.max(250, ev.clientX))
+      latestSidebarWidth = w
       el.sidebar.style.width = `${w}px`
     })
     window.addEventListener('mouseup', () => {
       if (!resizing) return
       resizing = false
       el.sidebarResizer.classList.remove('dragging')
+      if (latestSidebarWidth !== null && state.settings) {
+        state.settings.sidebar_width = latestSidebarWidth
+        persistSettings(false)
+      }
     })
 
     // 全局键盘快捷键
@@ -1334,6 +1347,11 @@
       state.stats = data.stats
       state.settings = data.settings
       state.dbPath = data.dbPath
+
+      if (typeof state.settings.sidebar_width === 'number' && Number.isFinite(state.settings.sidebar_width)) {
+        const sw = Math.min(480, Math.max(250, Math.round(state.settings.sidebar_width)))
+        el.sidebar.style.width = `${sw}px`
+      }
 
       const validIds = new Set(state.items.map((i) => i.id))
       if (state.settings.selected_item_id && validIds.has(state.settings.selected_item_id)) {

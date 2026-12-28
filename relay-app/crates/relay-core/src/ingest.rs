@@ -23,6 +23,9 @@ const HARD_IGNORED_DIRS: &[&str] = &[
     "out",
     ".next",
     ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
     "__pycache__",
     ".venv",
     "venv",
@@ -30,6 +33,8 @@ const HARD_IGNORED_DIRS: &[&str] = &[
     ".idea",
     ".vscode",
     "coverage",
+    "release-artifacts",
+    "__MACOSX",
 ];
 
 pub fn encode_rgba_to_png(width: usize, height: usize, rgba: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -151,6 +156,8 @@ fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Resu
             let mut walker = WalkBuilder::new(root);
             walker
                 .hidden(false)
+                // Critical: respect `.gitignore` even when the dropped folder has no `.git` directory!
+                .require_git(false)
                 .git_ignore(true)
                 .git_global(true)
                 .git_exclude(true)
@@ -353,8 +360,11 @@ pub fn ingest_paths(
         }
     }
 
-    // Folder or multi-file batch -> pack into lossless ZIP preserving exact directory tree
-    let (title_base, entries, skipped) = collect_entries_from_paths(paths, max_bytes)?;
+    // Folder or multi-file batch -> pack into lossless ZIP preserving exact directory tree.
+    // Allow up to 4x raw bytes during filtered scan (code compresses ~75-85%) so folders that
+    // fit well within `max_bytes` after `.gitignore` & ZIP compression are never rejected prematurely.
+    let scan_raw_limit = max_bytes.saturating_mul(4);
+    let (title_base, entries, skipped) = collect_entries_from_paths(paths, scan_raw_limit)?;
     let (zip_bytes, manifest) = build_zip_from_entries(&entries)?;
     if zip_bytes.len() > max_bytes {
         return Err(format!(

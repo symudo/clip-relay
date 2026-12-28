@@ -62,6 +62,14 @@ pub struct RelayItemMeta {
     pub unchecked_paths: Vec<String>,
 }
 
+fn default_sidebar_width() -> f32 {
+    318.0
+}
+
+fn default_tree_pane_height() -> f32 {
+    248.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
@@ -76,6 +84,12 @@ pub struct RelaySettings {
     pub exclude_sensitive_by_default: bool,
     pub window_width: f32,
     pub window_height: f32,
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: f32,
+    #[serde(default = "default_tree_pane_height")]
+    pub tree_pane_height: f32,
+    #[serde(default)]
+    pub preview_word_wrap: bool,
     pub filter_kind: String,
     pub selected_item_id: Option<String>,
 }
@@ -94,6 +108,9 @@ impl Default for RelaySettings {
             exclude_sensitive_by_default: true,
             window_width: 960.0,
             window_height: 660.0,
+            sidebar_width: default_sidebar_width(),
+            tree_pane_height: default_tree_pane_height(),
+            preview_word_wrap: false,
             filter_kind: "all".to_string(),
             selected_item_id: None,
         }

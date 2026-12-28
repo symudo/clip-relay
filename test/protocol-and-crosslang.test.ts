@@ -6,7 +6,7 @@ import * as zlib from 'node:zlib'
 import { resolveSiteAdapter } from '../browser-extension/src/content/adapters/registry'
 import { buildChannelOrder } from '../browser-extension/src/content/delivery'
 import { buildRestoreAttachments } from '../browser-extension/src/shared/archiveRestore'
-import { sanitizeSettings } from '../browser-extension/src/shared/settings'
+import { loadSettings, sanitizeSettings, saveSettings } from '../browser-extension/src/shared/settings'
 import {
   ArchivePartReassembler,
   decodeSinglePartArchive,
@@ -247,5 +247,41 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.ok(mdText.includes('`app/b/logo.png` → 附件 `app__b__logo.png`'))
     assert.equal(restored.attachments[1].fileName, 'logo.png')
     assert.equal(restored.attachments[2].fileName, 'app__b__logo.png')
+  })
+
+  it('persists and reloads browser extension settings via chrome.storage.local callback API', async () => {
+    const store: Record<string, unknown> = {}
+    const prevChrome = (globalThis as any).chrome
+    ;(globalThis as any).chrome = {
+      runtime: {},
+      storage: {
+        local: {
+          get(key: string, cb: (items: Record<string, unknown>) => void) {
+            cb({ [key]: store[key] })
+          },
+          set(obj: Record<string, unknown>, cb: () => void) {
+            Object.assign(store, obj)
+            cb()
+          }
+        }
+      }
+    }
+    try {
+      await saveSettings({
+        restoreMode: 'hybrid_md',
+        uploadMode: 'paste',
+        longTextThreshold: 9500,
+        autoInterceptLongText: false,
+        excludeSensitiveByDefault: false
+      })
+      const reloaded = await loadSettings()
+      assert.equal(reloaded.restoreMode, 'hybrid_md')
+      assert.equal(reloaded.uploadMode, 'paste')
+      assert.equal(reloaded.longTextThreshold, 9500)
+      assert.equal(reloaded.autoInterceptLongText, false)
+      assert.equal(reloaded.excludeSensitiveByDefault, false)
+    } finally {
+      ;(globalThis as any).chrome = prevChrome
+    }
   })
 })

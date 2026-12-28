@@ -25,7 +25,7 @@ pub fn zinc_light() -> Theme {
         success_foreground: Color::hex(0xffffff),
         warning: Color::hex(0xb45309),
         warning_foreground: Color::hex(0xffffff),
-        ring: Color::hex(0x18181b),
+        ring: Color::hex(0x18181b).alpha(0.16),
         selection: Color::hex(0x18181b).alpha(0.16),
         font_size: 13.0,
         font_size_sm: 11.5,
@@ -68,7 +68,7 @@ pub fn zinc_dark() -> Theme {
         success_foreground: Color::hex(0x052e16),
         warning: Color::hex(0xfbbf24),
         warning_foreground: Color::hex(0x18181b),
-        ring: Color::hex(0xd4d4d8),
+        ring: Color::hex(0xd4d4d8).alpha(0.22),
         selection: Color::hex(0xfafafa).alpha(0.22),
         font_size: 13.0,
         font_size_sm: 11.5,
@@ -101,14 +101,17 @@ pub fn appearance_from_mode(mode: Option<&str>, dark_mode_fallback: bool) -> App
     }
 }
 
-/// 语义柔色与高亮调色板（对齐 Tauri 版 `--emerald-*` / `--amber-*` / `--red-*` / `--tok-*`）
+/// 语义柔色调色板（对齐 Tauri 版；暗色下全部使用预混合不透明实色，彻底杜绝 Color::mix 跨 alpha 悬停闪烁）
 #[derive(Debug, Clone, Copy)]
 pub struct SemanticPalette {
     pub emerald_bg: Color,
     pub emerald_border: Color,
     pub emerald_fg: Color,
+    pub amber_bg: Color,
+    pub amber_border: Color,
     pub amber_fg: Color,
     pub red_bg: Color,
+    pub red_hover: Color,
     pub red_border: Color,
     pub red_fg: Color,
     pub sidebar_bg: Color,
@@ -119,12 +122,15 @@ impl SemanticPalette {
     pub fn for_theme(theme: &Theme) -> Self {
         if theme.is_dark() {
             Self {
-                emerald_bg: Color::hex(0x10b981).alpha(0.14),
-                emerald_border: Color::hex(0x10b981).alpha(0.32),
+                emerald_bg: Color::hex(0x0d2620),
+                emerald_border: Color::hex(0x164e3e),
                 emerald_fg: Color::hex(0x34d399),
+                amber_bg: Color::hex(0x282112),
+                amber_border: Color::hex(0x5c4617),
                 amber_fg: Color::hex(0xfbbf24),
-                red_bg: Color::hex(0xef4444).alpha(0.14),
-                red_border: Color::hex(0xef4444).alpha(0.34),
+                red_bg: Color::hex(0x2a1215),
+                red_hover: Color::hex(0x3c181d),
+                red_border: Color::hex(0x5b1f24),
                 red_fg: Color::hex(0xf87171),
                 sidebar_bg: Color::hex(0x111113),
                 card_bg: Color::hex(0x09090b),
@@ -134,46 +140,15 @@ impl SemanticPalette {
                 emerald_bg: Color::hex(0xecfdf5),
                 emerald_border: Color::hex(0xa7f3d0),
                 emerald_fg: Color::hex(0x047857),
+                amber_bg: Color::hex(0xfffbeb),
+                amber_border: Color::hex(0xfde68a),
                 amber_fg: Color::hex(0xb45309),
                 red_bg: Color::hex(0xfef2f2),
+                red_hover: Color::hex(0xfee2e2),
                 red_border: Color::hex(0xfecaca),
                 red_fg: Color::hex(0xb91c1c),
                 sidebar_bg: Color::hex(0xfafafa),
                 card_bg: Color::hex(0xffffff),
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SyntaxPalette {
-    pub comment: Color,
-    pub string: Color,
-    pub keyword: Color,
-    pub type_name: Color,
-    pub number: Color,
-    pub normal: Color,
-}
-
-impl SyntaxPalette {
-    pub fn for_theme(theme: &Theme) -> Self {
-        if theme.is_dark() {
-            Self {
-                comment: Color::hex(0x71717a),
-                string: Color::hex(0x34d399),
-                keyword: Color::hex(0xc084fc),
-                type_name: Color::hex(0x38bdf8),
-                number: Color::hex(0xfbbf24),
-                normal: theme.foreground,
-            }
-        } else {
-            Self {
-                comment: Color::hex(0x71717a),
-                string: Color::hex(0x047857),
-                keyword: Color::hex(0x7c3aed),
-                type_name: Color::hex(0x0369a1),
-                number: Color::hex(0xb45309),
-                normal: theme.foreground,
             }
         }
     }

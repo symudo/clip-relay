@@ -45,8 +45,10 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 try {
-                    val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB().let { if (it <= 0) 50 else it }
-                    val maxBytes = maxSizeMB.toLong() * 1024L * 1024L
+                    val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
+                    val enforceLimit = maxSizeMB > 0
+                    val maxArchiveBytes = if (enforceLimit) maxSizeMB.toLong() * 1024L * 1024L else Long.MAX_VALUE
+                    val rawScanLimit = if (enforceLimit) maxArchiveBytes.coerceAtMost(Long.MAX_VALUE / 4) * 4 else Long.MAX_VALUE
                     var runningBytes = 0L
 
                     val wholeFiles = LinkedHashMap<String, ByteArray>()
@@ -62,7 +64,8 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                             runningBytes += body.toByteArray(StandardCharsets.UTF_8).size
                             snippets.getOrPut(rel) { mutableListOf() }.add(body)
                         } else {
-                            val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file, maxBytes - runningBytes)
+                            val remaining = if (enforceLimit) (rawScanLimit - runningBytes).coerceAtLeast(0L) else Long.MAX_VALUE
+                            val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file, remaining)
                             if (bytes === CopyAsArchiveAction.SIZE_LIMIT_EXCEEDED) {
                                 CopyAsArchiveAction.notify(
                                     project,
@@ -75,7 +78,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                             runningBytes += bytes.size
                             wholeFiles[rel] = bytes
                         }
-                        if (runningBytes > maxBytes) {
+                        if (enforceLimit && runningBytes > rawScanLimit) {
                             CopyAsArchiveAction.notify(
                                 project,
                                 BlockClipBundle.message("notification.error.too.large", maxSizeMB),
@@ -106,6 +109,14 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
 
                     val output = ArchiveEnvelopePacker.packToEnvelope(entries, "${project.name}_stack.zip") {
                         indicator.checkCanceled()
+                    }
+                    if (enforceLimit && output.zipBytes.size.toLong() > maxArchiveBytes) {
+                        CopyAsArchiveAction.notify(
+                            project,
+                            BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                            NotificationType.WARNING
+                        )
+                        return
                     }
                     if (project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))

@@ -89,7 +89,8 @@ pub struct PreviewLoaded {
     pub item_id: String,
     pub entry_path: String,
     pub is_image: bool,
-    pub text_lines: Vec<String>,
+    pub text: String,
+    pub line_count: usize,
     pub bitmap: Option<Bitmap>,
     pub image_dims: Option<(u32, u32)>,
     pub lang: String,
@@ -631,7 +632,8 @@ pub fn spawn_load_preview(
                     item_id,
                     entry_path,
                     is_image: true,
-                    text_lines: Vec::new(),
+                    text: String::new(),
+                    line_count: 0,
                     bitmap,
                     image_dims,
                     lang: loaded.lang,
@@ -639,33 +641,38 @@ pub fn spawn_load_preview(
                 });
             }
             if loaded.is_binary {
+                let notice = format!(
+                    "二进制文件（{}），不支持文本预览。\n该文件原始字节已无损保存在归档中，发送给 AI 或「另存为」时将原样还原。",
+                    loaded.mime
+                );
                 return Ok(PreviewLoaded {
                     seq,
                     item_id,
                     entry_path: entry_path.clone(),
                     is_image: false,
-                    text_lines: vec![
-                        format!("二进制文件（{}），不支持文本预览。", loaded.mime),
-                        "该文件原始字节已无损保存在归档中，发送给 AI 或「另存为」时将原样还原。".to_string(),
-                    ],
+                    text: notice,
+                    line_count: 2,
                     bitmap: None,
                     image_dims: None,
                     lang: "plaintext".to_string(),
                     truncated: false,
                 });
             }
-            let (text, cut) = truncate_utf8_preview(&loaded.bytes, MAX_TEXT_PREVIEW_BYTES);
+            let (raw_text, cut) = truncate_utf8_preview(&loaded.bytes, MAX_TEXT_PREVIEW_BYTES);
             let truncated = loaded.truncated || cut;
-            let text_lines = text
-                .split('\n')
-                .map(|l| l.trim_end_matches('\r').to_string())
-                .collect();
+            let text = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+            let line_count = if text.is_empty() {
+                0
+            } else {
+                text.bytes().filter(|&b| b == b'\n').count() + 1
+            };
             Ok(PreviewLoaded {
                 seq,
                 item_id,
                 entry_path,
                 is_image: false,
-                text_lines,
+                text,
+                line_count,
                 bitmap: None,
                 image_dims: None,
                 lang: loaded.lang,

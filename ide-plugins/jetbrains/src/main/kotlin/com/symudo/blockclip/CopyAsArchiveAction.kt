@@ -66,15 +66,19 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                         return
                     }
 
-                    val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB().let { if (it <= 0) 50 else it }
-                    val maxBytes = maxSizeMB.toLong() * 1024L * 1024L
+                    val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
+                    val enforceLimit = maxSizeMB > 0
+                    val maxArchiveBytes = if (enforceLimit) maxSizeMB.toLong() * 1024L * 1024L else Long.MAX_VALUE
+                    // Allow up to 4x raw bytes during filtered scan (code compresses ~75-85%), enforce exact cap on packed ZIP
+                    val rawScanLimit = if (enforceLimit) maxArchiveBytes.coerceAtMost(Long.MAX_VALUE / 4) * 4 else Long.MAX_VALUE
                     var runningBytes = 0L
                     val entries = mutableListOf<ArchivePackEntry>()
 
                     for (vf in collected) {
                         indicator.checkCanceled()
                         val relPath = MarkdownFormatter.getRelativePath(vf, project)
-                        val bytes = readBytesDirtyFirst(vf, maxBytes - runningBytes)
+                        val remaining = if (enforceLimit) (rawScanLimit - runningBytes).coerceAtLeast(0L) else Long.MAX_VALUE
+                        val bytes = readBytesDirtyFirst(vf, remaining)
                         if (bytes === SIZE_LIMIT_EXCEEDED) {
                             notify(
                                 project,
@@ -85,7 +89,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                         }
                         if (bytes == null) continue
                         runningBytes += bytes.size
-                        if (runningBytes > maxBytes) {
+                        if (enforceLimit && runningBytes > rawScanLimit) {
                             notify(
                                 project,
                                 BlockClipBundle.message("notification.error.too.large", maxSizeMB),
@@ -103,6 +107,14 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
 
                     val output = ArchiveEnvelopePacker.packToEnvelope(entries, "$archiveBase.zip") {
                         indicator.checkCanceled()
+                    }
+                    if (enforceLimit && output.zipBytes.size.toLong() > maxArchiveBytes) {
+                        notify(
+                            project,
+                            BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                            NotificationType.WARNING
+                        )
+                        return
                     }
                     if (project != null && project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))

@@ -202,7 +202,7 @@
     "configuration": {
       "title": "ClipRelay",
       "properties": {
-        "blockClip.maxContentSizeMB": {
+        "clipRelay.maxContentSizeMB": {
           "type": "number",
           "default": 50,
           "minimum": 0,

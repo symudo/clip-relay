@@ -468,4 +468,23 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     let (head, was_cut) = extract_zip_entry_limited(&zip_bytes, "big.log", 256).unwrap();
     assert!(was_cut);
     assert_eq!(head.len(), 256);
+
+    // Folder without `.git` must still strictly obey `.gitignore` before enforcing size limits
+    let proj_dir = tmp.path().join("no_git_project");
+    std::fs::create_dir_all(proj_dir.join("ignored_cache")).unwrap();
+    std::fs::write(proj_dir.join(".gitignore"), "ignored_cache/\n*.giant\n").unwrap();
+    std::fs::write(proj_dir.join("main.rs"), "fn main() { println!(\"ok\"); }\n").unwrap();
+    // Write a 2 MB ignored artifact while max_archive_mb is capped at 1 MB
+    std::fs::write(proj_dir.join("ignored_cache/huge.bin"), vec![0x5au8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(proj_dir.join("dump.giant"), vec![0x7fu8; 2 * 1024 * 1024]).unwrap();
+
+    let tight = RelaySettings {
+        max_archive_mb: 1,
+        ..RelaySettings::default()
+    };
+    let (ingested, _) = ingest_paths(&mut db, &[proj_dir], &tight)
+        .expect("ignored huge files must be excluded before size limit check");
+    assert!(ingested.manifest.iter().any(|m| m.path.ends_with("main.rs")));
+    assert!(!ingested.manifest.iter().any(|m| m.path.contains("huge.bin")));
+    assert!(!ingested.manifest.iter().any(|m| m.path.contains("dump.giant")));
 }

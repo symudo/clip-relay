@@ -1,8 +1,8 @@
 {
   "extension.description": "Copy files, folders, images, and mixed Clip Stack as Markdown or lossless CR-ARCHIVE-V1 full archives for ClipRelay.",
-  "command.copySelection": "BlockClip: Copy Selected Code",
-  "command.copyCode": "BlockClip: Copy Code",
-  "command.copyFolderCode": "BlockClip: Copy Folder Code",
+  "command.copySelection": "ClipRelay: Copy Selected Code",
+  "command.copyCode": "ClipRelay: Copy Code",
+  "command.copyFolderCode": "ClipRelay: Copy Folder Code",
   "command.copyAsArchive": "ClipRelay: Copy as Full Archive (with Images/Binaries)",
   "command.addSelectionToStack": "Add Selection to Clip Stack",
   "command.addToStack": "Add to Clip Stack",
@@ -12,6 +12,6 @@
   "command.popFromStack": "Pop Last Item",
   "command.removeFromStack": "Remove from Clip Stack",
   "command.clearStack": "Clear Entire Clip Stack",
-  "submenu.clipStack": "Clip Stack",
+  "submenu.clipStack": "ClipRelay Stack",
   "config.maxContentSizeMB.description": "Maximum content/archive size in MB (0 = unlimited, default: 50)."
 }

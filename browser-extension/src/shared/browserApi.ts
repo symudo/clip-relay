@@ -1,36 +1,97 @@
-const hasPromiseBrowserApi = typeof (globalThis as any).browser !== 'undefined'
+function getRawBrowser(): any {
+  return (globalThis as any).browser
+}
 
-export const extApi: any = hasPromiseBrowserApi ? (globalThis as any).browser : (globalThis as any).chrome
+function getRawChrome(): any {
+  return (globalThis as any).chrome
+}
+
+const hasPromiseBrowserApi = typeof getRawBrowser()?.runtime?.sendMessage === 'function'
+
+export const extApi: any = hasPromiseBrowserApi ? getRawBrowser() : getRawChrome()
 
 export const isFirefoxRuntime = (): boolean =>
-  hasPromiseBrowserApi && typeof (globalThis as any).browser?.sidebarAction !== 'undefined'
+  typeof getRawBrowser()?.runtime?.sendMessage === 'function' && typeof getRawBrowser()?.sidebarAction !== 'undefined'
+
+function getStorageLocal(): { area: any; isPromiseApi: boolean } {
+  const b = getRawBrowser()
+  if (typeof b?.storage?.local?.get === 'function' && typeof b?.runtime?.sendMessage === 'function') {
+    return { area: b.storage.local, isPromiseApi: true }
+  }
+  const c = getRawChrome()
+  if (typeof c?.storage?.local?.get === 'function') {
+    return { area: c.storage.local, isPromiseApi: false }
+  }
+  return { area: extApi?.storage?.local, isPromiseApi: hasPromiseBrowserApi }
+}
 
 export async function storageGet<T>(key: string): Promise<T | undefined> {
-  try {
-    if (hasPromiseBrowserApi) {
-      const items = await extApi?.storage?.local?.get(key)
-      return items?.[key] as T | undefined
-    }
-    return await new Promise<T | undefined>((resolve) => {
-      extApi?.storage?.local?.get(key, (items: Record<string, unknown>) => {
+  const { area, isPromiseApi } = getStorageLocal()
+  if (!area || typeof area.get !== 'function') return undefined
+  return await new Promise<T | undefined>((resolve) => {
+    try {
+      let settled = false
+      const done = (items: Record<string, unknown> | undefined) => {
+        if (settled) return
+        settled = true
         resolve(items?.[key] as T | undefined)
+      }
+      if (isPromiseApi) {
+        Promise.resolve(area.get(key))
+          .then((items) => done(items))
+          .catch(() => done(undefined))
+        return
+      }
+      const maybePromise = area.get(key, (items: Record<string, unknown>) => {
+        if (getRawChrome()?.runtime?.lastError) {
+          done(undefined)
+        } else {
+          done(items)
+        }
       })
-    })
-  } catch {
-    return undefined
-  }
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then((items: Record<string, unknown>) => done(items)).catch(() => done(undefined))
+      }
+    } catch {
+      resolve(undefined)
+    }
+  })
 }
 
 export async function storageSet(key: string, value: unknown): Promise<void> {
-  try {
-    if (hasPromiseBrowserApi) {
-      await extApi?.storage?.local?.set({ [key]: value })
-      return
+  const { area, isPromiseApi } = getStorageLocal()
+  if (!area || typeof area.set !== 'function') {
+    throw new Error('Extension storage.local API is unavailable')
+  }
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const ok = () => {
+      if (settled) return
+      settled = true
+      resolve()
     }
-    await new Promise<void>((resolve) => {
-      extApi?.storage?.local?.set({ [key]: value }, () => resolve())
-    })
-  } catch {}
+    const fail = (err: unknown) => {
+      if (settled) return
+      settled = true
+      reject(err instanceof Error ? err : new Error(String(err)))
+    }
+    try {
+      if (isPromiseApi) {
+        Promise.resolve(area.set({ [key]: value })).then(ok, fail)
+        return
+      }
+      const maybePromise = area.set({ [key]: value }, () => {
+        const lastErr = getRawChrome()?.runtime?.lastError
+        if (lastErr) fail(lastErr.message || String(lastErr))
+        else ok()
+      })
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(ok, fail)
+      }
+    } catch (err) {
+      fail(err)
+    }
+  })
 }
 
 export async function queryActiveTab(): Promise<{ id?: number; url?: string; title?: string } | null> {

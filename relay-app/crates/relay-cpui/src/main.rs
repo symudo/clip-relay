@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(test)]
 mod highlight;
 mod theme;
 mod tree;
@@ -10,22 +11,21 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Locale, Options,
     Shortcut, Style, Ui, Waker, Window,
 };
-use highlight::{tokenize_code_line, TokenKind};
 use relay_core::protocol::{format_bytes, is_image_path, sanitize_suggested_filename};
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use theme::{appearance_from_mode, zinc_dark, zinc_light, SemanticPalette, SyntaxPalette};
+use theme::{appearance_from_mode, zinc_dark, zinc_light, SemanticPalette};
 use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow, FlatTreeRowKind};
 use worker::{
-    decode_bitmap_from_bytes, persist_pinned_async, persist_unchecked_async,
-    spawn_auto_capture_thread, spawn_clear_unpinned, spawn_copy_native, spawn_copy_part,
-    spawn_delete_item, spawn_export_ai, spawn_ingest_clipboard, spawn_ingest_paths,
-    spawn_load_preview, spawn_save_item, spawn_save_settings, toggle_dir_unchecked, AppEvent,
-    PreviewLoaded, SharedCore, SnapshotPayload,
+    persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
+    spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_preview, spawn_save_item,
+    spawn_save_settings, toggle_dir_unchecked, AppEvent, PreviewLoaded, SharedCore,
+    SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -174,7 +174,6 @@ struct ClipRelayApp {
 
     // Caches
     app_logo: Option<Bitmap>,
-    thumb_cache: HashMap<String, Bitmap>,
     items_version: u64,
     filter_cache_sig: (FilterKind, String, u64),
     cached_filtered_indices: Vec<usize>,
@@ -187,6 +186,7 @@ struct ClipRelayApp {
     preview_seq: u64,
     active_preview: Option<PreviewLoaded>,
     image_actual_size: bool,
+    preview_word_wrap: bool,
 
     // Status, feedback & modals
     multipart: Option<MultipartState>,
@@ -223,6 +223,10 @@ impl ClipRelayApp {
             .filter(|id| items.iter().any(|it| it.id == *id))
             .or_else(|| items.first().map(|it| it.id.clone()));
 
+        let sidebar_width = initial_settings.sidebar_width.clamp(256.0, 460.0);
+        let tree_pane_height = initial_settings.tree_pane_height.clamp(130.0, 520.0);
+        let preview_word_wrap = initial_settings.preview_word_wrap;
+
         let mut app = Self {
             core,
             tx,
@@ -243,11 +247,10 @@ impl ClipRelayApp {
             search_query: String::new(),
             tree_filter: String::new(),
             collapsed_dirs: HashSet::new(),
-            sidebar_width: 318.0,
-            tree_pane_height: 248.0,
+            sidebar_width,
+            tree_pane_height,
             latest_normal_size: None,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
-            thumb_cache: HashMap::new(),
             items_version: 0,
             filter_cache_sig: (FilterKind::All, String::new(), u64::MAX),
             cached_filtered_indices: Vec::new(),
@@ -258,6 +261,7 @@ impl ClipRelayApp {
             preview_seq: 0,
             active_preview: None,
             image_actual_size: false,
+            preview_word_wrap,
             multipart: None,
             status_text: "就绪 · 按 Ctrl+V 粘贴入站，按 Enter 复制送入 AI".to_string(),
             status_is_error: false,
@@ -270,7 +274,6 @@ impl ClipRelayApp {
             open_settings_requested: false,
             scroll_to_selected: true,
         };
-        app.sync_thumb_cache();
         app.request_default_preview_for_selected();
         app
     }
@@ -282,25 +285,6 @@ impl ClipRelayApp {
 
     fn count_for_filter(&self, filter: FilterKind) -> usize {
         self.items.iter().filter(|it| filter.matches(it)).count()
-    }
-
-    fn sync_thumb_cache(&mut self) {
-        let active_shas: HashSet<String> = self
-            .items
-            .iter()
-            .filter(|it| it.thumb_png.is_some())
-            .map(|it| it.blob_sha256.clone())
-            .collect();
-        self.thumb_cache.retain(|k, _| active_shas.contains(k));
-        for item in &self.items {
-            if let Some(png) = &item.thumb_png {
-                if !self.thumb_cache.contains_key(&item.blob_sha256) {
-                    if let Some((bmp, _)) = decode_bitmap_from_bytes(png) {
-                        self.thumb_cache.insert(item.blob_sha256.clone(), bmp);
-                    }
-                }
-            }
-        }
     }
 
     fn ensure_filtered_cache(&mut self) {
@@ -432,7 +416,6 @@ impl ClipRelayApp {
         self.stats = snap.stats;
         self.items_version = self.items_version.wrapping_add(1);
         self.tree_version = self.tree_version.wrapping_add(1);
-        self.sync_thumb_cache();
 
         let valid_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
 
@@ -613,6 +596,9 @@ impl ClipRelayApp {
             s.window_width = w;
             s.window_height = h;
         }
+        s.sidebar_width = self.sidebar_width.clamp(256.0, 460.0);
+        s.tree_pane_height = self.tree_pane_height.clamp(130.0, 520.0);
+        s.preview_word_wrap = self.preview_word_wrap;
         s.theme_mode = Some(self.theme_choice.as_str().to_string());
         s.dark_mode = self.theme_choice != ThemeChoice::Light;
         s.filter_kind = self.filter_kind.as_str().to_string();
@@ -724,13 +710,12 @@ impl ClipRelayApp {
 
                 ui.spacer();
 
-                // Right utility controls (larger, clearer hit targets)
+                // Right utility controls (no overlapping tooltip on dropdown trigger so menu never clips white edge)
                 let add_btn = ui
                     .button("添加")
                     .icon(IconName::Plus)
                     .icon_end(IconName::ChevronDown)
                     .outline()
-                    .tooltip("从本地磁盘添加文件夹或文件")
                     .response();
                 ui.dropdown_menu(&add_btn).children(|ui| {
                     if ui
@@ -1066,7 +1051,7 @@ impl ClipRelayApp {
                                 self.selected_id.as_deref() == Some(item.id.as_str());
                             let is_checked = self.checked_ids.contains(&item.id);
                             let card_bg = if is_selected { t.muted } else { sem.card_bg };
-                            let card_border = if is_selected { t.ring } else { t.border };
+                            let card_border = if is_selected { t.border_strong } else { t.border };
                             let indicator_color = if is_selected {
                                 t.accent
                             } else {
@@ -1117,24 +1102,18 @@ impl ClipRelayApp {
                                                 action_toggle_check = Some(item.id.clone());
                                             }
 
-                                            // Thumbnail or kind icon box
-                                            if let Some(bmp) =
-                                                self.thumb_cache.get(&item.blob_sha256)
-                                            {
-                                                ui.image(bmp).size(36, 36);
-                                            } else {
-                                                ui.row()
-                                                    .size(36, 36)
-                                                    .center()
-                                                    .bg(t.muted)
-                                                    .border(1, t.border)
-                                                    .rounded_sm()
-                                                    .children(|ui| {
-                                                        ui.icon(kind_icon(item.kind))
-                                                            .size(16)
-                                                            .text_color(t.foreground);
-                                                    });
-                                            }
+                                            // Fixed type icon box (fast, consistent, no thumbnail decoding overhead)
+                                            ui.row()
+                                                .size(36, 36)
+                                                .center()
+                                                .bg(t.muted)
+                                                .border(1, t.border)
+                                                .rounded_sm()
+                                                .children(|ui| {
+                                                    ui.icon(kind_icon(item.kind))
+                                                        .size(16)
+                                                        .text_color(t.foreground);
+                                                });
 
                                             // Title & subtitle
                                             ui.column().w_fill().gap(3).children(|ui| {
@@ -1173,12 +1152,12 @@ impl ClipRelayApp {
                                                 }
 
                                                 let pin_bg = if item.pinned {
-                                                    sem.amber_fg.alpha(0.14)
+                                                    sem.amber_bg
                                                 } else {
                                                     t.background
                                                 };
                                                 let pin_border = if item.pinned {
-                                                    sem.amber_fg.alpha(0.45)
+                                                    sem.amber_border
                                                 } else {
                                                     t.border
                                                 };
@@ -1633,13 +1612,13 @@ impl ClipRelayApp {
                             })
                             .second(|ui| {
                                 ui.column().fill().pt(4).children(|ui| {
-                                    self.render_preview_card(ui);
+                                    self.render_preview_card(ui, any_input_focused);
                                 });
                             });
                         self.tree_pane_height = pane_h;
                     }
                     ItemKind::Image | ItemKind::Text => {
-                        self.render_preview_card(ui);
+                        self.render_preview_card(ui, any_input_focused);
                     }
                     ItemKind::File => {
                         ui.column().fill().children(|ui| {
@@ -1751,7 +1730,7 @@ impl ClipRelayApp {
                                     .bg(sem.red_bg)
                                     .border(1, sem.red_border)
                                     .rounded_sm()
-                                    .hover(|s| s.bg(t.danger.alpha(0.22)))
+                                    .hover(|s| s.bg(sem.red_hover))
                                     .children_with_response(|ui| {
                                         ui.icon(IconName::Shield)
                                             .size(12)
@@ -1962,10 +1941,11 @@ impl ClipRelayApp {
         }
     }
 
-    /// 预览区独立圆角卡片（代码高亮可划词复制 / 图片自适应与原图切换）
-    fn render_preview_card(&mut self, ui: &mut Ui<'_>) {
+    /// 预览区独立圆角卡片（原生只读多行编辑框：支持跨任意多行自由选择、Ctrl+A/C、自动换行与横向滚动一键切换 / 图片缩放）
+    fn render_preview_card(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
+        let mut toggle_wrap = false;
 
         ui.column()
             .fill()
@@ -1973,7 +1953,7 @@ impl ClipRelayApp {
             .border(1, t.border)
             .rounded_lg()
             .children(|ui| {
-                let Some(p) = &self.active_preview else {
+                let Some(p) = self.active_preview.as_ref() else {
                     ui.column().fill().center().p(16).children(|ui| {
                         ui.text("点击上方目录树中的任意文件即可实时预览代码或图片")
                             .text_sm()
@@ -1987,7 +1967,7 @@ impl ClipRelayApp {
                 let lang = p.lang.clone();
                 let truncated = p.truncated;
                 let dims = p.image_dims;
-                let line_count = p.text_lines.len();
+                let line_count = p.line_count;
 
                 // Preview card header
                 ui.row()
@@ -2043,6 +2023,17 @@ impl ClipRelayApp {
                                 .text_sm()
                                 .muted()
                                 .tabular_nums(true);
+                            let wrap_btn = if self.preview_word_wrap {
+                                ui.button("自动换行").primary().small()
+                            } else {
+                                ui.button("自动换行").outline().small()
+                            };
+                            if wrap_btn
+                                .tooltip("切换自动换行 / 横向滚动（支持跨行拖选与 Ctrl+A 全选复制）")
+                                .clicked()
+                            {
+                                toggle_wrap = true;
+                            }
                         }
                     });
                 ui.separator();
@@ -2079,12 +2070,6 @@ impl ClipRelayApp {
                         });
                     }
                 } else {
-                    let palette = SyntaxPalette::for_theme(&t);
-                    let lines = &self.active_preview.as_ref().unwrap().text_lines;
-                    let highlight_enabled = lines.len() <= 1500;
-                    let ln_digits = lines.len().max(1).to_string().len().max(3);
-                    let ln_width = (ln_digits as f32) * 8.0 + 16.0;
-
                     if truncated {
                         ui.row()
                             .w_fill()
@@ -2099,62 +2084,32 @@ impl ClipRelayApp {
                         ui.separator();
                     }
 
-                    ui.list(lines.len())
-                        .row_height(20.0)
-                        .fill()
-                        .show(|ui, idx| {
-                            let line_str = &lines[idx];
-                            ui.row()
+                    let word_wrap = self.preview_word_wrap;
+                    if let Some(preview_mut) = self.active_preview.as_mut() {
+                        ui.column().fill().p(6).children(|ui| {
+                            let mut area = ui
+                                .textarea(&mut preview_mut.text)
+                                .read_only()
+                                .mono()
+                                .unframed()
                                 .w_fill()
-                                .h(20)
-                                .px(10)
-                                .gap(10)
-                                .items_center()
-                                .children(|ui| {
-                                    ui.text(format!("{}", idx + 1))
-                                        .mono()
-                                        .text_sm()
-                                        .muted()
-                                        .tabular_nums(true)
-                                        .w(ln_width);
-                                    if highlight_enabled {
-                                        ui.rich_text::<()>(|rt| {
-                                            if line_str.is_empty() {
-                                                rt.text(" ").mono();
-                                            } else {
-                                                for (seg, kind) in
-                                                    tokenize_code_line(line_str, &lang)
-                                                {
-                                                    let color = match kind {
-                                                        TokenKind::Comment => palette.comment,
-                                                        TokenKind::String => palette.string,
-                                                        TokenKind::Keyword => palette.keyword,
-                                                        TokenKind::TypeName => palette.type_name,
-                                                        TokenKind::Number => palette.number,
-                                                        TokenKind::Normal => palette.normal,
-                                                    };
-                                                    rt.text(seg).mono().text_color(color);
-                                                }
-                                            }
-                                        })
-                                        .text_size(12.0)
-                                        .selectable()
-                                        .w_fill();
-                                    } else {
-                                        ui.text(if line_str.is_empty() {
-                                            " "
-                                        } else {
-                                            line_str
-                                        })
-                                        .mono()
-                                        .text_size(12.0)
-                                        .selectable()
-                                        .w_fill();
-                                    }
-                                });
+                                .h_fill();
+                            if !word_wrap {
+                                area = area.no_wrap();
+                            }
+                            let resp = area.response();
+                            if resp.focused() {
+                                *any_input_focused = true;
+                            }
                         });
+                    }
                 }
             });
+
+        if toggle_wrap {
+            self.preview_word_wrap = !self.preview_word_wrap;
+            self.save_settings_async(false);
+        }
     }
 
     fn render_status_bar(&self, ui: &mut Ui<'_>) {
@@ -2701,18 +2656,27 @@ mod tests {
         assert_eq!(loc.increase, "增加");
         assert_eq!(loc.copy, "复制");
 
-        // Clean shutdown must persist selected_item_id and leave a single compact DB file
+        // Clean shutdown must persist selected_item_id, pane ratios, and wrap mode
         app.latest_normal_size = Some((1060.0, 680.0));
+        app.sidebar_width = 360.0;
+        app.tree_pane_height = 310.0;
+        app.preview_word_wrap = true;
         app.core.close_cleanly(app.current_persisted_settings());
         assert!(!tmp.path().join("cpui_test.db-wal").exists());
         assert!(!tmp.path().join("cpui_test.db-shm").exists());
 
-        // Reopen DB & app -> previously selected item must be restored!
+        // Reopen DB & app -> previously selected item and layout ratios must be restored!
         let db2 = RelayDb::open_path(&db_path).expect("reopen db");
         let s2 = db2.load_settings();
         assert_eq!(s2.selected_item_id.as_deref(), Some(new_id.as_str()));
+        assert!((s2.sidebar_width - 360.0).abs() < 0.1);
+        assert!((s2.tree_pane_height - 310.0).abs() < 0.1);
+        assert!(s2.preview_word_wrap);
         let core2 = SharedCore::new(db_path, db2, false);
         let app2 = ClipRelayApp::new(core2, s2);
         assert_eq!(app2.selected_id.as_deref(), Some(new_id.as_str()));
+        assert!((app2.sidebar_width - 360.0).abs() < 0.1);
+        assert!((app2.tree_pane_height - 310.0).abs() < 0.1);
+        assert!(app2.preview_word_wrap);
     }
 }

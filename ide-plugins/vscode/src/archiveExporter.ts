@@ -72,13 +72,17 @@ export async function exportUrisAsArchiveEnvelope(
   const seen = new Set<string>()
   let runningRaw = 0
   let mediaCount = 0
-  const overflowMsg = `归档原始体积超过上限 ${formatBytes(maxBytes)}，请减少文件或调大设置上限`
+  const enforceLimit = maxBytes > 0
+  // Allow up to 4x raw bytes during filtered scan (code compresses ~75-85%); strictly enforce maxBytes on final ZIP
+  const scanBudget = enforceLimit ? maxBytes * 4 : Number.MAX_SAFE_INTEGER
+  const overflowMsg = `过滤 .gitignore 后待打包内容超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
 
   for (const uri of uris) {
     if (token?.isCancellationRequested) return null
     const rel = getRelativePathForUri(uri)
     if (!rel || seen.has(rel)) continue
-    const bytes = await readUriBytesDirtyFirst(uri, maxBytes - runningRaw, overflowMsg)
+    const remaining = enforceLimit ? scanBudget - runningRaw : Number.MAX_SAFE_INTEGER
+    const bytes = await readUriBytesDirtyFirst(uri, remaining, overflowMsg)
     if (!bytes) continue
     seen.add(rel)
     runningRaw += bytes.byteLength
@@ -99,6 +103,12 @@ export async function exportUrisAsArchiveEnvelope(
     }
   })
 
+  if (enforceLimit && zip.bytes.byteLength > maxBytes) {
+    throw new Error(
+      `打包后归档体积 ${formatBytes(zip.bytes.byteLength)} 超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
+    )
+  }
+
   if (token?.isCancellationRequested) return null
   const { fileName } = inferArchiveFileName(
     entries.map((e) => e.relativePath),
@@ -109,7 +119,7 @@ export async function exportUrisAsArchiveEnvelope(
     files: zip.fileCount,
     mediaCount,
     // Keep single-part envelope for IDE -> ClipRelay desktop transfer (ClipRelay handles chunking outbound to browser)
-    partRawBytes: Math.max(zip.bytes.byteLength, maxBytes)
+    partRawBytes: Math.max(zip.bytes.byteLength, 64 * 1024)
   })
 
   return {
@@ -130,7 +140,9 @@ export async function exportStackItemsAsArchiveEnvelope(
   const snippetBuckets = new Map<string, string[]>()
   const binaryEntries = new Map<string, Uint8Array>()
   let runningRaw = 0
-  const overflowMsg = `暂存栈总大小超过上限 ${formatBytes(maxBytes)}`
+  const enforceLimit = maxBytes > 0
+  const scanBudget = enforceLimit ? maxBytes * 4 : Number.MAX_SAFE_INTEGER
+  const overflowMsg = `暂存栈总大小超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
 
   for (const item of items) {
     if (token?.isCancellationRequested) return null
@@ -144,11 +156,12 @@ export async function exportStackItemsAsArchiveEnvelope(
       existing.push(text)
       snippetBuckets.set(rel, existing)
       runningRaw += Buffer.byteLength(text, 'utf8')
-      if (runningRaw > maxBytes) {
+      if (enforceLimit && runningRaw > scanBudget) {
         throw new Error(overflowMsg)
       }
     } else {
-      const bytes = await readUriBytesDirtyFirst(item.uri, maxBytes - runningRaw, overflowMsg)
+      const remaining = enforceLimit ? scanBudget - runningRaw : Number.MAX_SAFE_INTEGER
+      const bytes = await readUriBytesDirtyFirst(item.uri, remaining, overflowMsg)
       if (!bytes) continue
       runningRaw += bytes.byteLength
       binaryEntries.set(rel, bytes)
@@ -179,6 +192,12 @@ export async function exportStackItemsAsArchiveEnvelope(
     }
   })
 
+  if (enforceLimit && zip.bytes.byteLength > maxBytes) {
+    throw new Error(
+      `暂存栈打包后体积 ${formatBytes(zip.bytes.byteLength)} 超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
+    )
+  }
+
   if (token?.isCancellationRequested) return null
 
   const { fileName } = inferArchiveFileName(
@@ -189,7 +208,7 @@ export async function exportStackItemsAsArchiveEnvelope(
     name: fileName,
     files: zip.fileCount,
     mediaCount,
-    partRawBytes: Math.max(zip.bytes.byteLength, maxBytes)
+    partRawBytes: Math.max(zip.bytes.byteLength, 64 * 1024)
   })
 
   return {

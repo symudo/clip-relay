@@ -16,7 +16,14 @@ import {
 } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, restoreZipBytesToAttachments } from '../shared/archiveRestore'
 import { sendRuntimeMessage } from '../shared/browserApi'
-import { DEFAULT_SETTINGS, type ExtensionSettings, type RestoreMode, type UploadMode } from '../shared/settings'
+import {
+  DEFAULT_SETTINGS,
+  type ExtensionSettings,
+  loadSettings,
+  type RestoreMode,
+  saveSettings,
+  type UploadMode
+} from '../shared/settings'
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
@@ -721,9 +728,14 @@ function activateTab(tabName: string): void {
 async function syncSettingsToUi(): Promise<void> {
   if (!isDemoMode) {
     try {
-      const res = await sendRuntimeMessage<{ ok: boolean; settings?: ExtensionSettings }>({ type: 'bg:getSettings' })
-      if (res?.settings) settings = res.settings
-    } catch {}
+      // Read directly from extension storage.local (never depends on MV3 service worker wakeup!)
+      settings = await loadSettings()
+    } catch {
+      try {
+        const res = await sendRuntimeMessage<{ ok: boolean; settings?: ExtensionSettings }>({ type: 'bg:getSettings' })
+        if (res?.settings) settings = res.settings
+      } catch {}
+    }
   }
   syncModeUi()
   $<HTMLSelectElement>('set-upload-mode').value = settings.uploadMode
@@ -736,20 +748,29 @@ async function syncSettingsToUi(): Promise<void> {
   $<HTMLSelectElement>('text-ext-select').value = settings.defaultTextExt
 }
 
+let settingsSaveQueue: Promise<void> = Promise.resolve()
+
 async function persistSettings(patch: Partial<ExtensionSettings>): Promise<void> {
   settings = { ...settings, ...patch }
   syncModeUi()
-  if (!isDemoMode) {
-    try {
-      const res = await sendRuntimeMessage<{ ok: boolean; settings?: ExtensionSettings }>({
-        type: 'bg:saveSettings',
-        patch
-      })
-      if (res?.settings) settings = res.settings
-    } catch {}
+  if (isDemoMode) {
+    const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
+    setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
+    return
   }
-  const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
-  setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
+
+  settingsSaveQueue = settingsSaveQueue.then(async () => {
+    try {
+      // Persist directly to storage.local so closing the sidepanel immediately never loses changes
+      settings = await saveSettings(patch)
+      syncModeUi()
+      const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
+      setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
+    } catch (err) {
+      setStatus(`❌ 设置保存失败：${err instanceof Error ? err.message : String(err)}`)
+    }
+  })
+  await settingsSaveQueue
 }
 
 function bindEvents(): void {
@@ -871,8 +892,21 @@ function bindEvents(): void {
   $('set-auto-long').addEventListener('change', (e) => {
     void persistSettings({ autoInterceptLongText: (e.target as HTMLInputElement).checked })
   })
-  $('set-threshold').addEventListener('change', (e) => {
-    void persistSettings({ longTextThreshold: Number((e.target as HTMLInputElement).value) })
+  let thresholdTimer: ReturnType<typeof setTimeout> | null = null
+  const saveThresholdNow = () => {
+    if (thresholdTimer !== null) {
+      clearTimeout(thresholdTimer)
+      thresholdTimer = null
+    }
+    const val = Number($<HTMLInputElement>('set-threshold').value)
+    if (Number.isFinite(val) && val >= 200) {
+      void persistSettings({ longTextThreshold: val })
+    }
+  }
+  $('set-threshold').addEventListener('change', saveThresholdNow)
+  $('set-threshold').addEventListener('input', () => {
+    if (thresholdTimer !== null) clearTimeout(thresholdTimer)
+    thresholdTimer = setTimeout(saveThresholdNow, 250)
   })
   $('set-auto-bc').addEventListener('change', (e) => {
     void persistSettings({ autoInterceptBlockClip: (e.target as HTMLInputElement).checked })
