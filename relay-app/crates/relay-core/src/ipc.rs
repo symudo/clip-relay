@@ -43,9 +43,6 @@ mod platform {
 
     const DEFAULT_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_GracefulQuit_v1";
 
-    struct SendHandle(HANDLE);
-    unsafe impl Send for SendHandle {}
-
     fn encode_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
@@ -104,14 +101,12 @@ mod platform {
             return None;
         }
 
-        let wait_quit = SendHandle(quit_handle);
-        let wait_cancel = SendHandle(cancel_handle);
+        let wait_quit = quit_handle as usize;
+        let wait_cancel = cancel_handle as usize;
         let thread = std::thread::Builder::new()
             .name("clip-relay-quit-listener".to_string())
             .spawn(move || {
-                let SendHandle(q_handle) = wait_quit;
-                let SendHandle(c_handle) = wait_cancel;
-                let handles = [q_handle, c_handle];
+                let handles = [wait_quit as HANDLE, wait_cancel as HANDLE];
                 let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                 if res == WAIT_OBJECT_0 {
                     on_quit();
