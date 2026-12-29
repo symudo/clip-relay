@@ -9,22 +9,25 @@
   --surface-hover: #f7f7f9;
   --text: #1d1d1f;
   --nav-text: #3a3a3c;
-  --muted: #86868b;
+  --muted: #59595e;
   --fill: #f2f2f4;
-  --fill-fg: #6e6e73;
+  --fill-fg: #59595e;
   --border: rgba(0, 0, 0, 0.06);
   --border-strong: rgba(0, 0, 0, 0.11);
-  --accent: #007aff;
-  --accent-hover: #0071e3;
-  --accent-soft: rgba(0, 122, 255, 0.1);
+  --accent: #0062cc;
+  --accent-hover: #0052ab;
+  --accent-bg: #0062cc;
+  --accent-bg-hover: #0052ab;
+  --accent-soft: rgba(0, 98, 204, 0.1);
   --accent-contrast: #ffffff;
-  --focus-ring: rgba(0, 122, 255, 0.3);
-  --focus-ring-strong: rgba(0, 122, 255, 0.55);
-  --selection: rgba(0, 122, 255, 0.18);
+  --focus-ring: rgba(0, 98, 204, 0.3);
+  --focus-ring-strong: rgba(0, 98, 204, 0.55);
+  --selection: rgba(0, 98, 204, 0.18);
   --success-dot: #34c759;
   --success-bg: #e8f7ee;
-  --success-fg: #1e9e4a;
+  --success-fg: #147a38;
   --danger: #d70015;
+  --danger-solid: #d70015;
   --danger-bg: rgba(215, 0, 21, 0.07);
   --danger-border: rgba(215, 0, 21, 0.22);
   --switch-off: #e3e3e8;
@@ -39,7 +42,7 @@
   --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.05);
   --shadow-primary: 0 1px 2px rgba(0, 122, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   --tint-blue-bg: #e9f2ff;
-  --tint-blue-fg: #007aff;
+  --tint-blue-fg: #0062cc;
   --tint-indigo-bg: #eeeeff;
   --tint-indigo-fg: #5856d6;
   --tint-teal-bg: #e6f6f2;
@@ -47,9 +50,9 @@
   --tint-amber-bg: #fff3e0;
   --tint-amber-fg: #b4690e;
   --tint-gray-bg: #f2f2f4;
-  --tint-gray-fg: #6e6e73;
+  --tint-gray-fg: #59595e;
   --tint-green-bg: #e8f7ee;
-  --tint-green-fg: #1e9e4a;
+  --tint-green-fg: #147a38;
   --tint-red-bg: #feecec;
   --tint-red-fg: #d70015;
 }
@@ -66,13 +69,15 @@ html[data-theme="dark"] {
   --surface-hover: #3a3a3c;
   --text: #f5f5f7;
   --nav-text: #e5e5ea;
-  --muted: #98989d;
+  --muted: #b0b0b6;
   --fill: #3a3a3c;
-  --fill-fg: #aeaeb2;
+  --fill-fg: #b8b8be;
   --border: rgba(255, 255, 255, 0.1);
   --border-strong: rgba(255, 255, 255, 0.16);
-  --accent: #0a84ff;
-  --accent-hover: #409cff;
+  --accent: #66b5ff;
+  --accent-hover: #8ac7ff;
+  --accent-bg: #0062cc;
+  --accent-bg-hover: #0052ab;
   --accent-soft: rgba(10, 132, 255, 0.18);
   --accent-contrast: #ffffff;
   --focus-ring: rgba(10, 132, 255, 0.4);
@@ -81,7 +86,8 @@ html[data-theme="dark"] {
   --success-dot: #30d158;
   --success-bg: rgba(48, 209, 88, 0.18);
   --success-fg: #30d158;
-  --danger: #ff453a;
+  --danger: #ff8078;
+  --danger-solid: #c81e1e;
   --danger-bg: rgba(255, 69, 58, 0.14);
   --danger-border: rgba(255, 69, 58, 0.32);
   --switch-off: #48484a;
@@ -96,7 +102,7 @@ html[data-theme="dark"] {
   --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(0, 0, 0, 0.2);
   --shadow-primary: 0 1px 2px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.18);
   --tint-blue-bg: rgba(10, 132, 255, 0.2);
-  --tint-blue-fg: #409cff;
+  --tint-blue-fg: #66b5ff;
   --tint-indigo-bg: rgba(94, 92, 230, 0.24);
   --tint-indigo-fg: #9e9bff;
   --tint-teal-bg: rgba(64, 200, 224, 0.18);
@@ -104,11 +110,11 @@ html[data-theme="dark"] {
   --tint-amber-bg: rgba(255, 159, 10, 0.2);
   --tint-amber-fg: #ffb340;
   --tint-gray-bg: rgba(142, 142, 147, 0.22);
-  --tint-gray-fg: #aeaeb2;
+  --tint-gray-fg: #b8b8be;
   --tint-green-bg: rgba(48, 209, 88, 0.18);
   --tint-green-fg: #30d158;
-  --tint-red-bg: rgba(255, 69, 58, 0.2);
-  --tint-red-fg: #ff6961;
+  --tint-red-bg: #4a1f1f;
+  --tint-red-fg: #ff948d;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -120,13 +126,15 @@ html[data-theme="dark"] {
     --surface-hover: #3a3a3c;
     --text: #f5f5f7;
     --nav-text: #e5e5ea;
-    --muted: #98989d;
+    --muted: #b0b0b6;
     --fill: #3a3a3c;
-    --fill-fg: #aeaeb2;
+    --fill-fg: #b8b8be;
     --border: rgba(255, 255, 255, 0.1);
     --border-strong: rgba(255, 255, 255, 0.16);
-    --accent: #0a84ff;
-    --accent-hover: #409cff;
+    --accent: #66b5ff;
+    --accent-hover: #8ac7ff;
+    --accent-bg: #0062cc;
+    --accent-bg-hover: #0052ab;
     --accent-soft: rgba(10, 132, 255, 0.18);
     --accent-contrast: #ffffff;
     --focus-ring: rgba(10, 132, 255, 0.4);
@@ -135,7 +143,8 @@ html[data-theme="dark"] {
     --success-dot: #30d158;
     --success-bg: rgba(48, 209, 88, 0.18);
     --success-fg: #30d158;
-    --danger: #ff453a;
+    --danger: #ff8078;
+    --danger-solid: #c81e1e;
     --danger-bg: rgba(255, 69, 58, 0.14);
     --danger-border: rgba(255, 69, 58, 0.32);
     --switch-off: #48484a;
@@ -150,7 +159,7 @@ html[data-theme="dark"] {
     --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.5), 0 0 0 0.5px rgba(0, 0, 0, 0.2);
     --shadow-primary: 0 1px 2px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.18);
     --tint-blue-bg: rgba(10, 132, 255, 0.2);
-    --tint-blue-fg: #409cff;
+    --tint-blue-fg: #66b5ff;
     --tint-indigo-bg: rgba(94, 92, 230, 0.24);
     --tint-indigo-fg: #9e9bff;
     --tint-teal-bg: rgba(64, 200, 224, 0.18);
@@ -158,11 +167,11 @@ html[data-theme="dark"] {
     --tint-amber-bg: rgba(255, 159, 10, 0.2);
     --tint-amber-fg: #ffb340;
     --tint-gray-bg: rgba(142, 142, 147, 0.22);
-    --tint-gray-fg: #aeaeb2;
+    --tint-gray-fg: #b8b8be;
     --tint-green-bg: rgba(48, 209, 88, 0.18);
     --tint-green-fg: #30d158;
-    --tint-red-bg: rgba(255, 69, 58, 0.2);
-    --tint-red-fg: #ff6961;
+    --tint-red-bg: #4a1f1f;
+    --tint-red-fg: #ff948d;
   }
 }
 
@@ -744,13 +753,13 @@ html[data-theme="dark"] .circle-btn .icon-moon {
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--accent-bg);
   color: var(--accent-contrast);
   box-shadow: var(--shadow-primary);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--accent-bg-hover);
 }
 
 .btn-secondary {
@@ -766,7 +775,7 @@ html[data-theme="dark"] .circle-btn .icon-moon {
 }
 
 .btn-danger {
-  background: var(--danger);
+  background: var(--danger-solid);
   color: #ffffff;
   box-shadow: var(--shadow-control);
 }
@@ -947,7 +956,7 @@ select:focus-visible {
 }
 
 .mac-switch input:checked + .mac-switch-track {
-  background: var(--accent);
+  background: var(--accent-bg);
 }
 
 .mac-switch input:checked + .mac-switch-track .mac-switch-thumb {
