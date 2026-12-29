@@ -6,8 +6,9 @@ use relay_core::clipboard::{
     write_clipboard_text, ClipboardPayload,
 };
 use relay_core::ingest::{
-    build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
-    save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
+    build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
+    prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest,
+    save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
 };
 use relay_core::ipc::{
     parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
@@ -225,12 +226,18 @@ fn ingest_clipboard_payload(
     core: &SharedCore,
     payload: ClipboardPayload,
 ) -> Result<SnapshotDto, String> {
-    core.with_db(|db| {
-        let settings = db.load_settings();
+    if matches!(payload, ClipboardPayload::Empty) {
+        return core.with_db(|db| build_snapshot(db, None, Some("剪贴板为空".to_string()), false));
+    }
 
-        match payload {
-            ClipboardPayload::Files(paths) => {
-                let (item, skipped) = ingest_paths(db, &paths, &settings)?;
+    let settings = core.with_db(|db| Ok(db.load_settings()))?;
+
+    match payload {
+        ClipboardPayload::Files(paths) => {
+            let (input, skipped) = prepare_paths_ingest(&paths, &settings)?;
+            core.with_db(|db| {
+                let latest = db.load_settings();
+                let item = commit_prepared_item(db, input, &latest)?;
                 let msg = format!(
                     "已入库 {} ({} 文件 · {}){}",
                     item.title,
@@ -243,45 +250,58 @@ fn ingest_clipboard_payload(
                     }
                 );
                 build_snapshot(db, Some(item.id), Some(msg), false)
-            }
-            ClipboardPayload::Image {
-                width,
-                height,
-                rgba,
-            } => {
-                let item = ingest_clipboard_image(db, width, height, rgba, &settings)?;
+            })
+        }
+        ClipboardPayload::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            let input = prepare_clipboard_image_ingest(width, height, rgba, &settings)?;
+            core.with_db(|db| {
+                let latest = db.load_settings();
+                let item = commit_prepared_item(db, input, &latest)?;
                 let msg = format!(
                     "已捕获截图 {} ({width}×{height} · {})",
                     item.title,
                     format_bytes(item.raw_size)
                 );
                 build_snapshot(db, Some(item.id), Some(msg), false)
-            }
-            ClipboardPayload::Text(text) => {
+            })
+        }
+        ClipboardPayload::Text(text) => {
+            let prepared = {
                 let mut reassembler = core
                     .reassembler
                     .lock()
                     .map_err(|_| "分片拼装器锁异常".to_string())?;
-                match ingest_text(db, &mut reassembler, text, &settings)? {
-                    TextIngestOutcome::Stored(item) => {
-                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
-                        build_snapshot(db, Some(item.id), Some(msg), false)
-                    }
-                    TextIngestOutcome::PartialPart {
-                        name,
-                        received,
-                        total,
-                    } => build_snapshot(
+                prepare_text_ingest(&mut reassembler, text, &settings)?
+            };
+            match prepared {
+                PreparedTextIngest::Ready(input) => core.with_db(|db| {
+                    let latest = db.load_settings();
+                    let item = commit_prepared_item(db, input, &latest)?;
+                    let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
+                    build_snapshot(db, Some(item.id), Some(msg), false)
+                }),
+                PreparedTextIngest::PartialPart {
+                    name,
+                    received,
+                    total,
+                } => core.with_db(|db| {
+                    build_snapshot(
                         db,
                         None,
-                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
+                        Some(format!(
+                            "已收到分片 {received}/{total} ({name})，请继续粘贴下一片"
+                        )),
                         false,
-                    ),
-                }
+                    )
+                }),
             }
-            ClipboardPayload::Empty => build_snapshot(db, None, Some("剪贴板为空".to_string()), false),
         }
-    })
+        ClipboardPayload::Empty => unreachable!(),
+    }
 }
 
 fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
@@ -290,9 +310,11 @@ fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
 }
 
 fn ingest_paths_sync(core: &SharedCore, paths: &[PathBuf]) -> Result<SnapshotDto, String> {
+    let settings = core.with_db(|db| Ok(db.load_settings()))?;
+    let (input, skipped) = prepare_paths_ingest(paths, &settings)?;
     core.with_db(|db| {
-        let settings = db.load_settings();
-        let (item, skipped) = ingest_paths(db, paths, &settings)?;
+        let latest = db.load_settings();
+        let item = commit_prepared_item(db, input, &latest)?;
         let msg = format!(
             "已打包入库 {} ({} 文件 · {}){}",
             item.title,
@@ -423,12 +445,13 @@ async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<Snap
 async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<ExportDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = core.with_db(|db| {
+        let (loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
             let settings = db.load_settings();
             let mut targets = Vec::with_capacity(item_ids.len());
             for id in &item_ids {
                 if let Some(meta) = db.get_item_meta(id)? {
-                    targets.push(meta);
+                    let raw_bytes = db.get_item_bytes(&meta.id)?;
+                    targets.push(LoadedRelayItem { meta, raw_bytes });
                 }
             }
             if targets.is_empty() {
@@ -439,8 +462,11 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
             } else {
                 settings.chunk_size_mb.saturating_mul(1024 * 1024)
             };
-            build_outbound_payload(db, &targets, chunk_bytes)
+            Ok((targets, chunk_bytes, settings.max_archive_mb))
         })?;
+
+        let payload =
+            build_outbound_payload_from_loaded(loaded_items, chunk_bytes, max_archive_mb)?;
 
         let total = payload.parts.len();
         // When there is only 1 part (including large unchunked archives with chunk_size_mb == 0),
@@ -530,49 +556,54 @@ async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<Stri
             Image(Vec<u8>, String),
             Text(String, String),
         }
-        let data = core.with_db(|db| {
+        let (item, raw_bytes, settings) = core.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
-            match item.kind {
-                ItemKind::Image => {
-                    let bytes = db.get_item_bytes(&item.id)?;
-                    Ok(NativeCopyData::Image(
-                        bytes,
-                        format!("已按原生位图复制 {}", item.title),
-                    ))
-                }
-                ItemKind::Text => {
-                    let bytes = db.get_item_bytes(&item.id)?;
-                    let s = String::from_utf8_lossy(&bytes).into_owned();
-                    Ok(NativeCopyData::Text(
-                        s,
-                        format!("已按纯文本复制 {}", item.title),
-                    ))
-                }
-                _ => {
-                    let settings = db.load_settings();
-                    let chunk = if settings.chunk_size_mb == 0 {
-                        0
-                    } else {
-                        settings.chunk_size_mb * 1024 * 1024
-                    };
-                    let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
-                    if payload.parts.len() > 1 {
-                        return Err(format!(
-                            "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
-                            item.title,
-                            payload.parts.len()
-                        ));
-                    }
-                    let first = payload.parts.first().cloned().unwrap_or_default();
-                    Ok(NativeCopyData::Text(
-                        first,
-                        format!("已复制 {} 的传输信封到剪贴板", item.title),
-                    ))
-                }
-            }
+            let raw_bytes = db.get_item_bytes(&item.id)?;
+            let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+                None
+            } else {
+                Some(db.load_settings())
+            };
+            Ok((item, raw_bytes, settings))
         })?;
+        let data = match item.kind {
+            ItemKind::Image => NativeCopyData::Image(
+                raw_bytes,
+                format!("已按原生位图复制 {}", item.title),
+            ),
+            ItemKind::Text => {
+                let s = String::from_utf8_lossy(&raw_bytes).into_owned();
+                NativeCopyData::Text(s, format!("已按纯文本复制 {}", item.title))
+            }
+            _ => {
+                let settings = settings.unwrap_or_default();
+                let chunk = if settings.chunk_size_mb == 0 {
+                    0
+                } else {
+                    settings.chunk_size_mb.saturating_mul(1024 * 1024)
+                };
+                let title = item.title.clone();
+                let payload = build_outbound_payload_from_loaded(
+                    vec![LoadedRelayItem {
+                        meta: item,
+                        raw_bytes,
+                    }],
+                    chunk,
+                    settings.max_archive_mb,
+                )?;
+                if payload.parts.len() > 1 {
+                    return Err(format!(
+                        "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
+                        title,
+                        payload.parts.len()
+                    ));
+                }
+                let first = payload.parts.first().cloned().unwrap_or_default();
+                NativeCopyData::Text(first, format!("已复制 {} 的传输信封到剪贴板", title))
+            }
+        };
         let status = {
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             match data {
@@ -609,7 +640,14 @@ async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result
         else {
             return Ok(None);
         };
-        let len = core.with_db(|db| save_item_to_disk(db, &item, &target))?;
+        let (fresh_item, raw_bytes) = core.with_db(|db| {
+            let fresh_item = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let raw_bytes = db.get_item_bytes(&fresh_item.id)?;
+            Ok((fresh_item, raw_bytes))
+        })?;
+        let len = save_item_bytes_to_disk(&fresh_item, raw_bytes, &target)?;
         Ok(Some(format!(
             "已保存到 {} ({})",
             target.display(),
@@ -628,13 +666,14 @@ async fn load_preview(
 ) -> Result<PreviewDto, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
-        let (item, loaded) = core.with_db(|db| {
+        let (item, raw_bytes) = core.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
-            let loaded = load_entry_preview(db, &item, &entry_path)?;
-            Ok((item, loaded))
+            let raw_bytes = db.get_item_bytes(&item.id)?;
+            Ok((item, raw_bytes))
         })?;
+        let loaded = load_entry_preview_from_bytes(&item, raw_bytes, &entry_path)?;
         if loaded.is_image {
             let dims = image::ImageReader::new(std::io::Cursor::new(&loaded.bytes))
                 .with_guessed_format()

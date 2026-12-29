@@ -240,11 +240,24 @@ fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Resu
     Ok((inferred_title, entries, skipped_count))
 }
 
-pub fn ingest_paths(
+pub fn commit_prepared_item(
     db: &mut RelayDb,
+    input: NewItemInput,
+    settings: &RelaySettings,
+) -> Result<RelayItemMeta, String> {
+    let item = db.insert_item(input)?;
+    let _ = db.enforce_retention_protecting(
+        settings.max_items,
+        settings.max_total_mb,
+        Some(&item.id),
+    );
+    Ok(item)
+}
+
+pub fn prepare_paths_ingest(
     paths: &[PathBuf],
     settings: &RelaySettings,
-) -> Result<(RelayItemMeta, usize), String> {
+) -> Result<(NewItemInput, usize), String> {
     let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
 
     // Single standalone image or non-text binary file -> inspect only first 8 KB first (no double read!)
@@ -297,24 +310,21 @@ pub fn ingest_paths(
                     mime: mime.clone(),
                     language: "plaintext".to_string(),
                 };
-                let item = db.insert_item(NewItemInput {
-                    kind: ItemKind::Image,
-                    title: name,
-                    mime,
-                    raw_bytes: bytes,
-                    file_count: 1,
-                    media_count: 1,
-                    preview_text: "图片文件".to_string(),
-                    thumb_png: thumb,
-                    manifest: vec![entry],
-                    unchecked_paths: Vec::new(),
-                })?;
-                let _ = db.enforce_retention_protecting(
-                    settings.max_items,
-                    settings.max_total_mb,
-                    Some(&item.id),
-                );
-                return Ok((item, 0));
+                return Ok((
+                    NewItemInput {
+                        kind: ItemKind::Image,
+                        title: name,
+                        mime,
+                        raw_bytes: bytes,
+                        file_count: 1,
+                        media_count: 1,
+                        preview_text: "图片文件".to_string(),
+                        thumb_png: thumb,
+                        manifest: vec![entry],
+                        unchecked_paths: Vec::new(),
+                    },
+                    0,
+                ));
             }
 
             // Single non-image binary file (e.g. PDF / DOCX / XLSX / ZIP)
@@ -333,24 +343,21 @@ pub fn ingest_paths(
                             String::new()
                         }
                     );
-                    let item = db.insert_item(NewItemInput {
-                        kind: ItemKind::Archive,
-                        title: name,
-                        mime: "application/zip".to_string(),
-                        raw_bytes: bytes,
-                        file_count: manifest.len(),
-                        media_count,
-                        preview_text: preview,
-                        thumb_png: thumb,
-                        manifest,
-                        unchecked_paths: unchecked,
-                    })?;
-                    let _ = db.enforce_retention_protecting(
-                        settings.max_items,
-                        settings.max_total_mb,
-                        Some(&item.id),
-                    );
-                    return Ok((item, 0));
+                    return Ok((
+                        NewItemInput {
+                            kind: ItemKind::Archive,
+                            title: name,
+                            mime: "application/zip".to_string(),
+                            raw_bytes: bytes,
+                            file_count: manifest.len(),
+                            media_count,
+                            preview_text: preview,
+                            thumb_png: thumb,
+                            manifest,
+                            unchecked_paths: unchecked,
+                        },
+                        0,
+                    ));
                 }
             }
 
@@ -364,24 +371,21 @@ pub fn ingest_paths(
                 mime: mime.clone(),
                 language: "plaintext".to_string(),
             };
-            let item = db.insert_item(NewItemInput {
-                kind: ItemKind::File,
-                title: name.clone(),
-                mime: mime.clone(),
-                raw_bytes: bytes,
-                file_count: 1,
-                media_count: 1,
-                preview_text: format!("{name} ({mime})"),
-                thumb_png: None,
-                manifest: vec![entry],
-                unchecked_paths: Vec::new(),
-            })?;
-            let _ = db.enforce_retention_protecting(
-                settings.max_items,
-                settings.max_total_mb,
-                Some(&item.id),
-            );
-            return Ok((item, 0));
+            return Ok((
+                NewItemInput {
+                    kind: ItemKind::File,
+                    title: name.clone(),
+                    mime: mime.clone(),
+                    raw_bytes: bytes,
+                    file_count: 1,
+                    media_count: 1,
+                    preview_text: format!("{name} ({mime})"),
+                    thumb_png: None,
+                    manifest: vec![entry],
+                    unchecked_paths: Vec::new(),
+                },
+                0,
+            ));
         }
     }
 
@@ -417,23 +421,30 @@ pub fn ingest_paths(
         }
     );
 
-    let item = db.insert_item(NewItemInput {
-        kind: ItemKind::Archive,
-        title,
-        mime: "application/zip".to_string(),
-        raw_bytes: zip_bytes,
-        file_count: manifest.len(),
-        media_count,
-        preview_text: preview,
-        thumb_png: thumb,
-        manifest,
-        unchecked_paths: unchecked,
-    })?;
-    let _ = db.enforce_retention_protecting(
-        settings.max_items,
-        settings.max_total_mb,
-        Some(&item.id),
-    );
+    Ok((
+        NewItemInput {
+            kind: ItemKind::Archive,
+            title,
+            mime: "application/zip".to_string(),
+            raw_bytes: zip_bytes,
+            file_count: manifest.len(),
+            media_count,
+            preview_text: preview,
+            thumb_png: thumb,
+            manifest,
+            unchecked_paths: unchecked,
+        },
+        skipped,
+    ))
+}
+
+pub fn ingest_paths(
+    db: &mut RelayDb,
+    paths: &[PathBuf],
+    settings: &RelaySettings,
+) -> Result<(RelayItemMeta, usize), String> {
+    let (input, skipped) = prepare_paths_ingest(paths, settings)?;
+    let item = commit_prepared_item(db, input, settings)?;
     Ok((item, skipped))
 }
 
@@ -447,12 +458,21 @@ pub enum TextIngestOutcome {
     },
 }
 
-pub fn ingest_text(
-    db: &mut RelayDb,
+#[derive(Debug)]
+pub enum PreparedTextIngest {
+    Ready(NewItemInput),
+    PartialPart {
+        name: String,
+        received: usize,
+        total: usize,
+    },
+}
+
+pub fn prepare_text_ingest(
     reassembler: &mut ArchiveReassembler,
     raw_text: String,
     settings: &RelaySettings,
-) -> Result<TextIngestOutcome, String> {
+) -> Result<PreparedTextIngest, String> {
     if raw_text.trim().is_empty() {
         return Err("文本为空".to_string());
     }
@@ -469,7 +489,7 @@ pub fn ingest_text(
         }
         let progress = reassembler.push_text(&raw_text)?;
         if !progress.complete {
-            return Ok(TextIngestOutcome::PartialPart {
+            return Ok(PreparedTextIngest::PartialPart {
                 name: progress.name,
                 received: progress.received_parts.len(),
                 total: progress.total,
@@ -496,7 +516,7 @@ pub fn ingest_text(
                 "（纯代码/文本）".to_string()
             }
         );
-        let item = db.insert_item(NewItemInput {
+        return Ok(PreparedTextIngest::Ready(NewItemInput {
             kind: ItemKind::Archive,
             title: progress.name,
             mime: "application/zip".to_string(),
@@ -507,13 +527,7 @@ pub fn ingest_text(
             thumb_png: thumb,
             manifest,
             unchecked_paths: unchecked,
-        })?;
-        let _ = db.enforce_retention_protecting(
-            settings.max_items,
-            settings.max_total_mb,
-            Some(&item.id),
-        );
-        return Ok(TextIngestOutcome::Stored(item));
+        }));
     }
 
     if raw_text.len() > max_bytes {
@@ -532,7 +546,7 @@ pub fn ingest_text(
         let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
         let title = infer_code_bundle_title(&manifest);
         let preview = format!("{} 个代码文件（BlockClip）", manifest.len());
-        let item = db.insert_item(NewItemInput {
+        return Ok(PreparedTextIngest::Ready(NewItemInput {
             kind: ItemKind::Code,
             title,
             mime: "application/zip".to_string(),
@@ -543,13 +557,7 @@ pub fn ingest_text(
             thumb_png: None,
             manifest,
             unchecked_paths: unchecked,
-        })?;
-        let _ = db.enforce_retention_protecting(
-            settings.max_items,
-            settings.max_total_mb,
-            Some(&item.id),
-        );
-        return Ok(TextIngestOutcome::Stored(item));
+        }));
     }
 
     // 3. Plain text / logs / JSON / Markdown
@@ -568,7 +576,7 @@ pub fn ingest_text(
         .take(140)
         .collect();
     let raw_bytes = raw_text.into_bytes();
-    let item = db.insert_item(NewItemInput {
+    Ok(PreparedTextIngest::Ready(NewItemInput {
         kind: ItemKind::Text,
         title,
         mime: "text/plain".to_string(),
@@ -579,22 +587,38 @@ pub fn ingest_text(
         thumb_png: None,
         manifest: Vec::new(),
         unchecked_paths: Vec::new(),
-    })?;
-    let _ = db.enforce_retention_protecting(
-        settings.max_items,
-        settings.max_total_mb,
-        Some(&item.id),
-    );
-    Ok(TextIngestOutcome::Stored(item))
+    }))
 }
 
-pub fn ingest_clipboard_image(
+pub fn ingest_text(
     db: &mut RelayDb,
+    reassembler: &mut ArchiveReassembler,
+    raw_text: String,
+    settings: &RelaySettings,
+) -> Result<TextIngestOutcome, String> {
+    match prepare_text_ingest(reassembler, raw_text, settings)? {
+        PreparedTextIngest::Ready(input) => {
+            let item = commit_prepared_item(db, input, settings)?;
+            Ok(TextIngestOutcome::Stored(item))
+        }
+        PreparedTextIngest::PartialPart {
+            name,
+            received,
+            total,
+        } => Ok(TextIngestOutcome::PartialPart {
+            name,
+            received,
+            total,
+        }),
+    }
+}
+
+pub fn prepare_clipboard_image_ingest(
     width: usize,
     height: usize,
     rgba: Vec<u8>,
     settings: &RelaySettings,
-) -> Result<RelayItemMeta, String> {
+) -> Result<NewItemInput, String> {
     let png_bytes = encode_rgba_to_png(width, height, rgba)?;
     let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
     if png_bytes.len() > max_bytes {
@@ -615,7 +639,7 @@ pub fn ingest_clipboard_image(
         mime: "image/png".to_string(),
         language: "plaintext".to_string(),
     };
-    let item = db.insert_item(NewItemInput {
+    Ok(NewItemInput {
         kind: ItemKind::Image,
         title,
         mime: "image/png".to_string(),
@@ -626,13 +650,18 @@ pub fn ingest_clipboard_image(
         thumb_png: thumb,
         manifest: vec![entry],
         unchecked_paths: Vec::new(),
-    })?;
-    let _ = db.enforce_retention_protecting(
-        settings.max_items,
-        settings.max_total_mb,
-        Some(&item.id),
-    );
-    Ok(item)
+    })
+}
+
+pub fn ingest_clipboard_image(
+    db: &mut RelayDb,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    settings: &RelaySettings,
+) -> Result<RelayItemMeta, String> {
+    let input = prepare_clipboard_image_ingest(width, height, rgba, settings)?;
+    commit_prepared_item(db, input, settings)
 }
 
 fn infer_code_bundle_title(manifest: &[ArchiveEntryMeta]) -> String {
@@ -677,24 +706,28 @@ fn strip_zip_suffix(title: &str) -> &str {
     }
 }
 
-/// Build the outbound plain-text clipboard payload for 1 item OR a multi-item combo.
-/// - Single plain text item -> raw text directly (zero overhead!)
-/// - Single archive/code/image/file OR multiple checked items -> lossless ZIP wrapped in CR-ARCHIVE-V1 (auto-split into parts if > chunk_size_bytes)
-pub fn build_outbound_payload(
-    db: &RelayDb,
-    items: &[RelayItemMeta],
+pub struct LoadedRelayItem {
+    pub meta: RelayItemMeta,
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Build the outbound plain-text clipboard payload from already-loaded item metadata and raw bytes.
+/// Runs completely off the database lock.
+pub fn build_outbound_payload_from_loaded(
+    mut items: Vec<LoadedRelayItem>,
     chunk_size_bytes: usize,
+    max_archive_mb: usize,
 ) -> Result<OutboundRelayPayload, String> {
     if items.is_empty() {
         return Err("请先选中或勾选至少 1 条记录".to_string());
     }
 
     // Fast path: single plain text item
-    if items.len() == 1 && items[0].kind == ItemKind::Text {
-        let bytes = db.get_item_bytes(&items[0].id)?;
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+    if items.len() == 1 && items[0].meta.kind == ItemKind::Text {
+        let single = items.remove(0);
+        let text = String::from_utf8_lossy(&single.raw_bytes).into_owned();
         return Ok(OutboundRelayPayload {
-            archive_name: items[0].title.clone(),
+            archive_name: single.meta.title,
             parts: vec![text],
             raw_zip_bytes: None,
             is_plain_text: true,
@@ -704,15 +737,16 @@ pub fn build_outbound_payload(
     }
 
     // Fast path: single Archive/Code item with NO unchecked files -> encode existing ZIP bytes directly (zero re-compression!)
-    if items.len() == 1 && matches!(items[0].kind, ItemKind::Archive | ItemKind::Code) {
-        let archive_name = ensure_zip_name(&items[0].title);
-        let raw_zip = db.get_item_bytes(&items[0].id)?;
-        if items[0].unchecked_paths.is_empty() {
+    if items.len() == 1 && matches!(items[0].meta.kind, ItemKind::Archive | ItemKind::Code) {
+        let single = items.remove(0);
+        let archive_name = ensure_zip_name(&single.meta.title);
+        let raw_zip = single.raw_bytes;
+        if single.meta.unchecked_paths.is_empty() {
             let parts = encode_archive_parts(
                 &raw_zip,
                 &archive_name,
-                Some(items[0].file_count),
-                Some(items[0].media_count),
+                Some(single.meta.file_count),
+                Some(single.meta.media_count),
                 chunk_size_bytes,
             );
             return Ok(OutboundRelayPayload {
@@ -720,15 +754,20 @@ pub fn build_outbound_payload(
                 parts,
                 raw_zip_bytes: Some(raw_zip),
                 is_plain_text: false,
-                file_count: items[0].file_count,
-                media_count: items[0].media_count,
+                file_count: single.meta.file_count,
+                media_count: single.meta.media_count,
             });
         }
 
         // Zero-decompression raw stream copy for partially checked single archives
-        let unchecked: HashSet<&str> = items[0].unchecked_paths.iter().map(String::as_str).collect();
+        let unchecked: HashSet<&str> = single
+            .meta
+            .unchecked_paths
+            .iter()
+            .map(String::as_str)
+            .collect();
         let (filtered_zip, kept_files, kept_media) =
-            filter_zip_raw_copy(&raw_zip, &unchecked, &items[0].manifest)?;
+            filter_zip_raw_copy(&raw_zip, &unchecked, &single.meta.manifest)?;
         let parts = encode_archive_parts(
             &filtered_zip,
             &archive_name,
@@ -747,11 +786,18 @@ pub fn build_outbound_payload(
     }
 
     // Combine / filter entries across 1..N items into one unified ZIP preserving all directory hierarchies!
+    let item_count = items.len();
+    let single_title = if item_count == 1 {
+        Some(items[0].meta.title.clone())
+    } else {
+        None
+    };
     let mut combined: Vec<ZipBuildEntry> = Vec::new();
     let mut used_paths: HashSet<String> = HashSet::new();
 
-    for item in items {
-        let raw = db.get_item_bytes(&item.id)?;
+    for loaded in items {
+        let item = loaded.meta;
+        let raw = loaded.raw_bytes;
         let unchecked: HashSet<&str> = item.unchecked_paths.iter().map(String::as_str).collect();
 
         match item.kind {
@@ -766,7 +812,7 @@ pub fn build_outbound_payload(
                 }
             }
             ItemKind::Image | ItemKind::File => {
-                let target_rel = if items.len() > 1 {
+                let target_rel = if item_count > 1 {
                     format!("attachments/{}", normalize_rel_path(&item.title))
                 } else {
                     normalize_rel_path(&item.title)
@@ -796,8 +842,8 @@ pub fn build_outbound_payload(
     }
 
     let (zip_bytes, manifest) = build_zip_from_entries(&combined)?;
-    let max_export_bytes = db.load_settings().max_archive_mb.max(1) * 1024 * 1024;
-    if items.len() > 1 && zip_bytes.len() > max_export_bytes {
+    let max_export_bytes = max_archive_mb.max(1) * 1024 * 1024;
+    if item_count > 1 && zip_bytes.len() > max_export_bytes {
         return Err(format!(
             "组合打包后体积 {} 超过上限 {}，请减少勾选条目或调大单归档上限",
             format_bytes(zip_bytes.len()),
@@ -805,8 +851,8 @@ pub fn build_outbound_payload(
         ));
     }
     let media_count = manifest.iter().filter(|m| m.is_media).count();
-    let archive_name = if items.len() == 1 {
-        ensure_zip_name(&items[0].title)
+    let archive_name = if let Some(title) = single_title {
+        ensure_zip_name(&title)
     } else {
         format!("combo_{}.zip", Local::now().format("%H%M%S"))
     };
@@ -826,6 +872,29 @@ pub fn build_outbound_payload(
         file_count: manifest.len(),
         media_count,
     })
+}
+
+/// Build the outbound plain-text clipboard payload for 1 item OR a multi-item combo.
+/// - Single plain text item -> raw text directly (zero overhead!)
+/// - Single archive/code/image/file OR multiple checked items -> lossless ZIP wrapped in CR-ARCHIVE-V1 (auto-split into parts if > chunk_size_bytes)
+pub fn build_outbound_payload(
+    db: &RelayDb,
+    items: &[RelayItemMeta],
+    chunk_size_bytes: usize,
+) -> Result<OutboundRelayPayload, String> {
+    if items.is_empty() {
+        return Err("请先选中或勾选至少 1 条记录".to_string());
+    }
+    let max_archive_mb = db.load_settings().max_archive_mb;
+    let mut loaded = Vec::with_capacity(items.len());
+    for item in items {
+        let raw_bytes = db.get_item_bytes(&item.id)?;
+        loaded.push(LoadedRelayItem {
+            meta: item.clone(),
+            raw_bytes,
+        });
+    }
+    build_outbound_payload_from_loaded(loaded, chunk_size_bytes, max_archive_mb)
 }
 
 fn make_unique_path(path: &str, used: &mut HashSet<String>) -> String {
@@ -877,19 +946,27 @@ fn sanitize_simple_name(raw: &str, fallback: &str) -> String {
     }
 }
 
-pub fn save_item_to_disk(db: &RelayDb, item: &RelayItemMeta, target: &Path) -> Result<usize, String> {
-    let raw = db.get_item_bytes(&item.id)?;
+pub fn save_item_bytes_to_disk(
+    item: &RelayItemMeta,
+    raw_bytes: Vec<u8>,
+    target: &Path,
+) -> Result<usize, String> {
     let bytes = if matches!(item.kind, ItemKind::Archive | ItemKind::Code)
         && !item.unchecked_paths.is_empty()
     {
         let unchecked: HashSet<&str> = item.unchecked_paths.iter().map(String::as_str).collect();
-        let (filtered, _, _) = filter_zip_raw_copy(&raw, &unchecked, &item.manifest)?;
+        let (filtered, _, _) = filter_zip_raw_copy(&raw_bytes, &unchecked, &item.manifest)?;
         filtered
     } else {
-        raw
+        raw_bytes
     };
     std::fs::write(target, &bytes).map_err(|e| format!("保存文件失败: {e}"))?;
     Ok(bytes.len())
+}
+
+pub fn save_item_to_disk(db: &RelayDb, item: &RelayItemMeta, target: &Path) -> Result<usize, String> {
+    let raw = db.get_item_bytes(&item.id)?;
+    save_item_bytes_to_disk(item, raw, target)
 }
 
 pub struct EntryPreviewData {
@@ -903,19 +980,18 @@ pub struct EntryPreviewData {
 
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 80_000;
 
-pub fn load_entry_preview(
-    db: &RelayDb,
+pub fn load_entry_preview_from_bytes(
     item: &RelayItemMeta,
+    raw_bytes: Vec<u8>,
     entry_path: &str,
 ) -> Result<EntryPreviewData, String> {
     let is_img = item.kind == ItemKind::Image || is_image_path(entry_path);
     let lang = infer_language(entry_path);
     let mime = infer_mime(entry_path).to_string();
-    let raw = db.get_item_bytes(&item.id)?;
 
     if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
         if is_img {
-            let bytes = extract_zip_entry(&raw, entry_path)?;
+            let bytes = extract_zip_entry(&raw_bytes, entry_path)?;
             return Ok(EntryPreviewData {
                 bytes,
                 is_image: true,
@@ -927,7 +1003,7 @@ pub fn load_entry_preview(
         }
         // Stream only up to MAX_TEXT_PREVIEW_BYTES + 64 so giant log/binary entries open instantly
         let (bytes, truncated) =
-            extract_zip_entry_limited(&raw, entry_path, MAX_TEXT_PREVIEW_BYTES + 64)?;
+            extract_zip_entry_limited(&raw_bytes, entry_path, MAX_TEXT_PREVIEW_BYTES + 64)?;
         let is_bin = detect_binary(entry_path, &bytes);
         return Ok(EntryPreviewData {
             bytes,
@@ -939,13 +1015,22 @@ pub fn load_entry_preview(
         });
     }
 
-    let is_bin = !is_img && item.kind != ItemKind::Text && detect_binary(entry_path, &raw);
+    let is_bin = !is_img && item.kind != ItemKind::Text && detect_binary(entry_path, &raw_bytes);
     Ok(EntryPreviewData {
-        bytes: raw,
+        bytes: raw_bytes,
         is_image: is_img,
         is_binary: is_bin,
         truncated: false,
         lang,
         mime,
     })
+}
+
+pub fn load_entry_preview(
+    db: &RelayDb,
+    item: &RelayItemMeta,
+    entry_path: &str,
+) -> Result<EntryPreviewData, String> {
+    let raw = db.get_item_bytes(&item.id)?;
+    load_entry_preview_from_bytes(item, raw, entry_path)
 }
