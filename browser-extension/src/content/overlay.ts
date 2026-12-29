@@ -6,7 +6,7 @@ export interface PillAction {
   onClick: () => void
 }
 
-const OVERLAY_CSS = `
+export const OVERLAY_CSS = `
 :host {
   all: initial;
   position: fixed;
@@ -71,20 +71,29 @@ const OVERLAY_CSS = `
 }
 .bc-btn:hover { background: rgba(255, 255, 255, 0.16); }
 .bc-btn[data-primary="1"] {
-  background: #007aff;
-  border-color: #0a84ff;
+  background: #0062cc;
+  border-color: #0062cc;
   color: #ffffff;
 }
-.bc-btn[data-primary="1"]:hover { background: #0071e3; }
+.bc-btn[data-primary="1"]:hover {
+  background: #0052ad;
+  border-color: #0052ad;
+}
 .bc-close {
   background: transparent;
   border: none;
-  color: rgba(245, 245, 247, 0.65);
+  border-radius: 6px;
+  color: rgba(245, 245, 247, 0.8);
   cursor: pointer;
   font-size: 14px;
   padding: 2px 6px;
 }
 .bc-close:hover { color: #ffffff; }
+.bc-btn:focus-visible,
+.bc-close:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
 `
 
 function el(tag: string, attrs: Record<string, string> = {}, text?: string): HTMLElement {
@@ -96,6 +105,76 @@ function el(tag: string, attrs: Record<string, string> = {}, text?: string): HTM
   return node
 }
 
+class DismissTimer {
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private startedAt: number | null = null
+  private remainingMs = 0
+  private timed = false
+  public hovered = false
+  public focused = false
+
+  constructor(private readonly onExpire: () => void) {}
+
+  public configure(durationMs: number): void {
+    this.clearTimer()
+    if (Number.isFinite(durationMs) && durationMs > 0) {
+      this.timed = true
+      this.remainingMs = durationMs
+      this.scheduleIfActive()
+    } else {
+      this.timed = false
+      this.remainingMs = 0
+    }
+  }
+
+  public pause(): void {
+    if (!this.timed || this.timer === null) return
+    clearTimeout(this.timer)
+    this.timer = null
+    if (this.startedAt !== null) {
+      const elapsed = Math.max(0, Date.now() - this.startedAt)
+      this.remainingMs = Math.max(0, this.remainingMs - elapsed)
+      this.startedAt = null
+    }
+  }
+
+  public resume(): void {
+    if (!this.timed || this.hovered || this.focused) return
+    if (this.remainingMs <= 0) {
+      this.onExpire()
+      return
+    }
+    this.scheduleIfActive()
+  }
+
+  public reset(): void {
+    this.clearTimer()
+    this.remainingMs = 0
+    this.timed = false
+    this.hovered = false
+    this.focused = false
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer)
+      this.timer = null
+    }
+    this.startedAt = null
+  }
+
+  private scheduleIfActive(): void {
+    if (!this.timed || this.hovered || this.focused || this.timer !== null) return
+    this.startedAt = Date.now()
+    this.timer = setTimeout(() => {
+      this.timer = null
+      this.startedAt = null
+      this.remainingMs = 0
+      this.onExpire()
+    }, this.remainingMs)
+  }
+}
+
 /**
  * Zero-persistent-DOM overlay manager: mounts a closed ShadowRoot only while
  * a Toast or Paste Action Pill is visible, and tears it down immediately after.
@@ -104,9 +183,11 @@ export class LazyOverlay {
   private host: HTMLDivElement | null = null
   private shadow: ShadowRoot | null = null
   private toastEl: HTMLElement | null = null
+  private toastTextEl: HTMLElement | null = null
+  private toastActionBtn: HTMLElement | null = null
   private pillEl: HTMLElement | null = null
-  private toastTimer: ReturnType<typeof setTimeout> | null = null
-  private pillTimer: ReturnType<typeof setTimeout> | null = null
+  private readonly toastTimer = new DismissTimer(() => this.hideToast())
+  private readonly pillTimer = new DismissTimer(() => this.hideActionPill())
 
   private ensureMounted(): ShadowRoot {
     if (this.host?.isConnected && this.shadow) return this.shadow
@@ -145,6 +226,35 @@ export class LazyOverlay {
     }
   }
 
+  private bindInteractiveControls(container: HTMLElement, timer: DismissTimer, onEscape: () => void): void {
+    container.addEventListener('mouseenter', () => {
+      timer.hovered = true
+      timer.pause()
+    })
+    container.addEventListener('mouseleave', () => {
+      timer.hovered = false
+      timer.resume()
+    })
+    container.addEventListener('focusin', () => {
+      timer.focused = true
+      timer.pause()
+    })
+    container.addEventListener('focusout', (e: Event) => {
+      const nextTarget = (e as FocusEvent).relatedTarget as Node | null
+      if (nextTarget && container.contains(nextTarget)) return
+      timer.focused = false
+      timer.resume()
+    })
+    container.addEventListener('keydown', (e: Event) => {
+      const keyEvent = e as KeyboardEvent
+      if (keyEvent.key === 'Escape') {
+        keyEvent.preventDefault()
+        keyEvent.stopPropagation()
+        onEscape()
+      }
+    })
+  }
+
   public showToast(
     message: string,
     kind: 'info' | 'success' | 'error' = 'info',
@@ -152,11 +262,36 @@ export class LazyOverlay {
     action?: PillAction
   ): void {
     const shadow = this.ensureMounted()
-    if (this.toastTimer) clearTimeout(this.toastTimer)
-    if (this.toastEl) this.toastEl.remove()
 
-    const box = el('div', { class: 'bc-toast', 'data-kind': kind })
-    box.appendChild(el('span', {}, message))
+    if (!this.toastEl || !this.toastTextEl) {
+      const box = el('div', {
+        class: 'bc-toast',
+        role: 'status',
+        'aria-live': 'polite',
+        'aria-atomic': 'true',
+        'data-kind': kind
+      })
+      const textSpan = el('span', { class: 'bc-toast-text' })
+      box.appendChild(textSpan)
+      this.bindInteractiveControls(box, this.toastTimer, () => this.hideToast())
+      shadow.appendChild(box)
+      this.toastEl = box
+      this.toastTextEl = textSpan
+      textSpan.textContent = message
+    } else {
+      this.toastEl.setAttribute('data-kind', kind)
+      this.toastTextEl.textContent = message
+      if (this.toastActionBtn) {
+        this.toastActionBtn.remove()
+        this.toastActionBtn = null
+        // If focus was on the removed action button, sync focused state so the new timer isn't stuck paused
+        const active = this.shadow?.activeElement ?? null
+        if (!active || !this.toastEl.contains(active)) {
+          this.toastTimer.focused = false
+        }
+      }
+    }
+
     if (action) {
       const btn = el(
         'button',
@@ -167,33 +302,31 @@ export class LazyOverlay {
         this.hideToast()
         action.onClick()
       })
-      box.appendChild(btn)
+      this.toastEl.appendChild(btn)
+      this.toastActionBtn = btn
     }
-    shadow.appendChild(box)
-    this.toastEl = box
 
-    this.toastTimer = setTimeout(() => this.hideToast(), durationMs)
+    this.toastTimer.configure(durationMs)
   }
 
   public hideToast(): void {
-    if (this.toastTimer) {
-      clearTimeout(this.toastTimer)
-      this.toastTimer = null
-    }
+    this.toastTimer.reset()
     if (this.toastEl) {
       this.toastEl.remove()
       this.toastEl = null
+      this.toastTextEl = null
+      this.toastActionBtn = null
     }
     this.maybeUnmount()
   }
 
-  public showActionPill(summary: string, actions: PillAction[], durationMs = 12_000): void {
+  public showActionPill(summary: string, actions: PillAction[], durationMs = 0): void {
     const shadow = this.ensureMounted()
-    if (this.pillTimer) clearTimeout(this.pillTimer)
+    this.pillTimer.reset()
     if (this.pillEl) this.pillEl.remove()
 
-    const pill = el('div', { class: 'bc-pill' })
-    pill.appendChild(el('span', { class: 'bc-pill-text' }, summary))
+    const pill = el('div', { class: 'bc-pill', role: 'region', 'aria-label': 'ClipRelay 操作提示' })
+    pill.appendChild(el('span', { class: 'bc-pill-text', role: 'status', 'aria-live': 'polite' }, summary))
 
     for (const act of actions) {
       const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
@@ -204,21 +337,21 @@ export class LazyOverlay {
       pill.appendChild(btn)
     }
 
-    const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭' }, '✕')
+    const closeBtn = el('button', { class: 'bc-close', type: 'button', 'aria-label': '关闭提示', title: '关闭提示' })
+    closeBtn.appendChild(el('span', { 'aria-hidden': 'true' }, '✕'))
     closeBtn.addEventListener('click', () => this.hideActionPill())
     pill.appendChild(closeBtn)
+
+    this.bindInteractiveControls(pill, this.pillTimer, () => this.hideActionPill())
 
     shadow.appendChild(pill)
     this.pillEl = pill
 
-    this.pillTimer = setTimeout(() => this.hideActionPill(), durationMs)
+    this.pillTimer.configure(durationMs)
   }
 
   public hideActionPill(): void {
-    if (this.pillTimer) {
-      clearTimeout(this.pillTimer)
-      this.pillTimer = null
-    }
+    this.pillTimer.reset()
     if (this.pillEl) {
       this.pillEl.remove()
       this.pillEl = null
