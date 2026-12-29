@@ -46,7 +46,7 @@
               <rect x="30" y="78" width="52" height="12" rx="6" fill="url(#crAccent)" />
               <circle cx="94" cy="84" r="6" fill="#38BDF8" />
             </svg>
-            <span class="brand-name">ClipRelay</span>
+            <h1 class="brand-name">ClipRelay</h1>
           </div>
 
           <div class="v-divider"></div>
@@ -86,7 +86,14 @@
 
         <div class="topbar-right">
           <div class="dropdown-wrap">
-            <button id="btn-add-menu" class="btn btn-outline btn-sm" type="button" title="从本地磁盘添加文件夹或文件">
+            <button
+              id="btn-add-menu"
+              class="btn btn-outline btn-sm"
+              type="button"
+              title="从本地磁盘添加文件夹或文件"
+              aria-expanded="false"
+              aria-controls="add-menu"
+            >
               <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M5 12h14" />
                 <path d="M12 5v14" />
@@ -121,7 +128,14 @@
             </div>
           </div>
 
-          <button id="btn-pin-win" class="btn btn-icon" type="button" title="窗口总在最前">
+          <button
+            id="btn-pin-win"
+            class="btn btn-icon"
+            type="button"
+            title="窗口总在最前"
+            aria-label="窗口总在最前"
+            aria-pressed="false"
+          >
             <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
               <path d="M12 17v5" />
               <path
@@ -130,7 +144,13 @@
             </svg>
           </button>
 
-          <button id="btn-theme" class="btn btn-icon" type="button" title="切换深色 / 浅色主题">
+          <button
+            id="btn-theme"
+            class="btn btn-icon"
+            type="button"
+            title="切换深色 / 浅色主题"
+            aria-label="切换深色 / 浅色主题"
+          >
             <svg id="theme-icon-sun" class="ic hidden" aria-hidden="true" viewBox="0 0 24 24">
               <circle cx="12" cy="12" r="4" />
               <path d="M12 2v2" />
@@ -147,7 +167,7 @@
             </svg>
           </button>
 
-          <button id="btn-settings" class="btn btn-icon" type="button" title="设置">
+          <button id="btn-settings" class="btn btn-icon" type="button" title="设置" aria-label="设置">
             <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
               <path
                 d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
@@ -160,12 +180,12 @@
 
           <!-- 自定义窗口控制三键 -->
           <div class="win-controls">
-            <button id="btn-win-min" class="win-btn" type="button" title="最小化">
+            <button id="btn-win-min" class="win-btn" type="button" title="最小化" aria-label="最小化">
               <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M5 12h14" />
               </svg>
             </button>
-            <button id="btn-win-max" class="win-btn" type="button" title="最大化">
+            <button id="btn-win-max" class="win-btn" type="button" title="最大化" aria-label="最大化">
               <svg id="win-ic-max" class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
                 <rect x="4" y="4" width="16" height="16" rx="2" />
               </svg>
@@ -174,7 +194,13 @@
                 <path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2" />
               </svg>
             </button>
-            <button id="btn-win-close" class="win-btn win-btn-close" type="button" title="关闭（彻底退出）">
+            <button
+              id="btn-win-close"
+              class="win-btn win-btn-close"
+              type="button"
+              title="关闭（彻底退出）"
+              aria-label="关闭（彻底退出）"
+            >
               <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M18 6 6 18" />
                 <path d="m6 6 12 12" />
@@ -198,10 +224,17 @@
                 id="search-input"
                 type="text"
                 placeholder="搜索队列条目或归档路径…"
+                aria-label="搜索队列条目或归档路径"
                 autocomplete="off"
                 spellcheck="false"
               />
-              <button id="search-clear" class="icon-clear hidden" type="button" title="清除搜索">
+              <button
+                id="search-clear"
+                class="icon-clear hidden"
+                type="button"
+                title="清除搜索"
+                aria-label="清除搜索"
+              >
                 <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
                   <path d="M18 6 6 18" />
                   <path d="m6 6 12 12" />
@@ -224,6 +257,7 @@
               class="btn-pill-toggle"
               type="button"
               title="开启后自动捕获系统剪贴板的新复制内容与截图（默认关闭）"
+              aria-pressed="false"
             >
               <span class="live-dot"></span>
               <span id="auto-label">自动捕获: 关</span>
@@ -294,7 +328,7 @@
             <div class="modal-title">设置</div>
             <div class="modal-desc">管理本地 SQLite 存储策略、分片大小与外观主题</div>
           </div>
-          <button id="btn-close-settings" class="btn btn-icon" type="button" title="关闭">
+          <button id="btn-close-settings" class="btn btn-icon" type="button" title="关闭" aria-label="关闭">
             <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
               <path d="M18 6 6 18" />
               <path d="m6 6 12 12" />

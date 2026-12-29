@@ -195,7 +195,9 @@
     }
     el.themeSun.classList.toggle('hidden', !isDark)
     el.themeMoon.classList.toggle('hidden', isDark)
-    el.btnTheme.title = isDark ? '切换为浅色主题' : '切换为深色主题'
+    const themeLabel = isDark ? '切换为浅色主题' : '切换为深色主题'
+    el.btnTheme.title = themeLabel
+    el.btnTheme.setAttribute('aria-label', themeLabel)
   }
 
   let activeThemeTransition = null
@@ -281,10 +283,16 @@
   }
 
   function syncControls() {
-    el.btnAuto.classList.toggle('active', state.settings.auto_capture)
-    el.autoLabel.textContent = state.settings.auto_capture ? '自动捕获: 开' : '自动捕获: 关'
-    el.btnPinWin.classList.toggle('active', state.settings.always_on_top)
-    el.btnPinWin.title = state.settings.always_on_top ? '取消窗口置顶' : '窗口总在最前'
+    const autoOn = Boolean(state.settings.auto_capture)
+    const pinOn = Boolean(state.settings.always_on_top)
+    const pinLabel = pinOn ? '取消窗口置顶' : '窗口总在最前'
+    el.btnAuto.classList.toggle('active', autoOn)
+    el.btnAuto.setAttribute('aria-pressed', String(autoOn))
+    el.autoLabel.textContent = autoOn ? '自动捕获: 开' : '自动捕获: 关'
+    el.btnPinWin.classList.toggle('active', pinOn)
+    el.btnPinWin.setAttribute('aria-pressed', String(pinOn))
+    el.btnPinWin.title = pinLabel
+    el.btnPinWin.setAttribute('aria-label', pinLabel)
   }
 
   function syncStatsBar() {
@@ -396,18 +404,19 @@
         const isChecked = state.checkedIds.has(item.id)
         const mediaVisual = `<div class="queue-kind-icon">${ki.icon}</div>`
         const subMeta = `${item.fileCount > 1 ? `${item.fileCount} 文件` : escapeHtml(item.mime)} · ${formatBytes(item.rawSize)} · ${formatTime(item.updatedAt)}`
+        const pinLabel = item.pinned ? '取消置顶' : '置顶（永不自动淘汰）'
         return `
           <div class="queue-card${isSelected ? ' selected' : ''}" data-item-id="${escapeHtml(item.id)}">
-            <input class="queue-check" type="checkbox" data-act="check" ${isChecked ? 'checked' : ''} />
+            <input class="queue-check" type="checkbox" data-act="check" aria-label="选择 ${escapeHtml(item.title)}" ${isChecked ? 'checked' : ''} />
             ${mediaVisual}
             <div class="queue-main">
               <div class="queue-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
               <div class="queue-meta">${subMeta}</div>
             </div>
             <div class="queue-actions">
-              <button class="card-act" type="button" data-act="export" title="一键复制送入 AI">${ICONS.zap}</button>
-              <button class="card-act${item.pinned ? ' pinned' : ''}" type="button" data-act="pin" title="置顶（永不自动淘汰）">${item.pinned ? ICONS.starFilled : ICONS.star}</button>
-              <button class="card-act danger" type="button" data-act="delete" title="删除">${ICONS.x}</button>
+              <button class="card-act" type="button" data-act="export" title="一键复制送入 AI" aria-label="一键复制送入 AI">${ICONS.zap}</button>
+              <button class="card-act${item.pinned ? ' pinned' : ''}" type="button" data-act="pin" title="${pinLabel}" aria-label="${pinLabel}" aria-pressed="${item.pinned ? 'true' : 'false'}">${item.pinned ? ICONS.starFilled : ICONS.star}</button>
+              <button class="card-act danger" type="button" data-act="delete" title="删除" aria-label="删除">${ICONS.x}</button>
             </div>
           </div>
         `
@@ -463,7 +472,7 @@
       rows.push(`
         <div class="tree-row" style="padding-left:${pad}px" data-dir="${escapeHtml(dir.fullPath)}">
           <span class="tree-chevron${collapsed ? '' : ' open'}">${ICONS.chevron}</span>
-          <input class="queue-check" type="checkbox" data-dir-check="${escapeHtml(dir.fullPath)}" data-check-state="${checkState}" ${checkState === 'all' ? 'checked' : ''} />
+          <input class="queue-check" type="checkbox" data-dir-check="${escapeHtml(dir.fullPath)}" data-check-state="${checkState}" aria-label="选择目录 ${escapeHtml(dir.fullPath)}" ${checkState === 'all' ? 'checked' : ''} />
           ${ICONS.folder}
           <span class="tree-name tree-folder-name">${escapeHtml(dir.name)}</span>
           <span class="tree-size">${checkedCount}/${totalCount}</span>
@@ -489,7 +498,7 @@
       rows.push(`
         <div class="tree-row${active}" style="padding-left:${pad}px" data-preview-path="${escapeHtml(file.path)}">
           <span class="tree-chevron-spacer"></span>
-          <input class="queue-check" type="checkbox" data-file-check="${escapeHtml(file.path)}" ${checked ? 'checked' : ''} />
+          <input class="queue-check" type="checkbox" data-file-check="${escapeHtml(file.path)}" aria-label="选择文件 ${escapeHtml(file.path)}" ${checked ? 'checked' : ''} />
           ${icon}
           <span class="tree-name" title="${escapeHtml(file.path)}">${escapeHtml(file.fileName)}</span>
           ${sensitiveBadge}
@@ -764,7 +773,7 @@
           <div class="tree-section">
             <div class="tree-toolbar">
               <div class="tree-toolbar-left">
-                <input id="tree-search" class="tree-search" type="text" value="${escapeHtml(state.treeFilter)}" placeholder="筛选归档内路径…" autocomplete="off" spellcheck="false" />
+                <input id="tree-search" class="tree-search" type="text" value="${escapeHtml(state.treeFilter)}" placeholder="筛选归档内路径…" aria-label="筛选归档内路径" autocomplete="off" spellcheck="false" />
                 <button class="btn btn-outline btn-xs" id="btn-tree-all" type="button">全选</button>
                 <button class="btn btn-outline btn-xs" id="btn-tree-invert" type="button">反选</button>
                 <button class="btn btn-outline btn-xs" id="btn-tree-fold" type="button">${hasCollapsed ? '全部展开' : '全部折叠'}</button>
@@ -989,6 +998,7 @@
 
   function closeAddMenu() {
     el.addMenu.classList.add('hidden')
+    el.btnAddMenu.setAttribute('aria-expanded', 'false')
   }
 
   function openSettings() {
@@ -1008,10 +1018,12 @@
   }
 
   function syncMaximizeState(isMax) {
+    const maxLabel = isMax ? '向下还原' : '最大化'
     el.appShell.classList.toggle('maximized', isMax)
     el.winIcMax.classList.toggle('hidden', isMax)
     el.winIcRestore.classList.toggle('hidden', !isMax)
-    el.btnWinMax.title = isMax ? '向下还原' : '最大化'
+    el.btnWinMax.title = maxLabel
+    el.btnWinMax.setAttribute('aria-label', maxLabel)
   }
 
   function bindEvents() {
@@ -1046,7 +1058,8 @@
     // 添加下拉菜单
     el.btnAddMenu.addEventListener('click', (ev) => {
       ev.stopPropagation()
-      el.addMenu.classList.toggle('hidden')
+      const isHidden = el.addMenu.classList.toggle('hidden')
+      el.btnAddMenu.setAttribute('aria-expanded', String(!isHidden))
     })
     document.addEventListener('click', (ev) => {
       if (!ev.target.closest('.dropdown-wrap')) closeAddMenu()
