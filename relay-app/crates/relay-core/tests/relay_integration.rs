@@ -547,4 +547,13 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     assert!(is_sensitive_path("config/secrets.xml"));
     assert!(is_sensitive_path("config/credentials.properties"));
     assert!(!is_sensitive_path("src/secret_helper.ts"));
+
+    // 5. chunk_size == 0 must emit a single unsplit part regardless of payload size
+    let big_bytes: Vec<u8> = (0..180_000).map(|i| ((i * 73 + 19) % 251) as u8).collect();
+    let unsplit_parts = encode_archive_parts(&big_bytes, "unsplit.zip", Some(1), Some(0), 0);
+    assert_eq!(unsplit_parts.len(), 1);
+    let mut ra2 = ArchiveReassembler::default();
+    let progress = ra2.push_text(&unsplit_parts[0]).expect("reassemble unsplit");
+    assert!(progress.complete);
+    assert_eq!(progress.zip_bytes.as_deref(), Some(big_bytes.as_slice()));
 }

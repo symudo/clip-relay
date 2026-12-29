@@ -11,13 +11,19 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Locale, Options,
     Shortcut, Style, Ui, Waker, Window,
 };
+use relay_core::ipc::{
+    parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
+    QuitSignalGuard,
+};
 use relay_core::protocol::{format_bytes, is_image_path, sanitize_suggested_filename};
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
 };
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use theme::{
     appearance_from_mode, zinc_dark_for, zinc_light_for, FontScalePreset, SemanticPalette,
 };
@@ -157,6 +163,9 @@ struct ClipRelayApp {
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
     waker: Option<Waker>,
+    shared_waker: Arc<Mutex<Option<Waker>>>,
+    quit_requested: Arc<AtomicBool>,
+    quit_guard: Option<QuitSignalGuard>,
     watcher_started: bool,
 
     // Persistent & mirrored state
@@ -239,11 +248,14 @@ impl ClipRelayApp {
             tx,
             rx,
             waker: None,
+            shared_waker: Arc::new(Mutex::new(None)),
+            quit_requested: Arc::new(AtomicBool::new(false)),
+            quit_guard: None,
             watcher_started: false,
             items,
             stats,
             set_max_archive_mb: initial_settings.max_archive_mb.clamp(5, 500) as u32,
-            set_chunk_size_mb: initial_settings.chunk_size_mb.clamp(1, 50) as u32,
+            set_chunk_size_mb: initial_settings.chunk_size_mb.min(5000) as u32,
             set_max_items: initial_settings.max_items.clamp(10, 5000) as u32,
             set_max_total_mb: initial_settings.max_total_mb.clamp(50, 20_000) as u32,
             settings: initial_settings,
@@ -614,7 +626,7 @@ impl ClipRelayApp {
         s.filter_kind = self.filter_kind.as_str().to_string();
         s.selected_item_id = self.selected_id.clone();
         s.max_archive_mb = self.set_max_archive_mb.clamp(5, 500) as usize;
-        s.chunk_size_mb = self.set_chunk_size_mb.clamp(1, 50) as usize;
+        s.chunk_size_mb = self.set_chunk_size_mb.min(5000) as usize;
         s.max_items = self.set_max_items.clamp(10, 5000) as usize;
         s.max_total_mb = self.set_max_total_mb.clamp(50, 20_000) as usize;
         s
@@ -1095,7 +1107,7 @@ impl ClipRelayApp {
                                         .gap(8)
                                         .items_center()
                                         .bg(card_bg)
-                                        .border(if is_selected { 1.5 } else { 1.0 }, card_border)
+                                        .border(1.0, card_border)
                                         .rounded_md()
                                         .hover(|s| s.bg(t.muted))
                                         .children_with_response(|ui| {
@@ -2282,6 +2294,7 @@ impl ClipRelayApp {
                 if setting_number_row(
                     ui,
                     "单归档体积上限 (MB)",
+                    Some("文件夹扫描先遵循 .gitignore，最终按压缩后归档体积校验"),
                     &mut self.set_max_archive_mb,
                     5..=500,
                     5,
@@ -2292,8 +2305,9 @@ impl ClipRelayApp {
                 if setting_number_row(
                     ui,
                     "自动分片阈值 (MB)",
+                    Some("设为 0 不分片直出；默认 6 MB 兼顾浏览器与远程桌面粘贴流畅度"),
                     &mut self.set_chunk_size_mb,
-                    1..=50,
+                    0..=5000,
                     1,
                     any_input_focused,
                 ) {
@@ -2302,6 +2316,7 @@ impl ClipRelayApp {
                 if setting_number_row(
                     ui,
                     "历史最多保留条数",
+                    None,
                     &mut self.set_max_items,
                     10..=5000,
                     10,
@@ -2312,6 +2327,7 @@ impl ClipRelayApp {
                 if setting_number_row(
                     ui,
                     "单库最大总容量 (MB)",
+                    None,
                     &mut self.set_max_total_mb,
                     50..=20_000,
                     50,
@@ -2359,14 +2375,19 @@ impl ClipRelayApp {
 
 impl App for ClipRelayApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
-        // Critical: quit event loop immediately once main window closes (never leave background process!)
-        if app.windows().is_empty() {
+        // Handle external CLI `--quit` graceful shutdown OR normal window close
+        if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
             self.core.close_cleanly(self.current_persisted_settings());
+            let _ = self.quit_guard.take();
             app.quit();
             return;
         }
         if self.waker.is_none() {
-            self.waker = Some(app.waker());
+            let w = app.waker();
+            if let Ok(mut slot) = self.shared_waker.lock() {
+                *slot = Some(w.clone());
+            }
+            self.waker = Some(w);
         }
         if !self.watcher_started {
             self.watcher_started = true;
@@ -2524,6 +2545,7 @@ impl App for ClipRelayApp {
 fn setting_number_row(
     ui: &mut Ui<'_>,
     label: &str,
+    hint: Option<&str>,
     value: &mut u32,
     range: std::ops::RangeInclusive<u32>,
     step: u32,
@@ -2536,7 +2558,14 @@ fn setting_number_row(
         .justify_between()
         .gap(12)
         .children(|ui| {
-            ui.text(label).font_medium();
+            if let Some(sub) = hint {
+                ui.column().gap(2).flex_1().min_w(0).children(|ui| {
+                    ui.text(label).font_medium();
+                    ui.text(sub).text_sm().muted();
+                });
+            } else {
+                ui.text(label).font_medium();
+            }
             let resp = ui
                 .number_input(value, range)
                 .step(step)
@@ -2594,6 +2623,13 @@ fn app_locale() -> Locale {
 }
 
 fn main() -> Result<(), cpui::Error> {
+    if parse_cli_action() == CliAction::QuitRunning {
+        match signal_graceful_quit_and_wait(Duration::from_secs(4)) {
+            Ok(_) => std::process::exit(0),
+            Err(_) => std::process::exit(1),
+        }
+    }
+
     let db_path = default_db_path();
     let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
     let initial_settings = db.load_settings();
@@ -2621,7 +2657,17 @@ fn main() -> Result<(), cpui::Error> {
         opts = opts.icon(icon_bmp);
     }
 
-    let app = ClipRelayApp::new(core, initial_settings);
+    let mut app = ClipRelayApp::new(core, initial_settings);
+    let quit_flag = Arc::clone(&app.quit_requested);
+    let quit_waker = Arc::clone(&app.shared_waker);
+    app.quit_guard = spawn_quit_listener(move || {
+        quit_flag.store(true, Ordering::SeqCst);
+        if let Ok(slot) = quit_waker.lock() {
+            if let Some(w) = slot.as_ref() {
+                w.wake();
+            }
+        }
+    });
     cpui::run(opts, app)
 }
 

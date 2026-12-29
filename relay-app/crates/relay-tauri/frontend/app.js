@@ -1114,10 +1114,10 @@
         const n = Number.parseInt(v, 10)
         return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback
       }
-      state.settings.max_archive_mb = clamp(el.setMaxArchive.value, 5, 200, 50)
-      state.settings.chunk_size_mb = clamp(el.setChunkSize.value, 1, 32, 6)
-      state.settings.max_items = clamp(el.setMaxItems.value, 20, 2000, 200)
-      state.settings.max_total_mb = clamp(el.setMaxTotal.value, 50, 5000, 500)
+      state.settings.max_archive_mb = clamp(el.setMaxArchive.value, 5, 500, 50)
+      state.settings.chunk_size_mb = clamp(el.setChunkSize.value, 0, 5000, 6)
+      state.settings.max_items = clamp(el.setMaxItems.value, 10, 5000, 200)
+      state.settings.max_total_mb = clamp(el.setMaxTotal.value, 50, 20000, 500)
       state.settings.exclude_sensitive_by_default = el.setExcludeSensitive.checked
       persistSettings(enforceRetention)
     }

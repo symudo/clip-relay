@@ -3,12 +3,16 @@ import { storageGet, storageSet } from './browserApi'
 
 export type RestoreMode = 'zip' | 'hybrid_md'
 export type UploadMode = 'auto' | 'paste' | 'input' | 'drop'
+export type ThemeMode = 'system' | 'light' | 'dark'
+export type DeliveryStrategy = 'paste' | 'input' | 'drop'
 
 export const SETTINGS_STORAGE_KEY = 'cliprelay_ext_settings_v1'
+export const SITE_STRATEGY_STORAGE_KEY = 'cliprelay_site_strategy_v1'
 
 export interface ExtensionSettings {
   restoreMode: RestoreMode
   uploadMode: UploadMode
+  themeMode: ThemeMode
   autoInterceptLongText: boolean
   longTextThreshold: number
   autoInterceptBlockClip: boolean
@@ -16,12 +20,13 @@ export interface ExtensionSettings {
   defaultTextExt: string
   excludeSensitiveByDefault: boolean
   skipBinaryPlaceholders: boolean
-  lastStrategyBySite: Record<string, 'paste' | 'input' | 'drop'>
+  lastStrategyBySite: Record<string, DeliveryStrategy>
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   restoreMode: 'zip',
   uploadMode: 'auto',
+  themeMode: 'system',
   autoInterceptLongText: true,
   longTextThreshold: 4000,
   autoInterceptBlockClip: false,
@@ -37,6 +42,7 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
   const restoreMode: RestoreMode = src.restoreMode === 'hybrid_md' ? 'hybrid_md' : 'zip'
   const uploadMode: UploadMode =
     src.uploadMode === 'paste' || src.uploadMode === 'input' || src.uploadMode === 'drop' ? src.uploadMode : 'auto'
+  const themeMode: ThemeMode = src.themeMode === 'light' || src.themeMode === 'dark' ? src.themeMode : 'system'
   const thresholdNum = Number(src.longTextThreshold)
   const longTextThreshold = Number.isFinite(thresholdNum)
     ? Math.max(200, Math.min(200_000, Math.round(thresholdNum)))
@@ -46,7 +52,7 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
       ? src.defaultTextExt
       : '.txt'
 
-  const lastStrategyBySite: Record<string, 'paste' | 'input' | 'drop'> = {}
+  const lastStrategyBySite: Record<string, DeliveryStrategy> = {}
   if (src.lastStrategyBySite && typeof src.lastStrategyBySite === 'object') {
     for (const [k, v] of Object.entries(src.lastStrategyBySite as Record<string, unknown>)) {
       if (v === 'paste' || v === 'input' || v === 'drop') {
@@ -58,6 +64,7 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
   return {
     restoreMode,
     uploadMode,
+    themeMode,
     autoInterceptLongText:
       typeof src.autoInterceptLongText === 'boolean'
         ? src.autoInterceptLongText
@@ -91,4 +98,28 @@ export async function saveSettings(patch: Partial<ExtensionSettings>): Promise<E
   const merged = sanitizeSettings({ ...current, ...patch })
   await storageSet(SETTINGS_STORAGE_KEY, merged)
   return merged
+}
+
+/**
+ * Store per-site delivery channel preferences in an isolated storage key so high-frequency
+ * content-script updates can never overwrite user-chosen settings (e.g. restoreMode = 'zip').
+ */
+export async function loadSiteStrategies(): Promise<Record<string, DeliveryStrategy>> {
+  const stored = await storageGet<unknown>(SITE_STRATEGY_STORAGE_KEY)
+  const out: Record<string, DeliveryStrategy> = {}
+  if (stored && typeof stored === 'object') {
+    for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
+      if (v === 'paste' || v === 'input' || v === 'drop') out[k] = v
+    }
+    return out
+  }
+  const legacy = await loadSettings()
+  return { ...legacy.lastStrategyBySite }
+}
+
+export async function saveSiteStrategy(siteId: string, strategy: DeliveryStrategy): Promise<void> {
+  const current = await loadSiteStrategies()
+  if (current[siteId] === strategy) return
+  current[siteId] = strategy
+  await storageSet(SITE_STRATEGY_STORAGE_KEY, current)
 }

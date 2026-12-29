@@ -21,6 +21,9 @@
   --input: 240 5.9% 90%;
   --ring: 240 5.9% 10%;
   --sidebar: 0 0% 98%;
+  --sidebar-foreground: 240 10% 3.9%;
+  --sidebar-accent: 240 4.8% 95.9%;
+  --sidebar-accent-foreground: 240 5.9% 10%;
   --sidebar-border: 240 5.9% 90%;
   --radius: 0.625rem;
   --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.05);
@@ -68,6 +71,9 @@ html[data-theme="dark"] {
   --input: 240 3.7% 15.9%;
   --ring: 240 4.9% 83.9%;
   --sidebar: 240 5.9% 10%;
+  --sidebar-foreground: 0 0% 98%;
+  --sidebar-accent: 240 3.7% 15.9%;
+  --sidebar-accent-foreground: 0 0% 98%;
   --sidebar-border: 240 3.7% 15.9%;
   --shadow-xs: 0 1px 2px 0 rgb(0 0 0 / 0.35);
   --shadow-md: 0 16px 40px -10px rgb(0 0 0 / 0.65);
@@ -101,12 +107,18 @@ body {
   overflow: hidden;
   background: hsl(var(--background));
   color: hsl(var(--foreground));
-  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", ui-sans-serif, system-ui, sans-serif;
+  font-family:
+    "Geist", "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", ui-sans-serif, system-ui, sans-serif;
   font-size: 13.5px;
   line-height: 1.45;
   font-feature-settings: "cv11", "calt", "rlig";
   -webkit-font-smoothing: antialiased;
   user-select: none;
+}
+
+:where(a, button, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid hsl(var(--ring) / 0.6);
+  outline-offset: 2px;
 }
 
 .tabular {
@@ -374,6 +386,29 @@ body {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  animation: shadcn-popover-in 0.12s ease-out;
+}
+
+@keyframes shadcn-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes shadcn-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .dropdown-item {
@@ -1451,7 +1486,7 @@ body.is-resizing-x * {
 }
 
 .modal-card {
-  width: 440px;
+  width: 460px;
   max-width: calc(100vw - 32px);
   border-radius: calc(var(--radius) + 2px);
   border: 1px solid hsl(var(--border));
@@ -1459,6 +1494,7 @@ body.is-resizing-x * {
   color: hsl(var(--card-foreground));
   box-shadow: var(--shadow-md);
   overflow: hidden;
+  animation: shadcn-dialog-in 0.18s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .modal-header {
@@ -1521,6 +1557,20 @@ body.is-resizing-x * {
   font-weight: 500;
 }
 
+.setting-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.setting-row-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: hsl(var(--muted-foreground));
+  line-height: 1.35;
+}
+
 .num-input,
 .select-input {
   height: 32px;
@@ -1533,21 +1583,27 @@ body.is-resizing-x * {
   font-size: 12.5px;
   box-shadow: var(--shadow-xs);
   outline: none;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
 }
 
 .num-input {
   width: 96px;
+  flex-shrink: 0;
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
 .select-input {
-  width: 168px;
+  width: 176px;
+  flex-shrink: 0;
 }
 
 .num-input:focus,
 .select-input:focus {
   border-color: hsl(var(--ring));
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.18);
 }
 
 .setting-check {
@@ -1563,10 +1619,10 @@ body.is-resizing-x * {
   accent-color: hsl(var(--primary));
 }
 
-/* 细滚动条 */
+/* shadcn 通透圆角滚动条 */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 10px;
+  height: 10px;
 }
 
 ::-webkit-scrollbar-track {
@@ -1575,7 +1631,15 @@ body.is-resizing-x * {
 
 ::-webkit-scrollbar-thumb {
   background: hsl(var(--border));
-  border-radius: 99px;
+  border-radius: 9999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: hsl(var(--muted-foreground) / 0.45);
+  border: 2px solid transparent;
+  background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {

@@ -9,6 +9,10 @@ use relay_core::ingest::{
     build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
     save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
 };
+use relay_core::ipc::{
+    parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
+    QuitSignalGuard,
+};
 use relay_core::protocol::{
     format_bytes, infer_mime, sanitize_suggested_filename, truncate_utf8_preview,
     ArchiveEntryMeta, ArchiveReassembler,
@@ -32,6 +36,7 @@ struct SharedCore {
     auto_capture: AtomicBool,
     shutting_down: AtomicBool,
     pending_window_size: Mutex<Option<(f32, f32)>>,
+    quit_guard: Mutex<Option<QuitSignalGuard>>,
 }
 
 impl SharedCore {
@@ -42,6 +47,30 @@ impl SharedCore {
         let mut guard = self.db.lock().map_err(|_| "数据库锁异常".to_string())?;
         let db = guard.as_mut().ok_or_else(|| "数据库已关闭".to_string())?;
         f(db)
+    }
+
+    fn clean_shutdown(&self) {
+        if self.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.auto_capture.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.db.lock() {
+            if let Some(db) = guard.take() {
+                if let Ok(mut pending) = self.pending_window_size.lock() {
+                    if let Some((w, h)) = pending.take() {
+                        let mut s = db.load_settings();
+                        s.window_width = w;
+                        s.window_height = h;
+                        let _ = db.save_settings(&s);
+                    }
+                }
+                db.prepare_clean_close();
+                drop(db);
+            }
+        }
+        if let Ok(mut qg) = self.quit_guard.lock() {
+            let _ = qg.take();
+        }
     }
 }
 
@@ -407,7 +436,11 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
             if targets.is_empty() {
                 return Err("未找到要导出的条目".to_string());
             }
-            let chunk_bytes = settings.chunk_size_mb.max(1) * 1024 * 1024;
+            let chunk_bytes = if settings.chunk_size_mb == 0 {
+                0
+            } else {
+                settings.chunk_size_mb * 1024 * 1024
+            };
             build_outbound_payload(db, &targets, chunk_bytes)
         })?;
         let first = payload.parts.first().cloned().unwrap_or_default();
@@ -501,7 +534,11 @@ async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<Stri
                 }
                 _ => {
                     let settings = db.load_settings();
-                    let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
+                    let chunk = if settings.chunk_size_mb == 0 {
+                        0
+                    } else {
+                        settings.chunk_size_mb * 1024 * 1024
+                    };
                     let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
                     if payload.parts.len() > 1 {
                         return Err(format!(
@@ -739,6 +776,13 @@ async fn update_settings(
 }
 
 fn main() {
+    if parse_cli_action() == CliAction::QuitRunning {
+        match signal_graceful_quit_and_wait(Duration::from_secs(4)) {
+            Ok(_) => std::process::exit(0),
+            Err(_) => std::process::exit(1),
+        }
+    }
+
     let db_path = default_db_path();
     let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
     let initial_settings = db.load_settings();
@@ -752,6 +796,7 @@ fn main() {
         auto_capture: AtomicBool::new(initial_settings.auto_capture),
         shutting_down: AtomicBool::new(false),
         pending_window_size: Mutex::new(None),
+        quit_guard: Mutex::new(None),
     });
 
     let setup_core = Arc::clone(&core);
@@ -760,6 +805,18 @@ fn main() {
     tauri::Builder::default()
         .manage(AppState { core })
         .setup(move |app| {
+            // Listen for external CLI `--quit` / `--exit` / `--stop` graceful shutdown signals
+            let quit_core = Arc::clone(&setup_core);
+            let quit_app = app.handle().clone();
+            if let Some(guard) = spawn_quit_listener(move || {
+                quit_core.clean_shutdown();
+                quit_app.exit(0);
+            }) {
+                if let Ok(mut slot) = setup_core.quit_guard.lock() {
+                    *slot = Some(guard);
+                }
+            }
+
             if let Some(win) = app.get_webview_window("main") {
                 let w = initial_settings.window_width.clamp(740.0, 2400.0) as f64;
                 let h = initial_settings.window_height.clamp(460.0, 1600.0) as f64;
@@ -828,22 +885,7 @@ fn main() {
             WindowEvent::CloseRequested { .. } => {
                 // Stop polling, persist latest window geometry, compact/truncate WAL, and
                 // explicitly drop the SQLite handle so `-wal`/`-shm` sidecars are removed on exit.
-                event_core.shutting_down.store(true, Ordering::SeqCst);
-                event_core.auto_capture.store(false, Ordering::SeqCst);
-                if let Ok(mut guard) = event_core.db.lock() {
-                    if let Some(db) = guard.take() {
-                        if let Ok(mut pending) = event_core.pending_window_size.lock() {
-                            if let Some((w, h)) = pending.take() {
-                                let mut s = db.load_settings();
-                                s.window_width = w;
-                                s.window_height = h;
-                                let _ = db.save_settings(&s);
-                            }
-                        }
-                        db.prepare_clean_close();
-                        drop(db);
-                    }
-                }
+                event_core.clean_shutdown();
             }
             WindowEvent::DragDrop(drop_event) => {
                 let app_handle = window.app_handle().clone();

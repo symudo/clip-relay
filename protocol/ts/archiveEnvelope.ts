@@ -179,8 +179,9 @@ export async function encodeArchiveParts(
   const sha256 = await sha256Hex(zipBytes)
   const id = options.transferId || sha256.slice(0, 16)
   const safeName = options.name.toLowerCase().endsWith('.zip') ? options.name : `${options.name}.zip`
-  const partSize = Math.max(64 * 1024, options.partRawBytes ?? DEFAULT_PART_RAW_BYTES)
-  const total = Math.max(1, Math.ceil(rawSize / partSize))
+  const requestedPart = options.partRawBytes ?? DEFAULT_PART_RAW_BYTES
+  const partSize = requestedPart === 0 ? Math.max(1, rawSize) : Math.max(64 * 1024, requestedPart)
+  const total = requestedPart === 0 ? 1 : Math.max(1, Math.ceil(rawSize / partSize))
 
   const parts: string[] = []
   for (let i = 0; i < total; i++) {

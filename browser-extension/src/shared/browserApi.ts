@@ -110,6 +110,39 @@ export async function queryActiveTab(): Promise<{ id?: number; url?: string; tit
   }
 }
 
+export async function queryAllHttpTabs(): Promise<Array<{ id?: number; url?: string }>> {
+  try {
+    const filter = { url: ['http://*/*', 'https://*/*'] }
+    if (hasPromiseBrowserApi) {
+      return (await extApi?.tabs?.query(filter)) ?? []
+    }
+    return await new Promise((resolve) => {
+      extApi?.tabs?.query(filter, (tabs: any[]) => {
+        if (getRawChrome()?.runtime?.lastError) resolve([])
+        else resolve(tabs ?? [])
+      })
+    })
+  } catch {
+    return []
+  }
+}
+
+export async function getTabById(tabId: number): Promise<{ id?: number; url?: string; title?: string } | null> {
+  try {
+    if (hasPromiseBrowserApi) {
+      return (await extApi?.tabs?.get(tabId)) ?? null
+    }
+    return await new Promise((resolve) => {
+      extApi?.tabs?.get(tabId, (tab: any) => {
+        if (getRawChrome()?.runtime?.lastError) resolve(null)
+        else resolve(tab ?? null)
+      })
+    })
+  } catch {
+    return null
+  }
+}
+
 export async function sendTabMessage<T = any>(tabId: number, message: unknown): Promise<T> {
   if (hasPromiseBrowserApi) {
     return (await extApi.tabs.sendMessage(tabId, message)) as T

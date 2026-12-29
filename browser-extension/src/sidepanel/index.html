@@ -1,212 +1,525 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="light">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#F5F5F7" />
     <title>ClipRelay Workbench</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <div id="app" class="app">
-      <header class="header">
-        <div class="brand">
-          <span class="brand-badge">CR</span>
-          <div>
-            <h1 class="brand-title">ClipRelay</h1>
-            <div id="site-status" class="status-pill" data-state="ready">全媒体内存还原 · 支持代码/图片/PDF/归档</div>
-          </div>
-        </div>
-        <button id="btn-clear-all" class="icon-btn" type="button" title="清空当前工作台列表">🗑</button>
-      </header>
-
-      <div class="tabs" role="tablist">
-        <button class="tab active" data-tab="pack" type="button">全媒体工作台</button>
-        <button class="tab" data-tab="text" type="button">长文本转文件</button>
-        <button class="tab" data-tab="settings" type="button">设置</button>
-      </div>
-
-      <main class="main">
-        <!-- Tab 1: Multi-Media Archive & Code Tree Workbench -->
-        <section id="panel-pack" class="tab-panel active">
-          <div class="row gap-xs">
-            <button id="btn-clip-quick-inject" class="btn primary flex-1" type="button">
-              ⚡ 读剪贴板一键还原注入
-            </button>
-            <button
-              id="btn-paste-bc"
-              class="btn secondary"
-              type="button"
-              title="读取剪贴板解析到下方工作台，可预览勾选与分批拼接"
-            >
-              📋 读入工作台
-            </button>
-          </div>
-
-          <div id="multipart-banner" class="card info-card hidden">
-            <div class="row between center mb-xs">
-              <strong id="multipart-title">正在接收超大归档分片…</strong>
-              <button id="btn-multipart-cancel" class="link-btn danger-text" type="button">取消</button>
-            </div>
-            <div id="multipart-progress-text" class="muted mb-xs"></div>
-            <button id="btn-multipart-next" class="btn primary tiny full" type="button">
-              📋 读取剪贴板下一片
-            </button>
-          </div>
-
-          <div id="bc-paste-wrap" class="stack-col">
-            <div class="row between center">
-              <span class="field-label">或手动 Ctrl+V 粘贴（归档信封 / BlockClip 代码 / 分片）</span>
-              <button id="btn-parse-bc" class="link-btn" type="button">解析加入</button>
-            </div>
-            <textarea
-              id="bc-paste-input"
-              class="textarea compact-textarea"
-              rows="3"
-              placeholder="在此 Ctrl+V 粘贴来自 ClipRelay 中转站或 IDE 插件的文本载荷，将自动还原完整目录树（含图片/PDF/代码）…"
-            ></textarea>
-            <div id="plain-fallback-bar" class="card info-card hidden">
-              <div class="mb-xs">未识别到归档信封或 BlockClip 多文件头，可选择：</div>
-              <div class="row gap-xs wrap">
-                <button id="btn-add-raw-as-file" class="btn secondary tiny" type="button">➕ 作为单文件加入列表</button>
-                <button id="btn-move-raw-to-text" class="btn secondary tiny" type="button">📝 转到长文本转文件</button>
+      <!-- Sticky frosted macOS header -->
+      <header class="app-header">
+        <div class="header-inner">
+          <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M5 12h14" />
+                <path d="m13 6 6 6-6 6" />
+              </svg>
+            </span>
+            <div class="brand-text">
+              <h1 class="brand-title">ClipRelay</h1>
+              <div id="site-status" class="status-pill" data-state="ready">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span>内存无损还原 · 就绪</span>
               </div>
             </div>
           </div>
 
-          <div id="sensitive-banner" class="card danger-card hidden">
-            <div class="row between center">
-              <span id="sensitive-text">检测到敏感文件</span>
-              <button id="btn-exclude-sensitive" class="btn tiny danger" type="button">一键取消勾选</button>
-            </div>
+          <div class="header-actions">
+            <button
+              id="btn-theme-toggle"
+              class="circle-btn"
+              type="button"
+              data-theme-toggle
+              title="切换浅色 / 深色外观"
+              aria-label="切换浅色或深色外观"
+            >
+              <svg class="ic icon-moon" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+              </svg>
+              <svg class="ic icon-sun" aria-hidden="true" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2" />
+                <path d="M12 20v2" />
+                <path d="m4.93 4.93 1.41 1.41" />
+                <path d="m17.66 17.66 1.41 1.41" />
+                <path d="M2 12h2" />
+                <path d="M20 12h2" />
+                <path d="m6.34 17.66-1.41 1.41" />
+                <path d="m19.07 4.93-1.41 1.41" />
+              </svg>
+            </button>
+            <button
+              id="btn-clear-all"
+              class="circle-btn"
+              type="button"
+              title="清空当前工作台列表"
+              aria-label="清空当前工作台列表"
+            >
+              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M3 6h18" />
+                <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
+                <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
+              </svg>
+            </button>
           </div>
+        </div>
+      </header>
 
-          <div class="list-toolbar row between center">
-            <div class="row gap-xs center">
-              <span id="pack-count-label" class="field-label">已选 0 / 0 个文件</span>
-            </div>
-            <div class="row gap-xs">
-              <button id="btn-select-all" class="link-btn" type="button">全选</button>
-              <button id="btn-select-none" class="link-btn" type="button">反选</button>
-            </div>
+      <!-- Responsive macOS shell: compact sidebar on wide panels, scrollable nav bar on narrow side panels -->
+      <div class="shell-body">
+        <nav class="app-nav tabs" aria-label="功能导航">
+          <div class="nav-group">
+            <div class="nav-group-label">工作区</div>
+            <button class="nav-item tab active" data-tab="pack" type="button" aria-current="page">
+              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                <path
+                  d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"
+                />
+                <path d="m3.3 7 8.7 5 8.7-5" />
+                <path d="M12 22V12" />
+              </svg>
+              <span>全媒体工作台</span>
+            </button>
+            <button class="nav-item tab" data-tab="text" type="button">
+              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+                <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+                <path d="M10 9H8" />
+                <path d="M16 13H8" />
+                <path d="M16 17H8" />
+              </svg>
+              <span>长文本转文件</span>
+            </button>
           </div>
+          <div class="nav-group">
+            <div class="nav-group-label">偏好设置</div>
+            <button class="nav-item tab" data-tab="settings" type="button">
+              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                <path
+                  d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
+                />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+              <span>设置</span>
+            </button>
+          </div>
+        </nav>
 
-          <div id="file-list" class="file-list"></div>
-
-          <div class="card compact-card">
-            <div class="field-label mb-xs">还原注入模式（随时切换并全局记忆）</div>
-            <div class="segmented" id="mode-segmented">
-              <button class="seg active" data-mode="zip" type="button">📦 完整目录树 .zip</button>
-              <button class="seg" data-mode="hybrid_md" type="button">📄 代码 .md + 🖼 媒体</button>
+        <main class="main">
+          <!-- Tab 1: Multi-Media Archive & Code Tree Workbench -->
+          <section id="panel-pack" class="tab-panel active">
+            <!-- Quick Action Group -->
+            <div class="section-block">
+              <div class="card card-padded">
+                <div class="row gap-sm">
+                  <button id="btn-clip-quick-inject" class="btn btn-primary flex-1" type="button">
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <path
+                        d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"
+                      />
+                    </svg>
+                    <span>读剪贴板一键注入</span>
+                  </button>
+                  <button
+                    id="btn-paste-bc"
+                    class="btn btn-secondary"
+                    type="button"
+                    title="读取剪贴板解析到下方工作台，可预览勾选与分批拼接"
+                  >
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
+                      <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                    </svg>
+                    <span>读入列表</span>
+                  </button>
+                </div>
+              </div>
             </div>
-            <input id="pack-custom-name" class="input mt-sm" type="text" placeholder="自定义文件名（留空自动命名）" />
-            <div class="row gap-xs mt-sm">
-              <button id="btn-inject-pack" class="btn primary flex-1" type="button">🚀 注入当前 AI 对话</button>
-              <button id="btn-copy-md" class="btn secondary" type="button" title="复制纯代码合并 Markdown 到剪贴板">
-                📋 MD
+
+            <!-- Multipart Reassembly Banner -->
+            <div id="multipart-banner" class="card card-padded info-card hidden">
+              <div class="row between center mb-xs">
+                <div class="row gap-xs center">
+                  <span class="tile tile-sm tint-blue" aria-hidden="true">
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <path d="M12 2v20" />
+                      <path d="m17 5-5-3-5 3" />
+                      <path d="m17 19-5 3-5-3" />
+                    </svg>
+                  </span>
+                  <strong id="multipart-title" class="row-title">正在接收超大归档分片…</strong>
+                </div>
+                <button id="btn-multipart-cancel" class="link danger-text" type="button">取消</button>
+              </div>
+              <div id="multipart-progress-text" class="muted mb-sm"></div>
+              <button id="btn-multipart-next" class="btn btn-primary btn-sm full" type="button">
+                <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                  <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
+                  <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+                </svg>
+                <span>读取剪贴板下一片</span>
               </button>
-              <button id="btn-download-pack" class="btn secondary" type="button" title="导出到本地下载">⬇</button>
             </div>
-          </div>
-        </section>
 
-        <!-- Tab 2: Long Text to File -->
-        <section id="panel-text" class="tab-panel">
-          <div class="row between center">
-            <span class="field-label">粘贴任意长文本、报错日志或文档</span>
-            <div class="row gap-xs">
-              <button id="btn-read-clipboard" class="link-btn" type="button">📋 读剪贴板</button>
-              <button id="btn-clear-text" class="link-btn" type="button">清空</button>
+            <!-- Manual Paste Card -->
+            <div id="bc-paste-wrap" class="section-block">
+              <div class="group-header">
+                <span class="group-label">手动粘贴载荷</span>
+                <button id="btn-parse-bc" class="link" type="button">解析加入</button>
+              </div>
+              <div class="card card-padded stack-col">
+                <textarea
+                  id="bc-paste-input"
+                  class="textarea compact-textarea"
+                  rows="3"
+                  placeholder="在此 Ctrl+V 粘贴来自 ClipRelay 中转站或 IDE 插件的归档信封 / BlockClip 代码…"
+                ></textarea>
+                <div id="plain-fallback-bar" class="sub-banner hidden">
+                  <div class="muted mb-xs">未识别到归档信封或 BlockClip 多文件头，可选择：</div>
+                  <div class="row gap-xs wrap">
+                    <button id="btn-add-raw-as-file" class="btn btn-secondary btn-sm" type="button">
+                      作为单文件加入列表
+                    </button>
+                    <button id="btn-move-raw-to-text" class="btn btn-secondary btn-sm" type="button">
+                      转到长文本转文件
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
-          </div>
-          <textarea
-            id="text-input"
-            class="textarea"
-            rows="10"
-            placeholder="在此直接 Ctrl+V 粘贴长文本，内存转为文件附件并直注 AI 对话…"
-          ></textarea>
-          <div id="text-stats" class="muted">0 字符 · 0 B</div>
-          <div id="text-bc-hint" class="card info-card hidden">
-            <div id="text-bc-summary" class="mb-xs"></div>
-            <div class="row gap-xs wrap">
-              <button id="btn-text-to-tree" class="btn secondary tiny" type="button">🌲 转到工作台预览</button>
-              <button id="btn-text-bc-zip" class="btn primary tiny" type="button">📦 ZIP 注入</button>
-              <button id="btn-text-bc-md" class="btn secondary tiny" type="button">📄 单文件 MD 注入</button>
+
+            <!-- Sensitive Warning Banner -->
+            <div id="sensitive-banner" class="card card-padded danger-card hidden">
+              <div class="row between center gap-sm">
+                <div class="row gap-xs center min-w-0">
+                  <svg class="ic danger-text flex-none" aria-hidden="true" viewBox="0 0 24 24">
+                    <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
+                    <path d="M12 9v4" />
+                    <path d="M12 17h.01" />
+                  </svg>
+                  <span id="sensitive-text" class="truncate">检测到敏感文件</span>
+                </div>
+                <button id="btn-exclude-sensitive" class="btn btn-danger btn-sm flex-none" type="button">
+                  一键取消勾选
+                </button>
+              </div>
             </div>
-          </div>
 
-          <div class="row gap-sm mt-sm">
-            <input id="text-custom-name" class="input flex-1" type="text" placeholder="文件名（支持仅填 .md 改后缀）" />
-            <select id="text-ext-select" class="select ext-select">
-              <option value=".txt">.txt</option>
-              <option value=".md">.md</option>
-              <option value=".json">.json</option>
-              <option value=".csv">.csv</option>
-              <option value=".py">.py</option>
-              <option value=".log">.log</option>
-            </select>
-          </div>
-
-          <div class="row gap-sm mt-sm">
-            <button id="btn-inject-text" class="btn primary flex-1" type="button">📄 转为文件并注入对话</button>
-            <button id="btn-download-text" class="btn secondary" type="button" title="导出到本地下载">⬇</button>
-          </div>
-        </section>
-
-        <!-- Tab 3: Settings -->
-        <section id="panel-settings" class="tab-panel">
-          <div class="card stack-col">
-            <div class="card-title">归档还原与网页 Ctrl+V 策略</div>
-
-            <label class="field-label" for="set-restore-mode">默认还原注入模式</label>
-            <select id="set-restore-mode" class="select">
-              <option value="zip">📦 完整目录树 .zip（100% 保留原始层级与所有文件）</option>
-              <option value="hybrid_md">📄 代码 .md + 🖼 图片/PDF 独立附件（多模态看图推荐）</option>
-            </select>
-
-            <label class="field-label" for="set-upload-mode">内存文件注入通道</label>
-            <select id="set-upload-mode" class="select">
-              <option value="auto">🔄 自动兜底并记忆最优通道（推荐）</option>
-              <option value="paste">⚡ 合成粘贴事件（WorkBuddy / Gemini / AI Studio 零闪烁）</option>
-              <option value="input">📎 原生文件框（ChatGPT 等站点稳定）</option>
-              <option value="drop">🖱️ 模拟拖放上传</option>
-            </select>
-
-            <label class="switch-row">
-              <span>超长纯文本 Ctrl+V 自动转附件</span>
-              <input id="set-auto-long" type="checkbox" />
-            </label>
-            <label class="field-label" for="set-threshold">自动转附件字数阈值 (200 - 200000)</label>
-            <input id="set-threshold" class="input" type="number" min="200" max="200000" step="200" />
-
-            <label class="switch-row">
-              <span>BlockClip 纯文本 Ctrl+V 直接按默认模式转附件</span>
-              <input id="set-auto-bc" type="checkbox" />
-            </label>
-            <label class="switch-row">
-              <span>智能提取首行生成文件名</span>
-              <input id="set-smart-name" type="checkbox" />
-            </label>
-            <label class="switch-row">
-              <span>默认取消勾选敏感文件（.env / 密钥）</span>
-              <input id="set-exclude-sensitive" type="checkbox" />
-            </label>
-            <label class="switch-row">
-              <span>纯文本模式跳过二进制占位符</span>
-              <input id="set-skip-binary" type="checkbox" />
-            </label>
-          </div>
-
-          <div class="card stack-col mt-sm">
-            <div class="card-title">快捷方式一览</div>
-            <div class="muted">
-              • <strong>网页内直接 Ctrl+V</strong>：自动解码来自 ClipRelay 中转站的 CR-ARCHIVE-V1 归档并还原注入<br />
-              • <strong>Alt+Shift+V</strong>：按默认模式读取剪贴板一键还原注入<br />
-              • <strong>Alt+Shift+Z</strong>：强制按完整目录树 ZIP 读取剪贴板一键注入<br />
-              • <strong>页面右键菜单</strong>：随时选择默认模式 / 完整 ZIP / 代码 MD + 媒体独立附件
+            <!-- Workbench File List Group -->
+            <div class="section-block">
+              <div class="group-header">
+                <span id="pack-count-label" class="group-label">已选 0 / 0 个文件</span>
+                <div class="row gap-xs">
+                  <button id="btn-select-all" class="link" type="button">全选</button>
+                  <button id="btn-select-none" class="link" type="button">反选</button>
+                </div>
+              </div>
+              <div id="file-list" class="card file-list"></div>
             </div>
-          </div>
-        </section>
-      </main>
+
+            <!-- Restore Mode & Delivery Card -->
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">还原与注入模式（全局记忆）</span>
+              </div>
+              <div class="card card-padded stack-col">
+                <div class="seg full" id="mode-segmented">
+                  <button class="seg-item active" data-mode="zip" type="button" aria-pressed="true">
+                    <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                      <path
+                        d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"
+                      />
+                      <path d="m3.3 7 8.7 5 8.7-5" />
+                      <path d="M12 22V12" />
+                    </svg>
+                    <span>完整目录树 .zip</span>
+                  </button>
+                  <button class="seg-item" data-mode="hybrid_md" type="button" aria-pressed="false">
+                    <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+                      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+                    </svg>
+                    <span>代码 .md + 媒体</span>
+                  </button>
+                </div>
+
+                <input
+                  id="pack-custom-name"
+                  class="input"
+                  type="text"
+                  placeholder="自定义文件名（留空自动命名）"
+                />
+
+                <div class="row gap-sm">
+                  <button id="btn-inject-pack" class="btn btn-primary flex-1" type="button">
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <path d="m22 2-7 20-4-9-9-4Z" />
+                      <path d="M22 2 11 13" />
+                    </svg>
+                    <span>注入当前 AI 对话</span>
+                  </button>
+                  <button
+                    id="btn-copy-md"
+                    class="btn btn-secondary"
+                    type="button"
+                    title="复制纯代码合并 Markdown 到剪贴板"
+                  >
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+                      <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+                    </svg>
+                    <span>MD</span>
+                  </button>
+                  <button
+                    id="btn-download-pack"
+                    class="btn btn-secondary btn-icon"
+                    type="button"
+                    title="导出到本地下载"
+                    aria-label="导出到本地下载"
+                  >
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" x2="12" y1="15" y2="3" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Tab 2: Long Text to File -->
+          <section id="panel-text" class="tab-panel">
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">长文本、日志或代码片段</span>
+                <div class="row gap-xs">
+                  <button id="btn-read-clipboard" class="link" type="button">读剪贴板</button>
+                  <button id="btn-clear-text" class="link" type="button">清空</button>
+                </div>
+              </div>
+              <div class="card card-padded stack-col">
+                <textarea
+                  id="text-input"
+                  class="textarea"
+                  rows="10"
+                  placeholder="在此直接 Ctrl+V 粘贴长文本，内存转为文件附件并直注 AI 对话…"
+                ></textarea>
+                <div id="text-stats" class="muted tabular">0 字符 · 0 B</div>
+                <div id="text-bc-hint" class="sub-banner hidden">
+                  <div id="text-bc-summary" class="muted mb-xs"></div>
+                  <div class="row gap-xs wrap">
+                    <button id="btn-text-to-tree" class="btn btn-secondary btn-sm" type="button">转到工作台预览</button>
+                    <button id="btn-text-bc-zip" class="btn btn-primary btn-sm" type="button">ZIP 注入</button>
+                    <button id="btn-text-bc-md" class="btn btn-secondary btn-sm" type="button">单文件 MD 注入</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">输出文件</span>
+              </div>
+              <div class="card card-padded stack-col">
+                <div class="row gap-sm">
+                  <input
+                    id="text-custom-name"
+                    class="input flex-1"
+                    type="text"
+                    placeholder="文件名（支持仅填 .md 改后缀）"
+                  />
+                  <select id="text-ext-select" class="select ext-select" aria-label="默认文本后缀">
+                    <option value=".txt">.txt</option>
+                    <option value=".md">.md</option>
+                    <option value=".json">.json</option>
+                    <option value=".csv">.csv</option>
+                    <option value=".py">.py</option>
+                    <option value=".log">.log</option>
+                  </select>
+                </div>
+                <div class="row gap-sm">
+                  <button id="btn-inject-text" class="btn btn-primary flex-1" type="button">
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <path d="m22 2-7 20-4-9-9-4Z" />
+                      <path d="M22 2 11 13" />
+                    </svg>
+                    <span>转为文件并注入对话</span>
+                  </button>
+                  <button
+                    id="btn-download-text"
+                    class="btn btn-secondary btn-icon"
+                    type="button"
+                    title="导出到本地下载"
+                    aria-label="导出到本地下载"
+                  >
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" x2="12" y1="15" y2="3" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Tab 3: macOS System Settings Grouped Preferences -->
+          <section id="panel-settings" class="tab-panel">
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">外观</span>
+              </div>
+              <div class="card group-list">
+                <div class="group-row">
+                  <div class="group-row-main">
+                    <div class="row-title">主题外观</div>
+                    <div class="row-sub">默认跟随系统深浅色，可随时手动锁定</div>
+                  </div>
+                  <div class="seg" id="theme-segmented">
+                    <button class="seg-item active" data-theme-choice="system" type="button" aria-pressed="true">
+                      自动
+                    </button>
+                    <button class="seg-item" data-theme-choice="light" type="button" aria-pressed="false">
+                      浅色
+                    </button>
+                    <button class="seg-item" data-theme-choice="dark" type="button" aria-pressed="false">
+                      深色
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">还原与投递通道</span>
+              </div>
+              <div class="card group-list">
+                <div class="group-row group-row-stack">
+                  <label class="row-title" for="set-restore-mode">默认还原注入模式</label>
+                  <select id="set-restore-mode" class="select">
+                    <option value="zip">完整目录树 .zip（100% 保留原始层级与全部文件）</option>
+                    <option value="hybrid_md">代码 .md + 图片/PDF 独立附件（多模态看图推荐）</option>
+                  </select>
+                </div>
+                <div class="group-row group-row-stack">
+                  <label class="row-title" for="set-upload-mode">内存文件注入通道</label>
+                  <select id="set-upload-mode" class="select">
+                    <option value="auto">自动兜底并记忆最优通道（推荐）</option>
+                    <option value="paste">合成粘贴事件（WorkBuddy / Gemini / AI Studio）</option>
+                    <option value="input">原生文件框（ChatGPT 等站点稳定）</option>
+                    <option value="drop">模拟拖放上传</option>
+                  </select>
+                </div>
+                <div class="group-row">
+                  <div class="group-row-main">
+                    <label class="row-title" for="set-threshold">自动转附件字数阈值</label>
+                    <div class="row-sub">200 – 200,000 字符</div>
+                  </div>
+                  <input id="set-threshold" class="input num-input tabular" type="number" min="200" max="200000" step="200" />
+                </div>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">粘贴拦截与安全过滤</span>
+              </div>
+              <div class="card group-list">
+                <label class="group-row switch-row">
+                  <div class="group-row-main">
+                    <div class="row-title">超长纯文本 Ctrl+V 自动转附件</div>
+                    <div class="row-sub">超过阈值自动打包为文件并支持一键改贴原文</div>
+                  </div>
+                  <span class="mac-switch">
+                    <input id="set-auto-long" type="checkbox" />
+                    <span class="mac-switch-track"><span class="mac-switch-thumb"></span></span>
+                  </span>
+                </label>
+
+                <label class="group-row switch-row">
+                  <div class="group-row-main">
+                    <div class="row-title">BlockClip 代码 Ctrl+V 直接按默认模式转附件</div>
+                    <div class="row-sub">关闭时在输入框下方浮出快捷操作胶囊</div>
+                  </div>
+                  <span class="mac-switch">
+                    <input id="set-auto-bc" type="checkbox" />
+                    <span class="mac-switch-track"><span class="mac-switch-thumb"></span></span>
+                  </span>
+                </label>
+
+                <label class="group-row switch-row">
+                  <div class="group-row-main">
+                    <div class="row-title">智能提取首行生成文件名</div>
+                    <div class="row-sub">纯文本或日志自动提炼清晰可读的文件名</div>
+                  </div>
+                  <span class="mac-switch">
+                    <input id="set-smart-name" type="checkbox" />
+                    <span class="mac-switch-track"><span class="mac-switch-thumb"></span></span>
+                  </span>
+                </label>
+
+                <label class="group-row switch-row">
+                  <div class="group-row-main">
+                    <div class="row-title">默认取消勾选敏感文件</div>
+                    <div class="row-sub">自动识别 .env、私钥、证书与凭证配置</div>
+                  </div>
+                  <span class="mac-switch">
+                    <input id="set-exclude-sensitive" type="checkbox" />
+                    <span class="mac-switch-track"><span class="mac-switch-thumb"></span></span>
+                  </span>
+                </label>
+
+                <label class="group-row switch-row">
+                  <div class="group-row-main">
+                    <div class="row-title">纯文本模式跳过二进制占位符</div>
+                    <div class="row-sub">过滤无法直接文本展示的二进制提示段</div>
+                  </div>
+                  <span class="mac-switch">
+                    <input id="set-skip-binary" type="checkbox" />
+                    <span class="mac-switch-track"><span class="mac-switch-thumb"></span></span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">快捷方式</span>
+              </div>
+              <div class="card group-list">
+                <div class="group-row">
+                  <div class="group-row-main">
+                    <div class="row-title">网页输入框直接粘贴</div>
+                    <div class="row-sub">自动解码 CR-ARCHIVE-V1 归档并按当前模式还原</div>
+                  </div>
+                  <kbd class="kbd">Ctrl+V</kbd>
+                </div>
+                <div class="group-row">
+                  <div class="group-row-main">
+                    <div class="row-title">读剪贴板按默认模式直注</div>
+                    <div class="row-sub">无需打开侧边栏即可一键还原注入</div>
+                  </div>
+                  <kbd class="kbd">Alt+Shift+V</kbd>
+                </div>
+                <div class="group-row">
+                  <div class="group-row-main">
+                    <div class="row-title">强制按完整目录树 ZIP 直注</div>
+                    <div class="row-sub">无论当前默认模式均输出完整 .zip</div>
+                  </div>
+                  <kbd class="kbd">Alt+Shift+Z</kbd>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
 
       <footer id="status-bar" class="status-bar">就绪 · 支持 CR-ARCHIVE-V1 全媒体归档与 BlockClip 代码</footer>
     </div>

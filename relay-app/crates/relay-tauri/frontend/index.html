@@ -315,20 +315,26 @@
             </select>
           </label>
           <label class="setting-row">
-            <span>单归档体积上限 (MB)</span>
-            <input id="set-max-archive" class="num-input" type="number" min="5" max="200" step="5" />
+            <span class="setting-row-label">
+              <span>单归档体积上限 (MB)</span>
+              <small class="setting-row-hint">先遵循 .gitignore 过滤，最终按压缩后体积校验</small>
+            </span>
+            <input id="set-max-archive" class="num-input" type="number" min="5" max="500" step="5" />
           </label>
           <label class="setting-row">
-            <span>自动分片阈值 (MB)</span>
-            <input id="set-chunk-size" class="num-input" type="number" min="1" max="32" step="1" />
+            <span class="setting-row-label">
+              <span>自动分片阈值 (MB)</span>
+              <small class="setting-row-hint">设为 0 不分片直出；默认 6 MB 兼顾浏览器与远程桌面流畅度</small>
+            </span>
+            <input id="set-chunk-size" class="num-input" type="number" min="0" max="5000" step="1" />
           </label>
           <label class="setting-row">
             <span>历史最多保留条数</span>
-            <input id="set-max-items" class="num-input" type="number" min="20" max="2000" step="10" />
+            <input id="set-max-items" class="num-input" type="number" min="10" max="5000" step="10" />
           </label>
           <label class="setting-row">
             <span>单库最大总容量 (MB)</span>
-            <input id="set-max-total" class="num-input" type="number" min="50" max="5000" step="50" />
+            <input id="set-max-total" class="num-input" type="number" min="50" max="20000" step="50" />
           </label>
           <label class="setting-check">
             <input id="set-exclude-sensitive" type="checkbox" />

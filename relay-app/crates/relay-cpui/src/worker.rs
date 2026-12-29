@@ -391,7 +391,11 @@ pub fn spawn_export_ai(
                 if targets.is_empty() {
                     return Err("未找到要导出的条目".to_string());
                 }
-                let chunk_bytes = settings.chunk_size_mb.max(1) * 1024 * 1024;
+                let chunk_bytes = if settings.chunk_size_mb == 0 {
+                    0
+                } else {
+                    settings.chunk_size_mb * 1024 * 1024
+                };
                 build_outbound_payload(db, &targets, chunk_bytes)
             })?;
             let first = payload.parts.first().cloned().unwrap_or_default();
@@ -518,7 +522,11 @@ pub fn spawn_copy_native(
                     }
                     _ => {
                         let settings = db.load_settings();
-                        let chunk = settings.chunk_size_mb.max(1) * 1024 * 1024;
+                        let chunk = if settings.chunk_size_mb == 0 {
+                            0
+                        } else {
+                            settings.chunk_size_mb * 1024 * 1024
+                        };
                         let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
                         if payload.parts.len() > 1 {
                             return Err(format!(

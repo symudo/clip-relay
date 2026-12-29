@@ -13,7 +13,7 @@ const OVERLAY_CSS = `
   inset: 0;
   pointer-events: none;
   z-index: 2147483647;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: "SF Pro Text", -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
 }
 .bc-toast {
   position: fixed;
@@ -26,16 +26,15 @@ const OVERLAY_CSS = `
   gap: 10px;
   padding: 10px 14px;
   border-radius: 12px;
-  background: rgba(20, 23, 30, 0.94);
-  color: #f3f5f8;
+  background: rgba(28, 28, 30, 0.92);
+  color: #f5f5f7;
   font-size: 13px;
   line-height: 1.45;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(10px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(16px);
 }
-.bc-toast[data-kind="success"] { border-color: rgba(16, 185, 129, 0.5); }
-.bc-toast[data-kind="error"] { border-color: rgba(239, 68, 68, 0.55); }
+.bc-toast[data-kind="success"] { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(48, 209, 88, 0.45); }
+.bc-toast[data-kind="error"] { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 69, 58, 0.5); }
 .bc-pill {
   position: fixed;
   bottom: 24px;
@@ -46,14 +45,13 @@ const OVERLAY_CSS = `
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 10px 14px;
+  padding: 9px 14px;
   border-radius: 999px;
-  background: rgba(17, 21, 29, 0.95);
-  color: #f8fafc;
+  background: rgba(28, 28, 30, 0.92);
+  color: #f5f5f7;
   font-size: 13px;
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.32);
-  border: 1px solid rgba(99, 102, 241, 0.45);
-  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(16px);
 }
 .bc-pill-text {
   font-weight: 500;
@@ -61,9 +59,9 @@ const OVERLAY_CSS = `
 }
 .bc-btn {
   appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   background: rgba(255, 255, 255, 0.08);
-  color: #f8fafc;
+  color: #f5f5f7;
   font-size: 12px;
   font-weight: 500;
   padding: 5px 11px;
@@ -71,17 +69,17 @@ const OVERLAY_CSS = `
   cursor: pointer;
   transition: background 0.15s ease, transform 0.1s ease;
 }
-.bc-btn:hover { background: rgba(255, 255, 255, 0.18); }
+.bc-btn:hover { background: rgba(255, 255, 255, 0.16); }
 .bc-btn[data-primary="1"] {
-  background: #4f46e5;
-  border-color: #6366f1;
+  background: #007aff;
+  border-color: #0a84ff;
   color: #ffffff;
 }
-.bc-btn[data-primary="1"]:hover { background: #4338ca; }
+.bc-btn[data-primary="1"]:hover { background: #0071e3; }
 .bc-close {
   background: transparent;
   border: none;
-  color: rgba(248, 250, 252, 0.65);
+  color: rgba(245, 245, 247, 0.65);
   cursor: pointer;
   font-size: 14px;
   padding: 2px 6px;

@@ -28,6 +28,7 @@
     "type": "module"
   },
   "permissions": ["clipboardRead", "clipboardWrite", "storage", "activeTab", "contextMenus", "scripting"],
+  "host_permissions": ["https://*/*", "http://*/*"],
   "content_scripts": [
     {
       "matches": [

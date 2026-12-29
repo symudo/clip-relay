@@ -6,7 +6,13 @@ import * as zlib from 'node:zlib'
 import { resolveSiteAdapter } from '../browser-extension/src/content/adapters/registry'
 import { buildChannelOrder } from '../browser-extension/src/content/delivery'
 import { buildRestoreAttachments } from '../browser-extension/src/shared/archiveRestore'
-import { loadSettings, sanitizeSettings, saveSettings } from '../browser-extension/src/shared/settings'
+import {
+  loadSettings,
+  loadSiteStrategies,
+  sanitizeSettings,
+  saveSettings,
+  saveSiteStrategy
+} from '../browser-extension/src/shared/settings'
 import {
   ArchivePartReassembler,
   decodeSinglePartArchive,
@@ -184,6 +190,8 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
       assert.ok(m.permissions.includes('clipboardRead'))
       assert.ok(m.permissions.includes('clipboardWrite'))
       assert.ok(!m.permissions.includes('nativeMessaging'))
+      assert.ok(Array.isArray(m.host_permissions) && m.host_permissions.includes('https://*/*'))
+      assert.ok(m.host_permissions.includes('http://*/*'))
       const matches: string[] = m.content_scripts[0].matches
       assert.ok(matches.includes('*://gemini.google.com/*'))
       assert.ok(matches.includes('*://chatgpt.com/*'))
@@ -271,17 +279,23 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     try {
       await saveSettings({
         restoreMode: 'hybrid_md',
+        themeMode: 'dark',
         uploadMode: 'paste',
         longTextThreshold: 9500,
         autoInterceptLongText: false,
         excludeSensitiveByDefault: false
       })
+      // Switching back to zip while content script writes per-site channel strategy must NEVER clobber restoreMode
+      await Promise.all([saveSettings({ restoreMode: 'zip' }), saveSiteStrategy('workbuddy-cn', 'paste')])
       const reloaded = await loadSettings()
-      assert.equal(reloaded.restoreMode, 'hybrid_md')
+      const strategies = await loadSiteStrategies()
+      assert.equal(reloaded.restoreMode, 'zip')
+      assert.equal(reloaded.themeMode, 'dark')
       assert.equal(reloaded.uploadMode, 'paste')
       assert.equal(reloaded.longTextThreshold, 9500)
       assert.equal(reloaded.autoInterceptLongText, false)
       assert.equal(reloaded.excludeSensitiveByDefault, false)
+      assert.equal(strategies['workbuddy-cn'], 'paste')
     } finally {
       ;(globalThis as any).chrome = prevChrome
     }
@@ -353,5 +367,11 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     await ra.pushText(partsB.parts[0])
     const latest = ra.getPending()
     assert.equal(latest?.name, 'beta.zip')
+
+    // partRawBytes === 0 must emit a single unsplit part regardless of archive size
+    const unsplit = await encodeArchiveParts(zipA.bytes, { name: 'unsplit.zip', partRawBytes: 0 })
+    assert.equal(unsplit.parts.length, 1)
+    const decodedUnsplit = await decodeSinglePartArchive(unsplit.parts[0])
+    assert.deepEqual(decodedUnsplit.zipBytes, zipA.bytes)
   })
 })

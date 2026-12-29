@@ -1,37 +1,108 @@
 import { bytesToBase64 } from '../../../protocol/ts/archiveEnvelope'
 import { getMimeType, makeTextFileName } from '../../../protocol/ts/fileNaming'
-import { extApi, isFirefoxRuntime, queryActiveTab, sendTabMessage } from '../shared/browserApi'
+import {
+  extApi,
+  getTabById,
+  isFirefoxRuntime,
+  queryActiveTab,
+  queryAllHttpTabs,
+  sendTabMessage
+} from '../shared/browserApi'
 import type { BgRequest, ContentInjectResponse, SerializedInjectFile } from '../shared/messages'
-import { loadSettings, saveSettings } from '../shared/settings'
+import { type ExtensionSettings, loadSettings, saveSettings } from '../shared/settings'
 
-async function ensureContentScriptOnTab(tabId: number): Promise<void> {
+function describeRestrictedPage(url?: string): string | null {
+  if (!url) return null
+  const lower = url.toLowerCase()
+  if (
+    lower.startsWith('chrome://') ||
+    lower.startsWith('edge://') ||
+    lower.startsWith('about:') ||
+    lower.startsWith('chrome-extension://') ||
+    lower.startsWith('moz-extension://') ||
+    lower.startsWith('devtools://') ||
+    lower.startsWith('view-source:')
+  ) {
+    return '当前标签页为浏览器内置受保护页面，无法注入文件；请先切换到 AI 对话网页后再重试'
+  }
+  if (
+    lower.startsWith('https://chrome.google.com/webstore') ||
+    lower.startsWith('https://chromewebstore.google.com') ||
+    lower.startsWith('https://microsoftedge.microsoft.com/addons') ||
+    lower.startsWith('https://addons.mozilla.org')
+  ) {
+    return '浏览器限制扩展向扩展商店页面注入内容；请切换到 AI 对话网页后再重试'
+  }
+  return null
+}
+
+async function ensureContentScriptOnTab(tabId: number, tabUrl?: string): Promise<void> {
   try {
     const pong = await sendTabMessage<{ ok?: boolean }>(tabId, { type: 'cs:ping' })
     if (pong?.ok) return
   } catch {
-    // Dynamically inject for generic fallback pages
+    // Dynamically inject when page predates extension reload or is a generic AI site
   }
-  if (extApi.scripting?.executeScript) {
+
+  const url = tabUrl ?? (await getTabById(tabId))?.url
+  const restricted = describeRestrictedPage(url)
+  if (restricted) {
+    throw new Error(restricted)
+  }
+
+  if (!extApi.scripting?.executeScript) {
+    throw new Error('当前浏览器环境不支持动态注入脚本，请刷新目标 AI 网页后重试')
+  }
+
+  try {
     await extApi.scripting.executeScript({
       target: { tabId },
       files: ['content.js']
     })
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err)
+    if (/cannot access|missing host permission|permission/i.test(raw)) {
+      throw new Error(`无法访问当前页面（请在浏览器扩展详情页授予站点访问权限，或刷新网页后重试）。原始信息：${raw}`)
+    }
+    throw new Error(`无法注入页面脚本：${raw}`)
+  }
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const pong = await sendTabMessage<{ ok?: boolean }>(tabId, { type: 'cs:ping' })
+      if (pong?.ok) return
+    } catch {
+      await new Promise((r) => setTimeout(r, 50))
+    }
   }
 }
 
-async function resolveTargetTabId(explicitTabId?: number): Promise<number> {
-  if (typeof explicitTabId === 'number' && explicitTabId >= 0) return explicitTabId
+async function resolveTargetTab(explicitTabId?: number): Promise<{ id: number; url?: string }> {
+  if (typeof explicitTabId === 'number' && explicitTabId >= 0) {
+    const tab = await getTabById(explicitTabId)
+    return { id: explicitTabId, url: tab?.url }
+  }
   const tab = await queryActiveTab()
-  if (tab && typeof tab.id === 'number') return tab.id
-  throw new Error('未找到当前活动标签页')
+  if (tab && typeof tab.id === 'number') return { id: tab.id, url: tab.url }
+  throw new Error('未找到当前活动标签页，请先点击选中 AI 对话标签页')
+}
+
+async function broadcastSettingsToTabs(settings: ExtensionSettings): Promise<void> {
+  const tabs = await queryAllHttpTabs()
+  await Promise.allSettled(
+    tabs
+      .filter((t) => typeof t.id === 'number')
+      .map((t) => sendTabMessage(t.id as number, { type: 'cs:settingsUpdated', settings }))
+  )
 }
 
 async function injectFilesIntoTab(
   tabId: number,
   files: SerializedInjectFile[],
-  sourceLabel = 'ClipRelay'
+  sourceLabel = 'ClipRelay',
+  tabUrl?: string
 ): Promise<ContentInjectResponse> {
-  await ensureContentScriptOnTab(tabId)
+  await ensureContentScriptOnTab(tabId, tabUrl)
   return sendTabMessage<ContentInjectResponse>(tabId, {
     type: 'cs:injectFiles',
     files,
@@ -43,8 +114,8 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
   switch (msg.type) {
     case 'bg:injectFiles': {
       try {
-        const tabId = await resolveTargetTabId(msg.tabId)
-        const res = await injectFilesIntoTab(tabId, msg.files, msg.sourceLabel || 'ClipRelay')
+        const target = await resolveTargetTab(msg.tabId)
+        const res = await injectFilesIntoTab(target.id, msg.files, msg.sourceLabel || 'ClipRelay', target.url)
         return {
           ok: res.ok,
           injectedCount: res.injectedCount ?? msg.files.length,
@@ -60,10 +131,10 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
 
     case 'bg:injectFileChunk': {
       try {
-        const tabId = await resolveTargetTabId(msg.tabId)
-        await ensureContentScriptOnTab(tabId)
+        const target = await resolveTargetTab(msg.tabId)
+        await ensureContentScriptOnTab(target.id, target.url)
         const { tabId: _tabId, type: _type, ...chunkPayload } = msg
-        return await sendTabMessage<ContentInjectResponse>(tabId, {
+        return await sendTabMessage<ContentInjectResponse>(target.id, {
           type: 'cs:injectFileChunk',
           ...chunkPayload
         })
@@ -74,7 +145,7 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
 
     case 'bg:injectTextAsFile': {
       try {
-        const tabId = await resolveTargetTabId(msg.tabId)
+        const target = await resolveTargetTab(msg.tabId)
         const settings = await loadSettings()
         const { fileName } = makeTextFileName(
           msg.text,
@@ -84,7 +155,7 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
         )
         const bytes = new TextEncoder().encode(msg.text)
         const res = await injectFilesIntoTab(
-          tabId,
+          target.id,
           [
             {
               fileName,
@@ -92,7 +163,8 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
               dataBase64: bytesToBase64(bytes)
             }
           ],
-          'Text'
+          'Text',
+          target.url
         )
         return {
           ok: res.ok,
@@ -110,8 +182,16 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
     case 'bg:getSettings':
       return { ok: true, settings: await loadSettings() }
 
-    case 'bg:saveSettings':
-      return { ok: true, settings: await saveSettings(msg.patch) }
+    case 'bg:saveSettings': {
+      const updated = await saveSettings(msg.patch)
+      void broadcastSettingsToTabs(updated)
+      return { ok: true, settings: updated }
+    }
+
+    case 'bg:broadcastSettings': {
+      void broadcastSettingsToTabs(msg.settings)
+      return { ok: true }
+    }
 
     case 'bg:getActiveTabInfo': {
       const tab = await queryActiveTab()

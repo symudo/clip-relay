@@ -71,9 +71,9 @@ pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
         font_size_sm: fs_sm,
         font_size_heading: fs_h,
         font_size_title: fs_t,
-        radius_sm: 5.0,
-        radius: 7.0,
-        radius_lg: 10.0,
+        radius_sm: 6.0,
+        radius: 8.0,
+        radius_lg: 12.0,
         control_height_sm: ch_sm,
         control_height: ch,
         control_height_lg: ch_lg,
@@ -84,15 +84,15 @@ pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
     }
 }
 
-/// shadcn/ui Zinc 暗色主题（与 Tauri WebView 版 CSS 变量对齐，针对 Windows 低中 DPI 屏幕清晰度调校）
+/// shadcn/ui Zinc 暗色主题（严格对齐 ui.nite07.com/cases/shadcn 暗色 Zinc 令牌：画布 #09090b / 侧栏 #18181b / 静音面 #27272a）
 pub fn zinc_dark_for(preset: FontScalePreset) -> Theme {
     let base = Theme::dark();
     let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) = preset.metrics();
     Theme {
         background: Color::hex(0x09090b),
         foreground: Color::hex(0xfafafa),
-        surface: Color::hex(0x111113),
-        muted: Color::hex(0x18181b),
+        surface: Color::hex(0x18181b),
+        muted: Color::hex(0x27272a),
         muted_foreground: Color::hex(0xb4b4bd),
         border: Color::hex(0x27272a),
         border_strong: Color::hex(0x3f3f46),
@@ -116,9 +116,9 @@ pub fn zinc_dark_for(preset: FontScalePreset) -> Theme {
         font_size_sm: fs_sm,
         font_size_heading: fs_h,
         font_size_title: fs_t,
-        radius_sm: 5.0,
-        radius: 7.0,
-        radius_lg: 10.0,
+        radius_sm: 6.0,
+        radius: 8.0,
+        radius_lg: 12.0,
         control_height_sm: ch_sm,
         control_height: ch,
         control_height_lg: ch_lg,
@@ -198,7 +198,7 @@ impl SemanticPalette {
         red_hover: Color::hex(0x3c181d),
         red_border: Color::hex(0x5b1f24),
         red_fg: Color::hex(0xf87171),
-        sidebar_bg: Color::hex(0x111113),
+        sidebar_bg: Color::hex(0x18181b),
         card_bg: Color::hex(0x09090b),
     };
 

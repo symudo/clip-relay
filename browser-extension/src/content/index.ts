@@ -2,9 +2,17 @@ import { ArchivePartReassembler, base64ToBytes, probeArchiveEnvelope } from '../
 import { estimateBlockClipForChat, mergeParsedFiles, parseBlockClipText } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
 import { buildRestoreAttachments, restoreZipBytesToAttachments } from '../shared/archiveRestore'
-import { extApi } from '../shared/browserApi'
+import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import type { ContentInjectResponse, ContentRequest } from '../shared/messages'
-import { loadSettings, type RestoreMode, SETTINGS_STORAGE_KEY, saveSettings } from '../shared/settings'
+import {
+  type ExtensionSettings,
+  loadSettings,
+  loadSiteStrategies,
+  type RestoreMode,
+  SETTINGS_STORAGE_KEY,
+  sanitizeSettings,
+  saveSiteStrategy
+} from '../shared/settings'
 import { resolveSiteAdapter } from './adapters/registry'
 import { deliverFilesToPage, isDispatchingSyntheticEvent } from './delivery'
 import { LazyOverlay } from './overlay'
@@ -116,14 +124,48 @@ export function initContentScript(): void {
     }
   }
 
+  function isExtensionContextAlive(): boolean {
+    try {
+      return Boolean(extApi?.runtime?.id)
+    } catch {
+      return false
+    }
+  }
+
+  let latestSettings: ExtensionSettings | null = null
+
+  function applySettingsSnapshot(s: ExtensionSettings): void {
+    latestSettings = s
+    cachedSettings = {
+      autoInterceptLongText: s.autoInterceptLongText,
+      autoInterceptBlockClip: s.autoInterceptBlockClip,
+      longTextThreshold: s.longTextThreshold,
+      restoreMode: s.restoreMode
+    }
+  }
+
+  async function loadFreshSettings(): Promise<ExtensionSettings> {
+    // Prefer authoritative storage.local read; fall back to background service worker if needed
+    try {
+      const s = await loadSettings()
+      applySettingsSnapshot(s)
+      return s
+    } catch {}
+    try {
+      const res = await sendRuntimeMessage<{ ok?: boolean; settings?: ExtensionSettings }>({ type: 'bg:getSettings' })
+      if (res?.settings) {
+        const clean = sanitizeSettings(res.settings)
+        applySettingsSnapshot(clean)
+        return clean
+      }
+    } catch {}
+    return latestSettings ?? sanitizeSettings(cachedSettings)
+  }
+
   async function rememberStrategy(strategy: 'paste' | 'input' | 'drop'): Promise<void> {
     try {
-      const settings = await loadSettings()
-      if (settings.lastStrategyBySite[adapter.id] !== strategy) {
-        await saveSettings({
-          lastStrategyBySite: { ...settings.lastStrategyBySite, [adapter.id]: strategy }
-        })
-      }
+      // Isolated storage key so per-site channel memory can NEVER overwrite user restoreMode!
+      await saveSiteStrategy(adapter.id, strategy)
     } catch {}
   }
 
@@ -134,8 +176,11 @@ export function initContentScript(): void {
     }
     busy = true
     try {
-      const settings = await loadSettings()
-      const preferred = settings.lastStrategyBySite[adapter.id]
+      const [settings, siteStrategies] = await Promise.all([
+        loadFreshSettings(),
+        loadSiteStrategies().catch(() => ({}))
+      ])
+      const preferred = (siteStrategies as Record<string, 'paste' | 'input' | 'drop'>)[adapter.id]
       const res = await deliverFilesToPage({
         adapter,
         files,
@@ -181,7 +226,7 @@ export function initContentScript(): void {
     }
     decodingArchive = true
     try {
-      const settings = await loadSettings()
+      const settings = await loadFreshSettings()
       const mode = modeOverride ?? settings.restoreMode
       const progress = await reassembler.pushText(rawText)
       if (!progress.complete || !progress.zipBytes) {
@@ -219,10 +264,11 @@ export function initContentScript(): void {
 
   async function packBlockClipTextAndDeliver(
     rawText: string,
-    mode: RestoreMode,
+    mode?: RestoreMode,
     editorToClean: HTMLElement | null = null
   ): Promise<boolean> {
-    const settings = await loadSettings()
+    const settings = await loadFreshSettings()
+    const resolvedMode = mode ?? settings.restoreMode
     const parsed = parseBlockClipText(rawText)
     let merged = mergeParsedFiles(parsed)
     if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
@@ -242,7 +288,7 @@ export function initContentScript(): void {
       language: m.language,
       textContent: m.content
     }))
-    const restored = await buildRestoreAttachments(extracted, mode)
+    const restored = await buildRestoreAttachments(extracted, resolvedMode)
     const files = restored.attachments.map((att) => {
       const buf = att.bytes.buffer.slice(
         att.bytes.byteOffset,
@@ -273,118 +319,114 @@ export function initContentScript(): void {
     restoreMode: 'zip' as RestoreMode
   }
 
-  void loadSettings().then((s) => {
-    cachedSettings = {
-      autoInterceptLongText: s.autoInterceptLongText,
-      autoInterceptBlockClip: s.autoInterceptBlockClip,
-      longTextThreshold: s.longTextThreshold,
-      restoreMode: s.restoreMode
-    }
-  })
+  void loadFreshSettings()
 
-  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>) => {
+  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
+    if (areaName && areaName !== 'local') return
     const next = changes?.[SETTINGS_STORAGE_KEY]?.newValue
     if (next) {
-      cachedSettings = {
-        autoInterceptLongText: Boolean(next.autoInterceptLongText),
-        autoInterceptBlockClip: Boolean(next.autoInterceptBlockClip),
-        longTextThreshold: Number(next.longTextThreshold) || 4000,
-        restoreMode: next.restoreMode === 'hybrid_md' ? 'hybrid_md' : 'zip'
-      }
+      applySettingsSnapshot(sanitizeSettings(next))
     }
   })
 
-  // Zero-persistent-DOM smart paste capture listener
-  window.addEventListener(
-    'paste',
-    (e: ClipboardEvent) => {
-      if (isDispatchingSyntheticEvent()) return
-      const cd = e.clipboardData
-      if (!cd) return
+  // Zero-persistent-DOM smart paste capture listener (auto-detaches if extension was reloaded)
+  const onPaste = (e: ClipboardEvent) => {
+    if (!isExtensionContextAlive()) {
+      window.removeEventListener('paste', onPaste, true)
+      return
+    }
+    if (isDispatchingSyntheticEvent()) return
+    const cd = e.clipboardData
+    if (!cd) return
 
-      const hasNativeFile = Array.from(cd.items || []).some((it) => it.kind === 'file')
-      const text = cd.getData('text/plain') || ''
-      if (!text) return
-      if (hasNativeFile && text.length < 400) return
+    const hasNativeFile = Array.from(cd.items || []).some((it) => it.kind === 'file')
+    const text = cd.getData('text/plain') || ''
+    if (!text) return
+    if (hasNativeFile && text.length < 400) return
 
-      const editor = adapter.findEditor(document)
-      if (!editor) return
-      const target = e.target as Node | null
-      const active = document.activeElement
-      const inEditor =
-        target === editor ||
-        active === editor ||
-        (active && editor.contains(active)) ||
-        (target && editor.contains(target))
-      if (!inEditor) return
+    const editor = adapter.findEditor(document)
+    if (!editor) return
+    const target = e.target as Node | null
+    const active = document.activeElement
+    const inEditor =
+      target === editor ||
+      active === editor ||
+      (active && editor.contains(active)) ||
+      (target && editor.contains(target))
+    if (!inEditor) return
 
-      // 1. CR-ARCHIVE-V1 envelope -> ALWAYS intercept even while busy so Base64 never floods the chat input!
-      const archiveProbe = probeArchiveEnvelope(text)
-      if (archiveProbe.match) {
+    // 1. CR-ARCHIVE-V1 envelope -> ALWAYS intercept even while busy so Base64 never floods the chat input!
+    const archiveProbe = probeArchiveEnvelope(text)
+    if (archiveProbe.match) {
+      e.preventDefault()
+      e.stopPropagation()
+      e.stopImmediatePropagation()
+      if (busy || decodingArchive) {
+        overlay.showToast('正在处理上一批附件，请稍候再粘贴下一片…', 'info', 2200)
+        return
+      }
+      // Do not pass cachedSettings.restoreMode here so decodeAndDeliverArchiveText uses fresh loadSettings()
+      void decodeAndDeliverArchiveText(text)
+      return
+    }
+
+    if (busy || decodingArchive) return
+
+    // 2. Classic BlockClip multi-file markdown
+    const bcProbe = estimateBlockClipForChat(text)
+    if (bcProbe.match) {
+      if (cachedSettings.autoInterceptBlockClip) {
         e.preventDefault()
         e.stopPropagation()
         e.stopImmediatePropagation()
-        if (busy || decodingArchive) {
-          overlay.showToast('正在处理上一批附件，请稍候再粘贴下一片…', 'info', 2200)
-          return
-        }
-        // Do not pass cachedSettings.restoreMode here so decodeAndDeliverArchiveText uses fresh loadSettings()
-        void decodeAndDeliverArchiveText(text)
-        return
-      }
-
-      if (busy || decodingArchive) return
-
-      // 2. Classic BlockClip multi-file markdown
-      const bcProbe = estimateBlockClipForChat(text)
-      if (bcProbe.match) {
-        if (cachedSettings.autoInterceptBlockClip) {
-          e.preventDefault()
-          e.stopPropagation()
-          e.stopImmediatePropagation()
-          const mode = cachedSettings.restoreMode
-          void packBlockClipTextAndDeliver(text, mode).then((ok) => {
-            if (!ok) return
-            overlay.showToast(`已自动转为${mode === 'hybrid_md' ? '单文件 MD' : '完整 ZIP'}附件`, 'success', 3600, {
+        // Let packBlockClipTextAndDeliver read fresh storage.local settings (never rely on stale cache)
+        void loadFreshSettings().then(async (fresh) => {
+          const ok = await packBlockClipTextAndDeliver(text, fresh.restoreMode)
+          if (!ok) return
+          overlay.showToast(
+            `已自动转为${fresh.restoreMode === 'hybrid_md' ? '单文件 MD' : '完整 ZIP'}附件`,
+            'success',
+            3600,
+            {
               label: '改贴原文',
               onClick: () => insertPlainTextIntoEditor(editor, text)
-            })
-          })
-        } else {
-          const zipBtn = {
-            label: '📦 打包 ZIP',
-            primary: cachedSettings.restoreMode !== 'hybrid_md',
-            onClick: () => void packBlockClipTextAndDeliver(text, 'zip', editor)
-          }
-          const mdBtn = {
-            label: '📄 单文件 MD',
-            primary: cachedSettings.restoreMode === 'hybrid_md',
-            onClick: () => void packBlockClipTextAndDeliver(text, 'hybrid_md', editor)
-          }
-          overlay.showActionPill(
-            `检测到 BlockClip 代码 (${bcProbe.estimatedFiles} 个文件 · ${formatBytes(utf8ByteLength(text))})`,
-            cachedSettings.restoreMode === 'hybrid_md' ? [mdBtn, zipBtn] : [zipBtn, mdBtn]
+            }
           )
-        }
-        return
-      }
-
-      // 3. Long plain text -> auto convert to text file
-      if (cachedSettings.autoInterceptLongText && text.length >= cachedSettings.longTextThreshold) {
-        e.preventDefault()
-        e.stopPropagation()
-        e.stopImmediatePropagation()
-        void deliverPlainTextAsFile(text).then((ok) => {
-          if (!ok) return
-          overlay.showToast(`已将 ${text.length.toLocaleString()} 字长文本转为附件`, 'success', 3500, {
-            label: '改贴原文',
-            onClick: () => insertPlainTextIntoEditor(editor, text)
-          })
         })
+      } else {
+        const zipBtn = {
+          label: '📦 打包 ZIP',
+          primary: cachedSettings.restoreMode !== 'hybrid_md',
+          onClick: () => void packBlockClipTextAndDeliver(text, 'zip', editor)
+        }
+        const mdBtn = {
+          label: '📄 单文件 MD',
+          primary: cachedSettings.restoreMode === 'hybrid_md',
+          onClick: () => void packBlockClipTextAndDeliver(text, 'hybrid_md', editor)
+        }
+        overlay.showActionPill(
+          `检测到 BlockClip 代码 (${bcProbe.estimatedFiles} 个文件 · ${formatBytes(utf8ByteLength(text))})`,
+          cachedSettings.restoreMode === 'hybrid_md' ? [mdBtn, zipBtn] : [zipBtn, mdBtn]
+        )
       }
-    },
-    true
-  )
+      return
+    }
+
+    // 3. Long plain text -> auto convert to text file
+    if (cachedSettings.autoInterceptLongText && text.length >= cachedSettings.longTextThreshold) {
+      e.preventDefault()
+      e.stopPropagation()
+      e.stopImmediatePropagation()
+      void deliverPlainTextAsFile(text).then((ok) => {
+        if (!ok) return
+        overlay.showToast(`已将 ${text.length.toLocaleString()} 字长文本转为附件`, 'success', 3500, {
+          label: '改贴原文',
+          onClick: () => insertPlainTextIntoEditor(editor, text)
+        })
+      })
+    }
+  }
+  window.addEventListener('paste', onPaste, true)
 
   // Handle commands from Background / Side Panel
   const useFirefoxPromise = typeof (globalThis as any).browser !== 'undefined'
@@ -395,6 +437,14 @@ export function initContentScript(): void {
       const pong = { ok: true, siteId: adapter.id, displayName: adapter.displayName }
       if (useFirefoxPromise) return Promise.resolve(pong)
       sendResponse(pong)
+      return false
+    }
+
+    if (msg.type === 'cs:settingsUpdated') {
+      applySettingsSnapshot(sanitizeSettings(msg.settings))
+      const ack = { ok: true }
+      if (useFirefoxPromise) return Promise.resolve(ack)
+      sendResponse(ack)
       return false
     }
 
@@ -502,7 +552,7 @@ export function initContentScript(): void {
           }
           const isBlockClip = estimateBlockClipForChat(text, 1).match
           const parsed = isBlockClip ? parseBlockClipText(text) : []
-          const settings = await loadSettings()
+          const settings = await loadFreshSettings()
           const ok =
             parsed.length > 0
               ? await packBlockClipTextAndDeliver(text, msg.restoreMode || settings.restoreMode)

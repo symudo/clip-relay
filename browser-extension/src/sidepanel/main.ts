@@ -15,13 +15,16 @@ import {
   readZipArchive
 } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, restoreZipBytesToAttachments } from '../shared/archiveRestore'
-import { sendRuntimeMessage } from '../shared/browserApi'
+import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import {
   DEFAULT_SETTINGS,
   type ExtensionSettings,
   loadSettings,
   type RestoreMode,
+  SETTINGS_STORAGE_KEY,
+  sanitizeSettings,
   saveSettings,
+  type ThemeMode,
   type UploadMode
 } from '../shared/settings'
 
@@ -245,22 +248,78 @@ function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
   setStatus(`✅ 已作为单文件 ${fileName} 加入列表（当前共 ${items.length} 个）`)
 }
 
+const prefersDarkMedia =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null
+
+function resolveEffectiveTheme(mode: ThemeMode): 'light' | 'dark' {
+  if (mode === 'light' || mode === 'dark') return mode
+  return prefersDarkMedia?.matches ? 'dark' : 'light'
+}
+
+function applyTheme(mode: ThemeMode): void {
+  const effective = resolveEffectiveTheme(mode)
+  document.documentElement.setAttribute('data-theme', effective)
+  const colorSchemeMeta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
+  if (colorSchemeMeta) {
+    colorSchemeMeta.content = mode === 'system' ? 'light dark' : mode
+  }
+  const themeColorMeta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+  if (themeColorMeta) {
+    themeColorMeta.content = effective === 'dark' ? '#1C1C1E' : '#F5F5F7'
+  }
+  const toggleBtn = document.getElementById('btn-theme-toggle')
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-label', effective === 'dark' ? '切换为浅色外观' : '切换为深色外观')
+    toggleBtn.title = effective === 'dark' ? '切换为浅色外观' : '切换为深色外观'
+  }
+  document.querySelectorAll<HTMLButtonElement>('#theme-segmented .seg-item').forEach((btn) => {
+    const active = btn.dataset.themeChoice === mode
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false')
+  })
+}
+
 function syncModeUi(): void {
-  document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.mode === settings.restoreMode)
+  document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg-item').forEach((btn) => {
+    const active = btn.dataset.mode === settings.restoreMode
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false')
   })
   $<HTMLSelectElement>('set-restore-mode').value = settings.restoreMode
+  applyTheme(settings.themeMode)
 }
 
 function getChosenItems(): WorkbenchItem[] {
   return items.filter((i) => !uncheckedIds.has(i.id))
 }
 
-function itemTypeIcon(item: WorkbenchItem): string {
-  if (item.mimeType.startsWith('image/')) return '🖼'
-  if (item.mimeType === 'application/pdf') return '📕'
-  if (item.isBinary) return '📦'
-  return '📄'
+function createLucideTile(item: WorkbenchItem): HTMLSpanElement {
+  const tile = document.createElement('span')
+  let tint = 'tint-blue'
+  let paths =
+    '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>'
+  if (item.isSensitive) {
+    tint = 'tint-red'
+    paths = '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>'
+  } else if (item.mimeType.startsWith('image/')) {
+    tint = 'tint-teal'
+    paths =
+      '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>'
+  } else if (item.mimeType === 'application/pdf') {
+    tint = 'tint-amber'
+    paths =
+      '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 13H8"/><path d="M16 17H8"/>'
+  } else if (item.isBinary) {
+    tint = 'tint-indigo'
+    paths =
+      '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>'
+  }
+  tile.className = `tile ${tint}`
+  tile.setAttribute('aria-hidden', 'true')
+  tile.innerHTML = `<svg class="ic" viewBox="0 0 24 24">${paths}</svg>`
+  return tile
 }
 
 function syncWorkbenchSummary(): void {
@@ -269,13 +328,13 @@ function syncWorkbenchSummary(): void {
   const mediaCount = checked.filter((i) => i.isMedia).length
 
   $('pack-count-label').textContent =
-    `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` (含 ${mediaCount} 媒体)` : ''} · ${formatBytes(totalBytes)}`
+    `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` · 含 ${mediaCount} 媒体` : ''} · ${formatBytes(totalBytes)}`
 
   const sensitiveChecked = checked.filter((it) => it.isSensitive)
   const banner = $('sensitive-banner')
   if (sensitiveChecked.length > 0) {
     banner.classList.remove('hidden')
-    $('sensitive-text').textContent = `⚠️ 包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
+    $('sensitive-text').textContent = `包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
   } else {
     banner.classList.add('hidden')
   }
@@ -288,9 +347,9 @@ function renderFileList(): void {
 
   if (items.length === 0) {
     const empty = document.createElement('div')
-    empty.className = 'card muted'
+    empty.className = 'empty-state'
     empty.textContent =
-      '工作台为空。点上方「⚡ 读剪贴板一键还原注入」或「📋 读入工作台」，即可无损还原 ClipRelay 归档（含目录树、代码、图片、PDF 及任意文件）。'
+      '工作台为空。点上方「读剪贴板一键注入」或「读入列表」，即可无损还原 ClipRelay 归档（含完整目录树、代码、图片与 PDF）。'
     container.appendChild(empty)
     return
   }
@@ -301,6 +360,7 @@ function renderFileList(): void {
 
     const cb = document.createElement('input')
     cb.type = 'checkbox'
+    cb.className = 'file-checkbox'
     cb.checked = !uncheckedIds.has(item.id)
     cb.addEventListener('change', () => {
       if (cb.checked) uncheckedIds.delete(item.id)
@@ -308,12 +368,14 @@ function renderFileList(): void {
       syncWorkbenchSummary()
     })
 
+    const tile = createLucideTile(item)
+
     const meta = document.createElement('div')
     meta.className = 'file-meta'
 
     const pathEl = document.createElement('div')
     pathEl.className = 'file-path'
-    pathEl.textContent = `${itemTypeIcon(item)} ${item.relativePath}`
+    pathEl.textContent = item.relativePath
 
     const sub = document.createElement('div')
     sub.className = 'file-sub'
@@ -330,13 +392,15 @@ function renderFileList(): void {
     if (item.isSensitive) addTag('敏感', 'sensitive-tag')
 
     meta.append(pathEl, sub)
-    row.append(cb, meta)
+    row.append(cb, tile, meta)
 
     const rmBtn = document.createElement('button')
     rmBtn.type = 'button'
-    rmBtn.className = 'link-btn danger-text'
+    rmBtn.className = 'row-remove-btn'
     rmBtn.title = '从列表移除'
-    rmBtn.textContent = '✕'
+    rmBtn.setAttribute('aria-label', `移除 ${item.relativePath}`)
+    rmBtn.innerHTML =
+      '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'
     rmBtn.addEventListener('click', (ev) => {
       ev.preventDefault()
       ev.stopPropagation()
@@ -758,7 +822,10 @@ async function handlePlainTextAction(downloadOnly: boolean): Promise<void> {
 
 function activateTab(tabName: string): void {
   document.querySelectorAll<HTMLButtonElement>('.tabs .tab').forEach((t) => {
-    t.classList.toggle('active', t.dataset.tab === tabName)
+    const active = t.dataset.tab === tabName
+    t.classList.toggle('active', active)
+    if (active) t.setAttribute('aria-current', 'page')
+    else t.removeAttribute('aria-current')
   })
   document.querySelectorAll<HTMLElement>('.tab-panel').forEach((p) => {
     p.classList.toggle('active', p.id === `panel-${tabName}`)
@@ -801,9 +868,11 @@ async function persistSettings(patch: Partial<ExtensionSettings>): Promise<void>
 
   settingsSaveQueue = settingsSaveQueue.then(async () => {
     try {
-      // Persist directly to storage.local so closing the sidepanel immediately never loses changes
+      // Persist directly to storage.local so closing the sidepanel immediately never loses changes,
+      // and proactively broadcast the fresh snapshot to open tabs for immediate paste consistency.
       settings = await saveSettings(patch)
       syncModeUi()
+      void sendRuntimeMessage({ type: 'bg:broadcastSettings', settings }).catch(() => {})
       const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
       setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
     } catch (err) {
@@ -883,7 +952,7 @@ function bindEvents(): void {
     renderFileList()
   })
 
-  document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg').forEach((btn) => {
+  document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg-item').forEach((btn) => {
     btn.addEventListener('click', () => {
       const mode: RestoreMode = btn.dataset.mode === 'hybrid_md' ? 'hybrid_md' : 'zip'
       void persistSettings({ restoreMode: mode })
@@ -892,6 +961,33 @@ function bindEvents(): void {
   $('set-restore-mode').addEventListener('change', (e) => {
     const mode: RestoreMode = (e.target as HTMLSelectElement).value === 'hybrid_md' ? 'hybrid_md' : 'zip'
     void persistSettings({ restoreMode: mode })
+  })
+
+  // macOS Light / Dark / Auto theme controls (header button + settings segmented control)
+  $('btn-theme-toggle').addEventListener('click', () => {
+    const currentEffective = resolveEffectiveTheme(settings.themeMode)
+    const targetEffective: 'light' | 'dark' = currentEffective === 'dark' ? 'light' : 'dark'
+    const systemEffective: 'light' | 'dark' = prefersDarkMedia?.matches ? 'dark' : 'light'
+    const nextMode: ThemeMode = targetEffective === systemEffective ? 'system' : targetEffective
+    void persistSettings({ themeMode: nextMode })
+  })
+  document.querySelectorAll<HTMLButtonElement>('#theme-segmented .seg-item').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const choice = btn.dataset.themeChoice
+      const nextMode: ThemeMode = choice === 'light' || choice === 'dark' ? choice : 'system'
+      void persistSettings({ themeMode: nextMode })
+    })
+  })
+  prefersDarkMedia?.addEventListener?.('change', () => {
+    if (settings.themeMode === 'system') applyTheme('system')
+  })
+  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
+    if (areaName && areaName !== 'local') return
+    const next = changes?.[SETTINGS_STORAGE_KEY]?.newValue
+    if (next) {
+      settings = sanitizeSettings(next)
+      syncModeUi()
+    }
   })
 
   $('btn-inject-pack').addEventListener('click', () => void handleWorkbenchExport(false))

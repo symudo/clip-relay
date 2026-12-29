@@ -761,8 +761,12 @@ pub fn encode_archive_parts(
     } else {
         format!("{name}.zip")
     };
-    let chunk_size = part_raw_bytes.max(64 * 1024);
-    let total = (raw_size.div_ceil(chunk_size)).max(1);
+    let (chunk_size, total) = if part_raw_bytes == 0 {
+        (raw_size.max(1), 1)
+    } else {
+        let cs = part_raw_bytes.max(64 * 1024);
+        (cs, (raw_size.div_ceil(cs)).max(1))
+    };
 
     let mut parts = Vec::with_capacity(total);
     for i in 0..total {

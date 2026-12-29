@@ -32,6 +32,7 @@ export type BgRequest =
   | { type: 'bg:injectTextAsFile'; text: string; fileName?: string; ext?: string; tabId?: number }
   | { type: 'bg:getSettings' }
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
+  | { type: 'bg:broadcastSettings'; settings: ExtensionSettings }
   | { type: 'bg:getActiveTabInfo' }
 
 export type ContentRequest =
@@ -44,6 +45,7 @@ export type ContentRequest =
       type: 'cs:injectFileChunk'
     } & SerializedInjectChunk)
   | { type: 'cs:triggerClipboardAsFile'; customName?: string; restoreMode?: RestoreMode }
+  | { type: 'cs:settingsUpdated'; settings: ExtensionSettings }
   | { type: 'cs:ping' }
 
 export interface ContentInjectResponse {
