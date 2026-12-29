@@ -76,6 +76,7 @@
     selectedId: null,
     checkedIds: new Set(),
     collapsedDirs: new Set(),
+    focusedTreeKey: null,
     activePreview: null,
     previewRequestSeq: 0,
     imageActualSize: false,
@@ -135,6 +136,71 @@
     setMaxItems: document.getElementById('set-max-items'),
     setMaxTotal: document.getElementById('set-max-total'),
     setExcludeSensitive: document.getElementById('set-exclude-sensitive')
+  }
+
+  const SIDEBAR_MIN_WIDTH = 250
+  const SIDEBAR_MAX_WIDTH = 480
+  const SIDEBAR_DEFAULT_WIDTH = 318
+
+  const INTERACTIVE_ARIA_ROLES = new Set([
+    'button',
+    'link',
+    'checkbox',
+    'radio',
+    'switch',
+    'tab',
+    'menuitem',
+    'menuitemcheckbox',
+    'menuitemradio',
+    'option',
+    'treeitem',
+    'combobox',
+    'listbox',
+    'slider',
+    'spinbutton',
+    'textbox',
+    'searchbox',
+    'separator'
+  ])
+
+  function isInteractiveForEnter(node) {
+    if (!node || node === document.body || node === document.documentElement) return false
+    const tag = node.tagName
+    if (
+      tag === 'BUTTON' ||
+      tag === 'A' ||
+      tag === 'SUMMARY' ||
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT'
+    ) {
+      return true
+    }
+    if (node.isContentEditable) return true
+    const role = (node.getAttribute?.('role') || '').trim().toLowerCase()
+    return Boolean(role && INTERACTIVE_ARIA_ROLES.has(role))
+  }
+
+  function isSettingsOpen() {
+    return Boolean(el.settingsModal?.open)
+  }
+
+  function getSidebarWidth() {
+    const inline = Number.parseInt(el.sidebar.style.width, 10)
+    if (Number.isFinite(inline)) return inline
+    const rect = el.sidebar.getBoundingClientRect()
+    return rect.width > 0 ? Math.round(rect.width) : SIDEBAR_DEFAULT_WIDTH
+  }
+
+  function applySidebarWidth(width, persist = false) {
+    const clamped = Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)))
+    el.sidebar.style.width = `${clamped}px`
+    el.sidebarResizer.setAttribute('aria-valuenow', String(clamped))
+    if (persist && state.settings) {
+      state.settings.sidebar_width = clamped
+      persistSettings(false)
+    }
+    return clamped
   }
 
   function formatBytes(bytes) {
@@ -330,11 +396,26 @@
   }
 
   function renderFilterPills() {
+    const activeEl = document.activeElement
+    const focusedFilter =
+      activeEl && el.filterPills.contains(activeEl) ? activeEl.closest('[data-filter]')?.dataset.filter || null : null
+    const activeKey = FILTERS.some(([k]) => k === state.settings.filter_kind)
+      ? state.settings.filter_kind
+      : FILTERS[0][0]
+
     el.filterPills.innerHTML = FILTERS.map(([key, label]) => {
-      const active = state.settings.filter_kind === key ? ' active' : ''
+      const isActive = activeKey === key
+      const active = isActive ? ' active' : ''
       const cnt = countForFilter(key)
-      return `<button class="seg-tab${active}" type="button" data-filter="${key}">${label}<span class="seg-cnt">${cnt}</span></button>`
+      return `<button class="seg-tab${active}" type="button" role="tab" aria-selected="${isActive ? 'true' : 'false'}" tabindex="${isActive ? '0' : '-1'}" data-filter="${key}">${label}<span class="seg-cnt">${cnt}</span></button>`
     }).join('')
+
+    if (focusedFilter) {
+      const targetTab =
+        [...el.filterPills.querySelectorAll('[data-filter]')].find((b) => b.dataset.filter === focusedFilter) ||
+        el.filterPills.querySelector('[tabindex="0"]')
+      if (targetTab) targetTab.focus({ preventScroll: true })
+    }
   }
 
   function renderComboBanner() {
@@ -375,10 +456,25 @@
   }
 
   function renderQueue() {
+    const activeEl = document.activeElement
+    let queueFocusInfo = null
+    if (activeEl && el.queueList.contains(activeEl)) {
+      const card = activeEl.closest('.queue-card')
+      if (card) {
+        const actEl = activeEl.closest('[data-act]')
+        queueFocusInfo = {
+          itemId: card.dataset.itemId || null,
+          act: actEl ? actEl.dataset.act : null
+        }
+      }
+    }
+
     renderFilterPills()
     renderComboBanner()
     const list = getFilteredItems()
     if (list.length === 0) {
+      el.queueList.removeAttribute('role')
+      el.queueList.removeAttribute('aria-label')
       el.queueList.innerHTML = `
         <div class="empty-state">
           <div class="empty-icon-wrap">${ICONS.upload}</div>
@@ -389,16 +485,21 @@
       return
     }
 
+    el.queueList.setAttribute('role', 'listbox')
+    el.queueList.setAttribute('aria-label', '中转队列')
+    const rovingId = list.some((it) => it.id === state.selectedId) ? state.selectedId : list[0].id
+
     el.queueList.innerHTML = list
       .map((item) => {
         const ki = KIND_INFO[item.kind] || KIND_INFO.text
         const isSelected = item.id === state.selectedId
+        const isRoving = item.id === rovingId
         const isChecked = state.checkedIds.has(item.id)
         const mediaVisual = `<div class="queue-kind-icon">${ki.icon}</div>`
         const subMeta = `${item.fileCount > 1 ? `${item.fileCount} 文件` : escapeHtml(item.mime)} · ${formatBytes(item.rawSize)} · ${formatTime(item.updatedAt)}`
         return `
-          <div class="queue-card${isSelected ? ' selected' : ''}" data-item-id="${escapeHtml(item.id)}">
-            <input class="queue-check" type="checkbox" data-act="check" ${isChecked ? 'checked' : ''} />
+          <div class="queue-card${isSelected ? ' selected' : ''}" role="option" aria-selected="${isSelected ? 'true' : 'false'}" tabindex="${isRoving ? '0' : '-1'}" data-item-id="${escapeHtml(item.id)}">
+            <input class="queue-check" type="checkbox" aria-label="勾选 ${escapeHtml(item.title)}" data-act="check" ${isChecked ? 'checked' : ''} />
             ${mediaVisual}
             <div class="queue-main">
               <div class="queue-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</div>
@@ -413,6 +514,24 @@
         `
       })
       .join('')
+
+    if (queueFocusInfo) {
+      const cards = [...el.queueList.querySelectorAll('.queue-card')]
+      const matchedCard =
+        cards.find((c) => c.dataset.itemId === queueFocusInfo.itemId) ||
+        cards.find((c) => c.dataset.itemId === rovingId) ||
+        cards[0]
+      if (matchedCard) {
+        let focusTarget = matchedCard
+        if (queueFocusInfo.act && matchedCard.dataset.itemId === queueFocusInfo.itemId) {
+          const matchedAct = [...matchedCard.querySelectorAll('[data-act]')].find(
+            (n) => n.dataset.act === queueFocusInfo.act
+          )
+          if (matchedAct) focusTarget = matchedAct
+        }
+        focusTarget.focus({ preventScroll: true })
+      }
+    }
   }
 
   function buildFileTree(entries) {
@@ -460,15 +579,19 @@
       const checkState = checkedCount === 0 ? 'none' : checkedCount === totalCount ? 'all' : 'mixed'
       const collapsed = state.collapsedDirs.has(dir.fullPath)
       const pad = 6 + depth * 16
-      rows.push(`
-        <div class="tree-row" style="padding-left:${pad}px" data-dir="${escapeHtml(dir.fullPath)}">
-          <span class="tree-chevron${collapsed ? '' : ' open'}">${ICONS.chevron}</span>
-          <input class="queue-check" type="checkbox" data-dir-check="${escapeHtml(dir.fullPath)}" data-check-state="${checkState}" ${checkState === 'all' ? 'checked' : ''} />
-          ${ICONS.folder}
-          <span class="tree-name tree-folder-name">${escapeHtml(dir.name)}</span>
-          <span class="tree-size">${checkedCount}/${totalCount}</span>
-        </div>
-      `)
+      const treeKey = `dir:${dir.fullPath}`
+      rows.push({
+        key: treeKey,
+        render: (tabIndex) => `
+          <div class="tree-row" role="treeitem" aria-expanded="${collapsed ? 'false' : 'true'}" aria-level="${depth + 1}" aria-selected="false" tabindex="${tabIndex}" style="padding-left:${pad}px" data-dir="${escapeHtml(dir.fullPath)}" data-tree-key="${escapeHtml(treeKey)}">
+            <span class="tree-chevron${collapsed ? '' : ' open'}">${ICONS.chevron}</span>
+            <input class="queue-check" type="checkbox" aria-label="勾选文件夹 ${escapeHtml(dir.name)}" data-dir-check="${escapeHtml(dir.fullPath)}" data-check-state="${checkState}" ${checkState === 'all' ? 'checked' : ''} />
+            ${ICONS.folder}
+            <span class="tree-name tree-folder-name">${escapeHtml(dir.name)}</span>
+            <span class="tree-size">${checkedCount}/${totalCount}</span>
+          </div>
+        `
+      })
       if (!collapsed) {
         renderTreeRows(dir, depth + 1, uncheckedSet, activeEntryPath, rows)
       }
@@ -476,7 +599,8 @@
 
     for (const file of sortedFiles) {
       const checked = !uncheckedSet.has(file.path)
-      const active = activeEntryPath === file.path ? ' active' : ''
+      const isActive = activeEntryPath === file.path
+      const active = isActive ? ' active' : ''
       const pad = 6 + depth * 16
       const icon = isImagePath(file.path)
         ? ICONS.imgSm
@@ -486,16 +610,20 @@
             ? ICONS.binSm
             : ICONS.fileSm
       const sensitiveBadge = file.is_sensitive ? '<span class="sensitive-tag">敏感</span>' : ''
-      rows.push(`
-        <div class="tree-row${active}" style="padding-left:${pad}px" data-preview-path="${escapeHtml(file.path)}">
-          <span class="tree-chevron-spacer"></span>
-          <input class="queue-check" type="checkbox" data-file-check="${escapeHtml(file.path)}" ${checked ? 'checked' : ''} />
-          ${icon}
-          <span class="tree-name" title="${escapeHtml(file.path)}">${escapeHtml(file.fileName)}</span>
-          ${sensitiveBadge}
-          <span class="tree-size">${formatBytes(file.size)}</span>
-        </div>
-      `)
+      const treeKey = `file:${file.path}`
+      rows.push({
+        key: treeKey,
+        render: (tabIndex) => `
+          <div class="tree-row${active}" role="treeitem" aria-level="${depth + 1}" aria-selected="${isActive ? 'true' : 'false'}" tabindex="${tabIndex}" style="padding-left:${pad}px" data-preview-path="${escapeHtml(file.path)}" data-tree-key="${escapeHtml(treeKey)}">
+            <span class="tree-chevron-spacer"></span>
+            <input class="queue-check" type="checkbox" aria-label="勾选文件 ${escapeHtml(file.fileName)}" data-file-check="${escapeHtml(file.path)}" ${checked ? 'checked' : ''} />
+            ${icon}
+            <span class="tree-name" title="${escapeHtml(file.path)}">${escapeHtml(file.fileName)}</span>
+            ${sensitiveBadge}
+            <span class="tree-size">${formatBytes(file.size)}</span>
+          </div>
+        `
+      })
     }
   }
 
@@ -626,10 +754,22 @@
     const filteredEntries = tf ? item.manifest.filter((m) => m.path.toLowerCase().includes(tf)) : item.manifest
     const tree = buildFileTree(filteredEntries)
     computeTreeCounts(tree, uncheckedSet)
-    const rows = []
+    const rowEntries = []
     const activeEntryPath =
       state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
-    renderTreeRows(tree, 0, uncheckedSet, activeEntryPath, rows)
+    renderTreeRows(tree, 0, uncheckedSet, activeEntryPath, rowEntries)
+
+    let rovingKey = state.focusedTreeKey
+    if (!rovingKey || !rowEntries.some((r) => r.key === rovingKey)) {
+      const activeFileKey = activeEntryPath ? `file:${activeEntryPath}` : null
+      if (activeFileKey && rowEntries.some((r) => r.key === activeFileKey)) {
+        rovingKey = activeFileKey
+      } else {
+        rovingKey = rowEntries[0] ? rowEntries[0].key : null
+      }
+      state.focusedTreeKey = rovingKey
+    }
+    const rows = rowEntries.map((r) => r.render(r.key === rovingKey ? '0' : '-1'))
     return { rows, uncheckedSet }
   }
 
@@ -640,6 +780,20 @@
       renderInspector()
       return
     }
+
+    const activeEl = document.activeElement
+    let treeFocusInfo = null
+    if (activeEl && treeScroll.contains(activeEl)) {
+      const row = activeEl.closest('.tree-row')
+      if (row) {
+        treeFocusInfo = {
+          key: row.dataset.treeKey || null,
+          isCheckbox: activeEl.matches('input.queue-check')
+        }
+        if (treeFocusInfo.key) state.focusedTreeKey = treeFocusInfo.key
+      }
+    }
+
     const prevScrollTop = treeScroll.scrollTop
     const { rows, uncheckedSet } = renderTreeRowsForItem(item)
     treeScroll.innerHTML = rows.join('')
@@ -655,6 +809,21 @@
       foldBtn.textContent = state.collapsedDirs.size > 0 ? '全部展开' : '全部折叠'
     }
     applyIndeterminateStates()
+
+    if (treeFocusInfo) {
+      const renderedRows = [...treeScroll.querySelectorAll('.tree-row')]
+      const matchedRow =
+        renderedRows.find((r) => r.dataset.treeKey === treeFocusInfo.key) ||
+        treeScroll.querySelector('.tree-row[tabindex="0"]') ||
+        renderedRows[0]
+      if (matchedRow) {
+        const focusTarget =
+          treeFocusInfo.isCheckbox && matchedRow.dataset.treeKey === treeFocusInfo.key
+            ? matchedRow.querySelector('input.queue-check') || matchedRow
+            : matchedRow
+        focusTarget.focus({ preventScroll: true })
+      }
+    }
   }
 
   function renderPreviewOnly() {
@@ -671,7 +840,9 @@
       const activePath =
         state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
       treeScroll.querySelectorAll('.tree-row[data-preview-path]').forEach((row) => {
-        row.classList.toggle('active', row.dataset.previewPath === activePath)
+        const isActive = row.dataset.previewPath === activePath
+        row.classList.toggle('active', isActive)
+        row.setAttribute('aria-selected', isActive ? 'true' : 'false')
       })
     }
   }
@@ -774,7 +945,7 @@
                 <span class="tree-counter">已选 ${selectedCount}/${item.manifest.length} 文件</span>
               </div>
             </div>
-            <div id="tree-scroll" class="tree-scroll">${rows.join('')}</div>
+            <div id="tree-scroll" class="tree-scroll" role="tree" aria-label="归档文件目录树">${rows.join('')}</div>
           </div>
           ${renderPreviewPanelHtml()}
         </div>
@@ -900,6 +1071,7 @@
       state.selectedId = snap.selectId
       state.settings.selected_item_id = snap.selectId
       state.collapsedDirs.clear()
+      state.focusedTreeKey = null
       state.treeFilter = ''
       selectionChanged = true
       persistSettings(false)
@@ -907,6 +1079,7 @@
       state.selectedId = state.items[0] ? state.items[0].id : null
       state.settings.selected_item_id = state.selectedId
       state.collapsedDirs.clear()
+      state.focusedTreeKey = null
       state.treeFilter = ''
       selectionChanged = true
       persistSettings(false)
@@ -991,7 +1164,18 @@
     el.addMenu.classList.add('hidden')
   }
 
+  let settingsReturnFocusEl = null
+
+  function getFocusableInDialog(container) {
+    return [
+      ...container.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+      )
+    ].filter((node) => !node.hidden && node.offsetParent !== null)
+  }
+
   function openSettings() {
+    settingsReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : el.btnSettings
     el.settingsDbPath.textContent = state.dbPath
     const mode = state.settings.theme_mode
     el.setThemeMode.value = mode === 'light' || mode === 'dark' ? mode : 'system'
@@ -1000,11 +1184,18 @@
     el.setMaxItems.value = String(state.settings.max_items)
     el.setMaxTotal.value = String(state.settings.max_total_mb)
     el.setExcludeSensitive.checked = Boolean(state.settings.exclude_sensitive_by_default)
-    el.settingsModal.classList.remove('hidden')
+    if (!el.settingsModal.open) {
+      el.settingsModal.showModal()
+    }
+    const focusables = getFocusableInDialog(el.settingsModal)
+    const initialFocus = el.btnCloseSettings || focusables[0]
+    if (initialFocus) initialFocus.focus()
   }
 
   function closeSettings() {
-    el.settingsModal.classList.add('hidden')
+    if (el.settingsModal.open) {
+      el.settingsModal.close()
+    }
   }
 
   function syncMaximizeState(isMax) {
@@ -1110,6 +1301,30 @@
     el.settingsModal.addEventListener('click', (ev) => {
       if (ev.target === el.settingsModal) closeSettings()
     })
+    el.settingsModal.addEventListener('keydown', (ev) => {
+      if (ev.key !== 'Tab') return
+      const focusables = getFocusableInDialog(el.settingsModal)
+      if (focusables.length === 0) {
+        ev.preventDefault()
+        return
+      }
+      const first = focusables[0]
+      const last = focusables[focusables.length - 1]
+      if (ev.shiftKey) {
+        if (document.activeElement === first || !el.settingsModal.contains(document.activeElement)) {
+          ev.preventDefault()
+          last.focus()
+        }
+      } else if (document.activeElement === last || !el.settingsModal.contains(document.activeElement)) {
+        ev.preventDefault()
+        first.focus()
+      }
+    })
+    el.settingsModal.addEventListener('close', () => {
+      const target = settingsReturnFocusEl?.isConnected ? settingsReturnFocusEl : el.btnSettings
+      settingsReturnFocusEl = null
+      target.focus()
+    })
 
     el.setThemeMode.addEventListener('change', () => {
       const val = el.setThemeMode.value
@@ -1160,11 +1375,63 @@
       renderQueue()
       persistSettings(false)
     })
+    el.filterPills.addEventListener('keydown', (ev) => {
+      const tabs = [...el.filterPills.querySelectorAll('[role="tab"][data-filter]')]
+      if (tabs.length === 0) return
+      const current = ev.target.closest('[role="tab"][data-filter]')
+      if (!current) return
+      const curIdx = tabs.indexOf(current)
+      if (curIdx < 0) return
+
+      let nextIdx = null
+      if (ev.key === 'ArrowRight') nextIdx = (curIdx + 1) % tabs.length
+      else if (ev.key === 'ArrowLeft') nextIdx = (curIdx - 1 + tabs.length) % tabs.length
+      else if (ev.key === 'Home') nextIdx = 0
+      else if (ev.key === 'End') nextIdx = tabs.length - 1
+      if (nextIdx === null) return
+
+      ev.preventDefault()
+      const nextFilter = tabs[nextIdx].dataset.filter
+      state.settings.filter_kind = nextFilter
+      renderQueue()
+      const nextTab = [...el.filterPills.querySelectorAll('[role="tab"][data-filter]')].find(
+        (b) => b.dataset.filter === nextFilter
+      )
+      if (nextTab) nextTab.focus()
+      persistSettings(false)
+    })
     el.btnClearChecked.addEventListener('click', () => {
       state.checkedIds.clear()
       renderQueue()
       renderInspector()
     })
+
+    const selectQueueCard = (id, { focusCard = false } = {}) => {
+      const cards = [...el.queueList.querySelectorAll('.queue-card')]
+      const targetCard = cards.find((c) => c.dataset.itemId === id)
+      if (!targetCard) return
+      for (const c of cards) {
+        const isMatch = c === targetCard
+        c.classList.toggle('selected', isMatch)
+        c.setAttribute('aria-selected', isMatch ? 'true' : 'false')
+        c.setAttribute('tabindex', isMatch ? '0' : '-1')
+      }
+      if (focusCard) {
+        targetCard.focus()
+        targetCard.scrollIntoView({ block: 'nearest' })
+      }
+      if (state.selectedId !== id) {
+        state.selectedId = id
+        state.settings.selected_item_id = id
+        state.collapsedDirs.clear()
+        state.focusedTreeKey = null
+        state.treeFilter = ''
+        state.activePreview = null
+        renderInspector()
+        persistSettings(false)
+        requestDefaultPreviewForSelected()
+      }
+    }
 
     // 左侧队列事件委托
     el.queueList.addEventListener('click', async (ev) => {
@@ -1197,17 +1464,33 @@
         return
       }
 
-      if (state.selectedId !== id) {
-        state.selectedId = id
-        state.settings.selected_item_id = id
-        state.collapsedDirs.clear()
-        state.treeFilter = ''
-        state.activePreview = null
-        el.queueList.querySelectorAll('.queue-card.selected').forEach((n) => n.classList.remove('selected'))
-        card.classList.add('selected')
-        renderInspector()
-        persistSettings(false)
-        requestDefaultPreviewForSelected()
+      selectQueueCard(id)
+    })
+
+    el.queueList.addEventListener('keydown', (ev) => {
+      if (!ev.target.classList.contains('queue-card')) return
+      const cards = [...el.queueList.querySelectorAll('.queue-card')]
+      if (cards.length === 0) return
+      const curIdx = cards.indexOf(ev.target)
+      if (curIdx < 0) return
+
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault()
+        const nextCard = cards[Math.min(cards.length - 1, curIdx + 1)]
+        selectQueueCard(nextCard.dataset.itemId, { focusCard: true })
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault()
+        const prevCard = cards[Math.max(0, curIdx - 1)]
+        selectQueueCard(prevCard.dataset.itemId, { focusCard: true })
+      } else if (ev.key === 'Home') {
+        ev.preventDefault()
+        selectQueueCard(cards[0].dataset.itemId, { focusCard: true })
+      } else if (ev.key === 'End') {
+        ev.preventDefault()
+        selectQueueCard(cards[cards.length - 1].dataset.itemId, { focusCard: true })
+      } else if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault()
+        selectQueueCard(ev.target.dataset.itemId, { focusCard: true })
       }
     })
 
@@ -1329,6 +1612,7 @@
       const dirRow = ev.target.closest('[data-dir]')
       if (dirRow) {
         const dirPath = dirRow.dataset.dir
+        state.focusedTreeKey = dirRow.dataset.treeKey || `dir:${dirPath}`
         if (state.collapsedDirs.has(dirPath)) state.collapsedDirs.delete(dirPath)
         else state.collapsedDirs.add(dirPath)
         renderTreeOnly()
@@ -1337,7 +1621,119 @@
 
       const previewRow = ev.target.closest('[data-preview-path]')
       if (previewRow) {
+        state.focusedTreeKey = previewRow.dataset.treeKey || `file:${previewRow.dataset.previewPath}`
+        const treeScroll = document.getElementById('tree-scroll')
+        if (treeScroll) {
+          treeScroll.querySelectorAll('.tree-row').forEach((r) => {
+            r.setAttribute('tabindex', r === previewRow ? '0' : '-1')
+          })
+        }
         requestPreview(item.id, previewRow.dataset.previewPath)
+      }
+    })
+
+    el.inspectorBody.addEventListener('keydown', (ev) => {
+      if (!ev.target.classList.contains('tree-row')) return
+      const treeScroll = document.getElementById('tree-scroll')
+      if (!treeScroll?.contains(ev.target)) return
+      const item = selectedItem()
+      if (!item || (item.kind !== 'archive' && item.kind !== 'code')) return
+
+      const rows = [...treeScroll.querySelectorAll('.tree-row')]
+      const curIdx = rows.indexOf(ev.target)
+      if (curIdx < 0) return
+
+      const focusTreeRow = (targetRow) => {
+        if (!targetRow) return
+        for (const r of rows) {
+          r.setAttribute('tabindex', r === targetRow ? '0' : '-1')
+        }
+        state.focusedTreeKey = targetRow.dataset.treeKey || null
+        targetRow.focus()
+        targetRow.scrollIntoView({ block: 'nearest' })
+      }
+
+      const curLevel = Number.parseInt(ev.target.getAttribute('aria-level') || '1', 10)
+      const dirPath = ev.target.dataset.dir
+      const filePath = ev.target.dataset.previewPath
+
+      if (ev.key === 'ArrowDown') {
+        ev.preventDefault()
+        focusTreeRow(rows[Math.min(rows.length - 1, curIdx + 1)])
+      } else if (ev.key === 'ArrowUp') {
+        ev.preventDefault()
+        focusTreeRow(rows[Math.max(0, curIdx - 1)])
+      } else if (ev.key === 'Home') {
+        ev.preventDefault()
+        focusTreeRow(rows[0])
+      } else if (ev.key === 'End') {
+        ev.preventDefault()
+        focusTreeRow(rows[rows.length - 1])
+      } else if (ev.key === 'ArrowRight') {
+        ev.preventDefault()
+        if (dirPath !== undefined) {
+          if (state.collapsedDirs.has(dirPath)) {
+            state.collapsedDirs.delete(dirPath)
+            state.focusedTreeKey = ev.target.dataset.treeKey || `dir:${dirPath}`
+            renderTreeOnly()
+          } else {
+            const nextRow = rows[curIdx + 1]
+            const nextLevel = nextRow ? Number.parseInt(nextRow.getAttribute('aria-level') || '1', 10) : 0
+            if (nextRow && nextLevel > curLevel) {
+              focusTreeRow(nextRow)
+            }
+          }
+        }
+      } else if (ev.key === 'ArrowLeft') {
+        ev.preventDefault()
+        if (dirPath !== undefined && !state.collapsedDirs.has(dirPath)) {
+          state.collapsedDirs.add(dirPath)
+          state.focusedTreeKey = ev.target.dataset.treeKey || `dir:${dirPath}`
+          renderTreeOnly()
+        } else if (curLevel > 1) {
+          for (let i = curIdx - 1; i >= 0; i--) {
+            const lvl = Number.parseInt(rows[i].getAttribute('aria-level') || '1', 10)
+            if (lvl === curLevel - 1) {
+              focusTreeRow(rows[i])
+              break
+            }
+          }
+        }
+      } else if (ev.key === 'Enter') {
+        ev.preventDefault()
+        if (dirPath !== undefined) {
+          if (state.collapsedDirs.has(dirPath)) state.collapsedDirs.delete(dirPath)
+          else state.collapsedDirs.add(dirPath)
+          state.focusedTreeKey = ev.target.dataset.treeKey || `dir:${dirPath}`
+          renderTreeOnly()
+        } else if (filePath !== undefined) {
+          state.focusedTreeKey = ev.target.dataset.treeKey || `file:${filePath}`
+          requestPreview(item.id, filePath)
+        }
+      } else if (ev.key === ' ') {
+        ev.preventDefault()
+        state.focusedTreeKey = ev.target.dataset.treeKey || null
+        const check = ev.target.querySelector('input.queue-check')
+        if (check) {
+          check.checked = !check.checked
+          if (dirPath !== undefined) {
+            const prefix = `${dirPath}/`
+            const tf = state.treeFilter.trim().toLowerCase()
+            const next = new Set(item.uncheckedPaths)
+            for (const m of item.manifest) {
+              if (m.path.startsWith(prefix) && (!tf || m.path.toLowerCase().includes(tf))) {
+                if (check.checked) next.delete(m.path)
+                else next.add(m.path)
+              }
+            }
+            updateUncheckedOptimistic(item, next)
+          } else if (filePath !== undefined) {
+            const next = new Set(item.uncheckedPaths)
+            if (check.checked) next.delete(filePath)
+            else next.add(filePath)
+            updateUncheckedOptimistic(item, next)
+          }
+        }
       }
     })
 
@@ -1378,11 +1774,25 @@
       document.body.classList.add('is-resizing-x')
       ev.preventDefault()
     })
+    el.sidebarResizer.addEventListener('keydown', (ev) => {
+      const step = ev.shiftKey ? 32 : 16
+      if (ev.key === 'ArrowLeft') {
+        ev.preventDefault()
+        applySidebarWidth(getSidebarWidth() - step, true)
+      } else if (ev.key === 'ArrowRight') {
+        ev.preventDefault()
+        applySidebarWidth(getSidebarWidth() + step, true)
+      } else if (ev.key === 'Home') {
+        ev.preventDefault()
+        applySidebarWidth(SIDEBAR_MIN_WIDTH, true)
+      } else if (ev.key === 'End') {
+        ev.preventDefault()
+        applySidebarWidth(SIDEBAR_MAX_WIDTH, true)
+      }
+    })
     window.addEventListener('mousemove', (ev) => {
       if (!resizing) return
-      const w = Math.min(480, Math.max(250, ev.clientX))
-      latestSidebarWidth = w
-      el.sidebar.style.width = `${w}px`
+      latestSidebarWidth = applySidebarWidth(ev.clientX, false)
     })
     window.addEventListener('mouseup', stopResizing)
     window.addEventListener('blur', stopResizing)
@@ -1391,7 +1801,8 @@
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         closeAddMenu()
-        if (!el.settingsModal.classList.contains('hidden')) {
+        if (isSettingsOpen()) {
+          ev.preventDefault()
           closeSettings()
           return
         }
@@ -1403,14 +1814,15 @@
         return
       }
 
-      const tag = document.activeElement ? document.activeElement.tagName : ''
+      const active = document.activeElement
+      const tag = active ? active.tagName : ''
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
       if (inInput) return
 
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
         ev.preventDefault()
         triggerIngestClipboard()
-      } else if (ev.key === 'Enter' && el.settingsModal.classList.contains('hidden')) {
+      } else if (ev.key === 'Enter' && !ev.defaultPrevented && !isSettingsOpen() && !isInteractiveForEnter(active)) {
         const ids = activeExportIds()
         if (ids.length > 0) {
           ev.preventDefault()
@@ -1446,8 +1858,9 @@
       state.dbPath = data.dbPath
 
       if (typeof state.settings.sidebar_width === 'number' && Number.isFinite(state.settings.sidebar_width)) {
-        const sw = Math.min(480, Math.max(250, Math.round(state.settings.sidebar_width)))
-        el.sidebar.style.width = `${sw}px`
+        applySidebarWidth(state.settings.sidebar_width, false)
+      } else {
+        applySidebarWidth(SIDEBAR_DEFAULT_WIDTH, false)
       }
 
       const validIds = new Set(state.items.map((i) => i.id))

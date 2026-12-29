@@ -500,12 +500,14 @@ body {
 }
 
 .resizer-v:hover,
+.resizer-v:focus-visible,
 .resizer-v.dragging {
   background: hsl(var(--muted));
   border-left-color: hsl(var(--ring));
 }
 
 .resizer-v:hover::after,
+.resizer-v:focus-visible::after,
 .resizer-v.dragging::after {
   opacity: 1;
   transform: translate(-50%, -50%) scaleY(1);
@@ -1474,15 +1476,24 @@ body.is-resizing-x * {
 }
 
 /* 设置弹窗 (shadcn Dialog) */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 80;
+.modal-dialog {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  overflow: visible;
+  margin: auto;
+}
+
+.modal-dialog:not([open]) {
+  display: none;
+}
+
+.modal-dialog::backdrop {
   background: rgba(0, 0, 0, 0.45);
   backdrop-filter: blur(2px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
 }
 
 .modal-card {
@@ -1507,6 +1518,7 @@ body.is-resizing-x * {
 }
 
 .modal-title {
+  margin: 0;
   font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.01em;

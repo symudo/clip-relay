@@ -208,7 +208,7 @@
                 </svg>
               </button>
             </div>
-            <div id="filter-pills" class="segmented-tabs" role="tablist"></div>
+            <div id="filter-pills" class="segmented-tabs" role="tablist" aria-label="按类型筛选队列"></div>
             <div id="combo-banner" class="combo-banner hidden">
               <span id="combo-count-text"></span>
               <button id="btn-clear-checked" class="link-btn" type="button">取消多选</button>
@@ -240,7 +240,20 @@
         </aside>
 
         <!-- 可拖拽宽度的垂直分隔条 -->
-        <div id="sidebar-resizer" class="resizer-v" title="拖动调整侧栏宽度"></div>
+        <!-- biome-ignore lint/a11y/useSemanticElements: focusable window splitter requires explicit separator role -->
+        <div
+          id="sidebar-resizer"
+          class="resizer-v"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整侧栏宽度"
+          aria-controls="sidebar"
+          aria-valuemin="250"
+          aria-valuemax="480"
+          aria-valuenow="318"
+          tabindex="0"
+          title="拖动或使用左右方向键调整侧栏宽度"
+        ></div>
 
         <!-- 右侧检查器与预览区（取消底部出站栏，空间全给内容） -->
         <section class="inspector">
@@ -287,14 +300,19 @@
     </div>
 
     <!-- 设置弹窗 -->
-    <div id="settings-modal" class="modal-backdrop hidden">
+    <dialog
+      id="settings-modal"
+      class="modal-dialog"
+      aria-labelledby="settings-modal-title"
+      aria-describedby="settings-modal-desc"
+    >
       <div class="modal-card">
         <div class="modal-header">
           <div>
-            <div class="modal-title">设置</div>
-            <div class="modal-desc">管理本地 SQLite 存储策略、分片大小与外观主题</div>
+            <h2 id="settings-modal-title" class="modal-title">设置</h2>
+            <div id="settings-modal-desc" class="modal-desc">管理本地 SQLite 存储策略、分片大小与外观主题</div>
           </div>
-          <button id="btn-close-settings" class="btn btn-icon" type="button" title="关闭">
+          <button id="btn-close-settings" class="btn btn-icon" type="button" title="关闭" aria-label="关闭">
             <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
               <path d="M18 6 6 18" />
               <path d="m6 6 12 12" />
@@ -342,7 +360,7 @@
           </label>
         </div>
       </div>
-    </div>
+    </dialog>
 
     <script src="app.js"></script>
   </body>
