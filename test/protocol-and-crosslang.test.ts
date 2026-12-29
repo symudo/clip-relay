@@ -5,7 +5,11 @@ import { describe, it } from 'node:test'
 import * as zlib from 'node:zlib'
 import { resolveSiteAdapter } from '../browser-extension/src/content/adapters/registry'
 import { buildChannelOrder } from '../browser-extension/src/content/delivery'
-import { buildRestoreAttachments, splitPlainTextAttachment } from '../browser-extension/src/shared/archiveRestore'
+import {
+  buildRestoreAttachments,
+  restoreZipBytesToAttachments,
+  splitPlainTextAttachment
+} from '../browser-extension/src/shared/archiveRestore'
 import {
   loadSettings,
   loadSiteStrategies,
@@ -23,7 +27,7 @@ import {
 import { parseBlockClipText } from '../protocol/ts/blockclipParser'
 import { inferArchiveFileName } from '../protocol/ts/fileNaming'
 import { buildZipArchive } from '../protocol/ts/zipBuilder'
-import { readZipArchive } from '../protocol/ts/zipReader'
+import { readZipArchive, readZipManifest } from '../protocol/ts/zipReader'
 
 const nodeDeflate = (bytes: Uint8Array) => {
   const b = zlib.deflateRawSync(bytes)
@@ -621,5 +625,255 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
       .sort(([a], [b]) => a.localeCompare(b))
     assert.ok(splitBigParts.length >= 2)
     assert.equal(splitBigParts.map(([, txt]) => txt).join(''), pseudoRandomText)
+  })
+
+  it('restores clean zip-mode archives via header manifest without inflating payloads and falls back when required', async () => {
+    const codeBytes = new TextEncoder().encode('export const fastPath = true\n'.repeat(30))
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4])
+    const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>')
+    const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+    const envBytes = new TextEncoder().encode('API_SECRET=super-secret-value\n')
+
+    const cleanZip = await buildZipArchive(
+      [
+        { relativePath: 'demo/src/app.ts', content: codeBytes },
+        { relativePath: 'demo/assets/logo.png', content: pngBytes },
+        { relativePath: 'demo/assets/icon.svg', content: svgBytes },
+        { relativePath: 'demo/bin/module.wasm', content: wasmBytes }
+      ],
+      { deflateRaw: nodeDeflate }
+    )
+
+    // Manifest accurately classifies paths without decompressing
+    const manifest = readZipManifest(cleanZip.bytes)
+    assert.equal(manifest.length, 4)
+    const manifestByPath = new Map(manifest.map((e) => [e.relativePath, e]))
+    assert.equal(manifestByPath.get('demo/src/app.ts')?.isMedia, false)
+    assert.equal(manifestByPath.get('demo/src/app.ts')?.isSensitive, false)
+    assert.equal(manifestByPath.get('demo/assets/logo.png')?.isMedia, true)
+    assert.equal(manifestByPath.get('demo/assets/logo.png')?.isBinary, true)
+    assert.equal(manifestByPath.get('demo/assets/icon.svg')?.isMedia, true)
+    assert.equal(manifestByPath.get('demo/assets/icon.svg')?.isBinary, false)
+    assert.equal(manifestByPath.get('demo/bin/module.wasm')?.isMedia, true)
+    assert.equal(manifestByPath.get('demo/bin/module.wasm')?.isBinary, true)
+
+    let inflateCalls = 0
+    const failingInflateSpy = () => {
+      inflateCalls++
+      throw new Error('inflateRaw must not be called on zip pass-through path')
+    }
+
+    // 1. Clean archive in zip mode within limit -> zero decompression calls, identical zipBytes reference
+    const restored = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'zip', true, '', {
+      maxAttachmentBytes: 0,
+      zipReadOptions: { inflateRaw: failingInflateSpy }
+    })
+    assert.equal(inflateCalls, 0)
+    assert.equal(restored.attachments.length, 1)
+    assert.equal(restored.attachments[0].bytes, cleanZip.bytes)
+    assert.equal(restored.attachments[0].fileName, 'demo.zip')
+    assert.equal(restored.attachments[0].mimeType, 'application/zip')
+    assert.equal(restored.textFileCount, 1)
+    assert.equal(restored.mediaFileCount, 3)
+    assert.equal(restored.splitPartCount, 1)
+    assert.equal(restored.summary, '完整目录树 ZIP (4 文件，含 3 媒体/非文本)')
+
+    // Also verify DecompressionStream is not called when zipReadOptions is omitted
+    const prevDecompressionStream = globalThis.DecompressionStream
+    let dsCalls = 0
+    ;(globalThis as unknown as { DecompressionStream: unknown }).DecompressionStream = class {
+      constructor() {
+        dsCalls++
+        throw new Error('DecompressionStream must not be invoked on zip pass-through path')
+      }
+    }
+    try {
+      const restoredDefault = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'zip', true, 'custom.md')
+      assert.equal(dsCalls, 0)
+      assert.equal(restoredDefault.attachments[0].bytes, cleanZip.bytes)
+      assert.equal(restoredDefault.attachments[0].fileName, 'custom.zip')
+    } finally {
+      ;(globalThis as unknown as { DecompressionStream: unknown }).DecompressionStream = prevDecompressionStream
+    }
+
+    // 2. Archive containing only sensitive entries (excludeSensitive: true) -> throws without inflating
+    const onlySensitiveZip = await buildZipArchive([{ relativePath: 'demo/.env', content: envBytes }], {
+      deflateRaw: nodeDeflate
+    })
+    await assert.rejects(
+      () =>
+        restoreZipBytesToAttachments(onlySensitiveZip.bytes, 'secret.zip', 'zip', true, '', {
+          zipReadOptions: { inflateRaw: failingInflateSpy }
+        }),
+      /归档中没有可注入的非敏感文件/
+    )
+    assert.equal(inflateCalls, 0)
+
+    // 3. Archive containing sensitive + clean entries (excludeSensitive: true) -> falls back & strips sensitive file
+    const mixedZip = await buildZipArchive(
+      [
+        { relativePath: 'demo/src/app.ts', content: codeBytes },
+        { relativePath: 'demo/.env', content: envBytes }
+      ],
+      { deflateRaw: nodeDeflate }
+    )
+    let fallbackInflateCalls = 0
+    const countingInflate = (bytes: Uint8Array) => {
+      fallbackInflateCalls++
+      return nodeInflate(bytes)
+    }
+    const stripped = await restoreZipBytesToAttachments(mixedZip.bytes, 'mixed.zip', 'zip', true, '', {
+      zipReadOptions: { inflateRaw: countingInflate },
+      zipBuildOptions: { deflateRaw: nodeDeflate }
+    })
+    assert.ok(fallbackInflateCalls > 0)
+    assert.equal(stripped.attachments.length, 1)
+    assert.notEqual(stripped.attachments[0].bytes, mixedZip.bytes)
+    const strippedEntries = await readZipArchive(stripped.attachments[0].bytes, { inflateRaw: nodeInflate })
+    assert.deepEqual(
+      strippedEntries.map((e) => e.relativePath),
+      ['demo/src/app.ts']
+    )
+
+    // Same mixed archive with excludeSensitive: false -> stays on fast pass-through path
+    const unstripped = await restoreZipBytesToAttachments(mixedZip.bytes, 'mixed.zip', 'zip', false, '', {
+      zipReadOptions: { inflateRaw: failingInflateSpy }
+    })
+    assert.equal(inflateCalls, 0)
+    assert.equal(unstripped.attachments[0].bytes, mixedZip.bytes)
+
+    // 4. Archive exceeding maxAttachmentBytes -> falls back & splits into multiple ZIPs
+    const makeNoise = (seed: number, len: number) => {
+      const out = new Uint8Array(len)
+      let x = seed >>> 0
+      for (let i = 0; i < len; i++) {
+        x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+        out[i] = (x >>> 24) & 0xff
+      }
+      return out
+    }
+    const oversizedZip = await buildZipArchive(
+      [
+        { relativePath: 'pack/a.bin', content: makeNoise(1, 20_000) },
+        { relativePath: 'pack/b.bin', content: makeNoise(2, 20_000) }
+      ],
+      { deflateRaw: nodeDeflate }
+    )
+    const splitRestored = await restoreZipBytesToAttachments(oversizedZip.bytes, 'pack.zip', 'zip', true, '', {
+      maxAttachmentBytes: 25_000,
+      zipReadOptions: { inflateRaw: nodeInflate },
+      zipBuildOptions: { deflateRaw: nodeDeflate }
+    })
+    assert.ok(splitRestored.attachments.length >= 2)
+    for (const att of splitRestored.attachments) {
+      assert.ok(att.bytes.byteLength <= 25_000)
+    }
+
+    // 5. hybrid_md mode -> falls back to full extraction
+    const hybrid = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'hybrid_md', true, '', {
+      zipReadOptions: { inflateRaw: nodeInflate }
+    })
+    assert.equal(hybrid.attachments[0].mimeType, 'text/markdown')
+    assert.equal(hybrid.attachments.length, 4)
+  })
+
+  it('enforces identical structural ZIP validation errors in readZipManifest, readZipArchive, and restoreZipBytesToAttachments', async () => {
+    const baseZip = await buildZipArchive(
+      [{ relativePath: 'src/index.ts', content: new TextEncoder().encode('export const ok = 1\n'.repeat(20)) }],
+      { deflateRaw: nodeDeflate }
+    )
+
+    const findEocd = (buf: Uint8Array): number => {
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+      for (let pos = buf.byteLength - 22; pos >= 0; pos--) {
+        if (view.getUint32(pos, true) === 0x06054b50) return pos
+      }
+      return -1
+    }
+
+    const assertSameError = async (badBytes: Uint8Array, expectedPattern: RegExp) => {
+      let manifestErr: Error | undefined
+      try {
+        readZipManifest(badBytes)
+      } catch (err) {
+        manifestErr = err as Error
+      }
+      assert.ok(manifestErr, 'readZipManifest should throw')
+      assert.match(manifestErr.message, expectedPattern)
+
+      let archiveErr: Error | undefined
+      try {
+        await readZipArchive(badBytes, { inflateRaw: nodeInflate })
+      } catch (err) {
+        archiveErr = err as Error
+      }
+      assert.ok(archiveErr, 'readZipArchive should throw')
+      assert.equal(archiveErr.message, manifestErr.message)
+
+      let restoreErr: Error | undefined
+      try {
+        await restoreZipBytesToAttachments(badBytes, 'bad.zip', 'zip', true, '', {
+          zipReadOptions: { inflateRaw: nodeInflate }
+        })
+      } catch (err) {
+        restoreErr = err as Error
+      }
+      assert.ok(restoreErr, 'restoreZipBytesToAttachments should throw')
+      assert.equal(restoreErr.message, manifestErr.message)
+    }
+
+    // 1. Truncated buffer
+    await assertSameError(new Uint8Array(10), /ZIP buffer too small/)
+
+    // 2. Missing EOCD signature
+    const noEocd = baseZip.bytes.slice()
+    const eocdPos = findEocd(noEocd)
+    assert.ok(eocdPos >= 0)
+    noEocd[eocdPos] = 0x00
+    await assertSameError(noEocd, /EOCD signature not found/)
+
+    // 3. ZIP64 EOCD
+    const zip64Eocd = baseZip.bytes.slice()
+    new DataView(zip64Eocd.buffer).setUint16(eocdPos + 10, 0xffff, true)
+    await assertSameError(zip64Eocd, /ZIP64/)
+
+    // Locate central directory offset for per-entry mutations
+    const baseView = new DataView(baseZip.bytes.buffer, baseZip.bytes.byteOffset, baseZip.bytes.byteLength)
+    const centralOffset = baseView.getUint32(eocdPos + 16, true)
+
+    // 4. Out-of-bounds central directory
+    const badCentralBounds = baseZip.bytes.slice()
+    new DataView(badCentralBounds.buffer).setUint32(eocdPos + 12, badCentralBounds.byteLength + 100, true)
+    await assertSameError(badCentralBounds, /central directory out of bounds/)
+
+    // 5. Encrypted entry
+    const encryptedZip = baseZip.bytes.slice()
+    new DataView(encryptedZip.buffer).setUint16(centralOffset + 8, 0x0001, true)
+    await assertSameError(encryptedZip, /加密 ZIP 条目/)
+
+    // 6. ZIP64 entry
+    const zip64Entry = baseZip.bytes.slice()
+    new DataView(zip64Entry.buffer).setUint32(centralOffset + 24, 0xffffffff, true)
+    await assertSameError(zip64Entry, /ZIP64 条目/)
+
+    // 7. Invalid local header signature
+    const badLocalSig = baseZip.bytes.slice()
+    badLocalSig[0] = 0x00
+    await assertSameError(badLocalSig, /Invalid ZIP local file header/)
+
+    // 8. Entry data out of bounds
+    const badDataEnd = baseZip.bytes.slice()
+    new DataView(badDataEnd.buffer).setUint32(centralOffset + 20, badDataEnd.byteLength + 50, true)
+    await assertSameError(badDataEnd, /ZIP entry data out of bounds/)
+
+    // 9. Declared uncompressed total exceeds 128 MB safety limit
+    const overLimit = baseZip.bytes.slice()
+    new DataView(overLimit.buffer).setUint32(centralOffset + 24, 128 * 1024 * 1024 + 1, true)
+    await assertSameError(overLimit, /exceeds safety limit/)
+
+    // 10. Unsupported compression method
+    const badMethod = baseZip.bytes.slice()
+    new DataView(badMethod.buffer).setUint16(centralOffset + 10, 99, true)
+    await assertSameError(badMethod, /Unsupported ZIP compression method 99/)
   })
 })

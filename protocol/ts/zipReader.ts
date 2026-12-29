@@ -12,6 +12,16 @@ export interface ExtractedZipFile {
   textContent?: string
 }
 
+export interface ZipManifestEntry {
+  relativePath: string
+  isBinary: boolean
+  isMedia: boolean
+  isSensitive: boolean
+  compressedSize: number
+  uncompressedSize: number
+  compressionMethod: number
+}
+
 export interface ZipReadOptions {
   inflateRaw?: (bytes: Uint8Array) => Promise<Uint8Array> | Uint8Array
   verifyCrc?: boolean
@@ -188,10 +198,17 @@ export function inferLanguageFromPath(relPath: string): string {
   return LANG_MAP[ext] || ext || 'plaintext'
 }
 
-export function detectBinaryBytes(relPath: string, bytes: Uint8Array): boolean {
+function getPathExtension(relPath: string): string {
   const base = (relPath.split('/').pop() || '').toLowerCase()
-  const ext = base.includes('.') ? base.split('.').pop() || '' : ''
-  if (KNOWN_BINARY_EXTS.has(ext)) return true
+  return base.includes('.') ? base.split('.').pop() || '' : ''
+}
+
+export function isKnownBinaryPath(relPath: string): boolean {
+  return KNOWN_BINARY_EXTS.has(getPathExtension(relPath))
+}
+
+export function detectBinaryBytes(relPath: string, bytes: Uint8Array): boolean {
+  if (isKnownBinaryPath(relPath)) return true
   const checkLen = Math.min(bytes.byteLength, 8192)
   let suspicious = 0
   for (let i = 0; i < checkLen; i++) {
@@ -203,9 +220,7 @@ export function detectBinaryBytes(relPath: string, bytes: Uint8Array): boolean {
 }
 
 export function isMediaPath(relPath: string): boolean {
-  const base = (relPath.split('/').pop() || '').toLowerCase()
-  const ext = base.includes('.') ? base.split('.').pop() || '' : ''
-  return MEDIA_EXTS.has(ext)
+  return MEDIA_EXTS.has(getPathExtension(relPath))
 }
 
 const DEFAULT_MAX_ZIP_EXTRACT_BYTES = 128 * 1024 * 1024
@@ -248,9 +263,11 @@ async function defaultBrowserInflateRaw(
   return merged
 }
 
+const utf8Decoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', { fatal: false }) : null
+
 function decodeUtf8(bytes: Uint8Array): string {
-  if (typeof TextDecoder !== 'undefined') {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+  if (utf8Decoder) {
+    return utf8Decoder.decode(bytes)
   }
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
 }
@@ -271,7 +288,17 @@ function decodeTextStrictWithFallback(bytes: Uint8Array): string | null {
   return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8')
 }
 
-export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptions = {}): Promise<ExtractedZipFile[]> {
+interface ParsedZipDirectoryEntry {
+  relativePath: string
+  method: number
+  expectedCrc: number
+  compSize: number
+  uncompSize: number
+  dataStart: number
+  dataEnd: number
+}
+
+function parseZipDirectoryEntries(zipBytes: Uint8Array): ParsedZipDirectoryEntry[] {
   if (zipBytes.byteLength < 22) {
     throw new Error('ZIP buffer too small')
   }
@@ -303,11 +330,9 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     throw new Error('Invalid ZIP: central directory out of bounds')
   }
 
-  const customInflate = options.inflateRaw
-  const verifyCrc = options.verifyCrc !== false
-  const out: ExtractedZipFile[] = []
+  const entries: ParsedZipDirectoryEntry[] = []
   const seenPaths = new Set<string>()
-  let totalExtractedBytes = 0
+  let totalDeclaredUncompressedBytes = 0
 
   let cursor = centralOffset
   for (let i = 0; i < totalEntries; i++) {
@@ -325,8 +350,12 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     const externalAttr = view.getUint32(cursor + 38, true)
     const localHeaderOffset = view.getUint32(cursor + 42, true)
 
+    const nextCursor = cursor + 46 + nameLen + extraLen + commentLen
+    if (nextCursor > zipBytes.byteLength) {
+      throw new Error(`Invalid ZIP central directory header at entry ${i}`)
+    }
     const rawName = decodeUtf8(zipBytes.subarray(cursor + 46, cursor + 46 + nameLen))
-    cursor += 46 + nameLen + extraLen + commentLen
+    cursor = nextCursor
 
     // Skip explicit directory entries (both POSIX '/' and Windows '\', plus DOS directory attribute)
     if (rawName.endsWith('/') || rawName.endsWith('\\') || ((externalAttr & 0x10) !== 0 && uncompSize === 0)) {
@@ -354,6 +383,58 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
       throw new Error(`ZIP entry data out of bounds: ${relativePath}`)
     }
 
+    const remainingBudget = DEFAULT_MAX_ZIP_EXTRACT_BYTES - totalDeclaredUncompressedBytes
+    if (uncompSize > remainingBudget) {
+      throw new Error(
+        `ZIP total decompressed size exceeds safety limit (${DEFAULT_MAX_ZIP_EXTRACT_BYTES} bytes) at ${relativePath}`
+      )
+    }
+    totalDeclaredUncompressedBytes += uncompSize
+
+    if (method !== 0 && method !== 8) {
+      throw new Error(`Unsupported ZIP compression method ${method} for ${relativePath}`)
+    }
+
+    entries.push({
+      relativePath,
+      method,
+      expectedCrc,
+      compSize,
+      uncompSize,
+      dataStart,
+      dataEnd
+    })
+  }
+
+  return entries
+}
+
+export function readZipManifest(zipBytes: Uint8Array): ZipManifestEntry[] {
+  const entries = parseZipDirectoryEntries(zipBytes)
+  return entries.map((entry) => {
+    const isBinary = isKnownBinaryPath(entry.relativePath)
+    const isMedia = isMediaPath(entry.relativePath) || isBinary
+    return {
+      relativePath: entry.relativePath,
+      isBinary,
+      isMedia,
+      isSensitive: isSensitivePath(entry.relativePath),
+      compressedSize: entry.compSize,
+      uncompressedSize: entry.uncompSize,
+      compressionMethod: entry.method
+    }
+  })
+}
+
+export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptions = {}): Promise<ExtractedZipFile[]> {
+  const directoryEntries = parseZipDirectoryEntries(zipBytes)
+  const customInflate = options.inflateRaw
+  const verifyCrc = options.verifyCrc !== false
+  const out: ExtractedZipFile[] = []
+  let totalExtractedBytes = 0
+
+  for (const entry of directoryEntries) {
+    const { relativePath, method, expectedCrc, uncompSize, dataStart, dataEnd } = entry
     const remainingBudget = DEFAULT_MAX_ZIP_EXTRACT_BYTES - totalExtractedBytes
     if (uncompSize > remainingBudget) {
       throw new Error(
@@ -365,12 +446,10 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     let rawBytes: Uint8Array
     if (method === 0) {
       rawBytes = compressedSlice.slice()
-    } else if (method === 8) {
+    } else {
       rawBytes = customInflate
         ? await customInflate(compressedSlice)
         : await defaultBrowserInflateRaw(compressedSlice, remainingBudget)
-    } else {
-      throw new Error(`Unsupported ZIP compression method ${method} for ${relativePath}`)
     }
 
     if (rawBytes.byteLength > remainingBudget) {

@@ -5,7 +5,12 @@ import {
   buildSingleMarkdownText
 } from '../../../protocol/ts/markdownPacker'
 import { buildZipArchive, type ZipBuildOptions } from '../../../protocol/ts/zipBuilder'
-import { type ExtractedZipFile, readZipArchive, type ZipReadOptions } from '../../../protocol/ts/zipReader'
+import {
+  type ExtractedZipFile,
+  readZipArchive,
+  readZipManifest,
+  type ZipReadOptions
+} from '../../../protocol/ts/zipReader'
 import type { RestoreMode } from './settings'
 
 export interface RestoredAttachment {
@@ -708,6 +713,36 @@ export async function restoreZipBytesToAttachments(
   customName = '',
   options: RestoreAttachmentOptions = {}
 ): Promise<RestoreOutput> {
+  const maxAttachmentBytes = Math.max(0, Math.floor(options.maxAttachmentBytes ?? 0))
+  const fitsZipLimit = maxAttachmentBytes <= 0 || zipBytes.byteLength <= maxAttachmentBytes
+
+  if (mode === 'zip' && fitsZipLimit) {
+    const manifest = readZipManifest(zipBytes)
+    const filteredManifest = excludeSensitive ? manifest.filter((e) => !e.isSensitive) : manifest
+    if (filteredManifest.length === 0) {
+      throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入工作台手动勾选）')
+    }
+    if (filteredManifest.length === manifest.length) {
+      const { fileName: baseZipName } = inferArchiveFileName(
+        manifest.map((e) => e.relativePath),
+        '.zip',
+        customName || archiveName || ''
+      )
+      let mediaFileCount = 0
+      for (const entry of manifest) {
+        if (entry.isMedia) mediaFileCount++
+      }
+      const textFileCount = manifest.length - mediaFileCount
+      return {
+        attachments: [{ fileName: baseZipName, mimeType: 'application/zip', bytes: zipBytes }],
+        summary: `完整目录树 ZIP (${manifest.length} 文件${mediaFileCount > 0 ? `，含 ${mediaFileCount} 媒体/非文本` : ''})`,
+        textFileCount,
+        mediaFileCount,
+        splitPartCount: 1
+      }
+    }
+  }
+
   const allEntries = await readZipArchive(zipBytes, options.zipReadOptions)
   const filtered = excludeSensitive ? allEntries.filter((e) => !e.isSensitive) : allEntries
   if (filtered.length === 0) {
