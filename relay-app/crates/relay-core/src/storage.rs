@@ -62,6 +62,75 @@ pub struct RelayItemMeta {
     pub unchecked_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayItemSummary {
+    pub id: String,
+    pub kind: ItemKind,
+    pub title: String,
+    pub mime: String,
+    pub raw_size: usize,
+    pub file_count: usize,
+    pub media_count: usize,
+    pub pinned: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub preview_text: String,
+    pub blob_sha256: String,
+}
+
+impl From<RelayItemMeta> for RelayItemSummary {
+    fn from(m: RelayItemMeta) -> Self {
+        Self {
+            id: m.id,
+            kind: m.kind,
+            title: m.title,
+            mime: m.mime,
+            raw_size: m.raw_size,
+            file_count: m.file_count,
+            media_count: m.media_count,
+            pinned: m.pinned,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            preview_text: m.preview_text,
+            blob_sha256: m.blob_sha256,
+        }
+    }
+}
+
+impl From<&RelayItemMeta> for RelayItemSummary {
+    fn from(m: &RelayItemMeta) -> Self {
+        Self {
+            id: m.id.clone(),
+            kind: m.kind,
+            title: m.title.clone(),
+            mime: m.mime.clone(),
+            raw_size: m.raw_size,
+            file_count: m.file_count,
+            media_count: m.media_count,
+            pinned: m.pinned,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            preview_text: m.preview_text.clone(),
+            blob_sha256: m.blob_sha256.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ManifestPathOnly {
+    path: String,
+}
+
+fn manifest_paths_contain(manifest_json: &str, query_lower: &str) -> bool {
+    serde_json::from_str::<Vec<ManifestPathOnly>>(manifest_json)
+        .map(|entries| {
+            entries
+                .iter()
+                .any(|e| e.path.to_lowercase().contains(query_lower))
+        })
+        .unwrap_or(false)
+}
+
 fn default_sidebar_width() -> f32 {
     318.0
 }
@@ -373,6 +442,145 @@ impl RelayDb {
             .optional()
             .map_err(|e| format!("Query item meta failed: {e}"))?;
         Ok(row)
+    }
+
+    pub fn list_item_summaries(&self) -> Result<Vec<RelayItemSummary>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, kind, title, mime, raw_size, file_count, media_count,
+                        pinned, created_at, updated_at, preview_text, blob_sha256
+                 FROM items
+                 ORDER BY pinned DESC, updated_at DESC",
+            )
+            .map_err(|e| format!("Prepare list_item_summaries failed: {e}"))?;
+
+        let rows = stmt
+            .query_map([], Self::map_summary_row)
+            .map_err(|e| format!("Query list_item_summaries failed: {e}"))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    pub fn search_item_ids(&self, query: &str) -> Result<Vec<String>, String> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id FROM items ORDER BY pinned DESC, updated_at DESC")
+                .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| format!("Read search id row failed: {e}"))?);
+            }
+            return Ok(out);
+        }
+
+        // SQLite's built-in LOWER() is ASCII-only; when the query has no non-ASCII cased
+        // characters (true for ASCII and CJK), we can pre-filter in SQLite and skip
+        // transferring manifest_json whenever title or preview_text already matches.
+        let sql_lower_exact = q.chars().all(|c| {
+            c.is_ascii()
+                || !c.is_alphabetic()
+                || c.to_lowercase().to_string() == c.to_uppercase().to_string()
+        });
+
+        if sql_lower_exact {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id,
+                            CASE
+                                WHEN INSTR(LOWER(title), ?1) > 0
+                                  OR INSTR(LOWER(preview_text), ?1) > 0 THEN NULL
+                                ELSE manifest_json
+                            END AS manifest_json
+                     FROM items
+                     WHERE INSTR(LOWER(title), ?1) > 0
+                        OR INSTR(LOWER(preview_text), ?1) > 0
+                        OR INSTR(LOWER(manifest_json), ?1) > 0
+                     ORDER BY pinned DESC, updated_at DESC",
+                )
+                .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
+
+            let rows = stmt
+                .query_map(params![&q], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
+
+            let mut out = Vec::new();
+            for r in rows {
+                let (id, manifest_opt) =
+                    r.map_err(|e| format!("Read search row failed: {e}"))?;
+                match manifest_opt {
+                    None => out.push(id),
+                    Some(manifest_json) if manifest_paths_contain(&manifest_json, &q) => {
+                        out.push(id);
+                    }
+                    Some(_) => {}
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, title, preview_text, manifest_json
+                 FROM items
+                 ORDER BY pinned DESC, updated_at DESC",
+            )
+            .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
+
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, title, preview_text, manifest_json) =
+                r.map_err(|e| format!("Read search row failed: {e}"))?;
+            if title.to_lowercase().contains(&q)
+                || preview_text.to_lowercase().contains(&q)
+                || manifest_paths_contain(&manifest_json, &q)
+            {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayItemSummary> {
+        let kind_str: String = row.get(1)?;
+        Ok(RelayItemSummary {
+            id: row.get(0)?,
+            kind: ItemKind::from_str(&kind_str),
+            title: row.get(2)?,
+            mime: row.get(3)?,
+            raw_size: row.get::<_, i64>(4)?.max(0) as usize,
+            file_count: row.get::<_, i64>(5)?.max(0) as usize,
+            media_count: row.get::<_, i64>(6)?.max(0) as usize,
+            pinned: row.get::<_, i64>(7)? != 0,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+            preview_text: row.get(10)?,
+            blob_sha256: row.get(11)?,
+        })
     }
 
     pub fn list_items(&self) -> Result<Vec<RelayItemMeta>, String> {

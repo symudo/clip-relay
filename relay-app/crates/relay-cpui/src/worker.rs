@@ -7,9 +7,11 @@ use relay_core::ingest::{
     build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
     save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
 };
-use relay_core::protocol::{format_bytes, truncate_utf8_preview, ArchiveReassembler};
+use relay_core::protocol::{
+    format_bytes, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
+};
 use relay_core::storage::{
-    ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
+    ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -69,12 +71,32 @@ impl SharedCore {
 
 #[derive(Debug, Clone)]
 pub struct SnapshotPayload {
-    pub items: Vec<RelayItemMeta>,
+    pub items: Vec<RelayItemSummary>,
     pub stats: StorageStats,
     pub select_id: Option<String>,
     pub status: Option<String>,
     pub is_error: bool,
     pub toast: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemDetail {
+    pub manifest: Vec<ArchiveEntryMeta>,
+    pub unchecked_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemDetailLoaded {
+    pub seq: u64,
+    pub item_id: String,
+    pub detail: ItemDetail,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResultsLoaded {
+    pub seq: u64,
+    pub query: String,
+    pub matched_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +124,8 @@ pub enum AppEvent {
         payload: SnapshotPayload,
         clears_busy: bool,
     },
+    ItemDetail(ItemDetailLoaded),
+    SearchResults(SearchResultsLoaded),
     ExportDone(ExportOutcome),
     Preview(PreviewLoaded),
     Message {
@@ -140,7 +164,7 @@ fn build_snapshot(
     toast: bool,
 ) -> Result<SnapshotPayload, String> {
     Ok(SnapshotPayload {
-        items: db.list_items()?,
+        items: db.list_item_summaries()?,
         stats: db.stats()?,
         select_id,
         status,
@@ -632,6 +656,76 @@ pub fn spawn_save_item(
                     is_error: true,
                     toast: true,
                     clears_busy: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_load_item_detail(
+    core: Arc<SharedCore>,
+    seq: u64,
+    item_id: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let meta = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            Ok(ItemDetailLoaded {
+                seq,
+                item_id,
+                detail: ItemDetail {
+                    manifest: meta.manifest,
+                    unchecked_paths: meta.unchecked_paths,
+                },
+            })
+        });
+        match res {
+            Ok(loaded) => send_event(&tx, &waker, AppEvent::ItemDetail(loaded)),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: false,
+                    clears_busy: false,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_search_items(
+    core: Arc<SharedCore>,
+    seq: u64,
+    query: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| db.search_item_ids(&query));
+        match res {
+            Ok(matched_ids) => send_event(
+                &tx,
+                &waker,
+                AppEvent::SearchResults(SearchResultsLoaded {
+                    seq,
+                    query,
+                    matched_ids,
+                }),
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: false,
+                    clears_busy: false,
                 },
             ),
         }

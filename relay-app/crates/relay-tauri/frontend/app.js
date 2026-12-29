@@ -72,8 +72,13 @@
     },
     dbPath: '',
     searchQuery: '',
+    searchMatchIds: null,
+    searchRequestSeq: 0,
     treeFilter: '',
     selectedId: null,
+    detailCache: new Map(),
+    detailRequestSeq: 0,
+    detailLoadingId: null,
     checkedIds: new Set(),
     collapsedDirs: new Set(),
     activePreview: null,
@@ -296,6 +301,16 @@
     return state.items.find((it) => it.id === state.selectedId) || null
   }
 
+  function getItemDetail(itemId) {
+    return state.detailCache.get(itemId) || null
+  }
+
+  function pruneDetailCache(validIds) {
+    for (const id of [...state.detailCache.keys()]) {
+      if (!validIds.has(id)) state.detailCache.delete(id)
+    }
+  }
+
   function activeExportIds() {
     if (state.checkedIds.size > 0) {
       return state.items.filter((it) => state.checkedIds.has(it.id)).map((it) => it.id)
@@ -314,12 +329,33 @@
       if (fk === 'text' && it.kind !== 'text') return false
       if (fk === 'pinned' && !it.pinned) return false
       if (!q) return true
-      return (
-        it.title.toLowerCase().includes(q) ||
-        it.previewText.toLowerCase().includes(q) ||
-        it.manifest.some((m) => m.path.toLowerCase().includes(q))
-      )
+      if (state.searchMatchIds !== null) {
+        return state.searchMatchIds.has(it.id)
+      }
+      return it.title.toLowerCase().includes(q) || it.previewText.toLowerCase().includes(q)
     })
+  }
+
+  async function triggerSearch(rawQuery) {
+    const q = rawQuery.trim()
+    const seq = ++state.searchRequestSeq
+    if (!q) {
+      state.searchMatchIds = null
+      renderQueue()
+      return
+    }
+    state.searchMatchIds = null
+    renderQueue()
+    try {
+      const ids = await invoke('search_items', { query: q })
+      if (seq !== state.searchRequestSeq || state.searchQuery.trim() !== q) return
+      state.searchMatchIds = new Set(Array.isArray(ids) ? ids : [])
+      renderQueue()
+    } catch (err) {
+      if (seq === state.searchRequestSeq) {
+        setStatus(String(err), true)
+      }
+    }
   }
 
   function countForFilter(key) {
@@ -620,10 +656,10 @@
 
   let lastRenderedInspectorItemId = null
 
-  function renderTreeRowsForItem(item) {
-    const uncheckedSet = new Set(item.uncheckedPaths)
+  function renderTreeRowsForItem(item, detail) {
+    const uncheckedSet = new Set(detail.uncheckedPaths)
     const tf = state.treeFilter.trim().toLowerCase()
-    const filteredEntries = tf ? item.manifest.filter((m) => m.path.toLowerCase().includes(tf)) : item.manifest
+    const filteredEntries = tf ? detail.manifest.filter((m) => m.path.toLowerCase().includes(tf)) : detail.manifest
     const tree = buildFileTree(filteredEntries)
     computeTreeCounts(tree, uncheckedSet)
     const rows = []
@@ -636,19 +672,20 @@
   function renderTreeOnly() {
     const item = selectedItem()
     const treeScroll = document.getElementById('tree-scroll')
-    if (!item || !treeScroll || (item.kind !== 'archive' && item.kind !== 'code')) {
+    const detail = item ? getItemDetail(item.id) : null
+    if (!item || !detail || !treeScroll || (item.kind !== 'archive' && item.kind !== 'code')) {
       renderInspector()
       return
     }
     const prevScrollTop = treeScroll.scrollTop
-    const { rows, uncheckedSet } = renderTreeRowsForItem(item)
+    const { rows, uncheckedSet } = renderTreeRowsForItem(item, detail)
     treeScroll.innerHTML = rows.join('')
     treeScroll.scrollTop = prevScrollTop
 
     const counter = el.inspectorBody.querySelector('.tree-counter')
     if (counter) {
-      const selectedCount = item.manifest.length - uncheckedSet.size
-      counter.textContent = `已选 ${selectedCount}/${item.manifest.length} 文件`
+      const selectedCount = detail.manifest.length - uncheckedSet.size
+      counter.textContent = `已选 ${selectedCount}/${detail.manifest.length} 文件`
     }
     const foldBtn = document.getElementById('btn-tree-fold')
     if (foldBtn) {
@@ -750,12 +787,29 @@
     `
 
     if (item.kind === 'archive' || item.kind === 'code') {
+      const detail = getItemDetail(item.id)
+      if (!detail) {
+        el.inspectorBody.innerHTML = `
+          ${headerHtml}
+          <div class="split-vertical">
+            <div class="tree-section">
+              <div class="empty-state" style="padding:16px">
+                <div class="empty-sub">${state.detailLoadingId === item.id ? '正在加载目录树…' : '暂无文件列表'}</div>
+              </div>
+            </div>
+            ${renderPreviewPanelHtml()}
+          </div>
+        `
+        lastRenderedInspectorItemId = item.id
+        return
+      }
+
       const prevTreeScroll =
         lastRenderedInspectorItemId === item.id ? document.getElementById('tree-scroll')?.scrollTop || 0 : 0
-      const { rows, uncheckedSet } = renderTreeRowsForItem(item)
+      const { rows, uncheckedSet } = renderTreeRowsForItem(item, detail)
 
-      const sensitiveCount = item.manifest.filter((m) => m.is_sensitive).length
-      const selectedCount = item.manifest.length - uncheckedSet.size
+      const sensitiveCount = detail.manifest.filter((m) => m.is_sensitive).length
+      const selectedCount = detail.manifest.length - uncheckedSet.size
       const hasCollapsed = state.collapsedDirs.size > 0
 
       el.inspectorBody.innerHTML = `
@@ -771,7 +825,7 @@
                 ${sensitiveCount > 0 ? `<button class="btn btn-destructive-soft btn-xs" id="btn-tree-sensitive" type="button">排除敏感 (${sensitiveCount})</button>` : ''}
               </div>
               <div class="tree-toolbar-right">
-                <span class="tree-counter">已选 ${selectedCount}/${item.manifest.length} 文件</span>
+                <span class="tree-counter">已选 ${selectedCount}/${detail.manifest.length} 文件</span>
               </div>
             </div>
             <div id="tree-scroll" class="tree-scroll">${rows.join('')}</div>
@@ -832,20 +886,71 @@
     }
   }
 
+  async function requestItemDetail(itemId) {
+    const seq = ++state.detailRequestSeq
+    state.detailLoadingId = itemId
+    renderInspector()
+    try {
+      const detail = await invoke('get_item_detail', { itemId })
+      const normalized = {
+        manifest: Array.isArray(detail.manifest) ? detail.manifest : [],
+        uncheckedPaths: Array.isArray(detail.uncheckedPaths) ? detail.uncheckedPaths : []
+      }
+      if (state.items.some((it) => it.id === itemId)) {
+        state.detailCache.set(itemId, normalized)
+      }
+      if (seq !== state.detailRequestSeq || state.selectedId !== itemId) return
+      state.detailLoadingId = null
+      renderInspector()
+      if (normalized.manifest.length > 0) {
+        requestPreview(itemId, normalized.manifest[0].path)
+      } else {
+        state.activePreview = null
+      }
+    } catch (err) {
+      if (seq === state.detailRequestSeq) {
+        state.detailLoadingId = null
+        setStatus(String(err), true)
+        renderInspector()
+      }
+    }
+  }
+
   function requestDefaultPreviewForSelected() {
     const item = selectedItem()
     if (!item) {
+      state.detailRequestSeq++
+      state.detailLoadingId = null
       state.activePreview = null
       renderInspector()
       return
     }
     if (item.kind === 'image') {
+      state.detailRequestSeq++
+      state.detailLoadingId = null
       requestPreview(item.id, item.title)
     } else if (item.kind === 'text') {
+      state.detailRequestSeq++
+      state.detailLoadingId = null
       requestPreview(item.id, 'text')
-    } else if ((item.kind === 'archive' || item.kind === 'code') && item.manifest.length > 0) {
-      requestPreview(item.id, item.manifest[0].path)
+    } else if (item.kind === 'archive' || item.kind === 'code') {
+      const detail = getItemDetail(item.id)
+      if (!detail) {
+        state.activePreview = null
+        requestItemDetail(item.id)
+        return
+      }
+      state.detailRequestSeq++
+      state.detailLoadingId = null
+      if (detail.manifest.length > 0) {
+        requestPreview(item.id, detail.manifest[0].path)
+      } else {
+        state.activePreview = null
+        renderInspector()
+      }
     } else {
+      state.detailRequestSeq++
+      state.detailLoadingId = null
       state.activePreview = null
       renderInspector()
     }
@@ -868,6 +973,7 @@
     state.items = snap.items
     state.stats = snap.stats
     const validIds = new Set(state.items.map((i) => i.id))
+    pruneDetailCache(validIds)
 
     if (clearCheckedOnNew && snap.selectId) {
       // 快进快出联动：新内容入库时清空旧多选，避免误导出旧组合
@@ -893,6 +999,8 @@
         }
         if (state.searchQuery.trim()) {
           state.searchQuery = ''
+          state.searchRequestSeq++
+          state.searchMatchIds = null
           el.searchInput.value = ''
           el.searchClear.classList.add('hidden')
         }
@@ -920,6 +1028,9 @@
     }
 
     renderAll()
+    if (state.searchQuery.trim()) {
+      triggerSearch(state.searchQuery)
+    }
     if (selectionChanged) {
       const selCard = el.queueList.querySelector('.queue-card.selected')
       if (selCard) selCard.scrollIntoView({ block: 'nearest' })
@@ -969,8 +1080,10 @@
   }
 
   function updateUncheckedOptimistic(item, nextSet) {
+    const detail = getItemDetail(item.id)
+    if (!detail) return
     const nextArr = [...nextSet]
-    item.uncheckedPaths = nextArr
+    detail.uncheckedPaths = nextArr
     renderTreeOnly()
     invoke('set_unchecked_paths', { itemId: item.id, unchecked: nextArr }).catch((err) => setStatus(String(err), true))
   }
@@ -1145,10 +1258,12 @@
     el.searchInput.addEventListener('input', () => {
       state.searchQuery = el.searchInput.value
       el.searchClear.classList.toggle('hidden', !state.searchQuery)
-      renderQueue()
+      triggerSearch(state.searchQuery)
     })
     el.searchClear.addEventListener('click', () => {
       state.searchQuery = ''
+      state.searchRequestSeq++
+      state.searchMatchIds = null
       el.searchInput.value = ''
       el.searchClear.classList.add('hidden')
       renderQueue()
@@ -1264,23 +1379,25 @@
       }
 
       if (!item || (item.kind !== 'archive' && item.kind !== 'code')) return
+      const detail = getItemDetail(item.id)
+      if (!detail) return
 
       if (ev.target.id === 'btn-tree-all') {
         updateUncheckedOptimistic(item, new Set())
         return
       }
       if (ev.target.id === 'btn-tree-invert') {
-        const cur = new Set(item.uncheckedPaths)
+        const cur = new Set(detail.uncheckedPaths)
         const next = new Set()
-        for (const m of item.manifest) {
+        for (const m of detail.manifest) {
           if (!cur.has(m.path)) next.add(m.path)
         }
         updateUncheckedOptimistic(item, next)
         return
       }
       if (ev.target.id === 'btn-tree-sensitive') {
-        const next = new Set(item.uncheckedPaths)
-        for (const m of item.manifest) {
+        const next = new Set(detail.uncheckedPaths)
+        for (const m of detail.manifest) {
           if (m.is_sensitive) next.add(m.path)
         }
         updateUncheckedOptimistic(item, next)
@@ -1290,7 +1407,7 @@
         if (state.collapsedDirs.size > 0) {
           state.collapsedDirs.clear()
         } else {
-          for (const m of item.manifest) {
+          for (const m of detail.manifest) {
             const parts = m.path.split('/')
             for (let i = 1; i < parts.length; i++) {
               state.collapsedDirs.add(parts.slice(0, i).join('/'))
@@ -1305,8 +1422,8 @@
       if (dirCheck) {
         const prefix = `${dirCheck.dataset.dirCheck}/`
         const tf = state.treeFilter.trim().toLowerCase()
-        const next = new Set(item.uncheckedPaths)
-        for (const m of item.manifest) {
+        const next = new Set(detail.uncheckedPaths)
+        for (const m of detail.manifest) {
           if (m.path.startsWith(prefix) && (!tf || m.path.toLowerCase().includes(tf))) {
             if (dirCheck.checked) next.delete(m.path)
             else next.add(m.path)
@@ -1319,7 +1436,7 @@
       const fileCheck = ev.target.closest('input[data-file-check]')
       if (fileCheck) {
         const p = fileCheck.dataset.fileCheck
-        const next = new Set(item.uncheckedPaths)
+        const next = new Set(detail.uncheckedPaths)
         if (fileCheck.checked) next.delete(p)
         else next.add(p)
         updateUncheckedOptimistic(item, next)

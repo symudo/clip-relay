@@ -18,7 +18,8 @@ use relay_core::protocol::{
     ArchiveEntryMeta, ArchiveReassembler,
 };
 use relay_core::storage::{
-    default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
+    default_db_path, ItemKind, RelayDb, RelayItemMeta, RelayItemSummary, RelaySettings,
+    StorageStats,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -78,7 +79,7 @@ struct AppState {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ItemDto {
+struct ItemSummaryDto {
     id: String,
     kind: ItemKind,
     title: String,
@@ -90,18 +91,11 @@ struct ItemDto {
     created_at: i64,
     updated_at: i64,
     preview_text: String,
-    thumb_data_url: Option<String>,
     blob_sha256: String,
-    manifest: Vec<ArchiveEntryMeta>,
-    unchecked_paths: Vec<String>,
 }
 
-impl From<RelayItemMeta> for ItemDto {
-    fn from(m: RelayItemMeta) -> Self {
-        let thumb_data_url = m.thumb_png.as_ref().map(|png| {
-            let b64 = base64::engine::general_purpose::STANDARD.encode(png);
-            format!("data:image/png;base64,{b64}")
-        });
+impl From<RelayItemSummary> for ItemSummaryDto {
+    fn from(m: RelayItemSummary) -> Self {
         Self {
             id: m.id,
             kind: m.kind,
@@ -114,8 +108,23 @@ impl From<RelayItemMeta> for ItemDto {
             created_at: m.created_at,
             updated_at: m.updated_at,
             preview_text: m.preview_text,
-            thumb_data_url,
             blob_sha256: m.blob_sha256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemDetailDto {
+    id: String,
+    manifest: Vec<ArchiveEntryMeta>,
+    unchecked_paths: Vec<String>,
+}
+
+impl From<RelayItemMeta> for ItemDetailDto {
+    fn from(m: RelayItemMeta) -> Self {
+        Self {
+            id: m.id,
             manifest: m.manifest,
             unchecked_paths: m.unchecked_paths,
         }
@@ -145,7 +154,7 @@ impl From<StorageStats> for StatsDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BootstrapDto {
-    items: Vec<ItemDto>,
+    items: Vec<ItemSummaryDto>,
     stats: StatsDto,
     settings: RelaySettings,
     db_path: String,
@@ -154,7 +163,7 @@ struct BootstrapDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SnapshotDto {
-    items: Vec<ItemDto>,
+    items: Vec<ItemSummaryDto>,
     stats: StatsDto,
     select_id: Option<String>,
     status: Option<String>,
@@ -191,7 +200,11 @@ fn build_snapshot(
     status: Option<String>,
     is_error: bool,
 ) -> Result<SnapshotDto, String> {
-    let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
+    let items: Vec<ItemSummaryDto> = db
+        .list_item_summaries()?
+        .into_iter()
+        .map(ItemSummaryDto::from)
+        .collect();
     let stats = StatsDto::from(db.stats()?);
     Ok(SnapshotDto {
         items,
@@ -314,7 +327,11 @@ async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String> {
     tauri::async_runtime::spawn_blocking(move || {
         core.with_db(|db| {
             let settings = db.load_settings();
-            let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
+            let items: Vec<ItemSummaryDto> = db
+                .list_item_summaries()?
+                .into_iter()
+                .map(ItemSummaryDto::from)
+                .collect();
             let stats = StatsDto::from(db.stats()?);
             Ok(BootstrapDto {
                 items,
@@ -326,6 +343,32 @@ async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String> {
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn get_item_detail(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<ItemDetailDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        core.with_db(|db| {
+            let meta = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            Ok(ItemDetailDto::from(meta))
+        })
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn search_items(state: State<'_, AppState>, query: String) -> Result<Vec<String>, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || core.with_db(|db| db.search_item_ids(&query)))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -938,6 +981,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            get_item_detail,
+            search_items,
             show_main_window,
             window_start_dragging,
             window_minimize,
@@ -960,4 +1005,56 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ClipRelay");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relay_core::ingest::{ingest_clipboard_image, ingest_text, TextIngestOutcome};
+
+    #[test]
+    fn snapshot_and_bootstrap_dtos_exclude_thumbnails_and_manifests() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("tauri_snapshot_test.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let bc = "File: src/app.rs\n```rust\nfn main() {}\n```\n\nFile: src/.env\n```dotenv\nTOKEN=secret\n```\n";
+        let code_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings)
+            .expect("ingest code")
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let _img_item =
+            ingest_clipboard_image(&mut db, 4, 4, vec![255; 4 * 4 * 4], &settings).expect("img");
+
+        let snap = build_snapshot(&db, Some(code_item.id.clone()), None, false).expect("snapshot");
+        assert_eq!(snap.items.len(), 2);
+        let snap_json = serde_json::to_string(&snap).expect("serialize snapshot");
+        assert!(!snap_json.contains("thumbDataUrl"));
+        assert!(!snap_json.contains("thumb_png"));
+        assert!(!snap_json.contains("\"manifest\""));
+        assert!(!snap_json.contains("uncheckedPaths"));
+
+        let boot = BootstrapDto {
+            items: snap.items.clone(),
+            stats: snap.stats.clone(),
+            settings: db.load_settings(),
+            db_path: db_path.display().to_string(),
+        };
+        let boot_json = serde_json::to_string(&boot).expect("serialize bootstrap");
+        assert!(!boot_json.contains("thumbDataUrl"));
+        assert!(!boot_json.contains("\"manifest\""));
+
+        let detail = ItemDetailDto::from(
+            db.get_item_meta(&code_item.id)
+                .expect("get meta")
+                .expect("meta exists"),
+        );
+        assert_eq!(detail.id, code_item.id);
+        assert_eq!(detail.manifest.len(), 2);
+        assert!(detail.unchecked_paths.contains(&"src/.env".to_string()));
+    }
 }
