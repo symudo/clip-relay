@@ -3,8 +3,17 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
 import * as zlib from 'node:zlib'
+import { chatgptAdapter } from '../browser-extension/src/content/adapters/chatgpt'
+import { genericAdapter } from '../browser-extension/src/content/adapters/generic'
 import { resolveSiteAdapter } from '../browser-extension/src/content/adapters/registry'
-import { buildChannelOrder } from '../browser-extension/src/content/delivery'
+import type { SiteAdapter } from '../browser-extension/src/content/adapters/types'
+import { workbuddyCnAdapter } from '../browser-extension/src/content/adapters/workbuddy'
+import {
+  buildAttributeFilter,
+  buildChannelOrder,
+  OVERLAY_HOST_ID,
+  waitForAttachmentConfirmation
+} from '../browser-extension/src/content/delivery'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../browser-extension/src/shared/archiveRestore'
 import {
   loadSettings,
@@ -621,5 +630,701 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
       .sort(([a], [b]) => a.localeCompare(b))
     assert.ok(splitBigParts.length >= 2)
     assert.equal(splitBigParts.map(([, txt]) => txt).join(''), pseudoRandomText)
+  })
+})
+
+describe('Attachment Confirmation Incremental MutationObserver', () => {
+  class MiniText {
+    readonly nodeType = 3
+    parentElement: MiniElement | null = null
+    parentNode: MiniElement | null = null
+    nextSibling: MiniNode | null = null
+    private _value: string
+    readonly ownerDocument: MiniDocument
+
+    constructor(doc: MiniDocument, value: string) {
+      this.ownerDocument = doc
+      this._value = value
+    }
+
+    get nodeValue(): string {
+      return this._value
+    }
+
+    set nodeValue(next: string) {
+      const prev = this._value
+      this._value = next
+      this.ownerDocument._notify({
+        type: 'characterData',
+        target: this,
+        addedNodes: [],
+        removedNodes: [],
+        attributeName: null,
+        oldValue: prev
+      })
+    }
+  }
+
+  class MiniElement {
+    readonly nodeType = 1
+    readonly tagName: string
+    readonly ownerDocument: MiniDocument
+    parentElement: MiniElement | null = null
+    parentNode: MiniElement | null = null
+    nextSibling: MiniNode | null = null
+    private children: MiniNode[] = []
+    private attrs = new Map<string, string>()
+
+    constructor(doc: MiniDocument, tagName: string) {
+      this.ownerDocument = doc
+      this.tagName = tagName.toUpperCase()
+    }
+
+    get id(): string {
+      return this.attrs.get('id') ?? ''
+    }
+
+    set id(val: string) {
+      this.setAttribute('id', val)
+    }
+
+    get className(): string {
+      return this.attrs.get('class') ?? ''
+    }
+
+    set className(val: string) {
+      this.setAttribute('class', val)
+    }
+
+    get firstChild(): MiniNode | null {
+      return this.children[0] ?? null
+    }
+
+    get childNodes(): MiniNode[] {
+      return this.children
+    }
+
+    getAttribute(name: string): string | null {
+      return this.attrs.get(name.toLowerCase()) ?? null
+    }
+
+    setAttribute(name: string, value: string, silent = false): void {
+      const lower = name.toLowerCase()
+      this.attrs.set(lower, value)
+      if (!silent) {
+        this.ownerDocument._notify({
+          type: 'attributes',
+          target: this,
+          addedNodes: [],
+          removedNodes: [],
+          attributeName: lower,
+          oldValue: null
+        })
+      }
+    }
+
+    private _relinkSiblings(): void {
+      for (let i = 0; i < this.children.length; i++) {
+        this.children[i].nextSibling = this.children[i + 1] ?? null
+      }
+    }
+
+    appendChild<T extends MiniNode>(child: T, silent = false): T {
+      if (child.parentElement) {
+        child.parentElement.removeChild(child, true)
+      }
+      child.parentElement = this
+      child.parentNode = this
+      this.children.push(child)
+      this._relinkSiblings()
+      if (!silent) {
+        this.ownerDocument._notify({
+          type: 'childList',
+          target: this,
+          addedNodes: [child],
+          removedNodes: [],
+          attributeName: null,
+          oldValue: null
+        })
+      }
+      return child
+    }
+
+    appendChildrenBatch(nodes: MiniNode[], removed: MiniNode[] = []): void {
+      for (const rem of removed) {
+        this.removeChild(rem, true)
+      }
+      for (const child of nodes) {
+        if (child.parentElement) child.parentElement.removeChild(child, true)
+        child.parentElement = this
+        child.parentNode = this
+        this.children.push(child)
+      }
+      this._relinkSiblings()
+      this.ownerDocument._notify({
+        type: 'childList',
+        target: this,
+        addedNodes: nodes,
+        removedNodes: removed,
+        attributeName: null,
+        oldValue: null
+      })
+    }
+
+    removeChild<T extends MiniNode>(child: T, silent = false): T {
+      const idx = this.children.indexOf(child)
+      if (idx >= 0) {
+        this.children.splice(idx, 1)
+        child.parentElement = null
+        child.parentNode = null
+        child.nextSibling = null
+        this._relinkSiblings()
+        if (!silent) {
+          this.ownerDocument._notify({
+            type: 'childList',
+            target: this,
+            addedNodes: [],
+            removedNodes: [child],
+            attributeName: null,
+            oldValue: null
+          })
+        }
+      }
+      return child
+    }
+
+    contains(node: MiniNode | null): boolean {
+      let cur: MiniNode | null = node
+      while (cur) {
+        if (cur === this) return true
+        cur = cur.parentElement
+      }
+      return false
+    }
+
+    matches(selectorList: string): boolean {
+      return selectorList
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .some((sel) => this._matchesComplex(sel))
+    }
+
+    private _matchesComplex(selector: string): boolean {
+      const parts = selector.split(/\s+/).filter(Boolean)
+      if (parts.length === 0) return false
+      if (!this._matchesCompound(parts[parts.length - 1])) return false
+      let ancestor = this.parentElement
+      for (let i = parts.length - 2; i >= 0; i--) {
+        let found = false
+        while (ancestor) {
+          if (ancestor._matchesCompound(parts[i])) {
+            found = true
+            ancestor = ancestor.parentElement
+            break
+          }
+          ancestor = ancestor.parentElement
+        }
+        if (!found) return false
+      }
+      return true
+    }
+
+    private _matchesCompound(compound: string): boolean {
+      let rest = compound
+      const tagMatch = rest.match(/^[a-zA-Z][\w-]*/)
+      if (tagMatch) {
+        if (this.tagName !== tagMatch[0].toUpperCase()) return false
+        rest = rest.slice(tagMatch[0].length)
+      }
+      while (rest.length > 0) {
+        if (rest.startsWith('#')) {
+          const m = rest.match(/^#([\w-]+)/)
+          if (!m || this.id !== m[1]) return false
+          rest = rest.slice(m[0].length)
+        } else if (rest.startsWith('.')) {
+          const m = rest.match(/^\.([\w-]+)/)
+          if (!m) return false
+          const classes = this.className.split(/\s+/).filter(Boolean)
+          if (!classes.includes(m[1])) return false
+          rest = rest.slice(m[0].length)
+        } else if (rest.startsWith('[')) {
+          const m = rest.match(/^\[([\w-]+)(?:(\*?=)"((?:\\.|[^"\\])*)"(?:\s+(i))?)?\]/)
+          if (!m) return false
+          const [, attr, op, rawVal, flags] = m
+          const actual = this.getAttribute(attr)
+          if (actual === null) return false
+          if (op) {
+            const expected = rawVal.replace(/\\"/g, '"').replace(/\\\\/g, '\\')
+            const a = flags === 'i' ? actual.toLowerCase() : actual
+            const b = flags === 'i' ? expected.toLowerCase() : expected
+            if (op === '=' && a !== b) return false
+            if (op === '*=' && !a.includes(b)) return false
+          }
+          rest = rest.slice(m[0].length)
+        } else {
+          return false
+        }
+      }
+      return true
+    }
+
+    closest(selector: string): MiniElement | null {
+      let cur: MiniElement | null = this
+      while (cur) {
+        if (cur.matches(selector)) return cur
+        cur = cur.parentElement
+      }
+      return null
+    }
+
+    querySelectorAll(selector: string): MiniElement[] {
+      this.ownerDocument.querySelectorAllCalls++
+      const out: MiniElement[] = []
+      const walk = (el: MiniElement) => {
+        for (const child of el.childNodes) {
+          if (child.nodeType === 1) {
+            const childEl = child as MiniElement
+            if (childEl.matches(selector)) out.push(childEl)
+            walk(childEl)
+          }
+        }
+      }
+      walk(this)
+      return out
+    }
+  }
+
+  type MiniNode = MiniElement | MiniText
+
+  interface MiniRecord {
+    type: 'childList' | 'attributes' | 'characterData'
+    target: MiniNode
+    addedNodes: MiniNode[]
+    removedNodes: MiniNode[]
+    attributeName: string | null
+    oldValue: string | null
+  }
+
+  class MiniDocument {
+    readonly body: MiniElement
+    treeWalkerCalls = 0
+    treeWalkerVisitedNodes = 0
+    querySelectorAllCalls = 0
+    observerCallbacks = 0
+    lastObserveOptions: MutationObserverInit | null = null
+    activeObservers = new Set<{
+      target: MiniElement
+      options: MutationObserverInit
+      callback: MutationCallback
+      pending: MiniRecord[]
+      scheduled: boolean
+    }>()
+
+    constructor() {
+      this.body = new MiniElement(this, 'body')
+    }
+
+    createElement(tag: string): MiniElement {
+      return new MiniElement(this, tag)
+    }
+
+    createTextNode(text: string): MiniText {
+      return new MiniText(this, text)
+    }
+
+    createTreeWalker(
+      root: MiniElement,
+      whatToShow: number,
+      filter?: { acceptNode: (node: MiniNode) => number }
+    ): { nextNode: () => MiniNode | null } {
+      this.treeWalkerCalls++
+      const collected: MiniNode[] = []
+      const walk = (el: MiniElement) => {
+        for (const child of el.childNodes) {
+          this.treeWalkerVisitedNodes++
+          const isEl = child.nodeType === 1
+          const isText = child.nodeType === 3
+          const showMatch = (isEl && (whatToShow & 1) !== 0) || (isText && (whatToShow & 4) !== 0)
+          if (!showMatch) {
+            if (isEl) walk(child as MiniElement)
+            continue
+          }
+          const decision = filter ? filter.acceptNode(child) : 1
+          if (decision === 2) {
+            // FILTER_REJECT: skip this node and its entire subtree
+            continue
+          }
+          if (decision === 1) {
+            collected.push(child)
+          }
+          if (isEl) walk(child as MiniElement)
+        }
+      }
+      walk(root)
+      let idx = 0
+      return {
+        nextNode: () => (idx < collected.length ? collected[idx++] : null)
+      }
+    }
+
+    _notify(record: MiniRecord): void {
+      for (const obs of this.activeObservers) {
+        if (!obs.target.contains(record.target)) continue
+        if (record.type === 'childList' && !obs.options.childList) continue
+        if (record.type === 'characterData' && !obs.options.characterData) continue
+        if (record.type === 'attributes') {
+          if (!obs.options.attributes) continue
+          if (
+            obs.options.attributeFilter &&
+            record.attributeName &&
+            !obs.options.attributeFilter.includes(record.attributeName)
+          ) {
+            continue
+          }
+        }
+        obs.pending.push(record)
+        if (!obs.scheduled) {
+          obs.scheduled = true
+          queueMicrotask(() => {
+            obs.scheduled = false
+            if (!this.activeObservers.has(obs) || obs.pending.length === 0) return
+            const batch = obs.pending.splice(0, obs.pending.length)
+            this.observerCallbacks++
+            obs.callback(batch as unknown as MutationRecord[], {} as MutationObserver)
+          })
+        }
+      }
+    }
+  }
+
+  function withMiniDom<T>(doc: MiniDocument, fn: () => Promise<T>): Promise<T> {
+    const prevMO = (globalThis as any).MutationObserver
+    const prevNF = (globalThis as any).NodeFilter
+
+    class MockMutationObserver {
+      private entry: {
+        target: MiniElement
+        options: MutationObserverInit
+        callback: MutationCallback
+        pending: MiniRecord[]
+        scheduled: boolean
+      } | null = null
+
+      constructor(private readonly callback: MutationCallback) {}
+
+      observe(target: Node, options: MutationObserverInit): void {
+        doc.lastObserveOptions = options
+        this.entry = {
+          target: target as unknown as MiniElement,
+          options,
+          callback: this.callback,
+          pending: [],
+          scheduled: false
+        }
+        doc.activeObservers.add(this.entry)
+      }
+
+      disconnect(): void {
+        if (this.entry) {
+          doc.activeObservers.delete(this.entry)
+          this.entry.pending.length = 0
+          this.entry = null
+        }
+      }
+    }
+
+    ;(globalThis as any).MutationObserver = MockMutationObserver
+    ;(globalThis as any).NodeFilter = {
+      SHOW_ELEMENT: 1,
+      SHOW_TEXT: 4,
+      FILTER_ACCEPT: 1,
+      FILTER_REJECT: 2,
+      FILTER_SKIP: 3
+    }
+
+    return fn().finally(() => {
+      ;(globalThis as any).MutationObserver = prevMO
+      ;(globalThis as any).NodeFilter = prevNF
+    })
+  }
+
+  it('derives attributeFilter including core and custom selector attributes and ignores style/animation mutations', async () => {
+    const customAdapter: SiteAdapter = {
+      ...genericAdapter,
+      attachmentPreviewSelectors: [...genericAdapter.attachmentPreviewSelectors, '[data-custom-chip="ready"]']
+    }
+    const filter = buildAttributeFilter(customAdapter)
+    for (const required of ['title', 'aria-label', 'class', 'role', 'data-testid', 'data-test-id', 'contenteditable']) {
+      assert.ok(filter.includes(required), `attributeFilter missing ${required}`)
+    }
+    assert.ok(filter.includes('data-custom-chip'))
+    assert.equal(filter.includes('style'), false)
+    assert.equal(filter.includes('transform'), false)
+
+    const doc = new MiniDocument()
+    const spinner = doc.createElement('svg')
+    doc.body.appendChild(spinner, true)
+
+    await withMiniDom(doc, async () => {
+      const watcher = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        chatgptAdapter,
+        'report.pdf',
+        null,
+        150
+      )
+      assert.ok(Array.isArray(doc.lastObserveOptions?.attributeFilter))
+      assert.equal(doc.lastObserveOptions?.attributeFilter?.includes('style'), false)
+
+      for (let i = 0; i < 50; i++) {
+        spinner.setAttribute('style', `transform: rotate(${i * 7}deg)`)
+        spinner.setAttribute('transform', `rotate(${i * 7})`)
+        spinner.setAttribute('d', `M0 ${i} L10 ${i}`)
+      }
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(doc.observerCallbacks, 0, 'unrelated style/SVG animation mutations must trigger zero callbacks')
+      watcher.cancel()
+      assert.equal(await watcher.promise, false)
+    })
+  })
+
+  it('confirms incrementally for childList, characterData, and filtered attributes while respecting exclusions', async () => {
+    const doc = new MiniDocument()
+    const editor = doc.createElement('div')
+    editor.setAttribute('contenteditable', 'true', true)
+    const overlay = doc.createElement('div')
+    overlay.setAttribute('id', OVERLAY_HOST_ID, true)
+    const chatContainer = doc.createElement('div')
+    doc.body.appendChild(editor, true)
+    doc.body.appendChild(overlay, true)
+    doc.body.appendChild(chatContainer, true)
+
+    await withMiniDom(doc, async () => {
+      // 1. Exclusions: overlay and editor (when allowAttachmentSignalsInsideEditor is false) must never confirm
+      const wExcluded = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        chatgptAdapter,
+        'spec.pdf',
+        editor as unknown as HTMLElement,
+        80
+      )
+      const overlayChip = doc.createElement('div')
+      overlayChip.setAttribute('data-testid', 'attachment-item', true)
+      overlayChip.appendChild(doc.createTextNode('spec.pdf'), true)
+      overlay.appendChild(overlayChip)
+
+      const editorChip = doc.createElement('div')
+      editorChip.setAttribute('data-testid', 'attachment-item', true)
+      editorChip.appendChild(doc.createTextNode('spec.pdf'), true)
+      editor.appendChild(editorChip)
+
+      assert.equal(await wExcluded.promise, false, 'excluded overlay/editor mutations must not confirm')
+
+      // 2. childList confirmation on non-excluded node
+      const wChild = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        chatgptAdapter,
+        'budget.xlsx',
+        editor as unknown as HTMLElement,
+        500
+      )
+      const treeWalksBeforeChild = doc.treeWalkerCalls
+      const preview = doc.createElement('div')
+      preview.setAttribute('data-testid', 'file-thumbnail', true)
+      chatContainer.appendChild(preview)
+      assert.equal(await wChild.promise, true)
+      assert.equal(
+        doc.treeWalkerCalls,
+        treeWalksBeforeChild,
+        'childList confirmation should not trigger full TreeWalker'
+      )
+
+      // 3. characterData confirmation on streaming text node
+      const streamEl = doc.createElement('span')
+      const streamText = doc.createTextNode('Uploading ')
+      streamEl.appendChild(streamText, true)
+      chatContainer.appendChild(streamEl, true)
+
+      const wChar = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        chatgptAdapter,
+        'architecture-diagram.png',
+        editor as unknown as HTMLElement,
+        500
+      )
+      const treeWalksBeforeChar = doc.treeWalkerCalls
+      streamText.nodeValue = 'Uploaded architecture-diagram.png'
+      assert.equal(await wChar.promise, true)
+      assert.equal(
+        doc.treeWalkerCalls,
+        treeWalksBeforeChar,
+        'characterData confirmation should not trigger full TreeWalker'
+      )
+
+      // 4. Filtered attribute confirmation (title / aria-label / role / class)
+      const chipEl = doc.createElement('div')
+      chatContainer.appendChild(chipEl, true)
+      const wAttr = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        chatgptAdapter,
+        'invoice-2026.pdf',
+        editor as unknown as HTMLElement,
+        500
+      )
+      const treeWalksBeforeAttr = doc.treeWalkerCalls
+      chipEl.setAttribute('aria-label', 'Attached invoice-2026.pdf')
+      assert.equal(await wAttr.promise, true)
+      assert.equal(
+        doc.treeWalkerCalls,
+        treeWalksBeforeAttr,
+        'attribute confirmation should not trigger full TreeWalker'
+      )
+
+      // 5. WorkBuddy allowAttachmentSignalsInsideEditor = true: child chip inside editor confirms, direct text does not
+      const wbEditor = doc.createElement('div')
+      wbEditor.setAttribute('class', 'cr-input-editor-host', true)
+      wbEditor.setAttribute('contenteditable', 'true', true)
+      doc.body.appendChild(wbEditor, true)
+
+      const wWbDirectText = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        workbuddyCnAdapter,
+        'direct-paste.txt',
+        wbEditor as unknown as HTMLElement,
+        60
+      )
+      wbEditor.appendChild(doc.createTextNode('direct-paste.txt'))
+      assert.equal(await wWbDirectText.promise, false, 'direct text node inside editor remains excluded')
+
+      const wWbInlineChip = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        workbuddyCnAdapter,
+        'inline-file.txt',
+        wbEditor as unknown as HTMLElement,
+        500
+      )
+      const inlineChip = doc.createElement('span')
+      inlineChip.setAttribute('class', 'fileTag', true)
+      inlineChip.setAttribute('contenteditable', 'false', true)
+      inlineChip.appendChild(doc.createTextNode('inline-file.txt'), true)
+      wbEditor.appendChild(inlineChip)
+      assert.equal(await wWbInlineChip.promise, true, 'inline attachment chip inside WorkBuddy editor must confirm')
+    })
+  })
+
+  it('does not falsely confirm on baseline attribute churn and avoids full-scope walks on high-frequency unrelated mutations', async () => {
+    const doc = new MiniDocument()
+    const editor = doc.createElement('div')
+    const overlay = doc.createElement('div')
+    overlay.setAttribute('id', OVERLAY_HOST_ID, true)
+    for (let i = 0; i < 40; i++) {
+      const overlayItem = doc.createElement('p')
+      overlayItem.appendChild(doc.createTextNode(`overlay line ${i}`), true)
+      overlay.appendChild(overlayItem, true)
+    }
+    doc.body.appendChild(editor, true)
+    doc.body.appendChild(overlay, true)
+
+    // Pre-existing baseline spinner + 300 chat messages
+    const existingSpinner = doc.createElement('svg')
+    existingSpinner.setAttribute('class', 'animate-spin', true)
+    doc.body.appendChild(existingSpinner, true)
+
+    const chatFeed = doc.createElement('div')
+    const streamNodes: MiniText[] = []
+    for (let i = 0; i < 300; i++) {
+      const msg = doc.createElement('div')
+      msg.setAttribute('class', 'chat-msg', true)
+      const txt = doc.createTextNode(`Message #${i}: normal chat content without target`)
+      msg.appendChild(txt, true)
+      chatFeed.appendChild(msg, true)
+      if (i < 20) streamNodes.push(txt)
+    }
+    doc.body.appendChild(chatFeed, true)
+
+    await withMiniDom(doc, async () => {
+      const watcher = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        chatgptAdapter,
+        'release-notes.md',
+        editor as unknown as HTMLElement,
+        100
+      )
+      // Baseline scan runs exactly 1 TreeWalker and skips overlay subtree at element level
+      assert.equal(doc.treeWalkerCalls, 1)
+      assert.ok(
+        doc.treeWalkerVisitedNodes < 660,
+        `expected overlay subtree to be skipped, visited ${doc.treeWalkerVisitedNodes}`
+      )
+
+      // High-frequency unrelated mutations: baseline spinner class churn + streaming text + new chat lines
+      for (let round = 0; round < 100; round++) {
+        existingSpinner.setAttribute('class', `animate-spin frame-${round}`)
+        streamNodes[round % streamNodes.length].nodeValue = `Streaming token ${round}`
+        const line = doc.createElement('span')
+        line.appendChild(doc.createTextNode(`chunk ${round}`), true)
+        chatFeed.appendChild(line)
+        await Promise.resolve()
+      }
+
+      // Still only 1 TreeWalker call (from baseline); zero full-scope walks during the 100 mutation batches!
+      assert.equal(
+        doc.treeWalkerCalls,
+        1,
+        'high-frequency unrelated mutations must not trigger full-scope TreeWalker scans'
+      )
+      assert.equal(await watcher.promise, false, 'baseline spinner churn and unrelated mutations must not confirm')
+      // Final timeout check runs 1 additional TreeWalker (total 2)
+      assert.equal(doc.treeWalkerCalls, 2)
+    })
+  })
+
+  it('coalesces over-budget batches via trailing throttle and retains final timeoutMs fallback check', async () => {
+    const doc = new MiniDocument()
+    const container = doc.createElement('div')
+    doc.body.appendChild(container, true)
+
+    await withMiniDom(doc, async () => {
+      // 1. Over-budget batch (> 200 nodes) coalesces into throttled fallback and confirms
+      const watcher = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        genericAdapter,
+        'large-batch.zip',
+        null,
+        500
+      )
+      const callsAfterBaseline = doc.treeWalkerCalls
+      const nodes: MiniElement[] = []
+      for (let i = 0; i < 250; i++) {
+        const el = doc.createElement('div')
+        el.appendChild(doc.createTextNode(`row ${i}`), true)
+        nodes.push(el)
+      }
+      const matchEl = doc.createElement('div')
+      matchEl.setAttribute('data-testid', 'attachment-card', true)
+      nodes.push(matchEl)
+
+      // Dispatch two huge batches back-to-back
+      container.appendChildrenBatch(nodes.slice(0, 130))
+      container.appendChildrenBatch(nodes.slice(130))
+
+      assert.equal(await watcher.promise, true, 'throttled fallback check must confirm over-budget batch')
+      // Preview selector matched via countSignals BEFORE countFileNameMentions, so TreeWalker was NOT even needed!
+      assert.equal(doc.treeWalkerCalls, callsAfterBaseline)
+
+      // 2. Unobserved DOM update still confirmed at timeoutMs
+      const unobservedWatcher = waitForAttachmentConfirmation(
+        doc.body as unknown as HTMLElement,
+        genericAdapter,
+        'silent-upload.pdf',
+        null,
+        50
+      )
+      const silentChip = doc.createElement('div')
+      silentChip.appendChild(doc.createTextNode('silent-upload.pdf'), true)
+      container.appendChild(silentChip, true) // silent=true: no MutationObserver notification
+      assert.equal(await unobservedWatcher.promise, true, 'final timeoutMs check must catch unobserved changes')
+    })
   })
 })

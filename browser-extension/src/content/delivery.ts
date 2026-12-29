@@ -271,6 +271,34 @@ function dispatchInputChannel(
   return dispatchInputChannelMany(scope, [file], doc)
 }
 
+const BASE_OBSERVED_ATTRIBUTES = [
+  'title',
+  'aria-label',
+  'class',
+  'role',
+  'data-testid',
+  'data-test-id',
+  'contenteditable'
+] as const
+
+const INCREMENTAL_NODE_BUDGET = 200
+const LARGE_REMOVAL_THRESHOLD = 16
+const FALLBACK_THROTTLE_MS = 120
+
+export function buildAttributeFilter(adapter: SiteAdapter): string[] {
+  const attrs = new Set<string>(BASE_OBSERVED_ATTRIBUTES)
+  const selectors = [...adapter.attachmentPreviewSelectors, ...adapter.progressSelectors]
+  for (const selector of selectors) {
+    const attrMatches = selector.matchAll(/\[\s*([a-zA-Z_][\w-]*)/g)
+    for (const match of attrMatches) {
+      if (match[1]) attrs.add(match[1].toLowerCase())
+    }
+    if (selector.includes('.')) attrs.add('class')
+    if (selector.includes('#')) attrs.add('id')
+  }
+  return Array.from(attrs)
+}
+
 function isExcludedNode(node: Element, editor: HTMLElement | null, allowInsideEditor = false): boolean {
   if (node.closest?.(`#${OVERLAY_HOST_ID}`)) return true
   if (editor) {
@@ -280,59 +308,148 @@ function isExcludedNode(node: Element, editor: HTMLElement | null, allowInsideEd
   return false
 }
 
+function isExcludedSubtreeRoot(node: Element, editor: HTMLElement | null, allowInsideEditor = false): boolean {
+  if (node.closest?.(`#${OVERLAY_HOST_ID}`)) return true
+  if (editor && !allowInsideEditor && (node === editor || editor.contains(node))) return true
+  return false
+}
+
+function matchesSelectorSafe(el: Element, selector: string): boolean {
+  if (!selector) return false
+  try {
+    return el.matches(selector)
+  } catch {
+    return false
+  }
+}
+
+function collectSignals(
+  scope: HTMLElement,
+  selectors: string[],
+  editor: HTMLElement | null,
+  allowInsideEditor = false
+): Set<Element> {
+  const matched = new Set<Element>()
+  if (selectors.length === 0) return matched
+  const combined = selectors.join(', ')
+  try {
+    for (const el of Array.from(scope.querySelectorAll(combined))) {
+      if (!isExcludedNode(el, editor, allowInsideEditor)) matched.add(el)
+    }
+  } catch {}
+  return matched
+}
+
 function countSignals(
   scope: HTMLElement,
   selectors: string[],
   editor: HTMLElement | null,
   allowInsideEditor = false
 ): number {
-  if (selectors.length === 0) return 0
-  let count = 0
-  const combined = selectors.join(', ')
+  return collectSignals(scope, selectors, editor, allowInsideEditor).size
+}
+
+interface FileNameMatcher {
+  needle: string
+  stem: string
+  attrQuery: string
+  useAttrQuery: boolean
+  useStemForText: boolean
+  matchesAttr: (el: Element) => boolean
+  matchesText: (value: string | null) => boolean
+}
+
+function createFileNameMatcher(fileName: string): FileNameMatcher {
+  const needle = fileName.toLowerCase()
+  const stem = needle.replace(/\.[^.]+$/, '')
+  const attrQuery = stem.length >= 4 ? stem : needle
+  const useAttrQuery = attrQuery.length >= 3
+  const useStemForText = stem.length >= 6
+
+  return {
+    needle,
+    stem,
+    attrQuery,
+    useAttrQuery,
+    useStemForText,
+    matchesAttr(el: Element): boolean {
+      if (!useAttrQuery) return false
+      const title = el.getAttribute('title')
+      if (title?.toLowerCase().includes(attrQuery)) return true
+      const ariaLabel = el.getAttribute('aria-label')
+      if (ariaLabel?.toLowerCase().includes(attrQuery)) return true
+      return false
+    },
+    matchesText(value: string | null): boolean {
+      if (!value) return false
+      const txt = value.toLowerCase()
+      return txt.includes(needle) || (useStemForText && txt.includes(stem))
+    }
+  }
+}
+
+function collectFileNameMentions(
+  scope: HTMLElement,
+  matcher: FileNameMatcher,
+  editor: HTMLElement | null,
+  allowInsideEditor = false
+): { attrNodes: Set<Element>; textNodes: Set<Text> } {
+  const attrNodes = new Set<Element>()
+  const textNodes = new Set<Text>()
+
+  if (isExcludedSubtreeRoot(scope, editor, allowInsideEditor)) {
+    return { attrNodes, textNodes }
+  }
+
   try {
-    for (const el of Array.from(scope.querySelectorAll(combined))) {
-      if (!isExcludedNode(el, editor, allowInsideEditor)) count++
+    if (matcher.useAttrQuery) {
+      const attrSel = `[title*="${escapeCssAttr(matcher.attrQuery)}" i], [aria-label*="${escapeCssAttr(matcher.attrQuery)}" i]`
+      for (const el of Array.from(scope.querySelectorAll(attrSel))) {
+        if (!isExcludedNode(el, editor, allowInsideEditor)) attrNodes.add(el)
+      }
     }
   } catch {}
-  return count
+
+  const walker = scope.ownerDocument.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (node.nodeType === 1) {
+        const el = node as Element
+        if (el.id === OVERLAY_HOST_ID) return NodeFilter.FILTER_REJECT
+        if (editor && !allowInsideEditor && el === editor) return NodeFilter.FILTER_REJECT
+        return NodeFilter.FILTER_SKIP
+      }
+      if (node.nodeType === 3) {
+        const parentEl = node.parentElement
+        if (!parentEl) return NodeFilter.FILTER_SKIP
+        if (editor && allowInsideEditor && parentEl === editor) return NodeFilter.FILTER_SKIP
+        return NodeFilter.FILTER_ACCEPT
+      }
+      return NodeFilter.FILTER_SKIP
+    }
+  })
+
+  let current = walker.nextNode()
+  while (current) {
+    if (matcher.matchesText(current.nodeValue)) {
+      textNodes.add(current as Text)
+    }
+    current = walker.nextNode()
+  }
+  return { attrNodes, textNodes }
 }
 
 function countFileNameMentions(
   scope: HTMLElement,
   fileName: string,
   editor: HTMLElement | null,
-  allowInsideEditor = false
+  allowInsideEditor = false,
+  matcher: FileNameMatcher = createFileNameMatcher(fileName)
 ): number {
-  const needle = fileName.toLowerCase()
-  const stem = needle.replace(/\.[^.]+$/, '')
-  let hits = 0
-
-  try {
-    const attrQuery = stem.length >= 4 ? stem : needle
-    if (attrQuery.length >= 3) {
-      const attrSel = `[title*="${escapeCssAttr(attrQuery)}" i], [aria-label*="${escapeCssAttr(attrQuery)}" i]`
-      for (const el of Array.from(scope.querySelectorAll(attrSel))) {
-        if (!isExcludedNode(el, editor, allowInsideEditor)) hits++
-      }
-    }
-  } catch {}
-
-  const walker = scope.ownerDocument.createTreeWalker(scope, NodeFilter.SHOW_TEXT)
-  let current = walker.nextNode()
-  while (current) {
-    const parentEl = current.parentElement
-    if (parentEl && !isExcludedNode(parentEl, editor, allowInsideEditor)) {
-      const txt = (current.nodeValue || '').toLowerCase()
-      if (txt.includes(needle) || (stem.length >= 6 && txt.includes(stem))) {
-        hits++
-      }
-    }
-    current = walker.nextNode()
-  }
-  return hits
+  const { attrNodes, textNodes } = collectFileNameMentions(scope, matcher, editor, allowInsideEditor)
+  return attrNodes.size + textNodes.size
 }
 
-function waitForAttachmentConfirmation(
+export function waitForAttachmentConfirmation(
   scope: HTMLElement,
   adapter: SiteAdapter,
   fileName: string,
@@ -340,25 +457,61 @@ function waitForAttachmentConfirmation(
   timeoutMs: number
 ): { promise: Promise<boolean>; cancel: () => void } {
   const allowInside = Boolean(adapter.allowAttachmentSignalsInsideEditor)
-  const baselinePreviews = countSignals(scope, adapter.attachmentPreviewSelectors, editor, allowInside)
-  const baselineProgress = countSignals(scope, adapter.progressSelectors, editor, allowInside)
-  const baselineNames = countFileNameMentions(scope, fileName, editor, allowInside)
+  const previewSelector = adapter.attachmentPreviewSelectors.join(', ')
+  const progressSelector = adapter.progressSelectors.join(', ')
+  const matcher = createFileNameMatcher(fileName)
+
+  const baselinePreviewNodes = collectSignals(scope, adapter.attachmentPreviewSelectors, editor, allowInside)
+  const baselineProgressNodes = collectSignals(scope, adapter.progressSelectors, editor, allowInside)
+  const baselineNameMentions = collectFileNameMentions(scope, matcher, editor, allowInside)
+
+  const baselinePreviews = baselinePreviewNodes.size
+  const baselineProgress = baselineProgressNodes.size
+  const baselineNames = baselineNameMentions.attrNodes.size + baselineNameMentions.textNodes.size
+  const attributeFilter = buildAttributeFilter(adapter)
 
   const check = (): boolean => {
-    if (countFileNameMentions(scope, fileName, editor, allowInside) > baselineNames) return true
     if (countSignals(scope, adapter.attachmentPreviewSelectors, editor, allowInside) > baselinePreviews) return true
     if (countSignals(scope, adapter.progressSelectors, editor, allowInside) > baselineProgress) return true
+    if (countFileNameMentions(scope, fileName, editor, allowInside, matcher) > baselineNames) return true
     return false
+  }
+
+  const allBaselineSignalsIntact = (baselineSet: Set<Element>, selector: string): boolean => {
+    for (const el of baselineSet) {
+      if (!scope.contains(el) || isExcludedNode(el, editor, allowInside) || !matchesSelectorSafe(el, selector)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  const allBaselineNamesIntact = (): boolean => {
+    for (const el of baselineNameMentions.attrNodes) {
+      if (!scope.contains(el) || isExcludedNode(el, editor, allowInside) || !matcher.matchesAttr(el)) {
+        return false
+      }
+    }
+    for (const textNode of baselineNameMentions.textNodes) {
+      const parentEl = textNode.parentElement
+      if (
+        !scope.contains(textNode) ||
+        !parentEl ||
+        isExcludedNode(parentEl, editor, allowInside) ||
+        !matcher.matchesText(textNode.nodeValue)
+      ) {
+        return false
+      }
+    }
+    return true
   }
 
   let cleanup: () => void = () => {}
   const promise = new Promise<boolean>((resolve) => {
-    if (check()) {
-      resolve(true)
-      return
-    }
     let done = false
     let timer: ReturnType<typeof setTimeout> | null = null
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+
     const finish = (result: boolean) => {
       if (done) return
       done = true
@@ -367,14 +520,188 @@ function waitForAttachmentConfirmation(
         clearTimeout(timer)
         timer = null
       }
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer)
+        fallbackTimer = null
+      }
       resolve(result)
     }
-    const observer = new MutationObserver(() => {
-      if (check()) finish(true)
+
+    const scheduleFallbackCheck = () => {
+      if (done || fallbackTimer !== null) return
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null
+        if (done) return
+        if (check()) finish(true)
+      }, FALLBACK_THROTTLE_MS)
+    }
+
+    const inspectRecords = (records: MutationRecord[]): { confirmed: boolean; needsFallback: boolean } => {
+      let budget = INCREMENTAL_NODE_BUDGET
+      let needsFallback = false
+
+      const confirmPreview = (el: Element): boolean => {
+        if (baselinePreviewNodes.has(el)) return false
+        if (baselinePreviews === 0 || allBaselineSignalsIntact(baselinePreviewNodes, previewSelector)) {
+          return true
+        }
+        needsFallback = true
+        return false
+      }
+
+      const confirmProgress = (el: Element): boolean => {
+        if (baselineProgressNodes.has(el)) return false
+        if (baselineProgress === 0 || allBaselineSignalsIntact(baselineProgressNodes, progressSelector)) {
+          return true
+        }
+        needsFallback = true
+        return false
+      }
+
+      const confirmNameAttr = (el: Element): boolean => {
+        if (baselineNameMentions.attrNodes.has(el)) return false
+        if (baselineNames === 0 || allBaselineNamesIntact()) {
+          return true
+        }
+        needsFallback = true
+        return false
+      }
+
+      const confirmNameText = (textNode: Text): boolean => {
+        if (baselineNameMentions.textNodes.has(textNode)) return false
+        if (baselineNames === 0 || allBaselineNamesIntact()) {
+          return true
+        }
+        needsFallback = true
+        return false
+      }
+
+      const inspectElementSignals = (el: Element, checkNameAttr: boolean): boolean => {
+        if (matchesSelectorSafe(el, previewSelector) && confirmPreview(el)) return true
+        if (matchesSelectorSafe(el, progressSelector) && confirmProgress(el)) return true
+        if (checkNameAttr && matcher.matchesAttr(el) && confirmNameAttr(el)) return true
+        return false
+      }
+
+      for (const record of records) {
+        if (record.type === 'attributes') {
+          if (record.target.nodeType !== 1) continue
+          const el = record.target as Element
+          if (el === scope) continue
+          if (--budget < 0) {
+            needsFallback = true
+            break
+          }
+          if (!scope.contains(el) || isExcludedNode(el, editor, allowInside)) continue
+          const checkNameAttr =
+            record.attributeName === 'title' || record.attributeName === 'aria-label' || record.attributeName === null
+          if (inspectElementSignals(el, checkNameAttr)) {
+            return { confirmed: true, needsFallback: false }
+          }
+          continue
+        }
+
+        if (record.type === 'characterData') {
+          if (record.target.nodeType !== 3) continue
+          if (--budget < 0) {
+            needsFallback = true
+            break
+          }
+          const textNode = record.target as Text
+          const parentEl = textNode.parentElement
+          if (!parentEl || !scope.contains(textNode) || isExcludedNode(parentEl, editor, allowInside)) continue
+          if (matcher.matchesText(textNode.nodeValue) && confirmNameText(textNode)) {
+            return { confirmed: true, needsFallback: false }
+          }
+          continue
+        }
+
+        if (record.type === 'childList') {
+          if (record.addedNodes.length === 0) continue
+          if (record.removedNodes.length >= LARGE_REMOVAL_THRESHOLD) {
+            needsFallback = true
+            continue
+          }
+          if (record.target.nodeType === 1 && isExcludedSubtreeRoot(record.target as Element, editor, allowInside)) {
+            continue
+          }
+
+          for (const added of Array.from(record.addedNodes)) {
+            if (!scope.contains(added)) continue
+
+            if (added.nodeType === 3) {
+              if (--budget < 0) {
+                needsFallback = true
+                break
+              }
+              const textNode = added as Text
+              const parentEl = textNode.parentElement
+              if (!parentEl || isExcludedNode(parentEl, editor, allowInside)) continue
+              if (matcher.matchesText(textNode.nodeValue) && confirmNameText(textNode)) {
+                return { confirmed: true, needsFallback: false }
+              }
+              continue
+            }
+
+            if (added.nodeType !== 1) continue
+
+            const stack: Node[] = [added]
+            while (stack.length > 0) {
+              const current = stack.pop()!
+              if (--budget < 0) {
+                needsFallback = true
+                break
+              }
+              if (current.nodeType === 1) {
+                const el = current as Element
+                if (el.id === OVERLAY_HOST_ID) continue
+                if (editor && !allowInside && el === editor) continue
+                if (el !== editor && inspectElementSignals(el, true)) {
+                  return { confirmed: true, needsFallback: false }
+                }
+                for (let child = el.firstChild; child; child = child.nextSibling) {
+                  if (child.nodeType === 1 || child.nodeType === 3) {
+                    stack.push(child)
+                  }
+                }
+              } else if (current.nodeType === 3) {
+                const parentEl = current.parentElement
+                if (parentEl && parentEl !== editor && matcher.matchesText(current.nodeValue)) {
+                  if (confirmNameText(current as Text)) {
+                    return { confirmed: true, needsFallback: false }
+                  }
+                }
+              }
+            }
+            if (budget < 0) break
+          }
+          if (budget < 0) break
+        }
+      }
+
+      return { confirmed: false, needsFallback }
+    }
+
+    const observer = new MutationObserver((records) => {
+      if (done) return
+      const { confirmed, needsFallback } = inspectRecords(records)
+      if (confirmed) {
+        finish(true)
+        return
+      }
+      if (needsFallback) {
+        scheduleFallbackCheck()
+      }
     })
     cleanup = () => finish(false)
     try {
-      observer.observe(scope, { childList: true, subtree: true, attributes: true, characterData: true })
+      observer.observe(scope, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter,
+        characterData: true
+      })
     } catch {
       finish(false)
       return
