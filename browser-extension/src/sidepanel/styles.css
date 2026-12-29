@@ -645,6 +645,19 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   display: none !important;
 }
 
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 .muted {
   color: var(--muted);
   font-size: 12px;
@@ -831,13 +844,18 @@ html[data-theme="dark"] .circle-btn .icon-moon {
 .input:focus,
 .select:focus,
 .textarea:focus {
-  outline: none;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--focus-ring);
 }
 
-button:focus-visible,
-select:focus-visible {
+.input:focus-visible,
+.select:focus-visible,
+.textarea:focus-visible {
+  outline: 2px solid var(--focus-ring-strong);
+  outline-offset: 1px;
+}
+
+button:focus-visible {
   outline: 2px solid var(--focus-ring-strong);
   outline-offset: 2px;
 }
@@ -980,8 +998,16 @@ select:focus-visible {
   align-items: center;
   gap: 10px;
   padding: 9px 12px;
-  cursor: pointer;
   transition: background-color 0.12s ease;
+}
+
+.file-row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
 }
 
 .file-row + .file-row {
@@ -1003,6 +1029,11 @@ select:focus-visible {
   accent-color: var(--accent);
   flex: none;
   cursor: pointer;
+}
+
+.file-checkbox:focus-visible {
+  outline: 2px solid var(--focus-ring-strong);
+  outline-offset: 2px;
 }
 
 .file-meta {

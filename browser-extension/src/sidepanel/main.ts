@@ -530,8 +530,11 @@ function renderFileList(): void {
   }
 
   for (const item of items) {
-    const row = document.createElement('label')
+    const row = document.createElement('div')
     row.className = `file-row${item.isSensitive ? ' sensitive' : ''}`
+
+    const mainLabel = document.createElement('label')
+    mainLabel.className = 'file-row-main'
 
     const cb = document.createElement('input')
     cb.type = 'checkbox'
@@ -567,7 +570,7 @@ function renderFileList(): void {
     if (item.isSensitive) addTag('敏感', 'sensitive-tag')
 
     meta.append(pathEl, sub)
-    row.append(cb, tile, meta)
+    mainLabel.append(cb, tile, meta)
 
     const rmBtn = document.createElement('button')
     rmBtn.type = 'button'
@@ -577,14 +580,13 @@ function renderFileList(): void {
     rmBtn.innerHTML =
       '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'
     rmBtn.addEventListener('click', (ev) => {
-      ev.preventDefault()
       ev.stopPropagation()
       items = items.filter((x) => x.id !== item.id)
       uncheckedIds.delete(item.id)
       lastArchiveSource = null
       renderFileList()
     })
-    row.appendChild(rmBtn)
+    row.append(mainLabel, rmBtn)
 
     container.appendChild(row)
   }
@@ -1033,18 +1035,24 @@ function activateTab(tabName: string): void {
   })
 }
 
+function setSwitchChecked(id: string, checked: boolean): void {
+  const el = $<HTMLInputElement>(id)
+  el.checked = checked
+  el.setAttribute('aria-checked', checked ? 'true' : 'false')
+}
+
 function applySettingsToControls(animateTheme = false, themeOrigin: HTMLElement | null = null): void {
   syncModeUi(animateTheme, themeOrigin)
   $<HTMLSelectElement>('set-upload-mode').value = settings.uploadMode
-  $<HTMLInputElement>('set-auto-long').checked = settings.autoInterceptLongText
+  setSwitchChecked('set-auto-long', settings.autoInterceptLongText)
   const thresholdInput = $<HTMLInputElement>('set-threshold')
   if (document.activeElement !== thresholdInput) {
     thresholdInput.value = String(settings.longTextThreshold)
   }
-  $<HTMLInputElement>('set-auto-bc').checked = settings.autoInterceptBlockClip
-  $<HTMLInputElement>('set-smart-name').checked = settings.smartFileName
-  $<HTMLInputElement>('set-exclude-sensitive').checked = settings.excludeSensitiveByDefault
-  $<HTMLInputElement>('set-skip-binary').checked = settings.skipBinaryPlaceholders
+  setSwitchChecked('set-auto-bc', settings.autoInterceptBlockClip)
+  setSwitchChecked('set-smart-name', settings.smartFileName)
+  setSwitchChecked('set-exclude-sensitive', settings.excludeSensitiveByDefault)
+  setSwitchChecked('set-skip-binary', settings.skipBinaryPlaceholders)
   $<HTMLSelectElement>('text-ext-select').value = settings.defaultTextExt
 }
 
@@ -1278,7 +1286,9 @@ function bindEvents(): void {
     void persistSettings({ uploadMode: (e.target as HTMLSelectElement).value as UploadMode })
   })
   $('set-auto-long').addEventListener('change', (e) => {
-    void persistSettings({ autoInterceptLongText: (e.target as HTMLInputElement).checked })
+    const el = e.target as HTMLInputElement
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
+    void persistSettings({ autoInterceptLongText: el.checked })
   })
   let thresholdTimer: ReturnType<typeof setTimeout> | null = null
   const saveThresholdNow = () => {
@@ -1297,16 +1307,24 @@ function bindEvents(): void {
     thresholdTimer = setTimeout(saveThresholdNow, 250)
   })
   $('set-auto-bc').addEventListener('change', (e) => {
-    void persistSettings({ autoInterceptBlockClip: (e.target as HTMLInputElement).checked })
+    const el = e.target as HTMLInputElement
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
+    void persistSettings({ autoInterceptBlockClip: el.checked })
   })
   $('set-smart-name').addEventListener('change', (e) => {
-    void persistSettings({ smartFileName: (e.target as HTMLInputElement).checked })
+    const el = e.target as HTMLInputElement
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
+    void persistSettings({ smartFileName: el.checked })
   })
   $('set-exclude-sensitive').addEventListener('change', (e) => {
-    void persistSettings({ excludeSensitiveByDefault: (e.target as HTMLInputElement).checked })
+    const el = e.target as HTMLInputElement
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
+    void persistSettings({ excludeSensitiveByDefault: el.checked })
   })
   $('set-skip-binary').addEventListener('change', (e) => {
-    void persistSettings({ skipBinaryPlaceholders: (e.target as HTMLInputElement).checked })
+    const el = e.target as HTMLInputElement
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
+    void persistSettings({ skipBinaryPlaceholders: el.checked })
   })
   $('text-ext-select').addEventListener('change', (e) => {
     void persistSettings({ defaultTextExt: (e.target as HTMLSelectElement).value })
