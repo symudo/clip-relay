@@ -8,6 +8,7 @@ export interface DeliverFileOptions {
   file: File
   uploadMode: UploadMode
   preferredChannel?: DeliveryChannel
+  excludeChannels?: DeliveryChannel[]
   verifyTimeoutMs?: number
   doc?: Document
 }
@@ -418,7 +419,15 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
     return { ok: false, error: `未找到 ${adapter.displayName} 输入框或文件上传入口` }
   }
 
-  const channels = buildChannelOrder(uploadMode, adapter.defaultOrder, preferredChannel)
+  const rawChannels = buildChannelOrder(uploadMode, adapter.defaultOrder, preferredChannel)
+  const excluded = options.excludeChannels?.length ? new Set(options.excludeChannels) : null
+  const channels = excluded ? rawChannels.filter((ch) => !excluded.has(ch)) : rawChannels
+  if (channels.length === 0) {
+    return {
+      ok: false,
+      error: `未检测到 ${adapter.displayName} 附件挂载，请在侧边栏切换投递模式后重试`
+    }
+  }
   const primaryTimeout = computeDynamicTimeoutMs(file.size, options.verifyTimeoutMs)
   const fallbackTimeout = Math.min(primaryTimeout, Math.max(700, Math.floor(primaryTimeout * 0.6)))
 
@@ -479,6 +488,7 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
 
   // Fast batch path when `input` channel is active/preferred and the page exposes a multi-file input accepting all files
   const channels = buildChannelOrder(uploadMode, adapter.defaultOrder, preferredChannel)
+  let batchInputFailed = false
   if (channels[0] === 'input') {
     const totalSize = files.reduce((s, f) => s + f.size, 0)
     const watchMs = computeDynamicTimeoutMs(totalSize, options.verifyTimeoutMs)
@@ -490,13 +500,16 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
       if (confirmed || uploadMode !== 'auto') {
         return { ok: true, strategy: 'input', injectedCount: files.length, failedCount: 0 }
       }
+      batchInputFailed = true
     } else {
       watcher.cancel()
     }
   }
 
   // Deliver sequentially using the confirmed winning channel from file #1 so sites that only read dt.files[0] receive every attachment cleanly!
-  let winningChannel = preferredChannel
+  // Exclude `input` when batch input already dispatched without confirmation to avoid duplicate uploads.
+  const excludedChannels: DeliveryChannel[] | undefined = batchInputFailed ? ['input'] : undefined
+  let winningChannel = batchInputFailed && preferredChannel === 'input' ? undefined : preferredChannel
   let injectedCount = 0
   let lastError: string | undefined
 
@@ -509,6 +522,7 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
       file: files[i],
       uploadMode,
       preferredChannel: winningChannel,
+      excludeChannels: excludedChannels,
       verifyTimeoutMs: options.verifyTimeoutMs,
       doc
     })

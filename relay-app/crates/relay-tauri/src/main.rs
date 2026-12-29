@@ -36,7 +36,8 @@ struct SharedCore {
     auto_capture: AtomicBool,
     shutting_down: AtomicBool,
     pending_window_size: Mutex<Option<(f32, f32)>>,
-    quit_guard: Mutex<Option<QuitSignalGuard>>,
+    // Kept alive until process teardown releases the OS named event handle.
+    _quit_guard: Mutex<Option<QuitSignalGuard>>,
 }
 
 impl SharedCore {
@@ -67,9 +68,6 @@ impl SharedCore {
                 db.prepare_clean_close();
                 drop(db);
             }
-        }
-        if let Ok(mut qg) = self.quit_guard.lock() {
-            let _ = qg.take();
         }
     }
 }
@@ -439,29 +437,49 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
             let chunk_bytes = if settings.chunk_size_mb == 0 {
                 0
             } else {
-                settings.chunk_size_mb * 1024 * 1024
+                settings.chunk_size_mb.saturating_mul(1024 * 1024)
             };
             build_outbound_payload(db, &targets, chunk_bytes)
         })?;
-        let first = payload.parts.first().cloned().unwrap_or_default();
-        {
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let seq = write_clipboard_text(&first)?;
-            core.last_clip_seq.store(seq, Ordering::SeqCst);
-        }
 
         let total = payload.parts.len();
+        // When there is only 1 part (including large unchunked archives with chunk_size_mb == 0),
+        // the frontend never needs `parts[0]` back; returning an empty Vec avoids serializing
+        // hundreds of MB of Base64 over the WebView2 JSON IPC bridge.
+        let (first_len, first_chars, parts_for_ipc) = if total <= 1 {
+            let first = payload.parts.into_iter().next().unwrap_or_default();
+            {
+                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = write_clipboard_text(&first)?;
+                core.last_clip_seq.store(seq, Ordering::SeqCst);
+            }
+            let len = first.len();
+            let chars = if payload.is_plain_text {
+                first.chars().count()
+            } else {
+                0
+            };
+            (len, chars, Vec::new())
+        } else {
+            let first = &payload.parts[0];
+            {
+                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let seq = write_clipboard_text(first)?;
+                core.last_clip_seq.store(seq, Ordering::SeqCst);
+            }
+            (first.len(), 0, payload.parts)
+        };
+
         let status = if payload.is_plain_text {
             format!(
-                "已复制纯文本到剪贴板 ({} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注",
-                first.chars().count()
+                "已复制纯文本到剪贴板 ({first_chars} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注"
             )
         } else if total == 1 {
             format!(
                 "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
                 payload.archive_name,
                 payload.file_count,
-                format_bytes(first.len())
+                format_bytes(first_len)
             )
         } else {
             format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
@@ -469,7 +487,7 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
 
         Ok(ExportDto {
             archive_name: payload.archive_name,
-            parts: payload.parts,
+            parts: parts_for_ipc,
             is_plain_text: payload.is_plain_text,
             file_count: payload.file_count,
             status,
@@ -796,7 +814,7 @@ fn main() {
         auto_capture: AtomicBool::new(initial_settings.auto_capture),
         shutting_down: AtomicBool::new(false),
         pending_window_size: Mutex::new(None),
-        quit_guard: Mutex::new(None),
+        _quit_guard: Mutex::new(None),
     });
 
     let setup_core = Arc::clone(&core);
@@ -812,7 +830,7 @@ fn main() {
                 quit_core.clean_shutdown();
                 quit_app.exit(0);
             }) {
-                if let Ok(mut slot) = setup_core.quit_guard.lock() {
+                if let Ok(mut slot) = setup_core._quit_guard.lock() {
                     *slot = Some(guard);
                 }
             }

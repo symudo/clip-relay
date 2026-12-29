@@ -165,8 +165,11 @@ struct ClipRelayApp {
     waker: Option<Waker>,
     shared_waker: Arc<Mutex<Option<Waker>>>,
     quit_requested: Arc<AtomicBool>,
-    quit_guard: Option<QuitSignalGuard>,
+    // Kept alive until ClipRelayApp drops on process exit so `--quit` callers wait until
+    // SQLite WAL and the EXE file lock are cleanly released.
+    _quit_guard: Option<QuitSignalGuard>,
     watcher_started: bool,
+    initial_preview_requested: bool,
 
     // Persistent & mirrored state
     items: Vec<RelayItemMeta>,
@@ -250,8 +253,9 @@ impl ClipRelayApp {
             waker: None,
             shared_waker: Arc::new(Mutex::new(None)),
             quit_requested: Arc::new(AtomicBool::new(false)),
-            quit_guard: None,
+            _quit_guard: None,
             watcher_started: false,
+            initial_preview_requested: false,
             items,
             stats,
             set_max_archive_mb: initial_settings.max_archive_mb.clamp(5, 500) as u32,
@@ -294,9 +298,25 @@ impl ClipRelayApp {
             focus_search_requested: false,
             open_settings_requested: false,
             scroll_to_selected: true,
-        };
-        app.request_default_preview_for_selected();
-        app
+        }
+    }
+
+    fn register_waker(&mut self, w: Waker) {
+        if self.waker.is_none() {
+            if let Ok(mut slot) = self.shared_waker.lock() {
+                *slot = Some(w.clone());
+            }
+            self.waker = Some(w.clone());
+            // Re-check quit_requested after storing the waker so a `--quit` signal arriving
+            // during cold start immediately wakes the event loop instead of timing out.
+            if self.quit_requested.load(Ordering::SeqCst) {
+                w.wake();
+            }
+        }
+        if !self.initial_preview_requested {
+            self.initial_preview_requested = true;
+            self.request_default_preview_for_selected();
+        }
     }
 
     fn selected_item(&self) -> Option<&RelayItemMeta> {
@@ -304,6 +324,7 @@ impl ClipRelayApp {
         self.items.iter().find(|it| it.id == id)
     }
 
+    #[cfg(test)]
     fn count_for_filter(&self, filter: FilterKind) -> usize {
         self.items.iter().filter(|it| filter.matches(it)).count()
     }
@@ -2375,20 +2396,14 @@ impl ClipRelayApp {
 
 impl App for ClipRelayApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
-        // Handle external CLI `--quit` graceful shutdown OR normal window close
+        // Handle external CLI `--quit` graceful shutdown OR normal window close.
+        // Leave `_quit_guard` intact until process teardown releases the named event handle.
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
             self.core.close_cleanly(self.current_persisted_settings());
-            let _ = self.quit_guard.take();
             app.quit();
             return;
         }
-        if self.waker.is_none() {
-            let w = app.waker();
-            if let Ok(mut slot) = self.shared_waker.lock() {
-                *slot = Some(w.clone());
-            }
-            self.waker = Some(w);
-        }
+        self.register_waker(app.waker());
         if !self.watcher_started {
             self.watcher_started = true;
             spawn_auto_capture_thread(
@@ -2408,8 +2423,9 @@ impl App for ClipRelayApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        if self.waker.is_none() {
-            self.waker = Some(ui.waker());
+        self.register_waker(ui.waker());
+        if self.quit_requested.load(Ordering::SeqCst) {
+            return;
         }
         self.drain_events();
 
@@ -2660,7 +2676,7 @@ fn main() -> Result<(), cpui::Error> {
     let mut app = ClipRelayApp::new(core, initial_settings);
     let quit_flag = Arc::clone(&app.quit_requested);
     let quit_waker = Arc::clone(&app.shared_waker);
-    app.quit_guard = spawn_quit_listener(move || {
+    app._quit_guard = spawn_quit_listener(move || {
         quit_flag.store(true, Ordering::SeqCst);
         if let Ok(slot) = quit_waker.lock() {
             if let Some(w) = slot.as_ref() {

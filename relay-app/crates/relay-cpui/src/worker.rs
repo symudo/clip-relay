@@ -394,35 +394,51 @@ pub fn spawn_export_ai(
                 let chunk_bytes = if settings.chunk_size_mb == 0 {
                     0
                 } else {
-                    settings.chunk_size_mb * 1024 * 1024
+                    settings.chunk_size_mb.saturating_mul(1024 * 1024)
                 };
                 build_outbound_payload(db, &targets, chunk_bytes)
             })?;
-            let first = payload.parts.first().cloned().unwrap_or_default();
-            {
-                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let seq = write_clipboard_text(&first)?;
-                core.last_clip_seq.store(seq, Ordering::SeqCst);
-            }
             let total = payload.parts.len();
+            let (first_len, first_chars, parts_for_ui) = if total <= 1 {
+                let first = payload.parts.into_iter().next().unwrap_or_default();
+                {
+                    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let seq = write_clipboard_text(&first)?;
+                    core.last_clip_seq.store(seq, Ordering::SeqCst);
+                }
+                let len = first.len();
+                let chars = if payload.is_plain_text {
+                    first.chars().count()
+                } else {
+                    0
+                };
+                (len, chars, Vec::new())
+            } else {
+                let first = &payload.parts[0];
+                {
+                    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let seq = write_clipboard_text(first)?;
+                    core.last_clip_seq.store(seq, Ordering::SeqCst);
+                }
+                (first.len(), 0, payload.parts)
+            };
             let status = if payload.is_plain_text {
                 format!(
-                    "已复制纯文本到剪贴板 ({} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注",
-                    first.chars().count()
+                    "已复制纯文本到剪贴板 ({first_chars} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注"
                 )
             } else if total == 1 {
                 format!(
                     "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
                     payload.archive_name,
                     payload.file_count,
-                    format_bytes(first.len())
+                    format_bytes(first_len)
                 )
             } else {
                 format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
             };
             Ok(ExportOutcome {
                 archive_name: payload.archive_name,
-                parts: payload.parts,
+                parts: parts_for_ui,
                 status,
             })
         })();

@@ -490,4 +490,136 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     const rejoined = textParts.map((p) => new TextDecoder().decode(p.bytes)).join('')
     assert.equal(rejoined, multilineCn)
   })
+
+  it('preserves directory tree, media mapping, strict byte budget, and unique ZIP split names under tight limits', async () => {
+    // 1. Tight Markdown limit where Directory Tree + Media Mapping exceeds 70% of single chunk
+    const manyFiles = Array.from({ length: 30 }, (_, idx) => {
+      const p = `packages/module-${String(idx).padStart(2, '0')}/deeply/nested/component_${idx}.ts`
+      const text = `export const id_${idx} = ${idx}\n`
+      return {
+        relativePath: p,
+        bytes: new TextEncoder().encode(text),
+        isBinary: false,
+        isMedia: false,
+        isSensitive: false,
+        mimeType: 'text/plain',
+        language: 'ts',
+        textContent: text
+      }
+    })
+    const longFencePath = `packages/very/long/path/${'segment_'.repeat(18)}doc.md`
+    const longFenceBody = Array.from(
+      { length: 40 },
+      (_, idx) => `line_${idx}: \`\`\`\`\`code_${idx}\`\`\`\`\` payload_${'x'.repeat(24)}`
+    ).join('\n')
+    manyFiles.push({
+      relativePath: longFencePath,
+      bytes: new TextEncoder().encode(longFenceBody),
+      isBinary: false,
+      isMedia: false,
+      isSensitive: false,
+      mimeType: 'text/markdown',
+      language: 'markdown',
+      textContent: longFenceBody
+    })
+    const companionPng = {
+      relativePath: 'assets/preview_diagram.png',
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]),
+      isBinary: true,
+      isMedia: true,
+      isSensitive: false,
+      mimeType: 'image/png',
+      language: 'plaintext'
+    }
+
+    const mdLimit = 2048
+    const outMd = await buildRestoreAttachments(
+      [...manyFiles, companionPng],
+      'hybrid_md',
+      'tight',
+      undefined,
+      undefined,
+      {
+        maxAttachmentBytes: mdLimit
+      }
+    )
+    const mdParts = outMd.attachments.filter((a) => a.fileName.endsWith('.md'))
+    assert.ok(mdParts.length >= 3)
+    let combinedMd = ''
+    for (const part of mdParts) {
+      assert.ok(part.bytes.byteLength <= mdLimit, `${part.fileName} exceeded ${mdLimit} B: ${part.bytes.byteLength}`)
+      combinedMd += `${new TextDecoder().decode(part.bytes)}\n`
+    }
+    assert.ok(combinedMd.includes('## Directory Tree'), 'Directory Tree must never be dropped')
+    assert.ok(combinedMd.includes('## Companion Media & Binary Attachments'), 'Media mapping must never be dropped')
+    assert.ok(combinedMd.includes('preview_diagram.png'))
+    assert.ok(combinedMd.includes('component_29.ts'))
+
+    // 2. ZIP single-file text split must not collide with pre-existing `*_partXofY.*` siblings
+    let rng = 0x12345678
+    const nextChar = () => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0
+      const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*()_+-='
+      return alphabet[(rng >>> 24) % alphabet.length]
+    }
+    const pseudoRandomText = Array.from({ length: 420 }, (_, i) => {
+      let body = ''
+      for (let k = 0; k < 44; k++) body += nextChar()
+      return `r${i}:${body}`
+    }).join('\n')
+    const zipEntries = [
+      {
+        relativePath: 'src/big.txt',
+        bytes: new TextEncoder().encode(pseudoRandomText),
+        isBinary: false,
+        isMedia: false,
+        isSensitive: false,
+        mimeType: 'text/plain',
+        language: 'plaintext',
+        textContent: pseudoRandomText
+      },
+      {
+        relativePath: 'src/big_part1of2.txt',
+        bytes: new TextEncoder().encode('ORIGINAL_SIBLING_1\n'),
+        isBinary: false,
+        isMedia: false,
+        isSensitive: false,
+        mimeType: 'text/plain',
+        language: 'plaintext',
+        textContent: 'ORIGINAL_SIBLING_1\n'
+      },
+      {
+        relativePath: 'src/big_part2of2.txt',
+        bytes: new TextEncoder().encode('ORIGINAL_SIBLING_2\n'),
+        isBinary: false,
+        isMedia: false,
+        isSensitive: false,
+        mimeType: 'text/plain',
+        language: 'plaintext',
+        textContent: 'ORIGINAL_SIBLING_2\n'
+      }
+    ]
+    const zipLimit = 7 * 1024
+    const outZip = await buildRestoreAttachments(zipEntries, 'zip', 'collide.zip', undefined, undefined, {
+      maxAttachmentBytes: zipLimit,
+      zipBuildOptions: { deflateRaw: nodeDeflate }
+    })
+    assert.ok(outZip.attachments.length >= 2)
+    const allRecovered = new Map<string, string>()
+    for (const att of outZip.attachments) {
+      assert.ok(att.bytes.byteLength <= zipLimit, `${att.fileName} exceeded ${zipLimit} B: ${att.bytes.byteLength}`)
+      const unpacked = await readZipArchive(att.bytes, { inflateRaw: nodeInflate })
+      for (const f of unpacked) {
+        assert.equal(allRecovered.has(f.relativePath), false, `Duplicate path inside split ZIPs: ${f.relativePath}`)
+        allRecovered.set(f.relativePath, f.textContent ?? '')
+      }
+    }
+    assert.equal(allRecovered.get('src/big_part1of2.txt'), 'ORIGINAL_SIBLING_1\n')
+    assert.equal(allRecovered.get('src/big_part2of2.txt'), 'ORIGINAL_SIBLING_2\n')
+    const splitBigParts = [...allRecovered.entries()]
+      .filter(([p]) => p.startsWith('src/big') && p !== 'src/big_part1of2.txt' && p !== 'src/big_part2of2.txt')
+      .sort(([a], [b]) => a.localeCompare(b))
+    assert.ok(splitBigParts.length >= 2)
+    assert.equal(splitBigParts.map(([, txt]) => txt).join(''), pseudoRandomText)
+  })
 })

@@ -789,10 +789,22 @@ pub fn encode_archive_parts(
             media_count,
         };
         let header_json = serde_json::to_string(&header).unwrap_or_default();
-        let body = BASE64.encode(slice);
-        parts.push(format!(
-            "{ARCHIVE_START_MARKER}\n{header_json}\n{body}\n{ARCHIVE_END_MARKER}"
-        ));
+        let b64_len = slice.len().div_ceil(3) * 4;
+        let mut part = String::with_capacity(
+            ARCHIVE_START_MARKER.len()
+                + header_json.len()
+                + b64_len
+                + ARCHIVE_END_MARKER.len()
+                + 3,
+        );
+        part.push_str(ARCHIVE_START_MARKER);
+        part.push('\n');
+        part.push_str(&header_json);
+        part.push('\n');
+        BASE64.encode_string(slice, &mut part);
+        part.push('\n');
+        part.push_str(ARCHIVE_END_MARKER);
+        parts.push(part);
     }
     parts
 }
@@ -934,7 +946,7 @@ impl ArchiveReassembler {
             });
         }
 
-        let (hdr, parts_map, _) = self.pending.remove(&header.id).unwrap();
+        let (hdr, mut parts_map, _) = self.pending.remove(&header.id).unwrap();
         let actual_total: usize = parts_map.values().map(|chunk| chunk.len()).sum();
         if actual_total != hdr.raw_size {
             return Err(format!(
@@ -942,13 +954,20 @@ impl ArchiveReassembler {
                 hdr.raw_size
             ));
         }
-        let mut merged = Vec::with_capacity(actual_total);
-        for i in 1..=hdr.total {
-            let chunk = parts_map
-                .get(&i)
-                .ok_or_else(|| format!("Missing part {i}/{}", hdr.total))?;
-            merged.extend_from_slice(chunk);
-        }
+        let merged = if hdr.total == 1 {
+            parts_map
+                .remove(&1)
+                .ok_or_else(|| "Missing part 1/1".to_string())?
+        } else {
+            let mut buf = Vec::with_capacity(actual_total);
+            for i in 1..=hdr.total {
+                let chunk = parts_map
+                    .get(&i)
+                    .ok_or_else(|| format!("Missing part {i}/{}", hdr.total))?;
+                buf.extend_from_slice(chunk);
+            }
+            buf
+        };
         let actual = sha256_hex(&merged);
         if actual != hdr.sha256 {
             return Err(format!(

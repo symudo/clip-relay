@@ -1642,10 +1642,6 @@ body.is-resizing-x * {
   background-clip: content-box;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: hsl(var(--muted-foreground) / 0.45);
-}
-
 .hidden,
 [hidden] {
   display: none;

@@ -144,7 +144,7 @@ pub fn read_system_clipboard() -> Result<ClipboardPayload, String> {
 
 pub fn write_clipboard_text(text: &str) -> Result<u32, String> {
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("Open clipboard failed: {e}"))?;
-    cb.set_text(text.to_string())
+    cb.set_text(text)
         .map_err(|e| format!("Set clipboard text failed: {e}"))?;
     Ok(clipboard_sequence_number())
 }

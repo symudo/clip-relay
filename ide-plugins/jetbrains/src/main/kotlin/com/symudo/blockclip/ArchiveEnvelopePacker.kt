@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
+import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -153,6 +154,6 @@ object ArchiveEnvelopePacker {
             v /= 1024.0
             idx++
         }
-        return if (idx == 0) "$bytes B" else String.format("%.2f %s", v, units[idx])
+        return if (idx == 0) "$bytes B" else String.format(Locale.ROOT, "%.2f %s", v, units[idx])
     }
 }

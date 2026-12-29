@@ -267,9 +267,14 @@ function resolveEffectiveTheme(mode: ThemeMode): 'light' | 'dark' {
   return prefersDarkMedia?.matches ? 'dark' : 'light'
 }
 
+const THEME_CACHE_KEY = 'cliprelay_theme_cache_v1'
+
 function applyThemeDom(mode: ThemeMode): void {
   const effective = resolveEffectiveTheme(mode)
   document.documentElement.setAttribute('data-theme', effective)
+  try {
+    localStorage.setItem(THEME_CACHE_KEY, mode)
+  } catch {}
   const colorSchemeMeta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
   if (colorSchemeMeta) {
     colorSchemeMeta.content = mode === 'system' ? 'light dark' : mode
@@ -290,7 +295,27 @@ function applyThemeDom(mode: ThemeMode): void {
   })
 }
 
+// Synchronously hydrate cached theme before first async storage read to eliminate FOUC
+try {
+  const cached = localStorage.getItem(THEME_CACHE_KEY)
+  if (cached === 'light' || cached === 'dark' || cached === 'system') {
+    applyThemeDom(cached)
+  } else {
+    applyThemeDom('system')
+  }
+} catch {
+  applyThemeDom('system')
+}
+
+interface ViewTransitionLike {
+  ready: Promise<void>
+  finished: Promise<void>
+  skipTransition?: () => void
+}
+
 let themeFallbackTimer: ReturnType<typeof setTimeout> | null = null
+let activeThemeTransition: ViewTransitionLike | null = null
+let themeTransitionSeq = 0
 
 function applyThemeWithTransition(mode: ThemeMode, originEl: HTMLElement | null = null): void {
   const prevEffective = document.documentElement.getAttribute('data-theme')
@@ -304,7 +329,7 @@ function applyThemeWithTransition(mode: ThemeMode, originEl: HTMLElement | null 
 
   const startVT = (
     document as unknown as {
-      startViewTransition?: (cb: () => void) => { ready: Promise<void>; finished: Promise<void> }
+      startViewTransition?: (cb: () => void) => ViewTransitionLike
     }
   ).startViewTransition
 
@@ -320,7 +345,15 @@ function applyThemeWithTransition(mode: ThemeMode, originEl: HTMLElement | null 
     return
   }
 
+  if (activeThemeTransition) {
+    try {
+      activeThemeTransition.skipTransition?.()
+    } catch {}
+    activeThemeTransition = null
+  }
+
   const root = document.documentElement
+  const seq = ++themeTransitionSeq
   const useReveal = Boolean(originEl)
   let cx = window.innerWidth / 2
   let cy = 0
@@ -331,8 +364,8 @@ function applyThemeWithTransition(mode: ThemeMode, originEl: HTMLElement | null 
   }
   const endRadius = Math.hypot(Math.max(cx, window.innerWidth - cx), Math.max(cy, window.innerHeight - cy))
 
-  if (useReveal) root.classList.add('theme-reveal')
-  let vt: { ready: Promise<void>; finished: Promise<void> }
+  root.classList.toggle('theme-reveal', useReveal)
+  let vt: ViewTransitionLike
   try {
     vt = startVT.call(document, () => {
       applyThemeDom(mode)
@@ -343,9 +376,11 @@ function applyThemeWithTransition(mode: ThemeMode, originEl: HTMLElement | null 
     return
   }
 
+  activeThemeTransition = vt
   if (useReveal) {
     vt.ready
       .then(() => {
+        if (seq !== themeTransitionSeq) return
         root.animate(
           {
             clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${endRadius}px at ${cx}px ${cy}px)`]
@@ -358,10 +393,15 @@ function applyThemeWithTransition(mode: ThemeMode, originEl: HTMLElement | null 
         )
       })
       .catch(() => {})
-    vt.finished.finally(() => {
-      root.classList.remove('theme-reveal')
-    })
   }
+  vt.finished
+    .catch(() => {})
+    .finally(() => {
+      if (seq === themeTransitionSeq) {
+        root.classList.remove('theme-reveal')
+        if (activeThemeTransition === vt) activeThemeTransition = null
+      }
+    })
 }
 
 function getMaxAttachmentBytes(): number {
@@ -993,6 +1033,21 @@ function activateTab(tabName: string): void {
   })
 }
 
+function applySettingsToControls(animateTheme = false, themeOrigin: HTMLElement | null = null): void {
+  syncModeUi(animateTheme, themeOrigin)
+  $<HTMLSelectElement>('set-upload-mode').value = settings.uploadMode
+  $<HTMLInputElement>('set-auto-long').checked = settings.autoInterceptLongText
+  const thresholdInput = $<HTMLInputElement>('set-threshold')
+  if (document.activeElement !== thresholdInput) {
+    thresholdInput.value = String(settings.longTextThreshold)
+  }
+  $<HTMLInputElement>('set-auto-bc').checked = settings.autoInterceptBlockClip
+  $<HTMLInputElement>('set-smart-name').checked = settings.smartFileName
+  $<HTMLInputElement>('set-exclude-sensitive').checked = settings.excludeSensitiveByDefault
+  $<HTMLInputElement>('set-skip-binary').checked = settings.skipBinaryPlaceholders
+  $<HTMLSelectElement>('text-ext-select').value = settings.defaultTextExt
+}
+
 async function syncSettingsToUi(): Promise<void> {
   if (!isDemoMode) {
     try {
@@ -1005,18 +1060,11 @@ async function syncSettingsToUi(): Promise<void> {
       } catch {}
     }
   }
-  syncModeUi()
-  $<HTMLSelectElement>('set-upload-mode').value = settings.uploadMode
-  $<HTMLInputElement>('set-auto-long').checked = settings.autoInterceptLongText
-  $<HTMLInputElement>('set-threshold').value = String(settings.longTextThreshold)
-  $<HTMLInputElement>('set-auto-bc').checked = settings.autoInterceptBlockClip
-  $<HTMLInputElement>('set-smart-name').checked = settings.smartFileName
-  $<HTMLInputElement>('set-exclude-sensitive').checked = settings.excludeSensitiveByDefault
-  $<HTMLInputElement>('set-skip-binary').checked = settings.skipBinaryPlaceholders
-  $<HTMLSelectElement>('text-ext-select').value = settings.defaultTextExt
+  applySettingsToControls(false)
 }
 
 let settingsSaveQueue: Promise<void> = Promise.resolve()
+let pendingSettingsSaves = 0
 
 async function persistSettings(
   patch: Partial<ExtensionSettings>,
@@ -1030,17 +1078,20 @@ async function persistSettings(
     return
   }
 
+  pendingSettingsSaves++
   settingsSaveQueue = settingsSaveQueue.then(async () => {
     try {
       // Persist directly to storage.local so closing the sidepanel immediately never loses changes,
       // and proactively broadcast the fresh snapshot to open tabs for immediate paste consistency.
       settings = await saveSettings(patch)
-      syncModeUi(false)
+      applySettingsToControls(false)
       void sendRuntimeMessage({ type: 'bg:broadcastSettings', settings }).catch(() => {})
       const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
       setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
     } catch (err) {
       setStatus(`❌ 设置保存失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      pendingSettingsSaves = Math.max(0, pendingSettingsSaves - 1)
     }
   })
   await settingsSaveQueue
@@ -1148,12 +1199,13 @@ function bindEvents(): void {
   })
   extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
     if (areaName && areaName !== 'local') return
+    if (pendingSettingsSaves > 0) return
     const next = changes?.[SETTINGS_STORAGE_KEY]?.newValue
     if (next) {
       const parsed = sanitizeSettings(next)
       const themeChanged = resolveEffectiveTheme(parsed.themeMode) !== resolveEffectiveTheme(settings.themeMode)
       settings = parsed
-      syncModeUi(themeChanged)
+      applySettingsToControls(themeChanged)
     }
   })
 
@@ -1206,10 +1258,15 @@ function bindEvents(): void {
       setStatus('请直接点击下方文本框按 Ctrl+V 粘贴')
     }
   })
-  $('btn-text-to-tree').addEventListener('click', () => {
+  $('btn-text-to-tree').addEventListener('click', async () => {
     const raw = $<HTMLTextAreaElement>('text-input').value
-    if (probeArchiveEnvelope(raw).match) void importArchiveEnvelope(raw, true)
-    else importBlockClipText(raw, true)
+    try {
+      if (probeArchiveEnvelope(raw).match) await importArchiveEnvelope(raw, true)
+      else importBlockClipText(raw, true)
+    } catch (err) {
+      updateMultipartBanner()
+      setStatus(`❌ 解析失败：${err instanceof Error ? err.message : String(err)}`)
+    }
   })
   $('btn-text-bc-zip').addEventListener('click', () => void handleTextQuick('zip'))
   $('btn-text-bc-md').addEventListener('click', () => void handleTextQuick('hybrid_md'))

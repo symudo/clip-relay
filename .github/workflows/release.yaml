@@ -112,9 +112,10 @@ jobs:
           ClipRelay 全媒体高速中转套件（代码 / 图片 / PDF / 完整项目目录树）
           ==================================================================
 
-          1. 启动中转站：
+          1. 启动与命令行优雅关闭中转站：
              - 推荐主力版：直接双击 clip-relay.exe（Rust + CPUI 纯 CPU 渲染，零 WebView2、零 GPU、极低内存、秒开不闪，点 × 彻底退出不常驻）。
              - WebView 备选版：clip-relay-webview.exe（Rust + Tauri v2，与主力版无缝共用 %APPDATA%\clip-relay\relay.db）。
+             - 命令行优雅秒关：执行 clip-relay.exe --quit（支持 -q / --exit / --stop / quit / exit / stop）即可自动落盘 SQLite WAL 并毫秒级退出所有运行中的桌面端实例，无需 taskkill /f。
           2. 加载浏览器扩展：
              - Chrome / Edge：打开 chrome://extensions -> 开启开发者模式 -> 加载已解压的扩展程序 -> 选择 chrome-extension 文件夹。
              - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
@@ -138,20 +139,21 @@ jobs:
 
           ### 本次版本亮点
 
-          #### 1. 桌面端显示清晰度、视觉细节与深浅色丝滑过渡
-          - **CPUI 主力版字体锐化与字号三档开关**：全面改用整数像素字号激活 Windows TrueType 渲染微调，加深浅/暗主题次要文字对比度；设置页新增「界面字号」（紧凑 / 标准 / 舒适，推荐 125% 缩放屏），即时切换并持久化。
-          - **双版本深浅色自然过渡**：WebView 版基于 View Transitions API 实现顶栏按钮源点圆形光波扩散与全局柔和 Crossfade（自动尊重系统「减弱动态效果」）；CPUI 版消除语义色板半空硬切，与框架原生 `theme_fade` 同步连续渐变。
-          - **预览区与布局体验升级**：双版本内容预览区均支持自由跨行拖选、`Ctrl+A/C`、双向滚动与「自动换行」一键切换；自动记忆左侧栏宽度、目录树高度与自动换行状态；左侧列表按类型固定图标显示。
-          - **交互细节修复**：修复 CPUI 暗色模式删除按钮悬停闪烁与顶栏添加菜单左上角白边，柔化输入框聚焦外框；WebView 版按钮图标采用偶数整像素与 `geometricPrecision` 消除锯齿，分隔条换用 Windows 原生高清 `ew-resize` 矢量指针与居中抓手。
+          #### 1. 浏览器扩展：ZIP/页面注入根治、macOS 分组风格 UI 与单附件语义拆分
+          - **根治「选 ZIP 仍按 MD 粘贴」与「不能访问页面内容」**：为 Chrome/Firefox MV3 清单补齐 `host_permissions` 支持任意 AI 网页动态脚本注入；站点投递策略缓存拆至独立存储键，侧边栏改配置后主动广播至已打开页面，并自动解绑扩展重载后的失效旧监听。
+          - **全局「单附件体积上限 (MB)」与无损语义拆分**：新增单附件上限配置（默认 `0 = 不限`，提供 `不限 / 10 / 20 / 50 MB` 快捷档），严守无损底线、不做自动有损压缩——超限时 ZIP 模式按目录局部性装箱为多个独立可解压 `.zip`（含单超大文本切分及同名避碰），混合 Markdown 模式按完整文件/行边界拆分并完整保留目录树与伴生媒体映射，不可拆超大二进制给出清晰报错提示。
+          - **macOS System Settings 风格重构与丝滑主题过渡**：采用浅灰画布 + 1px 细边白色分组面板 + Apple 蓝色克制强调色，支持跟随系统 / 浅色 / 深色三档，集成 View Transitions 顶栏按钮圆形光波扩散与全局 Crossfade，消除侧边栏深色首帧闪烁与连点竞态。
+          - **投递可靠性提升**：批量 `input` 通道未确认回退顺序投递时跳过已失败的 `input` 防重复上传；右键菜单与快捷键出错时给出明确提示与红色徽标反馈。
 
-          #### 2. 全链路转换与还原可靠性加固
-          - **`.gitignore` 与压缩后体积口径**：无 `.git` 目录的文件夹同样生效 `.gitignore` 过滤；桌面端与双 IDE 插件先过滤后按**压缩后归档体积**校验上限（扫描期自动预留 4× 原始缓冲），避免被未压缩源码误拦。
-          - **零解压直拷导出与大载荷支持**：SQLite Zstd 解压上限升至 512 MB 匹配 UI 设置；单归档部分勾选导出与「另存为」改用 ZIP 零解压流式直拷（绕开 128 MB 限制且不泄露已取消勾选的敏感文件）；多片归档阻止原生复制静默截断，修复自动捕获启动竞态。
-          - **浏览器扩展持久化与大文件流式注入**：彻底修复侧边栏配置关闭重开丢失的问题；大载荷（>16 MB）按 12 MB 分块流式传输突破 Chrome 64 MiB IPC 上限；增强 GB18030 无损文本解码、SVG 伴生视觉附件拆分、解析期间粘贴防误灌输入框、动态超时与多文件批量注入。
+          #### 2. 桌面双端：命令行 `--quit` 优雅秒关、分片阈值放开与 shadcn Zinc 视觉精雕
+          - **原生命令行优雅退出**：新增跨进程命名事件引擎（`Local\ClipRelay_GracefulQuit_v1`），执行 `clip-relay.exe --quit`（兼容 `-q` / `--exit` / `--stop` / `quit` / `exit` / `stop` / `/quit`）即可通知所有运行中的 CPUI 与 WebView 实例落盘窗口几何、截断合并 SQLite WAL 并安全释放句柄退出，替代 `taskkill /f`。
+          - **放开自动分片上限与大归档零拷贝优化**：分片阈值放开至 `0–5000 MB`（设为 `0` 不分片直出）；Rust 端编解码改用原地预分配与单分片零拷贝取出，Tauri 版单分片导出免大包回传 IPC 防 WebView2 OOM。
+          - **shadcn/ui Zinc 双端视觉精雕**：同步精校 CPUI 与 WebView 版 Zinc 浅/暗中性色令牌、圆角体系（6 / 8 / 12px）与动效节奏，并统一双端 `theme_mode` 配置存储格式。
 
-          #### 3. IDE 插件统一命名与保真增强（VS Code & JetBrains）
-          - 全插件菜单、设置分组、状态栏与通知统一更名为 **ClipRelay**（向下兼容旧配置读取）；最大体积上限设为 `0` 真正生效（不限体积）。
-          - 未修改文件直读磁盘原始字节完整保留非 UTF-8 编码、BOM 与 CRLF，未保存文档优先读编辑器内存最新内容；完善工作区外相对路径保护与暂存栈多语言注释兼容。
+          #### 3. 全仓发布前审计加固
+          - 修复 CPUI `--quit` 空闲唤醒竞态、首帧默认预览无 `Waker` 与 release 编译 `dead_code` 警告。
+          - 修复 Tauri 多分片复制失败漏判 `BUSY_ERROR_SENTINEL`、设置数值越界未回写及样式重复规则。
+          - 修复 JetBrains 插件文件大小格式化受系统 Locale 影响的问题（固定 `Locale.ROOT`）与 CI 说明文档缩进。
 
           ### 附件说明
           - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 主力版 + WebView 备选版 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）

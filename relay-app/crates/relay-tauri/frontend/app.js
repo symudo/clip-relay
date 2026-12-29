@@ -190,7 +190,8 @@
     const isDark = theme === 'dark'
     document.documentElement.dataset.theme = theme
     if (colorSchemeMeta) {
-      colorSchemeMeta.setAttribute('content', state.settings.theme_mode || 'light dark')
+      const mode = state.settings.theme_mode
+      colorSchemeMeta.setAttribute('content', mode === 'light' || mode === 'dark' ? mode : 'light dark')
     }
     el.themeSun.classList.toggle('hidden', !isDark)
     el.themeMoon.classList.toggle('hidden', isDark)
@@ -243,10 +244,14 @@
             )
           })
           .catch(() => {})
-        transition.finished.finally(() => {
-          root.classList.remove('theme-circle-transition')
-          if (activeThemeTransition === transition) activeThemeTransition = null
-        })
+        transition.finished
+          .catch(() => {})
+          .finally(() => {
+            if (activeThemeTransition === transition) {
+              root.classList.remove('theme-circle-transition')
+              activeThemeTransition = null
+            }
+          })
       } catch {
         root.classList.remove('theme-circle-transition')
         applyTheme()
@@ -261,10 +266,14 @@
         applyTheme()
       })
       activeThemeTransition = transition
-      transition.finished.finally(() => {
-        root.classList.remove('theme-fade-transition')
-        if (activeThemeTransition === transition) activeThemeTransition = null
-      })
+      transition.finished
+        .catch(() => {})
+        .finally(() => {
+          if (activeThemeTransition === transition) {
+            root.classList.remove('theme-fade-transition')
+            activeThemeTransition = null
+          }
+        })
     } catch {
       root.classList.remove('theme-fade-transition')
       applyTheme()
@@ -984,7 +993,8 @@
 
   function openSettings() {
     el.settingsDbPath.textContent = state.dbPath
-    el.setThemeMode.value = state.settings.theme_mode || 'system'
+    const mode = state.settings.theme_mode
+    el.setThemeMode.value = mode === 'light' || mode === 'dark' ? mode : 'system'
     el.setMaxArchive.value = String(state.settings.max_archive_mb)
     el.setChunkSize.value = String(state.settings.chunk_size_mb)
     el.setMaxItems.value = String(state.settings.max_items)
@@ -1090,7 +1100,7 @@
 
     // 系统主题变化时实时响应（仅当处于跟随系统模式，柔和淡入淡出）
     systemDarkMedia.addEventListener('change', () => {
-      if (!state.settings.theme_mode) {
+      if (!state.settings.theme_mode || state.settings.theme_mode === 'system') {
         applyThemeWithTransition(null)
       }
     })
@@ -1103,7 +1113,7 @@
 
     el.setThemeMode.addEventListener('change', () => {
       const val = el.setThemeMode.value
-      state.settings.theme_mode = val === 'system' ? null : val
+      state.settings.theme_mode = val === 'light' || val === 'dark' ? val : 'system'
       state.settings.dark_mode = effectiveTheme() === 'dark'
       applyThemeWithTransition(null)
       persistSettings(false)
@@ -1118,6 +1128,10 @@
       state.settings.chunk_size_mb = clamp(el.setChunkSize.value, 0, 5000, 6)
       state.settings.max_items = clamp(el.setMaxItems.value, 10, 5000, 200)
       state.settings.max_total_mb = clamp(el.setMaxTotal.value, 50, 20000, 500)
+      el.setMaxArchive.value = String(state.settings.max_archive_mb)
+      el.setChunkSize.value = String(state.settings.chunk_size_mb)
+      el.setMaxItems.value = String(state.settings.max_items)
+      el.setMaxTotal.value = String(state.settings.max_total_mb)
       state.settings.exclude_sensitive_by_default = el.setExcludeSensitive.checked
       persistSettings(enforceRetention)
     }
@@ -1336,7 +1350,7 @@
       if (!text) return
       const total = state.multipart.parts.length
       const msg = await runBusy(`正在复制第 ${idx + 1}/${total} 片…`, () => invoke('copy_part', { idx, total, text }))
-      if (msg) {
+      if (msg && msg !== BUSY_ERROR_SENTINEL) {
         state.multipart.copiedParts.add(idx)
         state.multipart.lastCopiedIdx = idx
         setStatus(msg, false)

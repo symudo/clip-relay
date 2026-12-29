@@ -167,6 +167,28 @@ function splitPathWithPartSuffix(relPath: string, part: number, total: number): 
   return appendPartSuffix(relPath, part, total)
 }
 
+function splitPathWithUniquePartSuffix(relPath: string, part: number, total: number, usedPaths: Set<string>): string {
+  const baseCandidate = splitPathWithPartSuffix(relPath, part, total)
+  if (!usedPaths.has(baseCandidate.toLowerCase())) {
+    usedPaths.add(baseCandidate.toLowerCase())
+    return baseCandidate
+  }
+  const slash = relPath.lastIndexOf('/')
+  const dir = slash >= 0 ? relPath.slice(0, slash + 1) : ''
+  const name = slash >= 0 ? relPath.slice(slash + 1) : relPath
+  const dot = name.lastIndexOf('.')
+  const stem = dot > 0 ? name.slice(0, dot) : name
+  const ext = dot > 0 ? name.slice(dot) : ''
+  for (let salt = 2; salt < 9999; salt++) {
+    const candidate = `${dir}${stem}_split${salt}_part${part}of${total}${ext}`
+    if (!usedPaths.has(candidate.toLowerCase())) {
+      usedPaths.add(candidate.toLowerCase())
+      return candidate
+    }
+  }
+  return baseCandidate
+}
+
 interface BuiltZipBucket {
   entries: ExtractedZipFile[]
   zipBytes: Uint8Array
@@ -186,6 +208,7 @@ async function buildSingleZipBucket(
 async function expandOversizedSingleFileForZip(
   file: ExtractedZipFile,
   maxAttachmentBytes: number,
+  existingPaths: Set<string>,
   zipBuildOptions?: ZipBuildOptions
 ): Promise<BuiltZipBucket[]> {
   if (file.isBinary || file.isMedia || typeof file.textContent !== 'string') {
@@ -202,13 +225,15 @@ async function expandOversizedSingleFileForZip(
       rawBudget = Math.max(256, Math.floor(rawBudget * 0.6))
       continue
     }
+    const attemptPaths = new Set(existingPaths)
     const buckets: BuiltZipBucket[] = []
     let allFit = true
     for (let i = 0; i < textChunks.length; i++) {
       const partText = textChunks[i]
+      const uniquePartPath = splitPathWithUniquePartSuffix(file.relativePath, i + 1, textChunks.length, attemptPaths)
       const partEntry: ExtractedZipFile = {
         ...file,
-        relativePath: splitPathWithPartSuffix(file.relativePath, i + 1, textChunks.length),
+        relativePath: uniquePartPath,
         bytes: textEncoder.encode(partText),
         textContent: partText
       }
@@ -219,7 +244,12 @@ async function expandOversizedSingleFileForZip(
       }
       buckets.push(built)
     }
-    if (allFit && buckets.length > 0) return buckets
+    if (allFit && buckets.length > 0) {
+      for (const b of buckets) {
+        for (const e of b.entries) existingPaths.add(e.relativePath.toLowerCase())
+      }
+      return buckets
+    }
     rawBudget = Math.max(256, Math.floor(rawBudget * 0.7))
   }
 
@@ -231,6 +261,7 @@ async function expandOversizedSingleFileForZip(
 async function splitBucketToFitZipLimit(
   entries: ExtractedZipFile[],
   maxAttachmentBytes: number,
+  existingPaths: Set<string>,
   zipBuildOptions?: ZipBuildOptions
 ): Promise<BuiltZipBucket[]> {
   const built = await buildSingleZipBucket(entries, zipBuildOptions)
@@ -238,7 +269,7 @@ async function splitBucketToFitZipLimit(
     return [built]
   }
   if (entries.length === 1) {
-    return expandOversizedSingleFileForZip(entries[0], maxAttachmentBytes, zipBuildOptions)
+    return expandOversizedSingleFileForZip(entries[0], maxAttachmentBytes, existingPaths, zipBuildOptions)
   }
 
   // Split near the weighted midpoint to preserve directory locality and minimize rebuilds
@@ -252,8 +283,18 @@ async function splitBucketToFitZipLimit(
     if (acc >= totalWeight / 2) break
   }
 
-  const left = await splitBucketToFitZipLimit(entries.slice(0, splitIdx), maxAttachmentBytes, zipBuildOptions)
-  const right = await splitBucketToFitZipLimit(entries.slice(splitIdx), maxAttachmentBytes, zipBuildOptions)
+  const left = await splitBucketToFitZipLimit(
+    entries.slice(0, splitIdx),
+    maxAttachmentBytes,
+    existingPaths,
+    zipBuildOptions
+  )
+  const right = await splitBucketToFitZipLimit(
+    entries.slice(splitIdx),
+    maxAttachmentBytes,
+    existingPaths,
+    zipBuildOptions
+  )
   return [...left, ...right]
 }
 
@@ -265,6 +306,7 @@ async function buildSplitZipAttachments(
 ): Promise<RestoredAttachment[]> {
   // Sort by relative path so sibling files stay together inside the same ZIP volume
   const ordered = [...files].sort((a, b) => a.relativePath.localeCompare(b.relativePath))
+  const existingPaths = new Set(ordered.map((f) => f.relativePath.toLowerCase()))
 
   // Coarse grouping by estimated compressed size (binary ~1.0x, text ~0.45x)
   const coarseGroups: ExtractedZipFile[][] = []
@@ -287,7 +329,7 @@ async function buildSplitZipAttachments(
   // Verify every group against real compressed ZIP size and recursively split any overflowing bucket
   let buckets: BuiltZipBucket[] = []
   for (const group of coarseGroups) {
-    const fitted = await splitBucketToFitZipLimit(group, maxAttachmentBytes, zipBuildOptions)
+    const fitted = await splitBucketToFitZipLimit(group, maxAttachmentBytes, existingPaths, zipBuildOptions)
     buckets.push(...fitted)
   }
 
@@ -337,28 +379,86 @@ function buildSplitMarkdownAttachments(
 ): RestoredAttachment[] {
   const fullTree = buildDirectoryTreeText(allFiles.map((f) => f.relativePath))
   const treeFence = buildAdaptiveBacktickFence(fullTree)
-  const firstHeaderBase = `# ClipRelay Bundle\n\n> Total Files: ${allFiles.length}\n\n## Directory Tree\n\n${treeFence}text\n${fullTree}\n${treeFence}\n\n${mediaMappingSection}## Files\n\n`
+  const firstMetaPrefix = `# ClipRelay Bundle\n\n> Total Files: ${allFiles.length}\n\n## Directory Tree\n\n${treeFence}text\n${fullTree}\n${treeFence}\n\n${mediaMappingSection}`
+  const firstHeaderBase = `${firstMetaPrefix}## Files\n\n`
   const continuationHeaderBase = '# ClipRelay Bundle (Continued)\n\n## Files\n\n'
+  const continuationHeaderBytes = utf8Len(continuationHeaderBase)
 
-  // Reserve a small margin for part banner line (`> Part X / Y`)
-  const partMetaReserve = 96
+  // Reserve headroom for the leading part banner (`> Part 999 / 999\n\n`)
+  const partMetaReserve = 64
   const safeBudget = Math.max(512, maxAttachmentBytes - partMetaReserve)
+  const maxSectionBudget = Math.max(128, safeBudget - continuationHeaderBytes)
 
   const partsText: string[] = []
-  let current =
-    utf8Len(firstHeaderBase) <= Math.floor(safeBudget * 0.7) ? firstHeaderBase : '# ClipRelay Bundle\n\n## Files\n\n'
-  let currentBytes = utf8Len(current)
+  let current = continuationHeaderBase
+  let currentBytes = continuationHeaderBytes
+  let hasSectionInCurrent = false
+  let pendingFirstMetaOnly: string | null = null
+
+  if (utf8Len(firstHeaderBase) <= Math.floor(safeBudget * 0.7)) {
+    current = firstHeaderBase
+    currentBytes = utf8Len(firstHeaderBase)
+    pendingFirstMetaOnly = firstMetaPrefix
+  } else {
+    // Preserve full Directory Tree & Companion Media mapping in dedicated leading chunk(s)
+    // instead of silently dropping them when the tree/mapping exceeds 70% of a single part.
+    const introPrefix = `# ClipRelay Bundle\n\n> Total Files: ${allFiles.length}\n\n`
+    const treeTitle = '## Directory Tree\n\n'
+    const treeContTitle = '## Directory Tree (Continued)\n\n'
+    const treeWrapperBudget = utf8Len(`${introPrefix}${treeTitle}${treeFence}text\n\n${treeFence}\n\n`)
+    const treeChunks = splitTextByByteBudget(fullTree, Math.max(128, safeBudget - treeWrapperBudget))
+
+    for (let i = 0; i < treeChunks.length; i++) {
+      const chunkFence = buildAdaptiveBacktickFence(treeChunks[i])
+      const header = i === 0 ? `${introPrefix}${treeTitle}` : treeContTitle
+      partsText.push(`${header}${chunkFence}text\n${treeChunks[i]}\n${chunkFence}\n\n`)
+    }
+
+    if (mediaMappingSection) {
+      const mappingBytes = utf8Len(mediaMappingSection)
+      if (partsText.length > 0 && utf8Len(partsText[partsText.length - 1]) + mappingBytes <= safeBudget) {
+        partsText[partsText.length - 1] += mediaMappingSection
+      } else {
+        const mappingHeader = '## Companion Media & Binary Attachments\n\n'
+        const mappingBody = mediaMappingSection.startsWith(mappingHeader)
+          ? mediaMappingSection.slice(mappingHeader.length)
+          : mediaMappingSection
+        const mapChunks = splitTextByByteBudget(
+          mappingBody.trimEnd(),
+          Math.max(128, safeBudget - utf8Len(mappingHeader) - 4)
+        )
+        for (let i = 0; i < mapChunks.length; i++) {
+          const h = i === 0 ? mappingHeader : '## Companion Media & Binary Attachments (Continued)\n\n'
+          partsText.push(`${h}${mapChunks[i]}\n\n`)
+        }
+      }
+    }
+  }
 
   const pushSection = (section: string) => {
     const secBytes = utf8Len(section)
-    if (currentBytes > utf8Len(continuationHeaderBase) && currentBytes + secBytes > safeBudget) {
-      partsText.push(current)
-      current = `${continuationHeaderBase}${section}`
-      currentBytes = utf8Len(current)
-    } else {
-      current += section
-      currentBytes += secBytes
+    if (currentBytes + secBytes > safeBudget) {
+      if (hasSectionInCurrent) {
+        partsText.push(current)
+        current = `${continuationHeaderBase}${section}`
+        currentBytes = utf8Len(current)
+        hasSectionInCurrent = true
+        pendingFirstMetaOnly = null
+        return
+      }
+      if (pendingFirstMetaOnly !== null) {
+        partsText.push(pendingFirstMetaOnly)
+        pendingFirstMetaOnly = null
+        current = `${continuationHeaderBase}${section}`
+        currentBytes = utf8Len(current)
+        hasSectionInCurrent = true
+        return
+      }
     }
+    current += section
+    currentBytes += secBytes
+    hasSectionInCurrent = true
+    pendingFirstMetaOnly = null
   }
 
   for (const tf of textFiles) {
@@ -366,14 +466,20 @@ function buildSplitMarkdownAttachments(
     const wholeSection = formatMarkdownFileSection(tf.relativePath, tf.language, body)
     const wholeBytes = utf8Len(wholeSection)
 
-    if (wholeBytes <= safeBudget - utf8Len(continuationHeaderBase)) {
+    if (wholeBytes <= maxSectionBudget) {
       pushSection(wholeSection)
       continue
     }
 
-    // Single large text file: split cleanly along newline boundaries into multiple Markdown chunks
-    const bodyBudget = Math.max(256, safeBudget - utf8Len(continuationHeaderBase) - 256)
-    const bodyParts = splitTextByByteBudget(body, bodyBudget)
+    // Single large text file: compute exact per-file wrapper bytes (path + lang + adaptive fence)
+    // so every generated chunk stays strictly within `maxAttachmentBytes`.
+    const norm = body.replace(/\r\n?/g, '\n')
+    const lang = (tf.language || '').replace(/[`\s]+/g, '')
+    const worstFence = buildAdaptiveBacktickFence(norm)
+    const worstHeading = `### File: \`${tf.relativePath}\` (Part 9999/9999)`
+    const wrapperBytes = utf8Len(`${worstHeading}\n\n${worstFence}${lang}\n\n${worstFence}\n\n`)
+    const bodyBudget = Math.max(64, maxSectionBudget - wrapperBytes)
+    const bodyParts = splitTextByByteBudget(norm, bodyBudget)
     for (let i = 0; i < bodyParts.length; i++) {
       const subSection = formatMarkdownFileSection(
         tf.relativePath,
@@ -385,7 +491,11 @@ function buildSplitMarkdownAttachments(
     }
   }
 
-  if (currentBytes > 0) partsText.push(current)
+  if (hasSectionInCurrent) {
+    partsText.push(current)
+  } else if (pendingFirstMetaOnly !== null) {
+    partsText.push(pendingFirstMetaOnly)
+  }
 
   if (partsText.length <= 1) {
     return [
@@ -454,8 +564,10 @@ export async function buildRestoreAttachments(
       }
     }
 
-    // Fast path: if not reusing prebuilt bytes, try single ZIP first so small bundles incur zero extra work
-    if (!prebuiltZipBytes) {
+    // Fast path: if not reusing prebuilt bytes, try single ZIP first only when incompressible
+    // binary/media bytes alone do not already exceed the limit.
+    const binaryRawTotal = files.reduce((sum, f) => sum + (f.isBinary || f.isMedia ? f.bytes.byteLength : 0), 0)
+    if (!prebuiltZipBytes && binaryRawTotal <= maxAttachmentBytes) {
       const whole = await buildZipArchive(
         files.map((f) => ({ relativePath: f.relativePath, content: f.bytes })),
         options.zipBuildOptions

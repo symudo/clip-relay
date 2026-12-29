@@ -37,8 +37,7 @@ mod platform {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, OpenEventW, ResetEvent, SetEvent, WaitForMultipleObjects,
-        EVENT_MODIFY_STATE, INFINITE,
+        CreateEventW, OpenEventW, SetEvent, WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
     };
 
     const DEFAULT_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_GracefulQuit_v1";
@@ -89,10 +88,9 @@ mod platform {
         if quit_handle.is_null() {
             return None;
         }
-        // Clear any stale signal if an earlier shutdown just finished
-        unsafe {
-            ResetEvent(quit_handle);
-        }
+        // Do NOT call ResetEvent here: if another instance is shutting down or `--quit` was
+        // signaled during cold start, resetting the manual-reset event would swallow the signal.
+        // Once all running instances exit and close their handles, Windows destroys the kernel event.
         let cancel_handle = unsafe { CreateEventW(null(), 1, 0, null()) };
         if cancel_handle.is_null() {
             unsafe {
@@ -103,7 +101,7 @@ mod platform {
 
         let wait_quit = quit_handle as usize;
         let wait_cancel = cancel_handle as usize;
-        let thread = std::thread::Builder::new()
+        let thread = match std::thread::Builder::new()
             .name("clip-relay-quit-listener".to_string())
             .spawn(move || {
                 let handles = [wait_quit as HANDLE, wait_cancel as HANDLE];
@@ -111,8 +109,16 @@ mod platform {
                 if res == WAIT_OBJECT_0 {
                     on_quit();
                 }
-            })
-            .ok()?;
+            }) {
+            Ok(t) => t,
+            Err(_) => {
+                unsafe {
+                    CloseHandle(cancel_handle);
+                    CloseHandle(quit_handle);
+                }
+                return None;
+            }
+        };
 
         Some(QuitSignalGuard {
             quit_handle,

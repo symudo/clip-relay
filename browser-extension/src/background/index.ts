@@ -264,11 +264,27 @@ extApi.runtime?.onInstalled?.addListener(() => {
   } catch {}
 })
 
+function flashActionErrorBadge(tabId: number, err: unknown): void {
+  const detail = err instanceof Error ? err.message : String(err)
+  console.warn('[ClipRelay]', detail)
+  try {
+    extApi.action?.setBadgeBackgroundColor?.({ tabId, color: '#D70015' })
+    extApi.action?.setBadgeText?.({ tabId, text: '!' })
+    extApi.action?.setTitle?.({ tabId, title: `ClipRelay: ${detail}` })
+    setTimeout(() => {
+      try {
+        extApi.action?.setBadgeText?.({ tabId, text: '' })
+        extApi.action?.setTitle?.({ tabId, title: 'ClipRelay' })
+      } catch {}
+    }, 3500)
+  } catch {}
+}
+
 extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
   const tabId = tab?.id
   if (typeof tabId !== 'number') return
   try {
-    await ensureContentScriptOnTab(tabId)
+    await ensureContentScriptOnTab(tabId, tab?.url)
     if (info.menuItemId === 'cliprelay-inject-default') {
       await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
     } else if (info.menuItemId === 'cliprelay-inject-zip') {
@@ -276,7 +292,9 @@ extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
     } else if (info.menuItemId === 'cliprelay-inject-hybrid') {
       await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'hybrid_md' })
     }
-  } catch {}
+  } catch (err) {
+    flashActionErrorBadge(tabId, err)
+  }
 })
 
 // Keyboard shortcuts
@@ -285,13 +303,15 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
   const tabId = tab?.id
   if (typeof tabId !== 'number') return
   try {
-    await ensureContentScriptOnTab(tabId)
+    await ensureContentScriptOnTab(tabId, tab?.url)
     if (command === 'quick-inject-default') {
       await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
     } else if (command === 'quick-inject-zip') {
       await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'zip' })
     }
-  } catch {}
+  } catch (err) {
+    flashActionErrorBadge(tabId, err)
+  }
 })
 
 extApi.runtime?.onMessage?.addListener((msg: BgRequest, _sender: any, sendResponse: (res: any) => void) => {
