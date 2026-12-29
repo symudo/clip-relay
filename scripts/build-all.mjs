@@ -101,7 +101,8 @@ async function buildTests() {
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'formatter.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'clipStackStore.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'ignoreUtils.test.ts'),
-    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'targetCollector.test.ts')
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'targetCollector.test.ts'),
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'extensionSymlink.test.ts')
   ]
 
   for (const tf of testFiles) {
@@ -113,6 +114,7 @@ async function buildTests() {
       platform: 'node',
       target: 'node20',
       sourcemap: true,
+      external: ['vscode'],
       outfile: path.join(outDir, `${base}.cjs`),
       logLevel: 'warning'
     })
