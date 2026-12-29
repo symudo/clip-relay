@@ -368,4 +368,126 @@ class GitIgnoreFilterTest {
             }
         }
     }
+
+    @Test
+    fun testPathologicalGlobPatternsRunInLinearTime(@TempDir tempDir: File) {
+        val gitignoreFile = File(tempDir, ".gitignore")
+        val repeatedDoubleStarSlash = "**/".repeat(25) + "nonexistent.txt"
+        val repeatedMixedDoubleStar = "**/".repeat(10) + "a/" + "**/".repeat(10) + "b/" + "**/".repeat(10) + "z.log"
+        val alternatingSingleStar = "a*".repeat(24) + "b"
+        val leadingSingleStarChain = "*a".repeat(24) + "*z"
+        val collapsedStars = "*".repeat(40) + "target.tmp"
+        val collapsedDoubleStarDir = "**/".repeat(30) + "snapshots/"
+
+        gitignoreFile.writeText(
+            listOf(
+                repeatedDoubleStarSlash,
+                repeatedMixedDoubleStar,
+                alternatingSingleStar,
+                leadingSingleStarChain,
+                collapsedStars,
+                collapsedDoubleStarDir
+            ).joinToString("\n")
+        )
+
+        val filter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(filter.loadGitIgnore(gitignoreFile))
+
+        val deepNonMatchingPath = (1..40).joinToString("/") { "dir$it" } + "/file.kt"
+        val deepWithABNonMatching = "a/" + (1..25).joinToString("/") { "a" } + "/b/" + (1..25).joinToString("/") { "b" } + "/c.kt"
+        val repeatedANonMatching = "a".repeat(80) + "c"
+        val nestedRepeatedANonMatching = "pkg/sub/" + "a".repeat(80) + "c"
+
+        val startNanos = System.nanoTime()
+        assertFalse(filter.isIgnoredPath(deepNonMatchingPath, false))
+        assertFalse(filter.isIgnoredPath(deepWithABNonMatching, false))
+        assertFalse(filter.isIgnoredPath(repeatedANonMatching, false))
+        assertFalse(filter.isIgnoredPath(nestedRepeatedANonMatching, false))
+        val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
+
+        assertTrue(elapsedMs < 500L, "Glob evaluation should finish in linear time (<500ms), took ${elapsedMs}ms")
+
+        // Collapsed wildcards still preserve expected matching semantics
+        assertTrue(filter.isIgnoredPath("packages/ui/snapshots/btn.snap", false))
+        assertTrue(filter.isIgnoredPath("snapshots", true))
+        assertFalse(filter.isIgnoredPath("snapshots", false))
+        assertTrue(filter.isIgnoredPath("foo/bar/my_target.tmp", false))
+    }
+
+    @Test
+    fun testGlobMatcherSemanticsEdgeCases(@TempDir tempDir: File) {
+        val gitignoreFile = File(tempDir, ".gitignore")
+        gitignoreFile.writeText(
+            """
+            a/**/b
+            foo/**
+            file?.txt
+            /root.log
+            a+b(c)$^{1,2}.txt
+            onlydir/
+            """.trimIndent()
+        )
+
+        val filter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(filter.loadGitIgnore(gitignoreFile))
+
+        // a/**/b matches 0 or more intermediate directories, anchored to root
+        assertTrue(filter.isIgnoredPath("a/b", false))
+        assertTrue(filter.isIgnoredPath("a/x/b", false))
+        assertTrue(filter.isIgnoredPath("a/x/y/b", false))
+        assertFalse(filter.isIgnoredPath("a/xb", false))
+        assertFalse(filter.isIgnoredPath("prefix/a/b", false))
+
+        // foo/** matches anything inside foo/, not foo itself
+        assertTrue(filter.isIgnoredPath("foo/a.txt", false))
+        assertTrue(filter.isIgnoredPath("foo/sub/b.txt", false))
+        assertFalse(filter.isIgnoredPath("foo", true))
+        assertFalse(filter.isIgnoredPath("bar/foo/a.txt", false))
+
+        // ? matches exactly one non-slash character
+        assertTrue(filter.isIgnoredPath("file1.txt", false))
+        assertTrue(filter.isIgnoredPath("sub/fileA.txt", false))
+        assertFalse(filter.isIgnoredPath("file.txt", false))
+        assertFalse(filter.isIgnoredPath("file12.txt", false))
+        assertFalse(filter.isIgnoredPath("file/.txt", false))
+
+        // Leading slash anchors to root
+        assertTrue(filter.isIgnoredPath("root.log", false))
+        assertFalse(filter.isIgnoredPath("sub/root.log", false))
+
+        // Regex metacharacters match literally
+        assertTrue(filter.isIgnoredPath("a+b(c)$^{1,2}.txt", false))
+        assertFalse(filter.isIgnoredPath("aaab(c).txt", false))
+
+        // Directory-only rule matches directory & descendants, not same-named file
+        assertTrue(filter.isIgnoredPath("onlydir", true))
+        assertTrue(filter.isIgnoredPath("onlydir/child.txt", false))
+        assertTrue(filter.isIgnoredPath("nested/onlydir/child.txt", false))
+        assertFalse(filter.isIgnoredPath("onlydir", false))
+        assertFalse(filter.isIgnoredPath("nested/onlydir", false))
+    }
+
+    @Test
+    fun testDefensiveRuleLimitsPreventResourceExhaustion(@TempDir tempDir: File) {
+        val gitignoreFile = File(tempDir, ".gitignore")
+        val oversizedLine = "x".repeat(GitIgnoreFilter.MAX_LINE_LENGTH + 100) + ".tmp"
+        val excessiveWildcards = "a?".repeat(GitIgnoreFilter.MAX_WILDCARDS_PER_PATTERN + 10)
+        val lines = buildList {
+            add(oversizedLine)
+            add(excessiveWildcards)
+            add("valid_first.tmp")
+            for (i in 1..GitIgnoreFilter.MAX_RULES_PER_FILE + 50) {
+                add("rule_$i.gen")
+            }
+        }
+        gitignoreFile.writeText(lines.joinToString("\n"))
+
+        val filter = GitIgnoreFilter(tempDir, includeDefaults = false)
+        assertTrue(filter.loadGitIgnore(gitignoreFile))
+
+        assertTrue(filter.isIgnoredPath("valid_first.tmp", false))
+        assertTrue(filter.isIgnoredPath("rule_1.gen", false))
+        assertFalse(filter.isIgnoredPath(oversizedLine, false))
+        assertFalse(filter.isIgnoredPath("rule_${GitIgnoreFilter.MAX_RULES_PER_FILE + 50}.gen", false))
+    }
 }
