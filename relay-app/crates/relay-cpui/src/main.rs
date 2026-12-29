@@ -246,7 +246,7 @@ impl ClipRelayApp {
         let tree_pane_height = initial_settings.tree_pane_height.clamp(130.0, 520.0);
         let preview_word_wrap = initial_settings.preview_word_wrap;
 
-        let mut app = Self {
+        Self {
             core,
             tx,
             rx,
