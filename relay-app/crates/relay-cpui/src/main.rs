@@ -2559,7 +2559,7 @@ fn setting_number_row(
         .gap(12)
         .children(|ui| {
             if let Some(sub) = hint {
-                ui.column().gap(2).flex_1().min_w(0).children(|ui| {
+                ui.column().gap(2).children(|ui| {
                     ui.text(label).font_medium();
                     ui.text(sub).text_sm().muted();
                 });
