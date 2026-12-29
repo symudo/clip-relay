@@ -1,5 +1,6 @@
 import { bytesToBase64 } from '../../../protocol/ts/archiveEnvelope'
-import { getMimeType, makeTextFileName } from '../../../protocol/ts/fileNaming'
+import { makeTextFileName } from '../../../protocol/ts/fileNaming'
+import { splitPlainTextAttachment } from '../shared/archiveRestore'
 import {
   extApi,
   getTabById,
@@ -153,23 +154,24 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
           msg.ext || settings.defaultTextExt,
           settings.smartFileName
         )
-        const bytes = new TextEncoder().encode(msg.text)
+        const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+        const attachments = splitPlainTextAttachment(msg.text, fileName, maxAttachmentBytes)
+        const totalBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
         const res = await injectFilesIntoTab(
           target.id,
-          [
-            {
-              fileName,
-              mimeType: getMimeType(fileName),
-              dataBase64: bytesToBase64(bytes)
-            }
-          ],
-          'Text',
+          attachments.map((att) => ({
+            fileName: att.fileName,
+            mimeType: att.mimeType,
+            dataBase64: bytesToBase64(att.bytes)
+          })),
+          attachments.length > 1 ? `Text (${attachments.length} parts)` : 'Text',
           target.url
         )
         return {
           ok: res.ok,
-          fileName,
-          byteLength: bytes.byteLength,
+          fileName: attachments.length > 1 ? `${fileName} (${attachments.length} 份拆分)` : fileName,
+          byteLength: totalBytes,
+          injectedCount: res.injectedCount ?? attachments.length,
           strategy: res.strategy,
           siteId: res.siteId,
           error: res.error

@@ -1,7 +1,11 @@
 import { ArchivePartReassembler, base64ToBytes, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
 import { estimateBlockClipForChat, mergeParsedFiles, parseBlockClipText } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
-import { buildRestoreAttachments, restoreZipBytesToAttachments } from '../shared/archiveRestore'
+import {
+  buildRestoreAttachments,
+  restoreZipBytesToAttachments,
+  splitPlainTextAttachment
+} from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import type { ContentInjectResponse, ContentRequest } from '../shared/messages'
 import {
@@ -237,11 +241,14 @@ export function initContentScript(): void {
         )
         return true
       }
+      const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
       const restored = await restoreZipBytesToAttachments(
         progress.zipBytes,
         progress.name,
         mode,
-        settings.excludeSensitiveByDefault
+        settings.excludeSensitiveByDefault,
+        '',
+        { maxAttachmentBytes }
       )
       const files = restored.attachments.map((att) => {
         const buf = att.bytes.buffer.slice(
@@ -288,7 +295,10 @@ export function initContentScript(): void {
       language: m.language,
       textContent: m.content
     }))
-    const restored = await buildRestoreAttachments(extracted, resolvedMode)
+    const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+    const restored = await buildRestoreAttachments(extracted, resolvedMode, '', undefined, undefined, {
+      maxAttachmentBytes
+    })
     const files = restored.attachments.map((att) => {
       const buf = att.bytes.buffer.slice(
         att.bytes.byteOffset,
@@ -304,10 +314,20 @@ export function initContentScript(): void {
   }
 
   async function deliverPlainTextAsFile(text: string, customName = ''): Promise<boolean> {
-    const settings = await loadSettings()
+    const settings = await loadFreshSettings()
     const { fileName } = makeTextFileName(text, customName, settings.defaultTextExt, settings.smartFileName)
-    const file = new File([text], fileName, { type: getMimeType(fileName) })
-    const res = await deliverFilesWithFeedback([file], '已转为文件附件')
+    const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+    const attachments = splitPlainTextAttachment(text, fileName, maxAttachmentBytes)
+    const files = attachments.map((att) => {
+      const buf = att.bytes.buffer.slice(
+        att.bytes.byteOffset,
+        att.bytes.byteOffset + att.bytes.byteLength
+      ) as ArrayBuffer
+      return new File([buf], att.fileName, { type: att.mimeType })
+    })
+    const label =
+      files.length > 1 ? `已按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${files.length} 个文本附件` : '已转为文件附件'
+    const res = await deliverFilesWithFeedback(files, label)
     return res.ok
   }
 

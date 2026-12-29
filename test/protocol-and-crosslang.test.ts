@@ -5,7 +5,7 @@ import { describe, it } from 'node:test'
 import * as zlib from 'node:zlib'
 import { resolveSiteAdapter } from '../browser-extension/src/content/adapters/registry'
 import { buildChannelOrder } from '../browser-extension/src/content/delivery'
-import { buildRestoreAttachments } from '../browser-extension/src/shared/archiveRestore'
+import { buildRestoreAttachments, splitPlainTextAttachment } from '../browser-extension/src/shared/archiveRestore'
 import {
   loadSettings,
   loadSiteStrategies,
@@ -373,5 +373,121 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.equal(unsplit.parts.length, 1)
     const decodedUnsplit = await decodeSinglePartArchive(unsplit.parts[0])
     assert.deepEqual(decodedUnsplit.zipBytes, zipA.bytes)
+  })
+
+  it('splits oversized ZIP, hybrid_md, and plain text attachments semantically while protecting unsplittable binaries', async () => {
+    // 1. Settings clamping for maxAttachmentSizeMb
+    assert.equal(sanitizeSettings({ maxAttachmentSizeMb: -5 }).maxAttachmentSizeMb, 0)
+    assert.equal(sanitizeSettings({ maxAttachmentSizeMb: 9999 }).maxAttachmentSizeMb, 500)
+    assert.equal(sanitizeSettings({ maxAttachmentSizeMb: 20 }).maxAttachmentSizeMb, 20)
+
+    const makeNoise = (seed: number, len: number) => {
+      const out = new Uint8Array(len)
+      let x = seed >>> 0
+      for (let i = 0; i < len; i++) {
+        x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+        out[i] = (x >>> 24) & 0xff
+      }
+      return out
+    }
+
+    // 2. ZIP mode: 4 incompressible ~30 KB entries with 64 KB limit -> multiple independent readable ZIPs
+    const entries = [1, 2, 3, 4].map((n) => ({
+      relativePath: `pkg/mod_${n}.bin`,
+      bytes: makeNoise(n * 17, 30_000),
+      isBinary: true,
+      isMedia: true,
+      isSensitive: false,
+      mimeType: 'application/octet-stream',
+      language: 'plaintext'
+    }))
+    const splitZip = await buildRestoreAttachments(entries, 'zip', 'project.zip', undefined, undefined, {
+      maxAttachmentBytes: 64 * 1024,
+      zipBuildOptions: { deflateRaw: nodeDeflate }
+    })
+    assert.ok(splitZip.attachments.length >= 2)
+    const recoveredPaths = new Set<string>()
+    for (const att of splitZip.attachments) {
+      assert.ok(att.fileName.endsWith('.zip'))
+      assert.ok(att.bytes.byteLength <= 64 * 1024, `${att.fileName} exceeded 64 KB: ${att.bytes.byteLength}`)
+      const unpacked = await readZipArchive(att.bytes, { inflateRaw: nodeInflate })
+      for (const u of unpacked) recoveredPaths.add(u.relativePath)
+    }
+    assert.equal(recoveredPaths.size, 4)
+
+    // 3. ZIP mode: single unsplittable binary exceeding limit -> explicit error, never corrupt or drop
+    await assert.rejects(
+      () =>
+        buildRestoreAttachments(
+          [
+            {
+              relativePath: 'docs/huge.pdf',
+              bytes: makeNoise(99, 80_000),
+              isBinary: true,
+              isMedia: true,
+              isSensitive: false,
+              mimeType: 'application/pdf',
+              language: 'pdf'
+            }
+          ],
+          'zip',
+          '',
+          undefined,
+          undefined,
+          { maxAttachmentBytes: 40 * 1024, zipBuildOptions: { deflateRaw: nodeDeflate } }
+        ),
+      /docs\/huge\.pdf/
+    )
+
+    // 4. Hybrid mode: large code files split cleanly into multiple <=6 KB Markdown files + intact PNG
+    const textEntries = [1, 2, 3, 4].map((n) => {
+      const code = Array.from({ length: 80 }, (_, idx) => `export const line_${n}_${idx} = "数据_${idx}"`).join('\n')
+      return {
+        relativePath: `src/file_${n}.ts`,
+        bytes: new TextEncoder().encode(code),
+        isBinary: false,
+        isMedia: false,
+        isSensitive: false,
+        mimeType: 'text/plain',
+        language: 'ts',
+        textContent: code
+      }
+    })
+    const smallPng = {
+      relativePath: 'assets/logo.png',
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, ...makeNoise(7, 512)]),
+      isBinary: true,
+      isMedia: true,
+      isSensitive: false,
+      mimeType: 'image/png',
+      language: 'plaintext'
+    }
+    const hybridSplit = await buildRestoreAttachments(
+      [...textEntries, smallPng],
+      'hybrid_md',
+      'bundle',
+      undefined,
+      undefined,
+      {
+        maxAttachmentBytes: 6 * 1024
+      }
+    )
+    const mdAtts = hybridSplit.attachments.filter((a) => a.fileName.endsWith('.md'))
+    const pngAtts = hybridSplit.attachments.filter((a) => a.fileName.endsWith('.png'))
+    assert.ok(mdAtts.length >= 2)
+    assert.equal(pngAtts.length, 1)
+    for (const m of mdAtts) {
+      assert.ok(m.bytes.byteLength <= 6 * 1024, `${m.fileName} exceeded 6 KB: ${m.bytes.byteLength}`)
+    }
+
+    // 5. Plain text split: respects UTF-8 byte budget & newline boundaries with lossless roundtrip
+    const multilineCn = Array.from({ length: 120 }, (_, i) => `第${i + 1}行：日志记录用于校验无损按行切分`).join('\n')
+    const textParts = splitPlainTextAttachment(multilineCn, 'app.log', 1024)
+    assert.ok(textParts.length >= 2)
+    for (const p of textParts) {
+      assert.ok(p.bytes.byteLength <= 1024)
+    }
+    const rejoined = textParts.map((p) => new TextDecoder().decode(p.bytes)).join('')
+    assert.equal(rejoined, multilineCn)
   })
 })

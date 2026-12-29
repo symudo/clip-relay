@@ -6,7 +6,7 @@ import {
   normalizePath,
   parseBlockClipText
 } from '../../../protocol/ts/blockclipParser'
-import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
+import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
 import { buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
 import {
   type ExtractedZipFile,
@@ -14,7 +14,11 @@ import {
   inferMimeFromPath,
   readZipArchive
 } from '../../../protocol/ts/zipReader'
-import { buildRestoreAttachments, restoreZipBytesToAttachments } from '../shared/archiveRestore'
+import {
+  buildRestoreAttachments,
+  restoreZipBytesToAttachments,
+  splitPlainTextAttachment
+} from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import {
   DEFAULT_SETTINGS,
@@ -253,12 +257,17 @@ const prefersDarkMedia =
     ? window.matchMedia('(prefers-color-scheme: dark)')
     : null
 
+const prefersReducedMotionMedia =
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)')
+    : null
+
 function resolveEffectiveTheme(mode: ThemeMode): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') return mode
   return prefersDarkMedia?.matches ? 'dark' : 'light'
 }
 
-function applyTheme(mode: ThemeMode): void {
+function applyThemeDom(mode: ThemeMode): void {
   const effective = resolveEffectiveTheme(mode)
   document.documentElement.setAttribute('data-theme', effective)
   const colorSchemeMeta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')
@@ -281,14 +290,111 @@ function applyTheme(mode: ThemeMode): void {
   })
 }
 
-function syncModeUi(): void {
+let themeFallbackTimer: ReturnType<typeof setTimeout> | null = null
+
+function applyThemeWithTransition(mode: ThemeMode, originEl: HTMLElement | null = null): void {
+  const prevEffective = document.documentElement.getAttribute('data-theme')
+  const nextEffective = resolveEffectiveTheme(mode)
+  const reducedMotion = Boolean(prefersReducedMotionMedia?.matches)
+
+  if (!prevEffective || prevEffective === nextEffective || reducedMotion) {
+    applyThemeDom(mode)
+    return
+  }
+
+  const startVT = (
+    document as unknown as {
+      startViewTransition?: (cb: () => void) => { ready: Promise<void>; finished: Promise<void> }
+    }
+  ).startViewTransition
+
+  if (typeof startVT !== 'function') {
+    const root = document.documentElement
+    root.classList.add('theme-transitioning')
+    applyThemeDom(mode)
+    if (themeFallbackTimer !== null) clearTimeout(themeFallbackTimer)
+    themeFallbackTimer = setTimeout(() => {
+      root.classList.remove('theme-transitioning')
+      themeFallbackTimer = null
+    }, 220)
+    return
+  }
+
+  const root = document.documentElement
+  const useReveal = Boolean(originEl)
+  let cx = window.innerWidth / 2
+  let cy = 0
+  if (originEl) {
+    const rect = originEl.getBoundingClientRect()
+    cx = rect.left + rect.width / 2
+    cy = rect.top + rect.height / 2
+  }
+  const endRadius = Math.hypot(Math.max(cx, window.innerWidth - cx), Math.max(cy, window.innerHeight - cy))
+
+  if (useReveal) root.classList.add('theme-reveal')
+  let vt: { ready: Promise<void>; finished: Promise<void> }
+  try {
+    vt = startVT.call(document, () => {
+      applyThemeDom(mode)
+    })
+  } catch {
+    root.classList.remove('theme-reveal')
+    applyThemeDom(mode)
+    return
+  }
+
+  if (useReveal) {
+    vt.ready
+      .then(() => {
+        root.animate(
+          {
+            clipPath: [`circle(0px at ${cx}px ${cy}px)`, `circle(${endRadius}px at ${cx}px ${cy}px)`]
+          },
+          {
+            duration: 340,
+            easing: 'cubic-bezier(0.22, 1, 0.36, 1)',
+            pseudoElement: '::view-transition-new(root)'
+          }
+        )
+      })
+      .catch(() => {})
+    vt.finished.finally(() => {
+      root.classList.remove('theme-reveal')
+    })
+  }
+}
+
+function getMaxAttachmentBytes(): number {
+  return settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+}
+
+function syncAttachmentLimitUi(): void {
+  const input = document.getElementById('set-max-attachment-mb') as HTMLInputElement | null
+  if (input && document.activeElement !== input) {
+    input.value = String(settings.maxAttachmentSizeMb)
+  }
+  document.querySelectorAll<HTMLButtonElement>('#attachment-limit-presets .preset-pill').forEach((btn) => {
+    const val = Number(btn.dataset.limitMb)
+    const active = val === settings.maxAttachmentSizeMb
+    btn.classList.toggle('active', active)
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false')
+  })
+}
+
+function syncModeUi(animateTheme = false, themeOrigin: HTMLElement | null = null): void {
   document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg-item').forEach((btn) => {
     const active = btn.dataset.mode === settings.restoreMode
     btn.classList.toggle('active', active)
     btn.setAttribute('aria-pressed', active ? 'true' : 'false')
   })
   $<HTMLSelectElement>('set-restore-mode').value = settings.restoreMode
-  applyTheme(settings.themeMode)
+  syncAttachmentLimitUi()
+  if (animateTheme) {
+    applyThemeWithTransition(settings.themeMode, themeOrigin)
+  } else {
+    applyThemeDom(settings.themeMode)
+  }
+  syncWorkbenchSummary()
 }
 
 function getChosenItems(): WorkbenchItem[] {
@@ -337,6 +443,35 @@ function syncWorkbenchSummary(): void {
     $('sensitive-text').textContent = `包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
   } else {
     banner.classList.add('hidden')
+  }
+
+  const limitHint = document.getElementById('size-limit-hint')
+  if (limitHint) {
+    const maxBytes = getMaxAttachmentBytes()
+    if (maxBytes <= 0 || checked.length === 0) {
+      limitHint.classList.add('hidden')
+      limitHint.classList.remove('is-warn')
+    } else {
+      const oversizedUnsplittable = checked.filter(
+        (it) => (it.isBinary || it.isMedia) && it.bytes.byteLength > maxBytes
+      )
+      if (oversizedUnsplittable.length > 0) {
+        const names = oversizedUnsplittable
+          .slice(0, 2)
+          .map((it) => it.relativePath)
+          .join('、')
+        limitHint.textContent = `单文件超限（>${settings.maxAttachmentSizeMb} MB 且不可无损拆分）：${names}${oversizedUnsplittable.length > 2 ? ` 等 ${oversizedUnsplittable.length} 个` : ''}，请取消勾选或调大上限`
+        limitHint.classList.add('is-warn')
+        limitHint.classList.remove('hidden')
+      } else if (totalBytes > maxBytes) {
+        limitHint.textContent = `当前总计 ${formatBytes(totalBytes)}，超过单附件 ${settings.maxAttachmentSizeMb} MB 上限；注入或导出时将自动拆分为多个独立可读附件`
+        limitHint.classList.remove('is-warn')
+        limitHint.classList.remove('hidden')
+      } else {
+        limitHint.classList.add('hidden')
+        limitHint.classList.remove('is-warn')
+      }
+    }
   }
 }
 
@@ -525,7 +660,8 @@ async function handleWorkbenchExport(downloadOnly: boolean): Promise<void> {
       settings.restoreMode,
       customName,
       canReuseRawZip ? lastArchiveSource?.bytes : undefined,
-      canReuseRawZip ? lastArchiveSource?.name : undefined
+      canReuseRawZip ? lastArchiveSource?.name : undefined,
+      { maxAttachmentBytes: getMaxAttachmentBytes() }
     )
 
     if (downloadOnly) {
@@ -587,7 +723,8 @@ async function handleClipboardQuickInject(): Promise<void> {
         progress.name,
         settings.restoreMode,
         settings.excludeSensitiveByDefault,
-        customName
+        customName,
+        { maxAttachmentBytes: getMaxAttachmentBytes() }
       )
       await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Archive')
       return
@@ -616,16 +753,29 @@ async function handleClipboardQuickInject(): Promise<void> {
           textContent: m.content
         }))
         const customName = $<HTMLInputElement>('pack-custom-name').value.trim()
-        const restored = await buildRestoreAttachments(extracted, settings.restoreMode, customName)
+        const restored = await buildRestoreAttachments(
+          extracted,
+          settings.restoreMode,
+          customName,
+          undefined,
+          undefined,
+          {
+            maxAttachmentBytes: getMaxAttachmentBytes()
+          }
+        )
         await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'BlockClip')
         return
       }
     }
 
-    // 3. Plain text fallback -> file attachment
+    // 3. Plain text fallback -> file attachment(s) respecting single-attachment size limit
     const { fileName } = makeTextFileName(txt, '', settings.defaultTextExt, settings.smartFileName)
-    const bytes = new TextEncoder().encode(txt)
-    await injectAttachmentsIntoActiveTab([{ fileName, mimeType: getMimeType(fileName), bytes }], fileName, 'Text')
+    const attachments = splitPlainTextAttachment(txt, fileName, getMaxAttachmentBytes())
+    const summary =
+      attachments.length > 1
+        ? `${fileName} (按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${attachments.length} 份)`
+        : fileName
+    await injectAttachmentsIntoActiveTab(attachments, summary, 'Text')
   } catch (err) {
     updateMultipartBanner()
     setStatus(`❌ 剪贴板解析失败：${err instanceof Error ? err.message : String(err)}`)
@@ -756,7 +906,8 @@ async function handleTextQuick(mode: RestoreMode): Promise<void> {
         progress.name,
         mode,
         settings.excludeSensitiveByDefault,
-        customName
+        customName,
+        { maxAttachmentBytes: getMaxAttachmentBytes() }
       )
       await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Archive')
       return
@@ -782,7 +933,9 @@ async function handleTextQuick(mode: RestoreMode): Promise<void> {
       textContent: m.content
     }))
     const customName = $<HTMLInputElement>('text-custom-name').value.trim()
-    const restored = await buildRestoreAttachments(extracted, mode, customName)
+    const restored = await buildRestoreAttachments(extracted, mode, customName, undefined, undefined, {
+      maxAttachmentBytes: getMaxAttachmentBytes()
+    })
     await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Text')
   } catch (err) {
     setStatus(`❌ 处理失败：${err instanceof Error ? err.message : String(err)}`)
@@ -798,26 +951,34 @@ async function handlePlainTextAction(downloadOnly: boolean): Promise<void> {
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
   const ext = $<HTMLSelectElement>('text-ext-select').value
   const { fileName } = makeTextFileName(text, customName, ext, settings.smartFileName)
-  const bytes = new TextEncoder().encode(text)
-  const mimeType = getMimeType(fileName)
+  const attachments = splitPlainTextAttachment(text, fileName, getMaxAttachmentBytes())
+  const totalBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
 
   if (downloadOnly) {
-    triggerDownload(bytes, fileName, mimeType)
-    setStatus(`✅ 已导出 ${fileName} (${formatBytes(bytes.byteLength)})`)
+    for (const att of attachments) {
+      triggerDownload(att.bytes, att.fileName, att.mimeType)
+    }
+    setStatus(
+      attachments.length > 1
+        ? `✅ 已按 ≤${settings.maxAttachmentSizeMb} MB 拆分导出 ${attachments.length} 个文件 (${formatBytes(totalBytes)})`
+        : `✅ 已导出 ${fileName} (${formatBytes(totalBytes)})`
+    )
     return
   }
   if (isDemoMode) {
-    setStatus(`演示模式：已将 ${text.length} 字转为 ${fileName}`)
+    setStatus(
+      attachments.length > 1
+        ? `演示模式：已按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${attachments.length} 个附件`
+        : `演示模式：已将 ${text.length} 字转为 ${fileName}`
+    )
     return
   }
 
-  const res = await sendRuntimeMessage<{ ok: boolean; fileName?: string; error?: string }>({
-    type: 'bg:injectTextAsFile',
-    text,
-    fileName: customName,
-    ext
-  })
-  setStatus(res?.ok ? `✅ 已转为文件注入：${res.fileName}` : `❌ 注入失败：${res?.error || '请刷新 AI 网页后重试'}`)
+  const summary =
+    attachments.length > 1
+      ? `${fileName}（按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${attachments.length} 份）`
+      : fileName
+  await injectAttachmentsIntoActiveTab(attachments, summary, 'Text')
 }
 
 function activateTab(tabName: string): void {
@@ -857,9 +1018,12 @@ async function syncSettingsToUi(): Promise<void> {
 
 let settingsSaveQueue: Promise<void> = Promise.resolve()
 
-async function persistSettings(patch: Partial<ExtensionSettings>): Promise<void> {
+async function persistSettings(
+  patch: Partial<ExtensionSettings>,
+  uiOpts: { animateTheme?: boolean; themeOrigin?: HTMLElement | null } = {}
+): Promise<void> {
   settings = { ...settings, ...patch }
-  syncModeUi()
+  syncModeUi(Boolean(uiOpts.animateTheme), uiOpts.themeOrigin ?? null)
   if (isDemoMode) {
     const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
     setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
@@ -871,7 +1035,7 @@ async function persistSettings(patch: Partial<ExtensionSettings>): Promise<void>
       // Persist directly to storage.local so closing the sidepanel immediately never loses changes,
       // and proactively broadcast the fresh snapshot to open tabs for immediate paste consistency.
       settings = await saveSettings(patch)
-      syncModeUi()
+      syncModeUi(false)
       void sendRuntimeMessage({ type: 'bg:broadcastSettings', settings }).catch(() => {})
       const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
       setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
@@ -963,31 +1127,62 @@ function bindEvents(): void {
     void persistSettings({ restoreMode: mode })
   })
 
-  // macOS Light / Dark / Auto theme controls (header button + settings segmented control)
-  $('btn-theme-toggle').addEventListener('click', () => {
+  // macOS Light / Dark / Auto theme controls with View Transitions (Style A circular reveal + crossfade)
+  const themeToggleBtn = $('btn-theme-toggle')
+  themeToggleBtn.addEventListener('click', () => {
     const currentEffective = resolveEffectiveTheme(settings.themeMode)
     const targetEffective: 'light' | 'dark' = currentEffective === 'dark' ? 'light' : 'dark'
     const systemEffective: 'light' | 'dark' = prefersDarkMedia?.matches ? 'dark' : 'light'
     const nextMode: ThemeMode = targetEffective === systemEffective ? 'system' : targetEffective
-    void persistSettings({ themeMode: nextMode })
+    void persistSettings({ themeMode: nextMode }, { animateTheme: true, themeOrigin: themeToggleBtn })
   })
   document.querySelectorAll<HTMLButtonElement>('#theme-segmented .seg-item').forEach((btn) => {
     btn.addEventListener('click', () => {
       const choice = btn.dataset.themeChoice
       const nextMode: ThemeMode = choice === 'light' || choice === 'dark' ? choice : 'system'
-      void persistSettings({ themeMode: nextMode })
+      void persistSettings({ themeMode: nextMode }, { animateTheme: true })
     })
   })
   prefersDarkMedia?.addEventListener?.('change', () => {
-    if (settings.themeMode === 'system') applyTheme('system')
+    if (settings.themeMode === 'system') applyThemeWithTransition('system', null)
   })
   extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
     if (areaName && areaName !== 'local') return
     const next = changes?.[SETTINGS_STORAGE_KEY]?.newValue
     if (next) {
-      settings = sanitizeSettings(next)
-      syncModeUi()
+      const parsed = sanitizeSettings(next)
+      const themeChanged = resolveEffectiveTheme(parsed.themeMode) !== resolveEffectiveTheme(settings.themeMode)
+      settings = parsed
+      syncModeUi(themeChanged)
     }
+  })
+
+  // Single-attachment size limit presets & custom input (0 = unlimited)
+  let limitTimer: ReturnType<typeof setTimeout> | null = null
+  const saveLimitNow = () => {
+    if (limitTimer !== null) {
+      clearTimeout(limitTimer)
+      limitTimer = null
+    }
+    const rawVal = Number($<HTMLInputElement>('set-max-attachment-mb').value)
+    if (Number.isFinite(rawVal) && rawVal >= 0) {
+      const clamped = Math.max(0, Math.min(500, Math.round(rawVal)))
+      void persistSettings({ maxAttachmentSizeMb: clamped })
+    }
+  }
+  $('set-max-attachment-mb').addEventListener('change', saveLimitNow)
+  $('set-max-attachment-mb').addEventListener('input', () => {
+    if (limitTimer !== null) clearTimeout(limitTimer)
+    limitTimer = setTimeout(saveLimitNow, 250)
+  })
+  document.querySelectorAll<HTMLButtonElement>('#attachment-limit-presets .preset-pill').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const val = Number(btn.dataset.limitMb)
+      if (Number.isFinite(val) && val >= 0) {
+        $<HTMLInputElement>('set-max-attachment-mb').value = String(val)
+        void persistSettings({ maxAttachmentSizeMb: val })
+      }
+    })
   })
 
   $('btn-inject-pack').addEventListener('click', () => void handleWorkbenchExport(false))

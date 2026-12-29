@@ -1036,12 +1036,104 @@ select:focus-visible {
   text-overflow: ellipsis;
 }
 
+/* Single-attachment size limit presets & workbench split indicator */
+.preset-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.preset-pill {
+  border: none;
+  border-radius: 7px;
+  padding: 4px 9px;
+  background: var(--fill);
+  color: var(--fill-fg);
+  box-shadow: inset 0 0 0 1px var(--border);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.preset-pill:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.preset-pill.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent-soft);
+}
+
+.limit-hint {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.limit-hint.is-warn {
+  background: var(--danger-bg);
+  color: var(--danger);
+  box-shadow: inset 0 0 0 1px var(--danger-border);
+}
+
+/* Smooth Light <-> Dark theme transition (Style A: View Transitions circular reveal + Crossfade) */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.22s;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  mix-blend-mode: normal;
+}
+
+html.theme-reveal::view-transition-old(root),
+html.theme-reveal::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html.theme-reveal::view-transition-old(root) {
+  z-index: 1;
+}
+
+html.theme-reveal::view-transition-new(root) {
+  z-index: 2;
+}
+
+/* Fallback transition for runtimes without View Transitions API (only active during switch) */
+html.theme-transitioning,
+html.theme-transitioning body,
+html.theme-transitioning .app,
+html.theme-transitioning .app-header,
+html.theme-transitioning .app-nav,
+html.theme-transitioning .card,
+html.theme-transitioning .status-bar {
+  transition:
+    background-color 0.2s ease,
+    color 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
   *::after {
     animation-duration: 0.001ms !important;
     transition-duration: 0.001ms !important;
+  }
+
+  ::view-transition-old(root),
+  ::view-transition-new(root) {
+    animation: none !important;
   }
 }
 

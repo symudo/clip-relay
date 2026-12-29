@@ -13,6 +13,7 @@ export interface ExtensionSettings {
   restoreMode: RestoreMode
   uploadMode: UploadMode
   themeMode: ThemeMode
+  maxAttachmentSizeMb: number
   autoInterceptLongText: boolean
   longTextThreshold: number
   autoInterceptBlockClip: boolean
@@ -27,6 +28,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   restoreMode: 'zip',
   uploadMode: 'auto',
   themeMode: 'system',
+  maxAttachmentSizeMb: 0,
   autoInterceptLongText: true,
   longTextThreshold: 4000,
   autoInterceptBlockClip: false,
@@ -43,6 +45,10 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
   const uploadMode: UploadMode =
     src.uploadMode === 'paste' || src.uploadMode === 'input' || src.uploadMode === 'drop' ? src.uploadMode : 'auto'
   const themeMode: ThemeMode = src.themeMode === 'light' || src.themeMode === 'dark' ? src.themeMode : 'system'
+  const maxAttNum = Number(src.maxAttachmentSizeMb)
+  const maxAttachmentSizeMb = Number.isFinite(maxAttNum)
+    ? Math.max(0, Math.min(500, Math.round(maxAttNum)))
+    : DEFAULT_SETTINGS.maxAttachmentSizeMb
   const thresholdNum = Number(src.longTextThreshold)
   const longTextThreshold = Number.isFinite(thresholdNum)
     ? Math.max(200, Math.min(200_000, Math.round(thresholdNum)))
@@ -65,6 +71,7 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
     restoreMode,
     uploadMode,
     themeMode,
+    maxAttachmentSizeMb,
     autoInterceptLongText:
       typeof src.autoInterceptLongText === 'boolean'
         ? src.autoInterceptLongText

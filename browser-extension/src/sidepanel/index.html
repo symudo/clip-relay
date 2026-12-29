@@ -255,6 +255,8 @@
                   placeholder="自定义文件名（留空自动命名）"
                 />
 
+                <div id="size-limit-hint" class="limit-hint hidden"></div>
+
                 <div class="row gap-sm">
                   <button id="btn-inject-pack" class="btn btn-primary flex-1" type="button">
                     <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
@@ -416,6 +418,28 @@
                     <option value="input">原生文件框（ChatGPT 等站点稳定）</option>
                     <option value="drop">模拟拖放上传</option>
                   </select>
+                </div>
+                <div class="group-row group-row-stack">
+                  <div class="row between center gap-sm">
+                    <div class="group-row-main">
+                      <label class="row-title" for="set-max-attachment-mb">单附件体积上限 (MB)</label>
+                      <div class="row-sub">超限时按语义自动拆分为多个独立可读附件（不压缩破坏原文件）；设为 0 不限</div>
+                    </div>
+                    <input
+                      id="set-max-attachment-mb"
+                      class="input num-input tabular"
+                      type="number"
+                      min="0"
+                      max="500"
+                      step="1"
+                    />
+                  </div>
+                  <div class="preset-pills" id="attachment-limit-presets">
+                    <button class="preset-pill" data-limit-mb="0" type="button">不限</button>
+                    <button class="preset-pill" data-limit-mb="10" type="button">10 MB</button>
+                    <button class="preset-pill" data-limit-mb="20" type="button">20 MB</button>
+                    <button class="preset-pill" data-limit-mb="50" type="button">50 MB</button>
+                  </div>
                 </div>
                 <div class="group-row">
                   <div class="group-row-main">
