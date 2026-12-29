@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 /// CLI action parsed before initializing any GUI, WebView2, or SQLite handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliAction {
@@ -111,7 +109,9 @@ mod platform {
         let thread = std::thread::Builder::new()
             .name("clip-relay-quit-listener".to_string())
             .spawn(move || {
-                let handles = [wait_quit.0, wait_cancel.0];
+                let SendHandle(q_handle) = wait_quit;
+                let SendHandle(c_handle) = wait_cancel;
+                let handles = [q_handle, c_handle];
                 let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
                 if res == WAIT_OBJECT_0 {
                     on_quit();
@@ -224,6 +224,7 @@ mod tests {
     fn windows_named_event_wakes_listener_and_waits_for_guard_release() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
+        use std::time::Duration;
 
         let event_name = format!(
             "Local\\ClipRelay_TestQuit_{}_{}",

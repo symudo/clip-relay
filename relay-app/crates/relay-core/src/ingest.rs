@@ -1,7 +1,7 @@
 use crate::protocol::{
     build_zip_from_entries, detect_binary, encode_archive_parts, extract_all_zip_entries_filtered,
     extract_zip_entry, extract_zip_entry_limited, filter_zip_raw_copy, format_bytes,
-    infer_language, infer_mime, inspect_zip_bytes, is_image_path, is_media_path, is_sensitive_path,
+    infer_language, infer_mime, inspect_zip_bytes, is_image_path, is_sensitive_path,
     normalize_rel_path, parse_blockclip_text, probe_archive_envelope, ArchiveEntryMeta,
     ArchiveReassembler, ZipBuildEntry,
 };
