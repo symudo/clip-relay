@@ -914,3 +914,49 @@ fn list_item_summaries_and_search_item_ids_exclude_heavy_blobs_and_match_manifes
     assert!(db.search_item_ids("is_sensitive").unwrap().is_empty());
     assert!(db.search_item_ids("is_binary").unwrap().is_empty());
 }
+
+#[test]
+fn delete_item_blocks_pinned_and_preserves_blob_until_unpinned() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("pinned_delete_guard.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    let payload = "important pinned payload for blob preservation check".to_string();
+    let item = match ingest_text(&mut db, &mut ra, payload.clone(), &settings).expect("ingest") {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    // Pin item and verify delete_item rejects it while keeping both row and blob intact
+    db.set_pinned(&item.id, true).expect("pin item");
+    let err = db
+        .delete_item(&item.id)
+        .expect_err("deleting pinned item must fail");
+    assert!(
+        err.contains("置顶"),
+        "error message should explain pinned protection, got: {err}"
+    );
+    assert!(
+        db.get_item_meta(&item.id).expect("meta query").is_some(),
+        "pinned item row must remain after blocked delete"
+    );
+    let preserved_bytes = db
+        .get_item_bytes(&item.id)
+        .expect("pinned item blob must remain intact");
+    assert_eq!(preserved_bytes, payload.as_bytes());
+
+    // Unpin item and verify delete_item now succeeds
+    db.set_pinned(&item.id, false).expect("unpin item");
+    db.delete_item(&item.id)
+        .expect("deleting unpinned item should succeed");
+    assert!(
+        db.get_item_meta(&item.id).expect("meta query").is_none(),
+        "unpinned item row should be removed"
+    );
+
+    // Missing IDs must stay a no-op
+    db.delete_item("missing-item-id-does-not-exist")
+        .expect("deleting missing item ID should be a no-op");
+}
