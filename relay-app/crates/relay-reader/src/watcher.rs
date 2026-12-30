@@ -1,0 +1,250 @@
+use relay_core::storage::{RelayDb, RelayItemSummary, StorageStats};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileStamp {
+    pub exists: bool,
+    pub len: u64,
+    pub modified_nanos: u128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DbFingerprint {
+    pub db: FileStamp,
+    pub wal: FileStamp,
+}
+
+fn stamp_file(path: &Path) -> FileStamp {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let modified_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            FileStamp {
+                exists: true,
+                len: meta.len(),
+                modified_nanos,
+            }
+        }
+        Err(_) => FileStamp::default(),
+    }
+}
+
+pub fn fingerprint_db(db_path: &Path) -> DbFingerprint {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    DbFingerprint {
+        db: stamp_file(db_path),
+        wal: stamp_file(&wal_path),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DbSnapshot {
+    pub items: Vec<RelayItemSummary>,
+    pub stats: StorageStats,
+    pub fingerprint: DbFingerprint,
+}
+
+pub fn read_db_snapshot(db_path: &Path) -> Result<DbSnapshot, String> {
+    let fp = fingerprint_db(db_path);
+    let (items, stats) = RelayDb::with_read_only_retry(db_path, |db| {
+        let items = db.list_item_summaries()?;
+        let stats = db.stats()?;
+        Ok((items, stats))
+    })?;
+    Ok(DbSnapshot {
+        items,
+        stats,
+        fingerprint: fp,
+    })
+}
+
+pub struct DbWatcherGuard {
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Drop for DbWatcherGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
+/// 混合数据库变更监听：
+/// - Windows 目录事件监听（FindFirstChangeNotificationW）+ 250ms 防抖
+/// - 2 秒轻量 `fs::metadata`（`relay.db` + `relay.db-wal`）兜底，零 SQLite 句柄常驻
+pub fn spawn_db_watcher<F>(
+    watch_path: Arc<Mutex<PathBuf>>,
+    enabled: Arc<AtomicBool>,
+    on_change: F,
+) -> DbWatcherGuard
+where
+    F: Fn(PathBuf, DbFingerprint) + Send + 'static,
+{
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&shutdown);
+
+    let _ = std::thread::Builder::new()
+        .name("clip-relay-reader-db-watcher".to_string())
+        .spawn(move || {
+            run_watcher_loop(watch_path, enabled, stop_bg, on_change);
+        });
+
+    DbWatcherGuard { shutdown }
+}
+
+fn current_watch_path(watch_path: &Arc<Mutex<PathBuf>>) -> PathBuf {
+    watch_path
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_else(|_| relay_core::storage::default_db_path())
+}
+
+#[cfg(windows)]
+fn run_watcher_loop<F>(
+    watch_path: Arc<Mutex<PathBuf>>,
+    enabled: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    on_change: F,
+) where
+    F: Fn(PathBuf, DbFingerprint) + Send + 'static,
+{
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    };
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let mut tracked_path = current_watch_path(&watch_path);
+    let mut tracked_dir = tracked_path.parent().map(Path::to_path_buf);
+    let mut last_fp = fingerprint_db(&tracked_path);
+    let mut dir_handle = open_dir_notify(tracked_dir.as_deref());
+
+    fn open_dir_notify(dir: Option<&Path>) -> windows_sys::Win32::Foundation::HANDLE {
+        let Some(d) = dir else {
+            return INVALID_HANDLE_VALUE;
+        };
+        if !d.exists() {
+            return INVALID_HANDLE_VALUE;
+        }
+        let wide: Vec<u16> = OsStr::new(d)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            FindFirstChangeNotificationW(
+                wide.as_ptr(),
+                0,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE,
+            )
+        }
+    }
+
+    while !shutdown.load(Ordering::SeqCst) {
+        let latest_path = current_watch_path(&watch_path);
+        if latest_path != tracked_path {
+            tracked_path = latest_path;
+            last_fp = fingerprint_db(&tracked_path);
+            let next_dir = tracked_path.parent().map(Path::to_path_buf);
+            if next_dir != tracked_dir {
+                if dir_handle != INVALID_HANDLE_VALUE && !dir_handle.is_null() {
+                    unsafe {
+                        let _ = FindCloseChangeNotification(dir_handle);
+                    }
+                }
+                tracked_dir = next_dir;
+                dir_handle = open_dir_notify(tracked_dir.as_deref());
+            }
+        } else if (dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_null())
+            && tracked_dir.as_deref().map(Path::exists).unwrap_or(false)
+        {
+            dir_handle = open_dir_notify(tracked_dir.as_deref());
+        }
+
+        let triggered_by_os = if dir_handle != INVALID_HANDLE_VALUE && !dir_handle.is_null() {
+            let wait = unsafe { WaitForSingleObject(dir_handle, 1800) };
+            if wait == WAIT_OBJECT_0 {
+                unsafe {
+                    if FindNextChangeNotification(dir_handle) == 0 {
+                        let _ = FindCloseChangeNotification(dir_handle);
+                        dir_handle = INVALID_HANDLE_VALUE;
+                    }
+                }
+                // 250ms debounce to coalesce bursts of WAL writes
+                std::thread::sleep(Duration::from_millis(250));
+                true
+            } else {
+                false
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(1800));
+            false
+        };
+
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        if !enabled.load(Ordering::Relaxed) {
+            continue;
+        }
+
+        let now_fp = fingerprint_db(&tracked_path);
+        if now_fp != last_fp {
+            last_fp = now_fp.clone();
+            on_change(tracked_path.clone(), now_fp);
+        } else if triggered_by_os {
+            // Directory changed for an unrelated file (e.g., reader-config.json); skip DB read
+        }
+    }
+
+    if dir_handle != INVALID_HANDLE_VALUE && !dir_handle.is_null() {
+        unsafe {
+            let _ = FindCloseChangeNotification(dir_handle);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_watcher_loop<F>(
+    watch_path: Arc<Mutex<PathBuf>>,
+    enabled: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    on_change: F,
+) where
+    F: Fn(PathBuf, DbFingerprint) + Send + 'static,
+{
+    let mut tracked_path = current_watch_path(&watch_path);
+    let mut last_fp = fingerprint_db(&tracked_path);
+    while !shutdown.load(Ordering::SeqCst) {
+        std::thread::sleep(Duration::from_millis(1500));
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let latest = current_watch_path(&watch_path);
+        if latest != tracked_path {
+            tracked_path = latest;
+            last_fp = fingerprint_db(&tracked_path);
+            continue;
+        }
+        if !enabled.load(Ordering::Relaxed) {
+            continue;
+        }
+        let now_fp = fingerprint_db(&tracked_path);
+        if now_fp != last_fp {
+            last_fp = now_fp.clone();
+            on_change(tracked_path.clone(), now_fp);
+        }
+    }
+}

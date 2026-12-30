@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/relay-core",
   "crates/relay-cpui",
+  "crates/relay-reader",
 ]
 
 [workspace.package]

@@ -23,11 +23,15 @@ import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/arc
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import {
   type ArchiveTransferIntent,
+  type BgNativeExportResponse,
+  type BgNativeListResponse,
   type BgPendingArchiveResponse,
   type BgPushArchivePartResponse,
   type BgReadCompletedArchiveChunkResponse,
   DIRECT_IPC_MAX_RAW_BYTES,
   IPC_CHUNK_RAW_BYTES,
+  type NativeBridgeStatus,
+  type NativeDbItemSummary,
   type PendingArchiveSummary,
   type SidepanelEvent
 } from '../shared/messages'
@@ -118,6 +122,12 @@ let lastArchiveSource: { bytes: Uint8Array; name: string; initialCount: number }
 let currentPendingArchive: PendingArchiveSummary | null = null
 const recoveryState = new SidepanelRecoveryState()
 let injectingAttachments = false
+let libItems: NativeDbItemSummary[] = []
+let libConnected = false
+let libExtensionId = ''
+let libLoading = false
+let libRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let libSearchTimer: ReturnType<typeof setTimeout> | null = null
 
 function setStatus(text: string): void {
   $('status-bar').textContent = text
@@ -1160,6 +1170,251 @@ function activateTab(tabName: string): void {
   document.querySelectorAll<HTMLElement>('.tab-panel').forEach((p) => {
     p.classList.toggle('active', p.id === `panel-${tabName}`)
   })
+  if (tabName === 'library') {
+    void refreshLocalLibrary()
+  }
+}
+
+function libKindLabel(kind: NativeDbItemSummary['kind']): string {
+  switch (kind) {
+    case 'archive':
+      return '归档'
+    case 'code':
+      return '代码'
+    case 'image':
+      return '图片'
+    case 'file':
+      return '文件'
+    default:
+      return '文本'
+  }
+}
+
+function libTintClass(kind: NativeDbItemSummary['kind']): string {
+  switch (kind) {
+    case 'archive':
+    case 'code':
+      return 'tint-blue'
+    case 'image':
+      return 'tint-teal'
+    case 'file':
+      return 'tint-amber'
+    default:
+      return 'tint-gray'
+  }
+}
+
+function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
+  libConnected = status.connected
+  if (status.extensionId) {
+    libExtensionId = status.extensionId
+  }
+  const pill = $('lib-bridge-pill')
+  const textEl = $('lib-bridge-text')
+  const hintEl = $('lib-setup-hint')
+  if (status.connected) {
+    pill.dataset.state = 'ready'
+    textEl.textContent = status.dbExists ? '已桥接 clip-relay-reader.exe（只读）' : '已桥接（等待主库 relay.db 创建）'
+    hintEl.classList.add('hidden')
+  } else {
+    pill.dataset.state = 'idle'
+    textEl.textContent = '未连接本地读库宿主'
+    hintEl.classList.remove('hidden')
+  }
+}
+
+function renderLocalLibraryList(emptyHint?: string): void {
+  const listEl = $('lib-item-list')
+  listEl.innerHTML = ''
+  if (libItems.length === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-state'
+    empty.textContent =
+      emptyHint ||
+      (libConnected ? '当前筛选下没有本地库记录' : '完成 HKCU 注册后即可在此直读本地 relay.db 并一键注入 AI')
+    listEl.appendChild(empty)
+    return
+  }
+
+  for (const item of libItems) {
+    const row = document.createElement('div')
+    row.className = 'lib-item-row'
+
+    const main = document.createElement('div')
+    main.className = 'lib-item-main'
+
+    const tile = document.createElement('span')
+    tile.className = `tile tile-sm ${libTintClass(item.kind)}`
+    tile.textContent = item.kind === 'image' ? '图' : item.kind === 'file' ? '件' : item.kind === 'text' ? '文' : '档'
+
+    const textBox = document.createElement('div')
+    textBox.className = 'lib-item-text'
+
+    const title = document.createElement('div')
+    title.className = 'lib-item-title'
+    title.title = item.title
+    title.textContent = `${item.pinned ? '★ ' : ''}${item.title}`
+
+    const meta = document.createElement('div')
+    meta.className = 'lib-item-meta tabular'
+    meta.textContent = `${libKindLabel(item.kind)} · ${formatBytes(item.raw_size)} · ${item.file_count} 文件`
+
+    textBox.appendChild(title)
+    textBox.appendChild(meta)
+    main.appendChild(tile)
+    main.appendChild(textBox)
+
+    const actions = document.createElement('div')
+    actions.className = 'lib-item-actions'
+
+    const injectBtn = document.createElement('button')
+    injectBtn.type = 'button'
+    injectBtn.className = 'btn btn-primary btn-sm'
+    injectBtn.textContent = '注入'
+    injectBtn.title = '按当前还原模式直接注入当前 AI 对话'
+    injectBtn.addEventListener('click', () => {
+      void handleLocalLibraryExport(item, 'inject', injectBtn)
+    })
+
+    const loadBtn = document.createElement('button')
+    loadBtn.type = 'button'
+    loadBtn.className = 'btn btn-secondary btn-sm'
+    loadBtn.textContent = '工作台'
+    loadBtn.title = '载入工作台预览与筛选文件'
+    loadBtn.addEventListener('click', () => {
+      void handleLocalLibraryExport(item, 'workbench', loadBtn)
+    })
+
+    actions.appendChild(injectBtn)
+    actions.appendChild(loadBtn)
+
+    row.appendChild(main)
+    row.appendChild(actions)
+    listEl.appendChild(row)
+  }
+}
+
+async function refreshLocalLibrary(silent = false): Promise<void> {
+  if (isDemoMode || libLoading) return
+  libLoading = true
+  try {
+    const statusRes = await sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({
+      type: 'bg:nativeStatus'
+    })
+    if (statusRes?.status) {
+      updateLibraryBridgeUi(statusRes.status)
+    }
+    if (!statusRes?.status?.connected) {
+      libItems = []
+      $('lib-count-label').textContent = '本地库记录 · 未连接'
+      $('lib-db-meta').textContent = '等待注册'
+      renderLocalLibraryList(statusRes?.status?.error)
+      return
+    }
+
+    const query = $<HTMLInputElement>('lib-search-input').value.trim()
+    const kind = $<HTMLSelectElement>('lib-kind-select').value || 'all'
+    const res = await sendRuntimeMessage<BgNativeListResponse>({
+      type: 'bg:nativeListItems',
+      kind,
+      query
+    })
+    if (!res?.ok) {
+      libItems = []
+      $('lib-count-label').textContent = '本地库读取失败'
+      renderLocalLibraryList(res?.error || '读取本地 relay.db 失败')
+      if (!silent && res?.error) setStatus(`❌ 本地库读取失败：${res.error}`)
+      return
+    }
+
+    libItems = res.items || []
+    $('lib-count-label').textContent = `本地库记录 · ${libItems.length} 条`
+    if (res.stats) {
+      $('lib-db-meta').textContent = `总计 ${res.stats.total_items} 条 · ${formatBytes(res.stats.total_stored_bytes)}`
+    }
+    renderLocalLibraryList()
+  } catch (err) {
+    libItems = []
+    renderLocalLibraryList(err instanceof Error ? err.message : String(err))
+  } finally {
+    libLoading = false
+  }
+}
+
+async function handleLocalLibraryExport(
+  item: NativeDbItemSummary,
+  intent: 'inject' | 'workbench',
+  btn: HTMLButtonElement
+): Promise<void> {
+  btn.disabled = true
+  setStatus(intent === 'inject' ? `正在从本地库读取并注入「${item.title}」…` : `正在将「${item.title}」载入工作台…`)
+  try {
+    const res = await sendRuntimeMessage<BgNativeExportResponse>({
+      type: 'bg:nativeExportItems',
+      itemIds: [item.id],
+      intent,
+      restoreMode: settings.restoreMode
+    })
+    if (!res?.ok) {
+      setStatus(`❌ 本地库操作失败：${res?.error || '未知错误'}`)
+      return
+    }
+
+    if (intent === 'inject') {
+      const inj = res.injectResult
+      if (inj?.ok) {
+        setStatus(
+          `✅ 已从本地库注入 ${inj.injectedCount ?? inj.attachmentCount ?? 1} 个附件 (${inj.summary || item.title})`
+        )
+      } else {
+        setStatus(`❌ 注入失败：${inj?.error || '当前标签页未接收附件'}`)
+      }
+      return
+    }
+
+    if (res.isPlainText) {
+      addPlainTextAsSingleWorkbenchFile(res.text || '')
+      activateTab('pack')
+      setStatus(`✅ 已将纯文本「${item.title}」载入工作台`)
+      return
+    }
+
+    let zipBytes: Uint8Array
+    if (res.zipBase64) {
+      zipBytes = base64ToBytes(res.zipBase64)
+    } else if (res.downloadToken && res.totalChunks) {
+      const parts: Uint8Array[] = []
+      let totalLen = 0
+      for (let i = 0; i < res.totalChunks; i++) {
+        const chunkRes = await sendRuntimeMessage<BgReadCompletedArchiveChunkResponse>({
+          type: 'bg:readCompletedArchiveChunk',
+          token: res.downloadToken,
+          chunkIndex: i
+        })
+        if (!chunkRes?.ok || !chunkRes.dataBase64) {
+          throw new Error(chunkRes?.error || `读取第 ${i + 1} 片失败`)
+        }
+        const raw = base64ToBytes(chunkRes.dataBase64)
+        parts.push(raw)
+        totalLen += raw.byteLength
+      }
+      zipBytes = new Uint8Array(totalLen)
+      let off = 0
+      for (const p of parts) {
+        zipBytes.set(p, off)
+        off += p.byteLength
+      }
+    } else {
+      throw new Error('未返回归档数据')
+    }
+
+    await loadZipBytesIntoWorkbench(zipBytes, res.archiveName || item.title)
+    activateTab('pack')
+  } catch (err) {
+    setStatus(`❌ 本地库导出失败：${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    btn.disabled = false
+  }
 }
 
 function setSwitchChecked(id: string, checked: boolean): void {
@@ -1339,9 +1594,50 @@ function bindEvents(): void {
     extApi?.runtime?.onMessage?.addListener?.((msg: SidepanelEvent) => {
       if (msg?.type === 'sp:pendingArchiveUpdated') {
         updateMultipartBanner(msg.pending ?? null)
+      } else if (msg?.type === 'sp:nativeDbChanged') {
+        if (libRefreshTimer !== null) clearTimeout(libRefreshTimer)
+        libRefreshTimer = setTimeout(() => {
+          libRefreshTimer = null
+          const libPanelActive = $('panel-library').classList.contains('active')
+          if (libPanelActive) {
+            void refreshLocalLibrary(true)
+          }
+        }, 300)
+      } else if (msg?.type === 'sp:nativePushResult') {
+        setStatus(msg.ok ? `✅ ${msg.summary}` : `❌ ${msg.summary}`)
       }
     })
   }
+
+  // Local SQLite Library Tab controls
+  $('btn-lib-refresh').addEventListener('click', () => void refreshLocalLibrary(false))
+  $('lib-kind-select').addEventListener('change', () => void refreshLocalLibrary(true))
+  $('lib-search-input').addEventListener('input', () => {
+    if (libSearchTimer !== null) clearTimeout(libSearchTimer)
+    libSearchTimer = setTimeout(() => {
+      libSearchTimer = null
+      void refreshLocalLibrary(true)
+    }, 220)
+  })
+  $('btn-copy-ext-id').addEventListener('click', async () => {
+    let extId = libExtensionId
+    if (!extId && !isDemoMode) {
+      try {
+        const res = await sendRuntimeMessage<{ ok: boolean; extensionId?: string }>({ type: 'bg:getExtensionId' })
+        extId = res?.extensionId || ''
+      } catch {}
+    }
+    if (!extId) {
+      setStatus('❌ 未获取到当前浏览器扩展 ID')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(extId)
+      setStatus(`✅ 已复制扩展 ID (${extId})，请粘贴到 clip-relay-reader.exe「浏览器桥接」页完成注册`)
+    } catch {
+      setStatus(`扩展 ID：${extId}`)
+    }
+  })
 
   // macOS Light / Dark / Auto theme controls with View Transitions (Style A circular reveal + crossfade)
   const themeToggleBtn = $('btn-theme-toggle')
@@ -1465,6 +1761,12 @@ async function boot(): Promise<void> {
   } else {
     renderFileList()
     await syncPendingArchiveFromBackground()
+    // Gently probe Native Messaging host in background so clip-relay-reader.exe lights up green when registered
+    void sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' })
+      .then((res) => {
+        if (res?.status) updateLibraryBridgeUi(res.status)
+      })
+      .catch(() => {})
   }
   updatePlainTextControls()
 }

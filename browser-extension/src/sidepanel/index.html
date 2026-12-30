@@ -85,6 +85,14 @@
               </svg>
               <span>全媒体工作台</span>
             </button>
+            <button class="nav-item tab" data-tab="library" type="button">
+              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                <ellipse cx="12" cy="5" rx="9" ry="3" />
+                <path d="M3 5v14a9 3 0 0 0 18 0V5" />
+                <path d="M3 12a9 3 0 0 0 18 0" />
+              </svg>
+              <span>本地库</span>
+            </button>
           </div>
           <div class="nav-group">
             <div class="nav-group-label">偏好设置</div>
@@ -339,7 +347,60 @@
             </div>
           </section>
 
-          <!-- Tab 2: macOS System Settings Grouped Preferences -->
+          <!-- Tab 2: Local Read-Only SQLite Library via Native Messaging -->
+          <section id="panel-library" class="tab-panel">
+            <div class="section-block">
+              <div class="group-header">
+                <span class="group-label">本地数据库直读（零端口 Native Messaging）</span>
+                <button id="btn-lib-refresh" class="link" type="button">刷新</button>
+              </div>
+              <div class="card card-padded stack-col">
+                <div class="row between center gap-sm">
+                  <div id="lib-bridge-pill" class="status-pill" data-state="idle">
+                    <span class="status-dot" aria-hidden="true"></span>
+                    <span id="lib-bridge-text">正在检测 clip-relay-reader.exe 桥接…</span>
+                  </div>
+                  <button
+                    id="btn-copy-ext-id"
+                    class="btn btn-secondary btn-sm"
+                    type="button"
+                    title="复制当前浏览器扩展 ID，粘贴到 clip-relay-reader.exe 浏览器桥接页一键注册"
+                  >
+                    复制扩展 ID
+                  </button>
+                </div>
+                <div id="lib-setup-hint" class="lib-hint hidden">
+                  打开 <code>clip-relay-reader.exe</code> →「浏览器桥接」→ 粘贴上方扩展 ID 并点「一键免管理员注册 (HKCU)」，即可零端口双向直读本地 <code>relay.db</code>。
+                </div>
+                <div class="row gap-sm">
+                  <input
+                    id="lib-search-input"
+                    class="input flex-1"
+                    type="search"
+                    placeholder="搜索本地 relay.db 标题、正文或归档路径…"
+                  />
+                  <select id="lib-kind-select" class="select lib-kind-select" aria-label="按类型筛选本地库">
+                    <option value="all">全部</option>
+                    <option value="archive">归档/代码</option>
+                    <option value="image">图片</option>
+                    <option value="file">文件</option>
+                    <option value="text">文本</option>
+                    <option value="pinned">置顶</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="group-header">
+                <span id="lib-count-label" class="group-label">本地库记录 · 0 条</span>
+                <span id="lib-db-meta" class="muted tabular">只读短连接</span>
+              </div>
+              <div id="lib-item-list" class="card file-list"></div>
+            </div>
+          </section>
+
+          <!-- Tab 3: macOS System Settings Grouped Preferences -->
           <section id="panel-settings" class="tab-panel">
             <div class="section-block">
               <div class="group-header">

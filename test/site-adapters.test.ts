@@ -286,7 +286,7 @@ describe('Manifest-to-Registry Coverage & Parity', () => {
     }
   })
 
-  it('lists Claude, DeepSeek, and Perplexity in both manifest descriptions without adding permissions', () => {
+  it('lists Claude, DeepSeek, and Perplexity in both manifest descriptions with expected permissions', () => {
     for (const manifest of [chromeManifest, firefoxManifest]) {
       for (const name of ['Gemini', 'AI Studio', 'ChatGPT', 'Claude', 'DeepSeek', 'Perplexity', 'WorkBuddy']) {
         assert.ok(manifest.description.includes(name), `Manifest description missing "${name}"`)
@@ -299,7 +299,8 @@ describe('Manifest-to-Registry Coverage & Parity', () => {
       'activeTab',
       'contextMenus',
       'sidePanel',
-      'scripting'
+      'scripting',
+      'nativeMessaging'
     ])
     assert.deepEqual(firefoxManifest.permissions, [
       'clipboardRead',
@@ -307,7 +308,8 @@ describe('Manifest-to-Registry Coverage & Parity', () => {
       'storage',
       'activeTab',
       'contextMenus',
-      'scripting'
+      'scripting',
+      'nativeMessaging'
     ])
   })
 })

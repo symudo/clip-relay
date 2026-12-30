@@ -15,6 +15,8 @@ import {
 } from '../shared/browserApi'
 import {
   type BgArchiveInjectResult,
+  type BgNativeExportResponse,
+  type BgNativeListResponse,
   type BgPendingArchiveResponse,
   type BgPushArchivePartResponse,
   type BgReadCompletedArchiveChunkResponse,
@@ -26,8 +28,9 @@ import {
   type SerializedInjectFile,
   type SidepanelEvent
 } from '../shared/messages'
-import { type ExtensionSettings, loadSettings, saveSettings } from '../shared/settings'
+import { type ExtensionSettings, loadSettings, type RestoreMode, saveSettings } from '../shared/settings'
 import { ArchiveReassemblyStore } from './archiveReassemblyStore'
+import { type NativeExportHeader, NativeReaderBridge } from './nativeBridge'
 
 const archiveStore = new ArchiveReassemblyStore()
 
@@ -47,8 +50,7 @@ function pruneCompletedWorkbenchBuffers(now = Date.now()): void {
   }
 }
 
-function broadcastPendingArchive(pending: PendingArchiveSummary | null): void {
-  const event: SidepanelEvent = { type: 'sp:pendingArchiveUpdated', pending }
+function broadcastSidepanelEvent(event: SidepanelEvent): void {
   try {
     if (isFirefoxRuntime()) {
       Promise.resolve(extApi.runtime?.sendMessage?.(event)).catch(() => {})
@@ -59,6 +61,94 @@ function broadcastPendingArchive(pending: PendingArchiveSummary | null): void {
     })
   } catch {}
 }
+
+function broadcastPendingArchive(pending: PendingArchiveSummary | null): void {
+  broadcastSidepanelEvent({ type: 'sp:pendingArchiveUpdated', pending })
+}
+
+async function restoreNativePayloadAndInject(
+  header: NativeExportHeader,
+  bytes: Uint8Array,
+  options: { restoreMode?: RestoreMode; tabId?: number } = {}
+): Promise<BgArchiveInjectResult> {
+  const settings = await loadSettings()
+  const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+  const target = await resolveQuickInjectTargetTab(options.tabId)
+
+  if (header.isPlainText) {
+    const text = new TextDecoder().decode(bytes)
+    const { fileName } = makeTextFileName(
+      text,
+      header.archiveName || '',
+      settings.defaultTextExt,
+      settings.smartFileName
+    )
+    const attachments = splitPlainTextAttachment(text, fileName, maxAttachmentBytes)
+    const totalBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
+    const delivered = await deliverAttachmentsToTab(
+      target.id,
+      attachments,
+      attachments.length > 1 ? `Reader (${attachments.length} parts)` : 'Reader',
+      target.url
+    )
+    return {
+      ok: delivered.ok,
+      siteId: delivered.siteId,
+      strategy: delivered.strategy,
+      injectedCount: delivered.injectedCount ?? attachments.length,
+      failedCount: delivered.failedCount,
+      summary: attachments.length > 1 ? `${fileName} (${attachments.length} 份拆分)` : fileName,
+      totalBytes,
+      attachmentCount: attachments.length,
+      error: delivered.error
+    }
+  }
+
+  const mode: RestoreMode =
+    options.restoreMode ??
+    (header.restoreMode === 'zip' || header.restoreMode === 'hybrid_md' ? header.restoreMode : settings.restoreMode)
+  const restored = await restoreZipBytesToAttachments(
+    bytes,
+    header.archiveName || 'relay.zip',
+    mode,
+    settings.excludeSensitiveByDefault,
+    '',
+    { maxAttachmentBytes }
+  )
+  const totalBytes = restored.attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
+  const delivered = await deliverAttachmentsToTab(target.id, restored.attachments, restored.summary, target.url)
+  return {
+    ok: delivered.ok,
+    siteId: delivered.siteId,
+    strategy: delivered.strategy,
+    injectedCount: delivered.injectedCount ?? restored.attachments.length,
+    failedCount: delivered.failedCount,
+    summary: restored.summary,
+    totalBytes,
+    attachmentCount: restored.attachments.length,
+    error: delivered.error
+  }
+}
+
+const nativeBridge = new NativeReaderBridge({
+  onDbChanged: (dbPath, revision) => {
+    broadcastSidepanelEvent({ type: 'sp:nativeDbChanged', dbPath, revision })
+  },
+  onPushPayload: async (header, bytes) => {
+    try {
+      const injectResult = await restoreNativePayloadAndInject(header, bytes)
+      const summary = injectResult.ok
+        ? `已注入 ${injectResult.injectedCount ?? injectResult.attachmentCount ?? 1} 个附件到当前 AI 对话 (${injectResult.summary || header.archiveName})`
+        : `注入失败：${injectResult.error || '当前标签页未接收附件'}`
+      broadcastSidepanelEvent({ type: 'sp:nativePushResult', ok: injectResult.ok, summary })
+      return { ok: injectResult.ok, summary }
+    } catch (err) {
+      const summary = `注入失败：${err instanceof Error ? err.message : String(err)}`
+      broadcastSidepanelEvent({ type: 'sp:nativePushResult', ok: false, summary })
+      return { ok: false, summary }
+    }
+  }
+})
 
 function describeRestrictedPage(url?: string): string | null {
   if (!url) return null
@@ -480,6 +570,108 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
         totalChunks
       }
       return res
+    }
+
+    case 'bg:nativeStatus': {
+      const extensionId = typeof extApi?.runtime?.id === 'string' ? extApi.runtime.id : ''
+      const status = await nativeBridge.getStatus(extensionId)
+      return { ok: true, status }
+    }
+
+    case 'bg:getExtensionId': {
+      const extensionId = typeof extApi?.runtime?.id === 'string' ? extApi.runtime.id : ''
+      return { ok: true, extensionId }
+    }
+
+    case 'bg:nativeListItems': {
+      try {
+        const res = await nativeBridge.listOrSearchItems(msg.kind || 'all', msg.query || '')
+        const out: BgNativeListResponse = {
+          ok: true,
+          connected: true,
+          dbPath: res.dbPath,
+          items: res.items,
+          stats: res.stats
+        }
+        return out
+      } catch (err) {
+        const out: BgNativeListResponse = {
+          ok: false,
+          connected: false,
+          items: [],
+          error: err instanceof Error ? err.message : String(err)
+        }
+        return out
+      }
+    }
+
+    case 'bg:nativeExportItems': {
+      try {
+        const { header, bytes } = await nativeBridge.exportItems(msg.itemIds, msg.restoreMode)
+        if (msg.intent === 'inject') {
+          const injectResult = await restoreNativePayloadAndInject(header, bytes, {
+            restoreMode: msg.restoreMode,
+            tabId: msg.tabId
+          })
+          const out: BgNativeExportResponse = {
+            ok: injectResult.ok,
+            intent: 'inject',
+            archiveName: header.archiveName,
+            isPlainText: header.isPlainText,
+            totalBytes: bytes.byteLength,
+            injectResult,
+            error: injectResult.error
+          }
+          return out
+        }
+
+        if (header.isPlainText) {
+          const out: BgNativeExportResponse = {
+            ok: true,
+            intent: 'workbench',
+            archiveName: header.archiveName,
+            isPlainText: true,
+            text: new TextDecoder().decode(bytes),
+            totalBytes: bytes.byteLength
+          }
+          return out
+        }
+
+        const totalBytes = bytes.byteLength
+        if (totalBytes <= DIRECT_IPC_MAX_RAW_BYTES) {
+          const out: BgNativeExportResponse = {
+            ok: true,
+            intent: 'workbench',
+            archiveName: header.archiveName,
+            isPlainText: false,
+            zipBase64: bytesToBase64(bytes),
+            totalBytes
+          }
+          return out
+        }
+
+        pruneCompletedWorkbenchBuffers()
+        const downloadToken = `nm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+        completedWorkbenchBuffers.set(downloadToken, { bytes, createdAt: Date.now() })
+        const totalChunks = Math.max(1, Math.ceil(totalBytes / IPC_CHUNK_RAW_BYTES))
+        const out: BgNativeExportResponse = {
+          ok: true,
+          intent: 'workbench',
+          archiveName: header.archiveName,
+          isPlainText: false,
+          downloadToken,
+          totalChunks,
+          totalBytes
+        }
+        return out
+      } catch (err) {
+        const out: BgNativeExportResponse = {
+          ok: false,
+          intent: msg.intent,
+          error: err instanceof Error ? err.message : String(err)
+        }
+        return out
+      }
     }
 
     case 'bg:getSettings':

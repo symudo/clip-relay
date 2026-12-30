@@ -30,8 +30,8 @@
 ## 仓库目录
 
 - `protocol/` — `CR-ARCHIVE-V1` 协议规范（[SPEC.md](protocol/SPEC.md)）、TypeScript 编解码与纯内存 ZIP 读写库、跨语言（Rust / TypeScript / Kotlin）黄金测试向量
-- `relay-app/` — Rust Cargo Workspace：共享核心 `crates/relay-core` + CPUI 极致性能桌面端 `crates/relay-cpui`（`clip-relay.exe`）
-- `browser-extension/` — Chrome / Edge / Brave / Firefox 一体化 MV3 浏览器扩展
+- `relay-app/` — Rust Cargo Workspace：共享核心 `crates/relay-core` + CPUI 主力桌面中转站 `crates/relay-cpui`（`clip-relay.exe`）+ macOS 风格独立只读数据库查看与 Native Messaging 浏览器桥接伴侣 `crates/relay-reader`（`clip-relay-reader.exe`，严格只读短连接、零网络端口、支持一键 HKCU 注册与 `--quit` 优雅退出）
+- `browser-extension/` — Chrome / Edge / Brave / Firefox 一体化 MV3 浏览器扩展（含全媒体工作台、Native Messaging「本地库」直读与设置）
 - `ide-plugins/vscode/` — VS Code 插件（纯文本 Markdown 复制 + 完整含图/二进制归档复制 + 混合暂存栈）
 - `ide-plugins/jetbrains/` — JetBrains 全系列 IDE 插件（IDEA / WebStorm / PyCharm / GoLand 等）
 
@@ -46,5 +46,5 @@ pnpm install
 pnpm run test:all                  # 运行 TypeScript (协议/扩展/VS Code) + Rust 集成/性能/跨语言测试
 pnpm run build:all -- --production # 构建 Chrome/Firefox 扩展与 VS Code 插件
 cd ide-plugins/jetbrains && ./gradlew test buildPlugin
-cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay
+cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-reader
 ```

@@ -197,7 +197,7 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.deepEqual(buildChannelOrder('auto', ['paste', 'input', 'drop'], 'input'), ['input', 'paste', 'drop'])
   })
 
-  it('validates Chrome & Firefox manifests have clipboardRead/Write and NO nativeMessaging', () => {
+  it('validates Chrome & Firefox manifests have clipboardRead/Write and nativeMessaging permissions', () => {
     const chrome = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/manifests/manifest.chrome.json'), 'utf8')
     )
@@ -208,7 +208,7 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
       assert.equal(m.manifest_version, 3)
       assert.ok(m.permissions.includes('clipboardRead'))
       assert.ok(m.permissions.includes('clipboardWrite'))
-      assert.ok(!m.permissions.includes('nativeMessaging'))
+      assert.ok(m.permissions.includes('nativeMessaging'))
       assert.ok(Array.isArray(m.host_permissions) && m.host_permissions.includes('https://*/*'))
       assert.ok(m.host_permissions.includes('http://*/*'))
       const matches: string[] = m.content_scripts[0].matches
@@ -1693,14 +1693,14 @@ describe('Background IndexedDB Multipart Reassembly & Unified Sidepanel', () => 
     assert.equal(backend.getPartCount(), 0)
   })
 
-  it('unifies sidepanel into Workbench and Settings tabs without duplicate controls or local reassemblers', () => {
+  it('unifies sidepanel into Workbench, Local Library, and Settings tabs without duplicate controls or local reassemblers', () => {
     const html = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html'), 'utf8')
     const contentTs = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/content/index.ts'), 'utf8')
     const sidepanelTs = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts'), 'utf8')
 
-    // Exactly two top-level tabs: pack (Workbench) and settings
+    // Three top-level tabs: pack (Workbench), library (Local SQLite Reader), and settings
     const tabMatches = [...html.matchAll(/data-tab="([^"]+)"/g)].map((m) => m[1])
-    assert.deepEqual(tabMatches, ['pack', 'settings'])
+    assert.deepEqual(tabMatches, ['pack', 'library', 'settings'])
 
     // #bc-paste-wrap collapsed by default behind toggle
     assert.match(html, /id="bc-paste-wrap"\s+class="[^"]*\bhidden\b[^"]*"/)

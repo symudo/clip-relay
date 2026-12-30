@@ -1,0 +1,3405 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod native_host;
+mod pipe;
+mod register;
+mod theme;
+mod tree;
+mod watcher;
+
+use chrono::{Local, TimeZone};
+use config::{parse_chrome_extension_ids, ReaderConfig};
+use cpui::{
+    App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Locale, Options, Shortcut,
+    Style, Ui, Waker, Window,
+};
+use pipe::{GuiToHostMessage, PipeServer, PipeServerEvent, PIPE_NAME};
+use register::{
+    inspect_registration_status, register_native_host, unregister_native_host, RegistrationStatus,
+    FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME,
+};
+use relay_core::clipboard::{write_clipboard_png_as_image, write_clipboard_text};
+use relay_core::ingest::{
+    build_outbound_payload_from_loaded, load_entry_preview_from_bytes, save_item_bytes_to_disk,
+    LoadedRelayItem,
+};
+use relay_core::ipc::{
+    parse_cli_action_from, signal_graceful_quit_named, spawn_quit_listener_named, CliAction,
+    QuitSignalGuard,
+};
+use relay_core::protocol::{
+    format_bytes, is_image_path, sanitize_suggested_filename, ArchiveEntryMeta,
+};
+use relay_core::storage::{default_db_path, ItemKind, RelayDb, RelayItemSummary, StorageStats};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use theme::{appearance_from_mode, macos_dark_for, macos_light_for, FontScalePreset, MacPalette};
+use tree::{build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind};
+use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+const READER_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_ReaderQuit_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReaderLaunchMode {
+    QuitRunning,
+    NativeHost,
+    Gui(Option<PathBuf>),
+}
+
+fn parse_launch_mode_from<I, S>(args: I) -> ReaderLaunchMode
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
+    if parse_cli_action_from(&collected) == CliAction::QuitRunning {
+        return ReaderLaunchMode::QuitRunning;
+    }
+    for arg in collected.iter().skip(1) {
+        let lower = arg.trim().to_ascii_lowercase();
+        if lower == "--native-host"
+            || lower.starts_with("chrome-extension://")
+            || lower.starts_with("moz-extension://")
+            || lower.contains("io.cliprelay.reader")
+            || lower == FIREFOX_EXTENSION_ID
+        {
+            return ReaderLaunchMode::NativeHost;
+        }
+    }
+    for arg in collected.iter().skip(1) {
+        let trimmed = arg.trim().trim_matches('"');
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let p = PathBuf::from(trimmed);
+        let ext_ok = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "db" | "sqlite" | "sqlite3"))
+            .unwrap_or(false);
+        if ext_ok || p.exists() {
+            return ReaderLaunchMode::Gui(Some(p));
+        }
+    }
+    ReaderLaunchMode::Gui(None)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavSection {
+    Overview,
+    AllItems,
+    Archives,
+    MediaFiles,
+    TextPinned,
+    Bridge,
+    Preferences,
+}
+
+impl NavSection {
+    fn is_item_view(self) -> bool {
+        matches!(
+            self,
+            Self::AllItems | Self::Archives | Self::MediaFiles | Self::TextPinned
+        )
+    }
+
+    fn matches_item(self, item: &RelayItemSummary) -> bool {
+        match self {
+            Self::Archives => matches!(item.kind, ItemKind::Archive | ItemKind::Code),
+            Self::MediaFiles => matches!(item.kind, ItemKind::Image | ItemKind::File),
+            Self::TextPinned => item.kind == ItemKind::Text || item.pinned,
+            _ => true,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "概览",
+            Self::AllItems => "全部条目",
+            Self::Archives => "归档与代码",
+            Self::MediaFiles => "图片与文件",
+            Self::TextPinned => "文本与置顶",
+            Self::Bridge => "浏览器桥接",
+            Self::Preferences => "偏好设置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeChoice {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeChoice {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn to_appearance(self) -> Appearance {
+        match self {
+            Self::System => Appearance::System,
+            Self::Light => Appearance::Light,
+            Self::Dark => Appearance::Dark,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ItemDetail {
+    manifest: Vec<ArchiveEntryMeta>,
+    default_unchecked: Vec<String>,
+}
+
+struct PreviewLoaded {
+    seq: u64,
+    item_id: String,
+    entry_path: String,
+    is_image: bool,
+    is_binary: bool,
+    truncated: bool,
+    lang: String,
+    mime: String,
+    text: String,
+    bitmap: Option<Bitmap>,
+    byte_len: usize,
+}
+
+struct MultipartState {
+    archive_name: String,
+    parts: Vec<String>,
+    copied_parts: HashSet<usize>,
+    last_copied_idx: usize,
+}
+
+struct PendingToast {
+    text: String,
+    is_error: bool,
+}
+
+enum ReaderEvent {
+    SnapshotLoaded {
+        db_path: PathBuf,
+        items: Vec<RelayItemSummary>,
+        stats: StorageStats,
+        fingerprint: DbFingerprint,
+        broadcast_to_browser: bool,
+        silent: bool,
+    },
+    SnapshotFailed {
+        db_path: PathBuf,
+        error: String,
+    },
+    ItemDetailLoaded {
+        seq: u64,
+        item_id: String,
+        detail: ItemDetail,
+    },
+    PreviewLoaded(PreviewLoaded),
+    SearchMatched {
+        seq: u64,
+        query: String,
+        matched_ids: Vec<String>,
+    },
+    ExportCopied {
+        archive_name: String,
+        parts: Vec<String>,
+        is_plain_text: bool,
+        file_count: usize,
+        media_count: usize,
+    },
+    Status {
+        text: String,
+        is_error: bool,
+        toast: bool,
+    },
+    PipeClientsChanged(usize),
+    PushAck {
+        ok: bool,
+        summary: String,
+    },
+}
+
+fn wake_ui(waker: &Option<Waker>) {
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+fn send_ev(tx: &Sender<ReaderEvent>, waker: &Option<Waker>, ev: ReaderEvent) {
+    let _ = tx.send(ev);
+    wake_ui(waker);
+}
+
+fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<Bitmap> {
+    if let Ok(bmp) = Bitmap::from_png(bytes) {
+        return Some(bmp);
+    }
+    if let Ok(bmp) = Bitmap::from_jpeg(bytes) {
+        return Some(bmp);
+    }
+    if let Ok(bmp) = Bitmap::from_webp(bytes) {
+        return Some(bmp);
+    }
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Bitmap::from_rgba(w, h, rgba.into_raw())
+}
+
+struct ClipRelayReaderApp {
+    config: ReaderConfig,
+    db_path: PathBuf,
+    shared_watch_path: Arc<Mutex<PathBuf>>,
+    auto_refresh_flag: Arc<AtomicBool>,
+    tx: Sender<ReaderEvent>,
+    rx: Receiver<ReaderEvent>,
+    waker: Option<Waker>,
+    shared_waker: Arc<Mutex<Option<Waker>>>,
+    quit_requested: Arc<AtomicBool>,
+    _quit_guard: Option<QuitSignalGuard>,
+    _watcher_guard: Option<DbWatcherGuard>,
+    pipe_server: Option<Arc<PipeServer>>,
+    bg_started: bool,
+
+    // Read-only DB snapshot & state
+    items: Vec<RelayItemSummary>,
+    stats: StorageStats,
+    last_fingerprint: DbFingerprint,
+    db_revision: u64,
+    db_error: Option<String>,
+    last_refresh_at: Option<String>,
+    last_focus_check: Instant,
+
+    // Navigation & Theme
+    nav: NavSection,
+    theme_choice: ThemeChoice,
+    font_scale: FontScalePreset,
+    pending_appearance: Option<Appearance>,
+    pending_font_scale: Option<FontScalePreset>,
+    app_logo: Option<Bitmap>,
+    latest_normal_size: Option<(f32, f32)>,
+
+    // Item browsing, temporary filter & preview
+    selected_id: Option<String>,
+    checked_ids: HashSet<String>,
+    search_query: String,
+    last_dispatched_search: String,
+    search_seq: u64,
+    search_match_ids: Option<HashSet<String>>,
+    detail_cache: HashMap<String, ItemDetail>,
+    detail_seq: u64,
+    detail_loading_id: Option<String>,
+    // Session-only temporary unchecked overrides (NEVER persisted to relay.db)
+    temp_unchecked_overrides: HashMap<String, Vec<String>>,
+    tree_filter: String,
+    collapsed_dirs: HashSet<String>,
+    tree_cache_sig: (String, String, u64),
+    tree_version: u64,
+    cached_tree_rows: Vec<FlatTreeRow>,
+    preview_seq: u64,
+    active_preview: Option<PreviewLoaded>,
+    image_actual_size: bool,
+    preview_word_wrap: bool,
+
+    // Bridge & Registration UI state
+    bridge_clients: usize,
+    reg_status: RegistrationStatus,
+    chrome_ids_input: String,
+    chunk_size_mb_input: u32,
+
+    // Feedback & transfers
+    multipart: Option<MultipartState>,
+    status_text: String,
+    status_is_error: bool,
+    busy_count: usize,
+    pending_toasts: Vec<PendingToast>,
+    pending_save_item_id: Option<String>,
+    focus_search_requested: bool,
+}
+
+impl ClipRelayReaderApp {
+    fn new(config: ReaderConfig, override_db: Option<PathBuf>) -> Self {
+        let db_path = override_db.unwrap_or_else(|| config.resolved_db_path());
+        let shared_watch_path = Arc::new(Mutex::new(db_path.clone()));
+        let auto_refresh_flag = Arc::new(AtomicBool::new(config.auto_refresh));
+        let (tx, rx) = mpsc::channel();
+
+        let (items, stats, last_fingerprint, db_error, last_refresh_at) =
+            match read_db_snapshot(&db_path) {
+                Ok(snap) => (
+                    snap.items,
+                    snap.stats,
+                    snap.fingerprint,
+                    None,
+                    Some(Local::now().format("%H:%M:%S").to_string()),
+                ),
+                Err(err) => (
+                    Vec::new(),
+                    StorageStats::default(),
+                    fingerprint_db(&db_path),
+                    Some(err),
+                    None,
+                ),
+            };
+
+        let selected_id = items.first().map(|it| it.id.clone());
+        let theme_choice = ThemeChoice::from_str(&config.theme_mode);
+        let font_scale = FontScalePreset::from_str(&config.font_scale_preset);
+        let chrome_ids_input = config.chrome_extension_ids.join("\n");
+        let chunk_size_mb_input = config.chunk_size_mb.min(5000) as u32;
+        let preview_word_wrap = config.preview_word_wrap;
+        let current_exe = std::env::current_exe().unwrap_or_default();
+        let reg_status = inspect_registration_status(&current_exe);
+
+        Self {
+            config,
+            db_path,
+            shared_watch_path,
+            auto_refresh_flag,
+            tx,
+            rx,
+            waker: None,
+            shared_waker: Arc::new(Mutex::new(None)),
+            quit_requested: Arc::new(AtomicBool::new(false)),
+            _quit_guard: None,
+            _watcher_guard: None,
+            pipe_server: None,
+            bg_started: false,
+            items,
+            stats,
+            last_fingerprint,
+            db_revision: 1,
+            db_error,
+            last_refresh_at,
+            last_focus_check: Instant::now(),
+            nav: NavSection::Overview,
+            theme_choice,
+            font_scale,
+            pending_appearance: None,
+            pending_font_scale: None,
+            app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
+            latest_normal_size: None,
+            selected_id,
+            checked_ids: HashSet::new(),
+            search_query: String::new(),
+            last_dispatched_search: String::new(),
+            search_seq: 0,
+            search_match_ids: None,
+            detail_cache: HashMap::new(),
+            detail_seq: 0,
+            detail_loading_id: None,
+            temp_unchecked_overrides: HashMap::new(),
+            tree_filter: String::new(),
+            collapsed_dirs: HashSet::new(),
+            tree_cache_sig: (String::new(), String::new(), 0),
+            tree_version: 1,
+            cached_tree_rows: Vec::new(),
+            preview_seq: 0,
+            active_preview: None,
+            image_actual_size: false,
+            preview_word_wrap,
+            bridge_clients: 0,
+            reg_status,
+            chrome_ids_input,
+            chunk_size_mb_input,
+            multipart: None,
+            status_text: "严格只读短连接模式 · 绝不写入或锁定主库 relay.db".to_string(),
+            status_is_error: false,
+            busy_count: 0,
+            pending_toasts: Vec::new(),
+            pending_save_item_id: None,
+            focus_search_requested: false,
+        }
+    }
+
+    fn register_waker(&mut self, waker: Waker) {
+        if self.waker.is_none() {
+            if let Ok(mut slot) = self.shared_waker.lock() {
+                *slot = Some(waker.clone());
+            }
+            self.waker = Some(waker);
+        }
+    }
+
+    fn ensure_background_services(&mut self) {
+        if self.bg_started {
+            return;
+        }
+        self.bg_started = true;
+
+        // 1. Start Named Pipe server for zero-port Native Messaging bridge
+        let tx_pipe = self.tx.clone();
+        let waker_pipe = Arc::clone(&self.shared_waker);
+        let server = Arc::new(PipeServer::start(move |ev| {
+            let w = waker_pipe.lock().ok().and_then(|g| g.clone());
+            match ev {
+                PipeServerEvent::ClientsChanged(cnt) => {
+                    send_ev(&tx_pipe, &w, ReaderEvent::PipeClientsChanged(cnt));
+                }
+                PipeServerEvent::PushAck { ok, summary, .. } => {
+                    send_ev(&tx_pipe, &w, ReaderEvent::PushAck { ok, summary });
+                }
+            }
+        }));
+        self.bridge_clients = server.connected_count();
+        self.pipe_server = Some(server);
+
+        // 2. Start directory watcher + 2s stat fallback
+        let tx_watch = self.tx.clone();
+        let waker_watch = Arc::clone(&self.shared_waker);
+        let guard = spawn_db_watcher(
+            Arc::clone(&self.shared_watch_path),
+            Arc::clone(&self.auto_refresh_flag),
+            move |path, _fp| {
+                let w = waker_watch.lock().ok().and_then(|g| g.clone());
+                match read_db_snapshot(&path) {
+                    Ok(snap) => send_ev(
+                        &tx_watch,
+                        &w,
+                        ReaderEvent::SnapshotLoaded {
+                            db_path: path,
+                            items: snap.items,
+                            stats: snap.stats,
+                            fingerprint: snap.fingerprint,
+                            broadcast_to_browser: true,
+                            silent: true,
+                        },
+                    ),
+                    Err(error) => send_ev(
+                        &tx_watch,
+                        &w,
+                        ReaderEvent::SnapshotFailed {
+                            db_path: path,
+                            error,
+                        },
+                    ),
+                }
+            },
+        );
+        self._watcher_guard = Some(guard);
+    }
+
+    fn save_config(&mut self) {
+        self.config.theme_mode = self.theme_choice.as_str().to_string();
+        self.config.font_scale_preset = self.font_scale.as_str().to_string();
+        self.config.auto_refresh = self.auto_refresh_flag.load(Ordering::Relaxed);
+        self.config.chunk_size_mb = self.chunk_size_mb_input.min(5000) as usize;
+        self.config.preview_word_wrap = self.preview_word_wrap;
+        if let Some((w, h)) = self.latest_normal_size {
+            self.config.window_width = w;
+            self.config.window_height = h;
+        }
+        let _ = self.config.save();
+    }
+
+    fn switch_db_path(&mut self, next_path: PathBuf, persist_custom: bool) {
+        self.db_path = next_path.clone();
+        if let Ok(mut g) = self.shared_watch_path.lock() {
+            *g = next_path.clone();
+        }
+        self.config.db_path = if persist_custom {
+            Some(next_path.to_string_lossy().into_owned())
+        } else {
+            None
+        };
+        self.save_config();
+        self.detail_cache.clear();
+        self.temp_unchecked_overrides.clear();
+        self.checked_ids.clear();
+        self.active_preview = None;
+        self.selected_id = None;
+        self.search_match_ids = None;
+        self.last_dispatched_search.clear();
+        self.trigger_refresh(false);
+    }
+
+    fn trigger_refresh(&mut self, silent: bool) {
+        let path = self.db_path.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        if !silent {
+            self.busy_count += 1;
+        }
+        std::thread::spawn(move || match read_db_snapshot(&path) {
+            Ok(snap) => send_ev(
+                &tx,
+                &waker,
+                ReaderEvent::SnapshotLoaded {
+                    db_path: path,
+                    items: snap.items,
+                    stats: snap.stats,
+                    fingerprint: snap.fingerprint,
+                    broadcast_to_browser: !silent,
+                    silent,
+                },
+            ),
+            Err(error) => send_ev(
+                &tx,
+                &waker,
+                ReaderEvent::SnapshotFailed {
+                    db_path: path,
+                    error,
+                },
+            ),
+        });
+    }
+
+    fn effective_unchecked_for(&self, item_id: &str) -> Vec<String> {
+        if let Some(ov) = self.temp_unchecked_overrides.get(item_id) {
+            return ov.clone();
+        }
+        self.detail_cache
+            .get(item_id)
+            .map(|d| d.default_unchecked.clone())
+            .unwrap_or_default()
+    }
+
+    fn select_item(&mut self, item_id: String) {
+        if self.selected_id.as_deref() == Some(item_id.as_str())
+            && self.detail_cache.contains_key(&item_id)
+        {
+            return;
+        }
+        self.selected_id = Some(item_id.clone());
+        self.tree_filter.clear();
+        self.collapsed_dirs.clear();
+        self.tree_version = self.tree_version.wrapping_add(1);
+        self.active_preview = None;
+        self.load_item_detail_async(item_id);
+    }
+
+    fn load_item_detail_async(&mut self, item_id: String) {
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+        let seq = self.detail_seq;
+        self.detail_loading_id = Some(item_id.clone());
+        let db_path = self.db_path.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+
+        std::thread::spawn(move || {
+            let res = RelayDb::with_read_only_retry(&db_path, |db| db.get_item_meta(&item_id));
+            match res {
+                Ok(Some(meta)) => {
+                    let detail = ItemDetail {
+                        manifest: meta.manifest,
+                        default_unchecked: meta.unchecked_paths,
+                    };
+                    send_ev(
+                        &tx,
+                        &waker,
+                        ReaderEvent::ItemDetailLoaded {
+                            seq,
+                            item_id,
+                            detail,
+                        },
+                    );
+                }
+                Ok(None) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: "该条目已不在当前数据库中，请刷新".to_string(),
+                        is_error: true,
+                        toast: false,
+                    },
+                ),
+                Err(err) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: format!("读取详情失败: {err}"),
+                        is_error: true,
+                        toast: false,
+                    },
+                ),
+            }
+        });
+    }
+
+    fn load_preview_async(&mut self, item_id: String, entry_path: String) {
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        let seq = self.preview_seq;
+        let db_path = self.db_path.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+
+        std::thread::spawn(move || {
+            let res = RelayDb::with_read_only_retry(&db_path, |db| {
+                let meta = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "条目不存在".to_string())?;
+                let raw = db.get_item_bytes(&item_id)?;
+                Ok((meta, raw))
+            });
+            match res {
+                Ok((meta, raw)) => match load_entry_preview_from_bytes(&meta, raw, &entry_path) {
+                    Ok(data) => {
+                        let byte_len = data.bytes.len();
+                        let bitmap = if data.is_image {
+                            decode_bitmap_from_bytes(&data.bytes)
+                        } else {
+                            None
+                        };
+                        let text = if !data.is_image && !data.is_binary {
+                            String::from_utf8_lossy(&data.bytes).into_owned()
+                        } else {
+                            String::new()
+                        };
+                        send_ev(
+                            &tx,
+                            &waker,
+                            ReaderEvent::PreviewLoaded(PreviewLoaded {
+                                seq,
+                                item_id,
+                                entry_path,
+                                is_image: data.is_image,
+                                is_binary: data.is_binary,
+                                truncated: data.truncated,
+                                lang: data.lang,
+                                mime: data.mime,
+                                text,
+                                bitmap,
+                                byte_len,
+                            }),
+                        );
+                    }
+                    Err(err) => send_ev(
+                        &tx,
+                        &waker,
+                        ReaderEvent::Status {
+                            text: format!("预览失败: {err}"),
+                            is_error: true,
+                            toast: false,
+                        },
+                    ),
+                },
+                Err(err) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: format!("读取预览数据失败: {err}"),
+                        is_error: true,
+                        toast: false,
+                    },
+                ),
+            }
+        });
+    }
+
+    fn sync_search_query(&mut self) {
+        let q = self.search_query.trim().to_string();
+        if q == self.last_dispatched_search {
+            return;
+        }
+        self.last_dispatched_search = q.clone();
+        self.search_seq = self.search_seq.wrapping_add(1);
+        let seq = self.search_seq;
+        if q.is_empty() {
+            self.search_match_ids = None;
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            if let Ok(ids) = RelayDb::with_read_only_retry(&db_path, |db| db.search_item_ids(&q)) {
+                send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::SearchMatched {
+                        seq,
+                        query: q,
+                        matched_ids: ids,
+                    },
+                );
+            }
+        });
+    }
+
+    fn target_item_ids(&self) -> Vec<String> {
+        if !self.checked_ids.is_empty() {
+            return self
+                .items
+                .iter()
+                .filter(|it| self.checked_ids.contains(&it.id))
+                .map(|it| it.id.clone())
+                .collect();
+        }
+        self.selected_id.iter().cloned().collect()
+    }
+
+    fn trigger_send_to_browser(&mut self) {
+        let ids = self.target_item_ids();
+        if ids.is_empty() {
+            self.push_toast("请先选中或勾选至少 1 条记录", true);
+            return;
+        }
+        let Some(server) = &self.pipe_server else {
+            self.push_toast("本地桥接服务尚未就绪", true);
+            return;
+        };
+        let mut overrides = HashMap::new();
+        for id in &ids {
+            if let Some(ov) = self.temp_unchecked_overrides.get(id) {
+                overrides.insert(id.clone(), ov.clone());
+            }
+        }
+        let transfer_id = format!(
+            "gui-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        );
+        let delivered = server.broadcast(&GuiToHostMessage::PushToBrowser {
+            transfer_id,
+            db_path: self.db_path.to_string_lossy().into_owned(),
+            item_ids: ids.clone(),
+            unchecked_overrides: overrides,
+            restore_mode: None,
+        });
+        if delivered == 0 {
+            self.push_toast(
+                "尚未检测到浏览器扩展在线：请先在「浏览器桥接」完成 HKCU 注册并打开扩展侧边栏",
+                true,
+            );
+            self.nav = NavSection::Bridge;
+        } else {
+            self.status_text = format!("已向浏览器扩展发送 {} 条记录，正在 512 KB 分片直注当前 AI 对话…", ids.len());
+            self.status_is_error = false;
+            self.push_toast("已发送至浏览器扩展，正在注入当前 AI 页面…", false);
+        }
+    }
+
+    fn trigger_copy_for_ai(&mut self) {
+        let ids = self.target_item_ids();
+        if ids.is_empty() {
+            self.push_toast("请先选中或勾选至少 1 条记录", true);
+            return;
+        }
+        self.busy_count += 1;
+        let db_path = self.db_path.clone();
+        let overrides = self.temp_unchecked_overrides.clone();
+        let chunk_bytes = (self.chunk_size_mb_input as usize).saturating_mul(1024 * 1024);
+        let max_archive_mb = self.config.max_archive_mb.max(500);
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+
+        std::thread::spawn(move || {
+            let loaded_res: Result<Vec<LoadedRelayItem>, String> =
+                RelayDb::with_read_only_retry(&db_path, |db| {
+                    let mut out = Vec::with_capacity(ids.len());
+                    for id in &ids {
+                        let mut meta = db
+                            .get_item_meta(id)?
+                            .ok_or_else(|| format!("记录已不存在: {id}"))?;
+                        if let Some(ov) = overrides.get(id) {
+                            meta.unchecked_paths = ov.clone();
+                        }
+                        let raw_bytes = db.get_item_bytes(id)?;
+                        out.push(LoadedRelayItem { meta, raw_bytes });
+                    }
+                    Ok(out)
+                });
+            let loaded = match loaded_res {
+                Ok(v) => v,
+                Err(err) => {
+                    send_ev(
+                        &tx,
+                        &waker,
+                        ReaderEvent::Status {
+                            text: format!("读取数据库失败: {err}"),
+                            is_error: true,
+                            toast: true,
+                        },
+                    );
+                    return;
+                }
+            };
+            match build_outbound_payload_from_loaded(loaded, chunk_bytes, max_archive_mb) {
+                Ok(payload) => {
+                    if let Some(first) = payload.parts.first() {
+                        if let Err(err) = write_clipboard_text(first) {
+                            send_ev(
+                                &tx,
+                                &waker,
+                                ReaderEvent::Status {
+                                    text: format!("写入剪贴板失败: {err}"),
+                                    is_error: true,
+                                    toast: true,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                    send_ev(
+                        &tx,
+                        &waker,
+                        ReaderEvent::ExportCopied {
+                            archive_name: payload.archive_name,
+                            parts: payload.parts,
+                            is_plain_text: payload.is_plain_text,
+                            file_count: payload.file_count,
+                            media_count: payload.media_count,
+                        },
+                    );
+                }
+                Err(err) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: err,
+                        is_error: true,
+                        toast: true,
+                    },
+                ),
+            }
+        });
+    }
+
+    fn trigger_copy_native(&mut self, item_id: String) {
+        let db_path = self.db_path.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.busy_count += 1;
+
+        std::thread::spawn(move || {
+            let res = RelayDb::with_read_only_retry(&db_path, |db| {
+                let meta = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "记录不存在".to_string())?;
+                let bytes = db.get_item_bytes(&item_id)?;
+                Ok((meta, bytes))
+            });
+            match res {
+                Ok((meta, bytes)) => {
+                    let copy_res = if meta.kind == ItemKind::Image {
+                        write_clipboard_png_as_image(&bytes)
+                            .map(|_| format!("已原生复制图片「{}」到剪贴板", meta.title))
+                    } else if meta.kind == ItemKind::Text {
+                        let s = String::from_utf8_lossy(&bytes);
+                        write_clipboard_text(&s)
+                            .map(|_| format!("已原生复制文本「{}」到剪贴板", meta.title))
+                    } else {
+                        Err("归档与二进制文件请使用「发送到浏览器」或「复制送入 AI」".to_string())
+                    };
+                    match copy_res {
+                        Ok(msg) => send_ev(
+                            &tx,
+                            &waker,
+                            ReaderEvent::Status {
+                                text: msg,
+                                is_error: false,
+                                toast: true,
+                            },
+                        ),
+                        Err(err) => send_ev(
+                            &tx,
+                            &waker,
+                            ReaderEvent::Status {
+                                text: err,
+                                is_error: true,
+                                toast: true,
+                            },
+                        ),
+                    }
+                }
+                Err(err) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: format!("读取记录失败: {err}"),
+                        is_error: true,
+                        toast: true,
+                    },
+                ),
+            }
+        });
+    }
+
+    fn trigger_save_item(&mut self, item_id: String, target: PathBuf) {
+        let db_path = self.db_path.clone();
+        let override_unchecked = self.temp_unchecked_overrides.get(&item_id).cloned();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.busy_count += 1;
+
+        std::thread::spawn(move || {
+            let res = RelayDb::with_read_only_retry(&db_path, |db| {
+                let mut meta = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "记录不存在".to_string())?;
+                if let Some(ov) = override_unchecked {
+                    meta.unchecked_paths = ov;
+                }
+                let raw = db.get_item_bytes(&item_id)?;
+                Ok((meta, raw))
+            });
+            match res {
+                Ok((meta, raw)) => match save_item_bytes_to_disk(&meta, raw, &target) {
+                    Ok(written) => send_ev(
+                        &tx,
+                        &waker,
+                        ReaderEvent::Status {
+                            text: format!(
+                                "已导出至 {} ({})",
+                                target.display(),
+                                format_bytes(written)
+                            ),
+                            is_error: false,
+                            toast: true,
+                        },
+                    ),
+                    Err(err) => send_ev(
+                        &tx,
+                        &waker,
+                        ReaderEvent::Status {
+                            text: err,
+                            is_error: true,
+                            toast: true,
+                        },
+                    ),
+                },
+                Err(err) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: format!("读取导出数据失败: {err}"),
+                        is_error: true,
+                        toast: true,
+                    },
+                ),
+            }
+        });
+    }
+
+    fn push_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        let s = text.into();
+        self.status_text = s.clone();
+        self.status_is_error = is_error;
+        self.pending_toasts.push(PendingToast { text: s, is_error });
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                ReaderEvent::SnapshotLoaded {
+                    db_path,
+                    items,
+                    stats,
+                    fingerprint,
+                    broadcast_to_browser,
+                    silent,
+                } => {
+                    if !silent {
+                        self.busy_count = self.busy_count.saturating_sub(1);
+                    }
+                    if db_path != self.db_path {
+                        continue;
+                    }
+                    self.items = items;
+                    self.stats = stats;
+                    self.last_fingerprint = fingerprint;
+                    self.db_error = None;
+                    self.db_revision = self.db_revision.wrapping_add(1);
+                    self.last_refresh_at = Some(Local::now().format("%H:%M:%S").to_string());
+
+                    let valid_ids: HashSet<&str> =
+                        self.items.iter().map(|i| i.id.as_str()).collect();
+                    self.checked_ids.retain(|id| valid_ids.contains(id.as_str()));
+                    self.detail_cache
+                        .retain(|id, _| valid_ids.contains(id.as_str()));
+                    self.temp_unchecked_overrides
+                        .retain(|id, _| valid_ids.contains(id.as_str()));
+
+                    if self
+                        .selected_id
+                        .as_deref()
+                        .map(|id| !valid_ids.contains(id))
+                        .unwrap_or(true)
+                    {
+                        self.selected_id = self.items.first().map(|i| i.id.clone());
+                        if let Some(sel) = self.selected_id.clone() {
+                            self.load_item_detail_async(sel);
+                        }
+                    }
+
+                    if !self.search_query.trim().is_empty() {
+                        self.last_dispatched_search.clear();
+                        self.sync_search_query();
+                    }
+
+                    if broadcast_to_browser {
+                        if let Some(server) = &self.pipe_server {
+                            server.broadcast(&GuiToHostMessage::DbChanged {
+                                db_path: self.db_path.to_string_lossy().into_owned(),
+                                revision: self.db_revision,
+                            });
+                        }
+                    }
+                    if !silent {
+                        self.status_text = format!(
+                            "已刷新只读数据库：{} 条记录，共 {}",
+                            self.stats.total_items,
+                            format_bytes(self.stats.total_raw_bytes)
+                        );
+                        self.status_is_error = false;
+                    }
+                }
+                ReaderEvent::SnapshotFailed { db_path, error } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if db_path != self.db_path {
+                        continue;
+                    }
+                    self.db_error = Some(error.clone());
+                    self.status_text = error;
+                    self.status_is_error = true;
+                }
+                ReaderEvent::ItemDetailLoaded {
+                    seq,
+                    item_id,
+                    detail,
+                } => {
+                    if seq != self.detail_seq {
+                        continue;
+                    }
+                    if self.detail_loading_id.as_deref() == Some(item_id.as_str()) {
+                        self.detail_loading_id = None;
+                    }
+                    let first_entry = detail
+                        .manifest
+                        .iter()
+                        .find(|m| !m.is_sensitive && !m.is_binary)
+                        .or_else(|| detail.manifest.first())
+                        .map(|m| m.path.clone());
+                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.tree_version = self.tree_version.wrapping_add(1);
+
+                    if self.selected_id.as_deref() == Some(item_id.as_str()) {
+                        let entry = first_entry.or_else(|| {
+                            self.items
+                                .iter()
+                                .find(|i| i.id == item_id)
+                                .map(|i| i.title.clone())
+                        });
+                        if let Some(ep) = entry {
+                            self.load_preview_async(item_id, ep);
+                        }
+                    }
+                }
+                ReaderEvent::PreviewLoaded(p) => {
+                    if p.seq == self.preview_seq {
+                        self.active_preview = Some(p);
+                    }
+                }
+                ReaderEvent::SearchMatched {
+                    seq,
+                    query,
+                    matched_ids,
+                } => {
+                    if seq == self.search_seq && query == self.search_query.trim() {
+                        self.search_match_ids = Some(matched_ids.into_iter().collect());
+                    }
+                }
+                ReaderEvent::ExportCopied {
+                    archive_name,
+                    parts,
+                    is_plain_text,
+                    file_count,
+                    media_count,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if parts.len() <= 1 {
+                        self.multipart = None;
+                        let msg = if is_plain_text {
+                            format!("已复制纯文本「{archive_name}」到剪贴板")
+                        } else {
+                            format!(
+                                "已复制「{archive_name}」({file_count} 文件 / {media_count} 媒体) 到剪贴板，去 AI 对话 Ctrl+V 即可"
+                            )
+                        };
+                        self.push_toast(msg, false);
+                    } else {
+                        let total = parts.len();
+                        let mut copied = HashSet::new();
+                        copied.insert(0);
+                        self.multipart = Some(MultipartState {
+                            archive_name: archive_name.clone(),
+                            parts,
+                            copied_parts: copied,
+                            last_copied_idx: 0,
+                        });
+                        self.push_toast(
+                            format!("大归档「{archive_name}」已拆为 {total} 片，第 1 片已写入剪贴板"),
+                            false,
+                        );
+                    }
+                }
+                ReaderEvent::Status {
+                    text,
+                    is_error,
+                    toast,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.status_text = text.clone();
+                    self.status_is_error = is_error;
+                    if toast {
+                        self.pending_toasts.push(PendingToast { text, is_error });
+                    }
+                }
+                ReaderEvent::PipeClientsChanged(cnt) => {
+                    self.bridge_clients = cnt;
+                }
+                ReaderEvent::PushAck { ok, summary } => {
+                    self.push_toast(summary, !ok);
+                }
+            }
+        }
+    }
+
+    fn filtered_items(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_lowercase();
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                if !self.nav.matches_item(it) {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                if let Some(ids) = &self.search_match_ids {
+                    return ids.contains(&it.id);
+                }
+                it.title.to_lowercase().contains(&q)
+                    || it.preview_text.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn count_for_nav(&self, nav: NavSection) -> usize {
+        self.items
+            .iter()
+            .filter(|it| nav.matches_item(it))
+            .count()
+    }
+
+    fn render_title_bar(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let is_dark = t.is_dark();
+        let maximized = ui.window_maximized();
+        let mut do_min = false;
+        let mut do_max = false;
+        let mut do_close = false;
+
+        ui.row()
+            .w_fill()
+            .h(50)
+            .pl(14)
+            .pr(8)
+            .gap(10)
+            .items_center()
+            .bg(pal.canvas_bg)
+            .drag_window()
+            .children(|ui| {
+                // Brand
+                ui.row().gap(8).items_center().children(|ui| {
+                    if let Some(logo) = &self.app_logo {
+                        ui.image(logo).size(22, 22);
+                    }
+                    ui.text("ClipRelay Reader")
+                        .text_size(t.font_size_heading)
+                        .font_semibold();
+                    ui.row()
+                        .px(7)
+                        .py(2)
+                        .rounded_sm()
+                        .bg(pal.tile_gray_bg)
+                        .children(|ui| {
+                            ui.text("只读")
+                                .text_sm()
+                                .font_medium()
+                                .text_color(pal.tile_gray_fg);
+                        });
+                });
+
+                ui.spacer();
+
+                // Browser bridge live status pill
+                let connected = self.bridge_clients > 0;
+                let pill_bg = if connected {
+                    pal.pill_ok_bg
+                } else {
+                    pal.pill_idle_bg
+                };
+                let pill_border = if connected {
+                    pal.pill_ok_border
+                } else {
+                    pal.pill_idle_border
+                };
+                let pill_fg = if connected {
+                    pal.pill_ok_fg
+                } else {
+                    pal.pill_idle_fg
+                };
+                let dot_color = if connected {
+                    pal.pill_ok_dot
+                } else {
+                    t.muted_foreground
+                };
+                let bridge_text = if connected {
+                    format!("浏览器已桥接 ({})", self.bridge_clients)
+                } else {
+                    "浏览器未桥接".to_string()
+                };
+                let (_, pill_resp) = ui
+                    .row()
+                    .px(10)
+                    .py(4)
+                    .gap(6)
+                    .items_center()
+                    .rounded_lg()
+                    .bg(pill_bg)
+                    .border(1, pill_border)
+                    .children_with_response(|ui| {
+                        ui.row().size(7, 7).rounded_lg().bg(dot_color).children(|_| {});
+                        ui.text(bridge_text)
+                            .text_sm()
+                            .font_medium()
+                            .text_color(pill_fg);
+                    });
+                ui.tooltip(&pill_resp, "点击查看 Native Messaging 零端口浏览器桥接配置");
+                if pill_resp.clicked() {
+                    self.nav = NavSection::Bridge;
+                }
+
+                if ui
+                    .button("刷新")
+                    .icon(IconName::Zap)
+                    .outline()
+                    .small()
+                    .tooltip("使用只读短连接立即重新读取当前数据库 (F5 / Ctrl+R)")
+                    .clicked()
+                {
+                    self.trigger_refresh(false);
+                }
+
+                let theme_icon = if is_dark {
+                    IconName::Sun
+                } else {
+                    IconName::Moon
+                };
+                if ui
+                    .button("切换主题")
+                    .icon(theme_icon)
+                    .icon_only()
+                    .outline()
+                    .small()
+                    .tooltip("切换浅色 / 深色外观（偏好设置中可恢复跟随系统）")
+                    .clicked()
+                {
+                    self.theme_choice = if is_dark {
+                        ThemeChoice::Light
+                    } else {
+                        ThemeChoice::Dark
+                    };
+                    self.pending_appearance = Some(self.theme_choice.to_appearance());
+                    self.save_config();
+                }
+
+                ui.vertical_separator();
+
+                // Window controls
+                ui.row().gap(2).items_center().children(|ui| {
+                    let (_, min_resp) = ui
+                        .row()
+                        .size(34, 30)
+                        .center()
+                        .bg(t.muted.alpha(0.0))
+                        .rounded_sm()
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Minus)
+                                .size(14)
+                                .text_color(t.muted_foreground);
+                        });
+                    if min_resp.clicked() {
+                        do_min = true;
+                    }
+
+                    let (_, max_resp) = ui
+                        .row()
+                        .size(34, 30)
+                        .center()
+                        .bg(t.muted.alpha(0.0))
+                        .rounded_sm()
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            ui.icon(if maximized {
+                                IconName::WindowRestore
+                            } else {
+                                IconName::WindowMaximize
+                            })
+                            .size(13)
+                            .text_color(t.muted_foreground);
+                        });
+                    if max_resp.clicked() {
+                        do_max = true;
+                    }
+
+                    let (_, close_resp) = ui
+                        .row()
+                        .size(34, 30)
+                        .center()
+                        .bg(pal.pill_danger_bg.alpha(0.0))
+                        .rounded_sm()
+                        .hover(|s| s.bg(pal.pill_danger_bg))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Close)
+                                .size(14)
+                                .text_color(pal.pill_danger_fg);
+                        });
+                    if close_resp.clicked() {
+                        do_close = true;
+                    }
+                });
+            });
+        ui.separator();
+
+        if do_min {
+            ui.minimize_window();
+        } else if do_max {
+            ui.set_window_maximized(!maximized);
+        } else if do_close {
+            ui.request_close();
+        }
+    }
+
+    fn render_nav_sidebar(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let mut next_nav: Option<NavSection> = None;
+
+        ui.column()
+            .w(212)
+            .h_fill()
+            .p(12)
+            .gap(14)
+            .bg(pal.sidebar_bg)
+            .border(1, pal.divider)
+            .children(|ui| {
+                // Group 1: Library
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("资料库")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(8)
+                        .pb(2);
+                    let lib_items = [
+                        (NavSection::Overview, IconName::Layers, None),
+                        (
+                            NavSection::AllItems,
+                            IconName::Archive,
+                            Some(self.count_for_nav(NavSection::AllItems)),
+                        ),
+                        (
+                            NavSection::Archives,
+                            IconName::Code,
+                            Some(self.count_for_nav(NavSection::Archives)),
+                        ),
+                        (
+                            NavSection::MediaFiles,
+                            IconName::Image,
+                            Some(self.count_for_nav(NavSection::MediaFiles)),
+                        ),
+                        (
+                            NavSection::TextPinned,
+                            IconName::FileText,
+                            Some(self.count_for_nav(NavSection::TextPinned)),
+                        ),
+                    ];
+                    for (sec, icon, count_opt) in lib_items {
+                        if nav_row(ui, sec.title(), icon, count_opt, self.nav == sec, &pal) {
+                            next_nav = Some(sec);
+                        }
+                    }
+                });
+
+                // Group 2: System & Bridge
+                ui.column().w_fill().gap(4).children(|ui| {
+                    ui.text("连接与系统")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(8)
+                        .pb(2);
+                    if nav_row(
+                        ui,
+                        NavSection::Bridge.title(),
+                        IconName::Zap,
+                        if self.bridge_clients > 0 {
+                            Some(self.bridge_clients)
+                        } else {
+                            None
+                        },
+                        self.nav == NavSection::Bridge,
+                        &pal,
+                    ) {
+                        next_nav = Some(NavSection::Bridge);
+                    }
+                    if nav_row(
+                        ui,
+                        NavSection::Preferences.title(),
+                        IconName::Settings,
+                        None,
+                        self.nav == NavSection::Preferences,
+                        &pal,
+                    ) {
+                        next_nav = Some(NavSection::Preferences);
+                    }
+                });
+
+                ui.spacer();
+
+                // Bottom database indicator pill
+                let db_name = self
+                    .db_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("relay.db");
+                ui.column()
+                    .w_fill()
+                    .p(10)
+                    .gap(4)
+                    .rounded_lg()
+                    .bg(pal.card_bg)
+                    .border(1, pal.card_border)
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().justify_between().children(|ui| {
+                            ui.text(db_name).text_sm().font_semibold();
+                            ui.text(format!("{} 条", self.stats.total_items))
+                                .text_sm()
+                                .muted()
+                                .tabular_nums(true);
+                        });
+                        let refresh_txt = self
+                            .last_refresh_at
+                            .as_deref()
+                            .map(|s| format!("最近同步 {s}"))
+                            .unwrap_or_else(|| "等待读取数据库".to_string());
+                        ui.text(refresh_txt).text_sm().muted();
+                    });
+            });
+
+        if let Some(sec) = next_nav {
+            self.nav = sec;
+            if sec.is_item_view() {
+                let filtered = self.filtered_items();
+                if let Some(&first_idx) = filtered.first() {
+                    let id = self.items[first_idx].id.clone();
+                    if self.selected_id.is_none()
+                        || !filtered
+                            .iter()
+                            .any(|&idx| self.items[idx].id.as_str() == self.selected_id.as_deref().unwrap_or(""))
+                    {
+                        self.select_item(id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_overview_view(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let db_str = self.db_path.to_string_lossy().into_owned();
+        let default_path = default_db_path();
+        let is_default = self.db_path == default_path;
+        let archive_cnt = self.count_for_nav(NavSection::Archives);
+        let media_cnt = self.count_for_nav(NavSection::MediaFiles);
+        let recent_ids: Vec<(String, String, ItemKind, usize, i64)> = self
+            .items
+            .iter()
+            .take(6)
+            .map(|it| (it.id.clone(), it.title.clone(), it.kind, it.raw_size, it.updated_at))
+            .collect();
+        let mut jump_to_item: Option<String> = None;
+        let mut open_picker = false;
+        let mut reset_default = false;
+        let mut do_refresh = false;
+        let mut goto_bridge = false;
+        let mut goto_all = false;
+
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(22).gap(18).children(|ui| {
+                // Header
+                ui.row().w_fill().items_center().justify_between().children(|ui| {
+                    ui.column().gap(2).children(|ui| {
+                        ui.text("资料库概览")
+                            .text_size(t.font_size_title)
+                            .font_semibold();
+                        ui.text("只读短连接访问 SQLite 数据库，随时浏览、筛选并直发浏览器 AI 对话")
+                            .text_sm()
+                            .muted();
+                    });
+                    ui.row().gap(8).children(|ui| {
+                        if ui.button("打开外部 .db").icon(IconName::FolderOpen).outline().clicked() {
+                            open_picker = true;
+                        }
+                        if ui.button("立即刷新").icon(IconName::Zap).primary().clicked() {
+                            do_refresh = true;
+                        }
+                    });
+                });
+
+                // Card 1: Current Database source
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("数据源（只读短连接）")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(4);
+                    ui.column()
+                        .w_fill()
+                        .p(16)
+                        .gap(10)
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.row().w_fill().items_center().justify_between().gap(12).children(|ui| {
+                                ui.row().gap(10).items_center().children(|ui| {
+                                    tinted_tile(ui, IconName::Archive, pal.tile_blue_bg, pal.tile_blue_fg);
+                                    ui.column().gap(2).children(|ui| {
+                                        ui.text(if is_default {
+                                            "默认 ClipRelay 主数据库"
+                                        } else {
+                                            "外部只读 SQLite 数据库"
+                                        })
+                                        .font_semibold();
+                                        ui.text(&db_str).mono().text_sm().muted().selectable();
+                                    });
+                                });
+                                if !is_default
+                                    && ui.button("切回默认库").outline().small().clicked()
+                                {
+                                    reset_default = true;
+                                }
+                            });
+
+                            if let Some(err) = &self.db_error {
+                                ui.row()
+                                    .w_fill()
+                                    .p(10)
+                                    .gap(8)
+                                    .rounded_md()
+                                    .bg(pal.pill_danger_bg)
+                                    .border(1, pal.pill_danger_border)
+                                    .children(|ui| {
+                                        ui.text(err)
+                                            .text_sm()
+                                            .text_color(pal.pill_danger_fg);
+                                    });
+                            } else {
+                                ui.text("支持直接将任意 .db 文件拖拽到此窗口只读查看；查询完毕立即释放 SQLite 句柄，绝不阻塞主程序清理 WAL。")
+                                    .text_sm()
+                                    .muted();
+                            }
+                        });
+                });
+
+                // Card 2: 4-metric storage grid
+                ui.grid_cols(4).w_fill().gap(12).children(|ui| {
+                    metric_card(
+                        ui,
+                        "总条目",
+                        &self.stats.total_items.to_string(),
+                        &format!("置顶 {} 条", self.stats.pinned_items),
+                        &pal,
+                    );
+                    metric_card(
+                        ui,
+                        "归档与代码",
+                        &archive_cnt.to_string(),
+                        "保留完整目录树",
+                        &pal,
+                    );
+                    metric_card(
+                        ui,
+                        "图片与文件",
+                        &media_cnt.to_string(),
+                        "无损二进制存储",
+                        &pal,
+                    );
+                    metric_card(
+                        ui,
+                        "存储占用",
+                        &format_bytes(self.stats.total_stored_bytes),
+                        &format!("原始 {}", format_bytes(self.stats.total_raw_bytes)),
+                        &pal,
+                    );
+                });
+
+                // Card 3: Browser Bridge Quick Status
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("浏览器双向桥接（零网络端口）")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(4);
+                    ui.row()
+                        .w_fill()
+                        .p(16)
+                        .items_center()
+                        .justify_between()
+                        .gap(12)
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.row().gap(10).items_center().children(|ui| {
+                                tinted_tile(ui, IconName::Zap, pal.tile_teal_bg, pal.tile_teal_fg);
+                                ui.column().gap(2).children(|ui| {
+                                    ui.text(if self.bridge_clients > 0 {
+                                        format!("已连接 {} 个浏览器扩展通道", self.bridge_clients)
+                                    } else {
+                                        "Native Messaging + Windows 命名管道就绪".to_string()
+                                    })
+                                    .font_semibold();
+                                    ui.text(format!(
+                                        "宿主名称：{NATIVE_HOST_NAME} · Chrome {} / Edge {} / Firefox {}",
+                                        if self.reg_status.chrome_registered { "已注册" } else { "未注册" },
+                                        if self.reg_status.edge_registered { "已注册" } else { "未注册" },
+                                        if self.reg_status.firefox_registered { "已注册" } else { "未注册" },
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                            });
+                            if ui.button("配置桥接").outline().small().clicked() {
+                                goto_bridge = true;
+                            }
+                        });
+                });
+
+                // Card 4: Recent Items
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().w_fill().items_center().justify_between().px(4).children(|ui| {
+                        ui.text("最近记录").text_sm().font_semibold().muted();
+                        if !recent_ids.is_empty() && ui.button("查看全部").ghost().small().clicked() {
+                            goto_all = true;
+                        }
+                    });
+                    ui.column()
+                        .w_fill()
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            if recent_ids.is_empty() {
+                                ui.column().w_fill().p(24).center().gap(6).children(|ui| {
+                                    ui.text("当前数据库中暂无条目").font_medium().muted();
+                                    ui.text("使用主程序 clip-relay.exe 捕获或粘贴内容后，此处会自动无感刷新")
+                                        .text_sm()
+                                        .muted();
+                                });
+                            } else {
+                                for (idx, (id, title, kind, size, updated)) in
+                                    recent_ids.iter().enumerate()
+                                {
+                                    if idx > 0 {
+                                        ui.separator();
+                                    }
+                                    let (_, resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .px(14)
+                                        .py(10)
+                                        .gap(10)
+                                        .items_center()
+                                        .bg(pal.card_bg)
+                                        .hover(|s| s.bg(t.muted.alpha(0.5)))
+                                        .children_with_response(|ui| {
+                                            let (tbg, tfg) = kind_tile_colors(*kind, &pal);
+                                            tinted_tile(ui, kind_icon(*kind), tbg, tfg);
+                                            ui.column().w_fill().gap(2).children(|ui| {
+                                                ui.text(title).font_medium().truncate();
+                                                ui.text(format!(
+                                                    "{} · {} · {}",
+                                                    kind_label(*kind),
+                                                    format_bytes(*size),
+                                                    format_short_time(*updated)
+                                                ))
+                                                .text_sm()
+                                                .muted();
+                                            });
+                                            ui.icon(IconName::ChevronRight)
+                                                .size(14)
+                                                .text_color(t.muted_foreground);
+                                        });
+                                    if resp.clicked() {
+                                        jump_to_item = Some(id.clone());
+                                    }
+                                }
+                            }
+                        });
+                });
+            });
+        });
+
+        if open_picker {
+            ui.show_file_dialog(
+                "open-db",
+                FileDialog::open_files().title("选择要只读打开的 ClipRelay 数据库 (.db)"),
+            );
+        }
+        if reset_default {
+            self.switch_db_path(default_db_path(), false);
+        }
+        if do_refresh {
+            self.trigger_refresh(false);
+        }
+        if goto_bridge {
+            self.nav = NavSection::Bridge;
+        }
+        if goto_all {
+            self.nav = NavSection::AllItems;
+        }
+        if let Some(id) = jump_to_item {
+            self.nav = NavSection::AllItems;
+            self.select_item(id);
+        }
+    }
+
+    fn render_items_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let filtered = self.filtered_items();
+        let selected_count = self.checked_ids.len();
+        let can_send = !self.target_item_ids().is_empty();
+        let send_label = if selected_count > 1 {
+            format!("发送 {selected_count} 项到浏览器 AI")
+        } else {
+            "发送到浏览器 AI 对话".to_string()
+        };
+        let copy_label = if selected_count > 1 {
+            format!("复制 {selected_count} 项送入 AI")
+        } else {
+            "复制送入 AI".to_string()
+        };
+
+        let mut trigger_send = false;
+        let mut trigger_copy_ai = false;
+        let mut clear_checked = false;
+
+        ui.column().fill().bg(pal.canvas_bg).children(|ui| {
+            // Top action toolbar
+            ui.row()
+                .w_fill()
+                .px(16)
+                .py(10)
+                .gap(8)
+                .items_center()
+                .bg(pal.card_bg)
+                .border(1, pal.divider)
+                .children(|ui| {
+                    let search_resp = ui
+                        .text_input(&mut self.search_query)
+                        .placeholder("搜索标题、正文或归档内部文件路径… (Ctrl+F)")
+                        .icon(IconName::Search)
+                        .clearable()
+                        .small()
+                        .w(290)
+                        .response();
+                    if search_resp.focused() {
+                        *any_input_focused = true;
+                    }
+                    if self.focus_search_requested {
+                        self.focus_search_requested = false;
+                        ui.focus(&search_resp);
+                    }
+                    self.sync_search_query();
+
+                    if selected_count > 0 {
+                        ui.row()
+                            .px(8)
+                            .py(4)
+                            .gap(6)
+                            .items_center()
+                            .rounded_md()
+                            .bg(pal.nav_active_bg)
+                            .children(|ui| {
+                                ui.text(format!("已勾选 {selected_count} 项"))
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(pal.nav_active_fg);
+                                if ui.button("清空").ghost().small().clicked() {
+                                    clear_checked = true;
+                                }
+                            });
+                    }
+
+                    ui.spacer();
+
+                    if ui
+                        .button(copy_label)
+                        .icon(IconName::Copy)
+                        .outline()
+                        .small()
+                        .disabled(!can_send)
+                        .tooltip("保留原有剪贴板流程：编码为 CR-ARCHIVE-V1 复制到系统剪贴板")
+                        .clicked()
+                    {
+                        trigger_copy_ai = true;
+                    }
+
+                    if ui
+                        .button(send_label)
+                        .icon(IconName::Upload)
+                        .primary()
+                        .small()
+                        .disabled(!can_send)
+                        .tooltip("经 Windows 命名管道 + Native Messaging 512 KB 分片直接注入当前 AI 网页")
+                        .clicked()
+                    {
+                        trigger_send = true;
+                    }
+                });
+
+            // Optional multipart copy helper bar
+            self.render_multipart_bar(ui);
+
+            // Split pane: Item list + Inspector card
+            ui.row().fill().p(12).gap(12).children(|ui| {
+                // Left item list card
+                let mut clicked_id: Option<String> = None;
+                let mut toggled_check: Option<(String, bool)> = None;
+
+                ui.column()
+                    .w(300)
+                    .h_fill()
+                    .rounded_lg()
+                    .bg(pal.card_bg)
+                    .border(1, pal.card_border)
+                    .children(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text(format!("{} ({})", self.nav.title(), filtered.len()))
+                                    .text_sm()
+                                    .font_semibold()
+                                    .muted();
+                                ui.text("可多选组合").text_sm().muted();
+                            });
+                        ui.separator();
+
+                        if filtered.is_empty() {
+                            ui.column().fill().center().p(16).gap(6).children(|ui| {
+                                ui.text("没有匹配的记录").font_medium().muted();
+                                ui.text("可切换分类、清空搜索词或点击顶部刷新")
+                                    .text_sm()
+                                    .muted();
+                            });
+                        } else {
+                            let selected_cur = self.selected_id.clone();
+                            ui.list(filtered.len())
+                                .row_height(64.0)
+                                .fill()
+                                .show(|ui, row_idx| {
+                                    let item = &self.items[filtered[row_idx]];
+                                    let is_selected =
+                                        selected_cur.as_deref() == Some(item.id.as_str());
+                                    let mut is_checked = self.checked_ids.contains(&item.id);
+                                    let row_bg = if is_selected {
+                                        pal.nav_active_bg
+                                    } else {
+                                        pal.card_bg
+                                    };
+                                    let (_, resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h(64)
+                                        .px(10)
+                                        .gap(8)
+                                        .items_center()
+                                        .bg(row_bg)
+                                        .hover(|s| {
+                                            if is_selected {
+                                                s.bg(pal.nav_active_bg)
+                                            } else {
+                                                s.bg(t.muted.alpha(0.55))
+                                            }
+                                        })
+                                        .children_with_response(|ui| {
+                                            if ui.checkbox(&mut is_checked, "").changed() {
+                                                toggled_check = Some((item.id.clone(), is_checked));
+                                            }
+                                            let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
+                                            tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
+                                            ui.column().w_fill().gap(2).children(|ui| {
+                                                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                                    if item.pinned {
+                                                        ui.icon(IconName::Star)
+                                                            .size(12)
+                                                            .text_color(pal.pill_warn_fg);
+                                                    }
+                                                    ui.text(&item.title)
+                                                        .font_medium()
+                                                        .truncate()
+                                                        .text_color(if is_selected {
+                                                            pal.nav_active_fg
+                                                        } else {
+                                                            t.foreground
+                                                        });
+                                                });
+                                                ui.text(format!(
+                                                    "{} · {} · {}",
+                                                    kind_label(item.kind),
+                                                    format_bytes(item.raw_size),
+                                                    format_short_time(item.updated_at)
+                                                ))
+                                                .text_sm()
+                                                .muted()
+                                                .truncate();
+                                            });
+                                        });
+                                    if resp.clicked() {
+                                        clicked_id = Some(item.id.clone());
+                                    }
+                                });
+                        }
+                    });
+
+                if let Some((id, chk)) = toggled_check {
+                    if chk {
+                        self.checked_ids.insert(id);
+                    } else {
+                        self.checked_ids.remove(&id);
+                    }
+                } else if let Some(id) = clicked_id {
+                    self.select_item(id);
+                }
+
+                // Right inspector card
+                self.render_inspector_card(ui, any_input_focused);
+            });
+        });
+
+        if clear_checked {
+            self.checked_ids.clear();
+        }
+        if trigger_copy_ai {
+            self.trigger_copy_for_ai();
+        }
+        if trigger_send {
+            self.trigger_send_to_browser();
+        }
+    }
+
+    fn render_multipart_bar(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let mut copy_idx: Option<usize> = None;
+        let mut close_bar = false;
+
+        if let Some(mp) = &self.multipart {
+            let total = mp.parts.len();
+            let last = mp.last_copied_idx;
+            let name = mp.archive_name.clone();
+            let copied_cnt = mp.copied_parts.len();
+            ui.row()
+                .w_fill()
+                .px(16)
+                .py(8)
+                .gap(8)
+                .items_center()
+                .bg(pal.nav_active_bg)
+                .border(1, pal.card_border)
+                .children(|ui| {
+                    ui.text(format!(
+                        "多分片导出「{name}」：已复制 {copied_cnt}/{total} 片（当前第 {} 片）",
+                        last + 1
+                    ))
+                    .text_sm()
+                    .font_medium()
+                    .text_color(pal.nav_active_fg);
+                    ui.spacer();
+                    for idx in 0..total.min(8) {
+                        let is_cur = idx == last;
+                        let btn = if is_cur {
+                            ui.button(format!("片 {}", idx + 1)).primary().small()
+                        } else {
+                            ui.button(format!("片 {}", idx + 1)).outline().small()
+                        };
+                        if btn.clicked() {
+                            copy_idx = Some(idx);
+                        }
+                    }
+                    if ui.button("收起").ghost().small().clicked() {
+                        close_bar = true;
+                    }
+                });
+        }
+
+        if let Some(idx) = copy_idx {
+            if let Some(mp) = &mut self.multipart {
+                if let Some(part) = mp.parts.get(idx) {
+                    match write_clipboard_text(part) {
+                        Ok(_) => {
+                            mp.last_copied_idx = idx;
+                            mp.copied_parts.insert(idx);
+                            let total = mp.parts.len();
+                            self.push_toast(
+                                format!("已复制第 {}/{total} 片到剪贴板", idx + 1),
+                                false,
+                            );
+                        }
+                        Err(err) => self.push_toast(format!("复制分片失败: {err}"), true),
+                    }
+                }
+            }
+        }
+        if close_bar {
+            self.multipart = None;
+        }
+    }
+
+    fn render_inspector_card(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+
+        let selected_item = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.items.iter().find(|it| it.id == id))
+            .cloned();
+
+        let Some(item) = selected_item else {
+            ui.column()
+                .fill()
+                .center()
+                .rounded_lg()
+                .bg(pal.card_bg)
+                .border(1, pal.card_border)
+                .gap(6)
+                .children(|ui| {
+                    ui.text("选择左侧条目以只读预览详情").font_medium().muted();
+                    ui.text("可查看目录树、预览代码与图片、临时勾滤后直发浏览器 AI 或复制")
+                        .text_sm()
+                        .muted();
+                });
+            return;
+        };
+
+        if !self.detail_cache.contains_key(&item.id)
+            && self.detail_loading_id.as_deref() != Some(item.id.as_str())
+        {
+            self.load_item_detail_async(item.id.clone());
+        }
+
+        let mut do_copy_native = false;
+        let mut do_save_dialog = false;
+        let mut preview_entry_req: Option<String> = None;
+        let mut next_unchecked: Option<Vec<String>> = None;
+        let mut toggle_collapse_dir: Option<String> = None;
+        let mut toggle_wrap = false;
+
+        ui.column()
+            .fill()
+            .rounded_lg()
+            .bg(pal.card_bg)
+            .border(1, pal.card_border)
+            .children(|ui| {
+                // Header
+                ui.row()
+                    .w_fill()
+                    .px(16)
+                    .py(12)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
+                        tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.text(&item.title)
+                                .text_size(t.font_size_heading)
+                                .font_semibold()
+                                .truncate();
+                            ui.text(format!(
+                                "{} · {} · {} 文件 / {} 媒体 · 更新于 {}",
+                                kind_label(item.kind),
+                                format_bytes(item.raw_size),
+                                item.file_count,
+                                item.media_count,
+                                format_short_time(item.updated_at)
+                            ))
+                            .text_sm()
+                            .muted();
+                        });
+                        if matches!(item.kind, ItemKind::Text | ItemKind::Image)
+                            && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
+                        {
+                            do_copy_native = true;
+                        }
+                        if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
+                            do_save_dialog = true;
+                        }
+                    });
+                ui.separator();
+
+                // Archive/Code temporary read-only tree filter
+                if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
+                    if let Some(detail) = self.detail_cache.get(&item.id).cloned() {
+                        let cur_unchecked = self.effective_unchecked_for(&item.id);
+                        let sig = (item.id.clone(), self.tree_filter.clone(), self.tree_version);
+                        if self.tree_cache_sig != sig {
+                            self.cached_tree_rows = build_flat_tree_rows(
+                                &detail.manifest,
+                                &cur_unchecked,
+                                &self.collapsed_dirs,
+                                &self.tree_filter,
+                            );
+                            self.tree_cache_sig = sig;
+                        }
+
+                        let checked_total = detail
+                            .manifest
+                            .len()
+                            .saturating_sub(cur_unchecked.len());
+                        ui.column().w_fill().h(200).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(6)
+                                .gap(8)
+                                .items_center()
+                                .bg(pal.canvas_bg)
+                                .children(|ui| {
+                                    let tf_resp = ui
+                                        .text_input(&mut self.tree_filter)
+                                        .placeholder("筛选归档内路径…（仅临时过滤导出，不修改数据库）")
+                                        .icon(IconName::Filter)
+                                        .clearable()
+                                        .small()
+                                        .w_fill()
+                                        .response();
+                                    if tf_resp.focused() {
+                                        *any_input_focused = true;
+                                    }
+                                    ui.text(format!("{checked_total}/{}", detail.manifest.len()))
+                                        .text_sm()
+                                        .muted()
+                                        .tabular_nums(true);
+                                    if ui.button("全选").ghost().small().clicked() {
+                                        next_unchecked = Some(Vec::new());
+                                    }
+                                    if ui.button("排除敏感").ghost().small().clicked() {
+                                        let mut set: HashSet<String> =
+                                            cur_unchecked.iter().cloned().collect();
+                                        for m in &detail.manifest {
+                                            if m.is_sensitive {
+                                                set.insert(m.path.clone());
+                                            }
+                                        }
+                                        let mut v: Vec<String> = set.into_iter().collect();
+                                        v.sort();
+                                        next_unchecked = Some(v);
+                                    }
+                                });
+                            ui.separator();
+
+                            let rows = &self.cached_tree_rows;
+                            if rows.is_empty() {
+                                ui.column().fill().center().children(|ui| {
+                                    ui.text("无匹配文件").text_sm().muted();
+                                });
+                            } else {
+                                ui.list(rows.len())
+                                    .row_height(26.0)
+                                    .fill()
+                                    .show(|ui, idx| {
+                                        let row = &rows[idx];
+                                        let indent = 10.0 + (row.depth as f32) * 14.0;
+                                        match &row.kind {
+                                            FlatTreeRowKind::Dir {
+                                                full_path,
+                                                collapsed,
+                                                checked_count,
+                                                total_count,
+                                                check_state,
+                                            } => {
+                                                let mut chk = *check_state == CheckState::All;
+                                                let (_, resp) = ui
+                                                    .row()
+                                                    .w_fill()
+                                                    .h(26)
+                                                    .pl(indent)
+                                                    .pr(10)
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .bg(pal.card_bg)
+                                                    .hover(|s| s.bg(t.muted.alpha(0.5)))
+                                                    .children_with_response(|ui| {
+                                                        ui.icon(if *collapsed {
+                                                            IconName::ChevronRight
+                                                        } else {
+                                                            IconName::ChevronDown
+                                                        })
+                                                        .size(12)
+                                                        .text_color(t.muted_foreground);
+                                                        if ui.checkbox(&mut chk, "").changed() {
+                                                            next_unchecked =
+                                                                Some(toggle_dir_unchecked(
+                                                                    &detail.manifest,
+                                                                    &cur_unchecked,
+                                                                    full_path,
+                                                                    chk,
+                                                                    &self.tree_filter,
+                                                                ));
+                                                        }
+                                                        ui.icon(if *collapsed {
+                                                            IconName::Folder
+                                                        } else {
+                                                            IconName::FolderOpen
+                                                        })
+                                                        .size(13)
+                                                        .text_color(pal.tile_blue_fg);
+                                                        ui.text(&row.name).text_sm().font_medium();
+                                                        ui.spacer();
+                                                        ui.text(format!(
+                                                            "{checked_count}/{total_count}"
+                                                        ))
+                                                        .text_sm()
+                                                        .muted();
+                                                    });
+                                                if resp.clicked() {
+                                                    toggle_collapse_dir = Some(full_path.clone());
+                                                }
+                                            }
+                                            FlatTreeRowKind::File {
+                                                full_path,
+                                                size,
+                                                checked,
+                                                is_binary,
+                                                is_media,
+                                                is_sensitive,
+                                            } => {
+                                                let mut chk = *checked;
+                                                let active_file = self
+                                                    .active_preview
+                                                    .as_ref()
+                                                    .map(|p| {
+                                                        p.item_id == item.id
+                                                            && p.entry_path == *full_path
+                                                    })
+                                                    .unwrap_or(false);
+                                                let (_, resp) = ui
+                                                    .row()
+                                                    .w_fill()
+                                                    .h(26)
+                                                    .pl(indent + 16.0)
+                                                    .pr(10)
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .bg(if active_file {
+                                                        pal.nav_active_bg
+                                                    } else {
+                                                        pal.card_bg
+                                                    })
+                                                    .hover(|s| {
+                                                        if active_file {
+                                                            s.bg(pal.nav_active_bg)
+                                                        } else {
+                                                            s.bg(t.muted.alpha(0.5))
+                                                        }
+                                                    })
+                                                    .children_with_response(|ui| {
+                                                        if ui.checkbox(&mut chk, "").changed() {
+                                                            let mut set: HashSet<String> =
+                                                                cur_unchecked
+                                                                    .iter()
+                                                                    .cloned()
+                                                                    .collect();
+                                                            if chk {
+                                                                set.remove(full_path);
+                                                            } else {
+                                                                set.insert(full_path.clone());
+                                                            }
+                                                            let mut v: Vec<String> =
+                                                                set.into_iter().collect();
+                                                            v.sort();
+                                                            next_unchecked = Some(v);
+                                                        }
+                                                        let fic = if *is_media
+                                                            || is_image_path(full_path)
+                                                        {
+                                                            IconName::FileImage
+                                                        } else if *is_binary {
+                                                            IconName::FileBinary
+                                                        } else {
+                                                            IconName::FileCode
+                                                        };
+                                                        ui.icon(fic)
+                                                            .size(13)
+                                                            .text_color(t.muted_foreground);
+                                                        ui.text(&row.name)
+                                                            .text_sm()
+                                                            .truncate()
+                                                            .text_color(if *is_sensitive {
+                                                                pal.pill_warn_fg
+                                                            } else if active_file {
+                                                                pal.nav_active_fg
+                                                            } else {
+                                                                t.foreground
+                                                            });
+                                                        ui.spacer();
+                                                        ui.text(format_bytes(*size))
+                                                            .text_sm()
+                                                            .muted();
+                                                    });
+                                                if resp.clicked() {
+                                                    preview_entry_req = Some(full_path.clone());
+                                                }
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        ui.separator();
+                    }
+                }
+
+                // Preview area
+                if let Some(prev) = &self.active_preview {
+                    if prev.item_id == item.id {
+                        let is_img = prev.is_image;
+                        let is_bin = prev.is_binary;
+                        let truncated = prev.truncated;
+                        let entry_path = prev.entry_path.clone();
+                        let lang = prev.lang.clone();
+                        let mime = prev.mime.clone();
+                        let byte_len = prev.byte_len;
+                        let text_owned = prev.text.clone();
+                        let line_count = if text_owned.is_empty() {
+                            0
+                        } else {
+                            text_owned.lines().count()
+                        };
+
+                        ui.row()
+                            .w_fill()
+                            .px(14)
+                            .py(6)
+                            .gap(8)
+                            .items_center()
+                            .bg(pal.canvas_bg)
+                            .children(|ui| {
+                                ui.text(&entry_path).text_sm().font_medium().truncate();
+                                ui.spacer();
+                                if is_img {
+                                    if ui
+                                        .button(if self.image_actual_size {
+                                            "适应窗口"
+                                        } else {
+                                            "1:1 原尺寸"
+                                        })
+                                        .icon(if self.image_actual_size {
+                                            IconName::ZoomOut
+                                        } else {
+                                            IconName::ZoomIn
+                                        })
+                                        .outline()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        self.image_actual_size = !self.image_actual_size;
+                                    }
+                                } else if !is_bin {
+                                    if !lang.is_empty() {
+                                        ui.badge(&lang);
+                                    }
+                                    ui.text(format!("{line_count} 行")).text_sm().muted();
+                                    let wb = if self.preview_word_wrap {
+                                        ui.button("自动换行").primary().small()
+                                    } else {
+                                        ui.button("自动换行").outline().small()
+                                    };
+                                    if wb.clicked() {
+                                        toggle_wrap = true;
+                                    }
+                                }
+                            });
+                        ui.separator();
+
+                        if is_img {
+                            if let Some(bmp) = &prev.bitmap {
+                                let (bw, bh) = bmp.size();
+                                let actual = self.image_actual_size;
+                                ui.scroll().both_axes().fill().p(14).children(|ui| {
+                                    if actual {
+                                        ui.image(bmp).size(bw as f32, bh as f32);
+                                    } else {
+                                        let max_w =
+                                            (ui.available_width() - 28.0).clamp(160.0, 860.0);
+                                        let scale = (max_w / (bw.max(1) as f32)).min(1.0);
+                                        ui.image(bmp)
+                                            .size((bw as f32) * scale, (bh as f32) * scale);
+                                    }
+                                });
+                            } else {
+                                ui.column().fill().center().p(16).children(|ui| {
+                                    ui.text("图片解码失败，原始字节仍完整保留").text_sm().muted();
+                                });
+                            }
+                        } else if is_bin {
+                            ui.column().fill().center().p(20).gap(6).children(|ui| {
+                                ui.text("二进制文件（无损保留）").font_medium();
+                                ui.text(format!("{mime} · {}", format_bytes(byte_len)))
+                                    .text_sm()
+                                    .muted();
+                            });
+                        } else {
+                            if truncated {
+                                ui.row()
+                                    .w_fill()
+                                    .px(14)
+                                    .py(4)
+                                    .bg(pal.pill_warn_bg)
+                                    .border(1, pal.pill_warn_border)
+                                    .children(|ui| {
+                                        ui.text("预览已截断前 80 KB；发送或复制时始终导出完整无损内容")
+                                            .text_sm()
+                                            .text_color(pal.pill_warn_fg);
+                                    });
+                            }
+                            if self.preview_word_wrap {
+                                ui.scroll().fill().p(14).children(|ui| {
+                                    ui.text(&text_owned)
+                                        .mono()
+                                        .text_sm()
+                                        .selectable()
+                                        .w_fill();
+                                });
+                            } else {
+                                ui.scroll().both_axes().fill().p(14).children(|ui| {
+                                    ui.text(&text_owned).mono().text_sm().selectable();
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    ui.column().fill().center().p(20).children(|ui| {
+                        ui.text("正在只读加载预览…").text_sm().muted();
+                    });
+                }
+            });
+
+        if toggle_wrap {
+            self.preview_word_wrap = !self.preview_word_wrap;
+            self.save_config();
+        }
+        if let Some(dir) = toggle_collapse_dir {
+            if !self.collapsed_dirs.remove(&dir) {
+                self.collapsed_dirs.insert(dir);
+            }
+            self.tree_version = self.tree_version.wrapping_add(1);
+        }
+        if let Some(nu) = next_unchecked {
+            self.temp_unchecked_overrides.insert(item.id.clone(), nu);
+            self.tree_version = self.tree_version.wrapping_add(1);
+        }
+        if let Some(ep) = preview_entry_req {
+            self.load_preview_async(item.id.clone(), ep);
+        }
+        if do_copy_native {
+            self.trigger_copy_native(item.id.clone());
+        }
+        if do_save_dialog {
+            let suggested = sanitize_suggested_filename(&item.title, item.kind == ItemKind::Text);
+            self.pending_save_item_id = Some(item.id.clone());
+            ui.show_file_dialog(
+                "save-item",
+                FileDialog::save_file()
+                    .title("另存为本地文件")
+                    .default_name(suggested),
+            );
+        }
+    }
+
+    fn render_bridge_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let mut do_register = false;
+        let mut do_unregister = false;
+        let mut do_recheck = false;
+
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(22).gap(18).children(|ui| {
+                ui.column().gap(2).children(|ui| {
+                    ui.text("浏览器双向桥接")
+                        .text_size(t.font_size_title)
+                        .font_semibold();
+                    ui.text("采用 Chrome/Firefox 标准 Native Messaging + Windows 命名管道，严格零网络端口")
+                        .text_sm()
+                        .muted();
+                });
+
+                // Status card
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("注册与连接状态")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(4);
+                    ui.column()
+                        .w_fill()
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            status_kv_row(
+                                ui,
+                                "命名管道服务端",
+                                PIPE_NAME,
+                                if self.bridge_clients > 0 {
+                                    format!("在线（{} 个客户端）", self.bridge_clients)
+                                } else {
+                                    "监听中（等待浏览器连接）".to_string()
+                                },
+                                self.bridge_clients > 0,
+                                &pal,
+                            );
+                            ui.separator();
+                            status_kv_row(
+                                ui,
+                                "Google Chrome (HKCU)",
+                                &self.reg_status.chrome_manifest_path.to_string_lossy(),
+                                if self.reg_status.chrome_registered {
+                                    format!("已注册（{} 个扩展 ID）", self.reg_status.chrome_origins_count)
+                                } else {
+                                    "未注册".to_string()
+                                },
+                                self.reg_status.chrome_registered,
+                                &pal,
+                            );
+                            ui.separator();
+                            status_kv_row(
+                                ui,
+                                "Microsoft Edge (HKCU)",
+                                &self.reg_status.chrome_manifest_path.to_string_lossy(),
+                                if self.reg_status.edge_registered {
+                                    "已注册".to_string()
+                                } else {
+                                    "未注册".to_string()
+                                },
+                                self.reg_status.edge_registered,
+                                &pal,
+                            );
+                            ui.separator();
+                            status_kv_row(
+                                ui,
+                                "Mozilla Firefox (HKCU)",
+                                &format!("自动绑定 {FIREFOX_EXTENSION_ID}"),
+                                if self.reg_status.firefox_registered {
+                                    "已注册".to_string()
+                                } else {
+                                    "未注册".to_string()
+                                },
+                                self.reg_status.firefox_registered,
+                                &pal,
+                            );
+                            let any_reg = self.reg_status.chrome_registered
+                                || self.reg_status.edge_registered
+                                || self.reg_status.firefox_registered;
+                            if any_reg && !self.reg_status.exe_matches {
+                                ui.separator();
+                                ui.row()
+                                    .w_fill()
+                                    .px(16)
+                                    .py(10)
+                                    .bg(pal.pill_warn_bg)
+                                    .children(|ui| {
+                                        ui.text("提示：已注册的 Native Host 路径与当前 clip-relay-reader.exe 位置不一致，建议重新点击下方「一键注册」更新路径。")
+                                            .text_sm()
+                                            .text_color(pal.pill_warn_fg);
+                                    });
+                            }
+                        });
+                });
+
+                // Registration form card
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("一键免管理员权限注册（HKCU）")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(4);
+                    ui.column()
+                        .w_fill()
+                        .p(16)
+                        .gap(12)
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("Chrome / Edge 扩展 ID（可在浏览器扩展「本地库」页一键复制，支持逗号或空格填多个）")
+                                    .text_sm()
+                                    .font_medium();
+                                let resp = ui
+                                    .text_input(&mut self.chrome_ids_input)
+                                    .placeholder("例如：abcdefghijklmnopabcdefghijklmnop（32 位小写字母）")
+                                    .w_fill()
+                                    .response();
+                                if resp.focused() {
+                                    *any_input_focused = true;
+                                }
+                                let parsed_cnt =
+                                    parse_chrome_extension_ids(&self.chrome_ids_input).len();
+                                ui.text(format!(
+                                    "当前已识别有效 Chrome/Edge 扩展 ID：{parsed_cnt} 个（Firefox 固定绑定 {FIREFOX_EXTENSION_ID}，无需手填）"
+                                ))
+                                .text_sm()
+                                .muted();
+                            });
+
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                if ui
+                                    .button("一键注册到当前用户 (HKCU)")
+                                    .icon(IconName::Shield)
+                                    .primary()
+                                    .clicked()
+                                {
+                                    do_register = true;
+                                }
+                                if ui.button("刷新状态").outline().clicked() {
+                                    do_recheck = true;
+                                }
+                                ui.spacer();
+                                if ui.button("卸载本机注册").outline().clicked() {
+                                    do_unregister = true;
+                                }
+                            });
+                        });
+                });
+
+                // Security & isolation explainer card
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("架构与隔离说明")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(4);
+                    ui.column()
+                        .w_fill()
+                        .p(16)
+                        .gap(6)
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.text("• 零本地监听端口：不启动 HTTP/WebSocket，规避防火墙拦截与跨站扫描风险。")
+                                .text_sm();
+                            ui.text("• 512 KB 分片协议：所有归档/媒体按 512 KiB 原始字节分片 Base64 传输并附 SHA-256 校验，严格低于 Chrome 1 MiB 单消息上限。")
+                                .text_sm();
+                            ui.text("• 纯增量隔离：即使未打开 clip-relay-reader.exe 窗口，浏览器扩展也可通过 Native Messaging 直接以只读短连接检索本地 relay.db。")
+                                .text_sm();
+                        });
+                });
+            });
+        });
+
+        if do_register {
+            let ids = parse_chrome_extension_ids(&self.chrome_ids_input);
+            self.config.chrome_extension_ids = ids.clone();
+            self.save_config();
+            let exe = std::env::current_exe().unwrap_or_default();
+            match register_native_host(&exe, &ids) {
+                Ok(msg) => {
+                    self.reg_status = inspect_registration_status(&exe);
+                    self.push_toast(msg, false);
+                }
+                Err(err) => self.push_toast(err, true),
+            }
+        }
+        if do_unregister {
+            let exe = std::env::current_exe().unwrap_or_default();
+            match unregister_native_host() {
+                Ok(msg) => {
+                    self.reg_status = inspect_registration_status(&exe);
+                    self.push_toast(msg, false);
+                }
+                Err(err) => self.push_toast(err, true),
+            }
+        }
+        if do_recheck {
+            let exe = std::env::current_exe().unwrap_or_default();
+            self.reg_status = inspect_registration_status(&exe);
+            self.push_toast("已重新检测 HKCU 注册表状态", false);
+        }
+    }
+
+    fn render_preferences_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let mut save_needed = false;
+        let cfg_path = ReaderConfig::config_path().to_string_lossy().into_owned();
+
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(22).gap(18).children(|ui| {
+                ui.column().gap(2).children(|ui| {
+                    ui.text("偏好设置")
+                        .text_size(t.font_size_title)
+                        .font_semibold();
+                    ui.text("独立持久化至 reader-config.json，绝不向主数据库 relay.db 写入任何内容")
+                        .text_sm()
+                        .muted();
+                });
+
+                // Group 1: Appearance
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("外观").text_sm().font_semibold().muted().px(4);
+                    ui.column()
+                        .w_fill()
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(16)
+                                .py(12)
+                                .items_center()
+                                .justify_between()
+                                .gap(12)
+                                .children(|ui| {
+                                    ui.column().gap(2).children(|ui| {
+                                        ui.text("主题外观").font_medium();
+                                        ui.text("默认跟随系统浅/深色，可随时手动锁定")
+                                            .text_sm()
+                                            .muted();
+                                    });
+                                    let mut tc = self.theme_choice;
+                                    ui.column().w(220).children(|ui| {
+                                        if ui.segmented(&mut tc).small().w_fill().children(|g| {
+                                            g.item(ThemeChoice::System, "自动");
+                                            g.item(ThemeChoice::Light, "浅色");
+                                            g.item(ThemeChoice::Dark, "深色");
+                                        }) {
+                                            self.theme_choice = tc;
+                                            self.pending_appearance = Some(tc.to_appearance());
+                                            save_needed = true;
+                                        }
+                                    });
+                                });
+
+                            ui.separator();
+
+                            ui.row()
+                                .w_fill()
+                                .px(16)
+                                .py(12)
+                                .items_center()
+                                .justify_between()
+                                .gap(12)
+                                .children(|ui| {
+                                    ui.column().gap(2).children(|ui| {
+                                        ui.text("界面字号").font_medium();
+                                        ui.text("整像素对齐，125% 缩放屏幕推荐「清晰」")
+                                            .text_sm()
+                                            .muted();
+                                    });
+                                    let mut fs = self.font_scale;
+                                    ui.column().w(220).children(|ui| {
+                                        if ui.segmented(&mut fs).small().w_fill().children(|g| {
+                                            g.item(FontScalePreset::Compact, "紧凑");
+                                            g.item(FontScalePreset::Standard, "标准");
+                                            g.item(FontScalePreset::Comfort, "清晰");
+                                        }) {
+                                            self.font_scale = fs;
+                                            self.pending_font_scale = Some(fs);
+                                            save_needed = true;
+                                        }
+                                    });
+                                });
+                        });
+                });
+
+                // Group 2: Refresh & Clipboard Export
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("读库刷新与复制导出")
+                        .text_sm()
+                        .font_semibold()
+                        .muted()
+                        .px(4);
+                    ui.column()
+                        .w_fill()
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.row().w_fill().px(16).py(12).children(|ui| {
+                                let mut auto_ref = self.auto_refresh_flag.load(Ordering::Relaxed);
+                                if ui
+                                    .switch(
+                                        &mut auto_ref,
+                                        "自动监听数据库变更（目录事件 250ms 防抖 + 2s 文件元数据兜底）",
+                                    )
+                                    .changed()
+                                {
+                                    self.auto_refresh_flag.store(auto_ref, Ordering::Relaxed);
+                                    save_needed = true;
+                                }
+                            });
+                            ui.separator();
+                            ui.row().w_fill().px(16).py(12).children(|ui| {
+                                if ui
+                                    .switch(&mut self.preview_word_wrap, "代码与文本预览默认开启自动换行")
+                                    .changed()
+                                {
+                                    save_needed = true;
+                                }
+                            });
+                            ui.separator();
+                            ui.row()
+                                .w_fill()
+                                .px(16)
+                                .py(12)
+                                .items_center()
+                                .justify_between()
+                                .gap(12)
+                                .children(|ui| {
+                                    ui.column().gap(2).children(|ui| {
+                                        ui.text("剪贴板复制自动分片阈值 (MB)").font_medium();
+                                        ui.text("仅影响「复制送入 AI」；设为 0 不分片直出")
+                                            .text_sm()
+                                            .muted();
+                                    });
+                                    let resp = ui
+                                        .number_input(&mut self.chunk_size_mb_input, 0..=5000)
+                                        .step(1)
+                                        .small()
+                                        .w(120)
+                                        .response();
+                                    if resp.focused() {
+                                        *any_input_focused = true;
+                                    }
+                                    if resp.changed() {
+                                        save_needed = true;
+                                    }
+                                });
+                        });
+                });
+
+                // Group 3: Config file location
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.text("独立配置文件").text_sm().font_semibold().muted().px(4);
+                    ui.column()
+                        .w_fill()
+                        .p(14)
+                        .gap(4)
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.text(&cfg_path).mono().text_sm().selectable();
+                            ui.text("命令行优雅退出：clip-relay-reader.exe --quit")
+                                .text_sm()
+                                .muted();
+                        });
+                });
+            });
+        });
+
+        if save_needed {
+            self.save_config();
+        }
+    }
+
+    fn render_status_bar(&self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .h(28)
+            .px(14)
+            .gap(10)
+            .items_center()
+            .bg(pal.canvas_bg)
+            .children(|ui| {
+                ui.text(&self.status_text)
+                    .text_sm()
+                    .truncate()
+                    .text_color(if self.status_is_error {
+                        pal.pill_danger_fg
+                    } else {
+                        t.muted_foreground
+                    });
+                ui.spacer();
+                if self.busy_count > 0 {
+                    ui.text("处理中…").text_sm().text_color(pal.nav_active_fg);
+                }
+                ui.text(format!(
+                    "{} 条 · {} · 只读模式",
+                    self.stats.total_items,
+                    format_bytes(self.stats.total_stored_bytes)
+                ))
+                .text_sm()
+                .muted()
+                .tabular_nums(true);
+            });
+    }
+}
+
+impl App for ClipRelayReaderApp {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
+            self.save_config();
+            app.quit();
+            return;
+        }
+        self.register_waker(app.waker());
+        self.ensure_background_services();
+        self.drain_events();
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        self.save_config();
+        true
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.register_waker(ui.waker());
+        if self.quit_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        self.ensure_background_services();
+        self.drain_events();
+
+        // Lightweight stat fingerprint check on user interaction / focus regain (throttled every 2s)
+        if self.auto_refresh_flag.load(Ordering::Relaxed)
+            && self.last_focus_check.elapsed() >= Duration::from_secs(2)
+        {
+            self.last_focus_check = Instant::now();
+            if fingerprint_db(&self.db_path) != self.last_fingerprint {
+                self.trigger_refresh(true);
+            }
+        }
+
+        if !ui.window_maximized() {
+            let (w, h) = ui.window_size();
+            if w >= 720.0 && h >= 460.0 {
+                self.latest_normal_size = Some((w, h));
+            }
+        }
+
+        if let Some(app_mode) = self.pending_appearance.take() {
+            ui.set_appearance(app_mode);
+        }
+        if let Some(preset) = self.pending_font_scale.take() {
+            ui.set_themes(macos_light_for(preset), macos_dark_for(preset));
+        }
+
+        for toast in self.pending_toasts.drain(..) {
+            if toast.is_error {
+                ui.toast(&toast.text).danger();
+            } else {
+                ui.toast(&toast.text).success();
+            }
+        }
+
+        // Drag-and-drop external .db file onto window
+        let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
+        if let Some(first_db) = dropped.into_iter().find(|p| p.is_file()) {
+            self.switch_db_path(first_db, true);
+            self.push_toast("已切换为拖入的只读 SQLite 数据库", false);
+        }
+
+        if let Some(paths) = ui.file_dialog_result("open-db").map(|s| s.to_vec()) {
+            if let Some(first) = paths.into_iter().next() {
+                self.switch_db_path(first, true);
+            }
+        }
+
+        if let Some([target]) = ui.file_dialog_result("save-item") {
+            let target_path = target.clone();
+            if let Some(item_id) = self.pending_save_item_id.take() {
+                self.trigger_save_item(item_id, target_path);
+            }
+        }
+
+        let mut any_input_focused = false;
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let outer_border = if ui.window_maximized() {
+            pal.card_border.alpha(0.0)
+        } else {
+            pal.card_border
+        };
+
+        ui.column()
+            .fill()
+            .bg(pal.canvas_bg)
+            .border(1, outer_border)
+            .children(|ui| {
+                self.render_title_bar(ui);
+
+                if ui.files_hovering() {
+                    ui.row()
+                        .w_fill()
+                        .px(16)
+                        .py(8)
+                        .gap(8)
+                        .items_center()
+                        .bg(t.accent)
+                        .children(|ui| {
+                            ui.icon(IconName::FolderOpen)
+                                .size(16)
+                                .text_color(t.accent_foreground);
+                            ui.text("松开鼠标，立即以只读模式打开此 SQLite 数据库文件")
+                                .font_medium()
+                                .text_color(t.accent_foreground);
+                        });
+                }
+
+                ui.container(Style::row().fill()).children(|ui| {
+                    self.render_nav_sidebar(ui);
+                    ui.column().fill().bg(pal.canvas_bg).children(|ui| match self.nav {
+                        NavSection::Overview => self.render_overview_view(ui),
+                        NavSection::AllItems
+                        | NavSection::Archives
+                        | NavSection::MediaFiles
+                        | NavSection::TextPinned => {
+                            self.render_items_view(ui, &mut any_input_focused);
+                        }
+                        NavSection::Bridge => self.render_bridge_view(ui, &mut any_input_focused),
+                        NavSection::Preferences => {
+                            self.render_preferences_view(ui, &mut any_input_focused);
+                        }
+                    });
+                });
+
+                self.render_status_bar(ui);
+            });
+
+        if ui.shortcut_pressed(Shortcut::command('f')) {
+            if !self.nav.is_item_view() {
+                self.nav = NavSection::AllItems;
+            }
+            self.focus_search_requested = true;
+        } else if ui.shortcut_pressed(Shortcut::command('r')) {
+            self.trigger_refresh(false);
+        } else if !any_input_focused && ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
+            self.checked_ids.clear();
+        }
+    }
+}
+
+fn nav_row(
+    ui: &mut Ui<'_>,
+    label: &str,
+    icon: IconName,
+    count: Option<usize>,
+    active: bool,
+    pal: &MacPalette,
+) -> bool {
+    let t = ui.theme();
+    let bg = if active {
+        pal.nav_active_bg
+    } else {
+        pal.sidebar_bg
+    };
+    let fg = if active {
+        pal.nav_active_fg
+    } else {
+        t.foreground
+    };
+    let (_, resp) = ui
+        .row()
+        .w_fill()
+        .px(10)
+        .py(7)
+        .gap(8)
+        .items_center()
+        .rounded_md()
+        .bg(bg)
+        .hover(|s| {
+            if active {
+                s.bg(pal.nav_active_bg)
+            } else {
+                s.bg(t.muted.alpha(0.6))
+            }
+        })
+        .children_with_response(|ui| {
+            ui.icon(icon)
+                .size(15)
+                .text_color(if active { pal.nav_active_fg } else { t.muted_foreground });
+            ui.text(label)
+                .text_sm()
+                .font_medium()
+                .text_color(fg);
+            ui.spacer();
+            if let Some(cnt) = count {
+                ui.text(cnt.to_string())
+                    .text_sm()
+                    .tabular_nums(true)
+                    .text_color(if active { pal.nav_active_fg } else { t.muted_foreground });
+            }
+        });
+    resp.clicked()
+}
+
+fn tinted_tile(ui: &mut Ui<'_>, icon: IconName, bg: cpui::Color, fg: cpui::Color) {
+    ui.row()
+        .size(30, 30)
+        .center()
+        .rounded_md()
+        .bg(bg)
+        .children(|ui| {
+            ui.icon(icon).size(15).text_color(fg);
+        });
+}
+
+fn metric_card(ui: &mut Ui<'_>, label: &str, value: &str, sub: &str, pal: &MacPalette) {
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(14)
+        .gap(4)
+        .rounded_lg()
+        .bg(pal.card_bg)
+        .border(1, pal.card_border)
+        .children(|ui| {
+            ui.text(label).text_sm().muted();
+            ui.text(value)
+                .text_size(t.font_size_title)
+                .font_semibold()
+                .tabular_nums(true);
+            ui.text(sub).text_sm().muted();
+        });
+}
+
+fn status_kv_row(
+    ui: &mut Ui<'_>,
+    title: &str,
+    sub: &str,
+    badge: String,
+    ok: bool,
+    pal: &MacPalette,
+) {
+    ui.row()
+        .w_fill()
+        .px(16)
+        .py(12)
+        .items_center()
+        .justify_between()
+        .gap(12)
+        .children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.text(title).font_medium();
+                ui.text(sub).mono().text_sm().muted().truncate();
+            });
+            ui.row()
+                .px(10)
+                .py(4)
+                .rounded_lg()
+                .bg(if ok { pal.pill_ok_bg } else { pal.pill_idle_bg })
+                .border(1, if ok { pal.pill_ok_border } else { pal.pill_idle_border })
+                .children(|ui| {
+                    ui.text(badge)
+                        .text_sm()
+                        .font_medium()
+                        .text_color(if ok { pal.pill_ok_fg } else { pal.pill_idle_fg });
+                });
+        });
+}
+
+fn kind_tile_colors(kind: ItemKind, pal: &MacPalette) -> (cpui::Color, cpui::Color) {
+    match kind {
+        ItemKind::Archive | ItemKind::Code => (pal.tile_blue_bg, pal.tile_blue_fg),
+        ItemKind::Image => (pal.tile_teal_bg, pal.tile_teal_fg),
+        ItemKind::File => (pal.tile_amber_bg, pal.tile_amber_fg),
+        ItemKind::Text => (pal.tile_gray_bg, pal.tile_gray_fg),
+    }
+}
+
+fn kind_label(kind: ItemKind) -> &'static str {
+    match kind {
+        ItemKind::Archive => "归档",
+        ItemKind::Code => "代码",
+        ItemKind::Image => "图片",
+        ItemKind::File => "文件",
+        ItemKind::Text => "文本",
+    }
+}
+
+fn kind_icon(kind: ItemKind) -> IconName {
+    match kind {
+        ItemKind::Archive => IconName::Archive,
+        ItemKind::Code => IconName::Code,
+        ItemKind::Image => IconName::Image,
+        ItemKind::File => IconName::File,
+        ItemKind::Text => IconName::FileText,
+    }
+}
+
+fn format_short_time(ms: i64) -> String {
+    match Local.timestamp_millis_opt(ms).single() {
+        Some(dt) => dt.format("%m-%d %H:%M").to_string(),
+        None => "--:--".to_string(),
+    }
+}
+
+fn app_locale() -> Locale {
+    let mut locale = Locale::zh_cn();
+    locale.copy = "复制";
+    locale
+}
+
+fn main() -> Result<(), cpui::Error> {
+    match parse_launch_mode_from(std::env::args()) {
+        ReaderLaunchMode::QuitRunning => {
+            match signal_graceful_quit_named(READER_QUIT_EVENT_NAME, Duration::from_secs(4)) {
+                Ok(_) => std::process::exit(0),
+                Err(_) => std::process::exit(1),
+            }
+        }
+        ReaderLaunchMode::NativeHost => {
+            let code = native_host::run_native_host();
+            std::process::exit(code);
+        }
+        ReaderLaunchMode::Gui(override_db) => {
+            let cfg = ReaderConfig::load();
+            let w = cfg.window_width.clamp(780.0, 2400.0);
+            let h = cfg.window_height.clamp(500.0, 1600.0);
+            let appearance = appearance_from_mode(&cfg.theme_mode);
+            let font_scale = FontScalePreset::from_str(&cfg.font_scale_preset);
+
+            let mut opts = Options::new("ClipRelay Reader — 只读数据库与浏览器桥接助手")
+                .size(w, h)
+                .min_size(780.0, 500.0)
+                .centered()
+                .decorations(false)
+                .themes(macos_light_for(font_scale), macos_dark_for(font_scale))
+                .appearance(appearance)
+                .locale(app_locale());
+
+            if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
+                opts = opts.icon(icon_bmp);
+            }
+
+            let mut app = ClipRelayReaderApp::new(cfg, override_db);
+            let quit_flag = Arc::clone(&app.quit_requested);
+            let quit_waker = Arc::clone(&app.shared_waker);
+            app._quit_guard = spawn_quit_listener_named(READER_QUIT_EVENT_NAME, move || {
+                quit_flag.store(true, Ordering::SeqCst);
+                if let Ok(slot) = quit_waker.lock() {
+                    if let Some(w) = slot.as_ref() {
+                        w.wake();
+                    }
+                }
+            });
+            cpui::run(opts, app)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpui::{Context, Offscreen};
+    use relay_core::ingest::ingest_text;
+    use relay_core::protocol::ArchiveReassembler;
+    use relay_core::storage::RelaySettings;
+
+    #[test]
+    fn parses_quit_native_host_and_external_db_cli_modes() {
+        assert_eq!(
+            parse_launch_mode_from(["clip-relay-reader.exe"]),
+            ReaderLaunchMode::Gui(None)
+        );
+        assert_eq!(
+            parse_launch_mode_from(["clip-relay-reader.exe", "--quit"]),
+            ReaderLaunchMode::QuitRunning
+        );
+        assert_eq!(
+            parse_launch_mode_from(["clip-relay-reader.exe", "--native-host"]),
+            ReaderLaunchMode::NativeHost
+        );
+        assert_eq!(
+            parse_launch_mode_from([
+                "clip-relay-reader.exe",
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/"
+            ]),
+            ReaderLaunchMode::NativeHost
+        );
+        assert_eq!(
+            parse_launch_mode_from(["clip-relay-reader.exe", r"C:\data\backup.db"]),
+            ReaderLaunchMode::Gui(Some(PathBuf::from(r"C:\data\backup.db")))
+        );
+    }
+
+    #[test]
+    fn renders_all_macos_reader_views_offscreen_in_light_and_dark_themes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_ui.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let bc = "File: src/app.rs\n```rust\npub fn demo() -> u32 { 7 }\n```\n\nFile: .env\n```dotenv\nTOKEN=secret\n```\n";
+        let _ = ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code");
+        let _ = ingest_text(&mut db, &mut ra, "只读模式纯文本条目".to_string(), &settings)
+            .expect("ingest text");
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true; // Avoid spawning PipeServer/watcher threads in pure offscreen test
+        assert_eq!(app.items.len(), 2);
+
+        let mut target = Offscreen::new(1080.0, 720.0, 1.0).expect("offscreen");
+        let mut ctx_light = Context::new(macos_light_for(FontScalePreset::Standard));
+        let mut ctx_dark = Context::new(macos_dark_for(FontScalePreset::Standard));
+
+        for section in [
+            NavSection::Overview,
+            NavSection::AllItems,
+            NavSection::Bridge,
+            NavSection::Preferences,
+        ] {
+            app.nav = section;
+            ctx_light.frame(&mut target, &mut app);
+            ctx_dark.frame(&mut target, &mut app);
+        }
+    }
+}

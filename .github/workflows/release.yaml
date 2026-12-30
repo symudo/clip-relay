@@ -72,7 +72,7 @@ jobs:
           path: dist-release/*
 
   build-rust-win:
-    name: Build Windows clip-relay.exe (CPUI)
+    name: Build Windows clip-relay.exe & clip-relay-reader.exe (CPUI)
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -82,11 +82,13 @@ jobs:
         with:
           workspaces: "relay-app -> target"
       - run: cargo test --manifest-path relay-app/Cargo.toml --workspace
-      - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay
+      - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-reader
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-rust-win
-          path: relay-app/target/release/clip-relay.exe
+          path: |
+            relay-app/target/release/clip-relay.exe
+            relay-app/target/release/clip-relay-reader.exe
 
   publish:
     name: Publish GitHub Release
@@ -111,6 +113,7 @@ jobs:
           BUNDLE="all-in-one"
           mkdir -p "$BUNDLE/chrome-extension" "$BUNDLE/firefox-extension" "$BUNDLE/vscode" "$BUNDLE/jetbrains"
           cp assets/clip-relay.exe "$BUNDLE/"
+          cp assets/clip-relay-reader.exe "$BUNDLE/"
           unzip -q assets/clip-relay-chrome-extension.zip -d "$BUNDLE/chrome-extension"
           unzip -q assets/clip-relay-firefox-extension.zip -d "$BUNDLE/firefox-extension"
           cp assets/*.vsix "$BUNDLE/vscode/"
@@ -122,7 +125,9 @@ jobs:
           1. 启动与命令行优雅关闭中转站：
              - 直接双击 clip-relay.exe（Rust + CPUI 纯 CPU 渲染，零 WebView2、零 GPU、极低内存、秒开不闪，点 × 彻底退出不常驻，数据实时保存于 %APPDATA%\clip-relay\relay.db）。
              - 命令行优雅秒关：执行 clip-relay.exe --quit（支持 -q / --exit / --stop / quit / exit / stop）即可自动落盘 SQLite WAL 并毫秒级退出运行中的桌面端实例，无需 taskkill /f。
-          2. 加载浏览器扩展：
+          2. 独立只读数据库查看与浏览器直连助手（可选增量）：
+             - 双击 clip-relay-reader.exe（macOS System Settings 风格 CPUI），采用严格只读短连接查看主库或任意拖入的外部 .db 文件，支持一键免管理员注册 HKCU Native Messaging 宿主，实现零网络端口双向直连浏览器扩展；支持 clip-relay-reader.exe --quit 优雅退出。
+          3. 加载浏览器扩展：
              - Chrome / Edge：打开 chrome://extensions -> 开启开发者模式 -> 加载已解压的扩展程序 -> 选择 chrome-extension 文件夹。
              - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
           3. 安装 IDE 插件（可选）：
@@ -147,8 +152,9 @@ jobs:
             printf '## ClipRelay %s\n\n' "${TAG}"
             printf '全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + CPUI 单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。\n\n'
             printf '### 附件说明\n'
-            printf -- '- `clip-relay-%s-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 单文件桌面端 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）\n' "${TAG}"
-            printf -- '- `clip-relay.exe`：Windows **CPUI 极致性能单文件版**（零 WebView2、零 GPU）\n'
+            printf -- '- `clip-relay-%s-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 单文件桌面端 + 只读数据库伴侣 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）\n' "${TAG}"
+            printf -- '- `clip-relay.exe`：Windows **CPUI 极致性能单文件主程序**（零 WebView2、零 GPU）\n'
+            printf -- '- `clip-relay-reader.exe`：Windows **独立只读数据库查看与 Native Messaging 浏览器桥接助手**（macOS 风格 CPUI，零网络端口）\n'
             printf -- '- `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包\n'
             printf -- '- `clip-relay-vscode-%s.vsix`：VS Code 插件安装包\n' "${VER}"
             printf -- '- `clip-relay-jetbrains-%s.zip`：JetBrains 全系列插件安装包\n' "${VER}"

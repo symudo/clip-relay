@@ -177,6 +177,13 @@ mod platform {
 
     pub struct QuitSignalGuard;
 
+    pub fn spawn_quit_listener_named<F>(_event_name: &str, _on_quit: F) -> Option<QuitSignalGuard>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        Some(QuitSignalGuard)
+    }
+
     pub fn spawn_quit_listener<F>(_on_quit: F) -> Option<QuitSignalGuard>
     where
         F: FnOnce() + Send + 'static,
@@ -184,12 +191,22 @@ mod platform {
         Some(QuitSignalGuard)
     }
 
+    pub fn signal_graceful_quit_named(
+        _event_name: &str,
+        _timeout: Duration,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+
     pub fn signal_graceful_quit_and_wait(_timeout: Duration) -> Result<bool, String> {
         Ok(false)
     }
 }
 
-pub use platform::{signal_graceful_quit_and_wait, spawn_quit_listener, QuitSignalGuard};
+pub use platform::{
+    signal_graceful_quit_and_wait, signal_graceful_quit_named, spawn_quit_listener,
+    spawn_quit_listener_named, QuitSignalGuard,
+};
 
 #[cfg(test)]
 mod tests {

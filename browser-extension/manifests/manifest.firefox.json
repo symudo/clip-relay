@@ -27,7 +27,15 @@
     "scripts": ["background.js"],
     "type": "module"
   },
-  "permissions": ["clipboardRead", "clipboardWrite", "storage", "activeTab", "contextMenus", "scripting"],
+  "permissions": [
+    "clipboardRead",
+    "clipboardWrite",
+    "storage",
+    "activeTab",
+    "contextMenus",
+    "scripting",
+    "nativeMessaging"
+  ],
   "host_permissions": ["https://*/*", "http://*/*"],
   "content_scripts": [
     {

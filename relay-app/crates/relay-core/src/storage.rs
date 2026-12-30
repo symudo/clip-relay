@@ -1,7 +1,7 @@
 use crate::protocol::{sha256_hex, ArchiveEntryMeta};
 use chrono::Utc;
 use directories::BaseDirs;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -207,7 +207,7 @@ pub struct NewItemInput {
     pub unchecked_paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StorageStats {
     pub total_items: usize,
     pub pinned_items: usize,
@@ -290,6 +290,79 @@ impl RelayDb {
             conn,
             path: path_buf,
         })
+    }
+
+    /// Open an existing ClipRelay SQLite database strictly read-only without creating files,
+    /// modifying pragmas/WAL state, or holding any write locks.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path_buf = path.as_ref().to_path_buf();
+        if !path_buf.exists() {
+            return Err(format!("数据库文件不存在: {}", path_buf.display()));
+        }
+        let conn = Connection::open_with_flags(
+            &path_buf,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("只读打开 SQLite 失败 {}: {e}", path_buf.display()))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(1500));
+        conn.execute_batch(
+            "
+            PRAGMA query_only = ON;
+            PRAGMA busy_timeout = 1500;
+            ",
+        )
+        .map_err(|e| format!("设置只读模式失败: {e}"))?;
+
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('items', 'blobs')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("校验数据库结构失败: {e}"))?;
+        if table_count < 2 {
+            return Err(format!(
+                "该文件不是有效的 ClipRelay 数据库（缺少 items/blobs 表）: {}",
+                path_buf.display()
+            ));
+        }
+
+        Ok(Self {
+            conn,
+            path: path_buf,
+        })
+    }
+
+    /// Short-lived read-only accessor with bounded exponential backoff retries on SQLITE_BUSY/LOCKED.
+    /// The SQLite connection is dropped immediately upon returning so the primary app can checkpoint
+    /// and remove WAL/SHM sidecar files cleanly on exit.
+    pub fn with_read_only_retry<T, F>(path: impl AsRef<Path>, mut f: F) -> Result<T, String>
+    where
+        F: FnMut(&RelayDb) -> Result<T, String>,
+    {
+        const BACKOFF_MS: [u64; 3] = [50, 150, 400];
+        let path_ref = path.as_ref();
+        let mut last_err = String::new();
+        for attempt in 0..=BACKOFF_MS.len() {
+            let res = Self::open_read_only(path_ref).and_then(|db| f(&db));
+            match res {
+                Ok(val) => return Ok(val),
+                Err(err) => {
+                    let lower = err.to_ascii_lowercase();
+                    let retryable = lower.contains("locked")
+                        || lower.contains("busy")
+                        || lower.contains("database is locked")
+                        || lower.contains("database table is locked");
+                    if retryable && attempt < BACKOFF_MS.len() {
+                        std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                        last_err = err;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Err(last_err)
     }
 
     pub fn db_path(&self) -> &Path {

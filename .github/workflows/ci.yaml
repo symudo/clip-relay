@@ -151,17 +151,21 @@ jobs:
       - name: Run Rust Integration, Persistence, CPUI Offscreen & Cross-Language Golden Tests
         run: cargo test --manifest-path relay-app/Cargo.toml --workspace -- --nocapture
 
-      - name: Build Standalone Windows EXE (CPUI)
+      - name: Build Standalone Windows EXEs (CPUI Relay + Read-Only Reader)
         run: |
-          cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay
+          cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-reader
           $cpuiExe = Get-Item "relay-app\target\release\clip-relay.exe"
+          $readerExe = Get-Item "relay-app\target\release\clip-relay-reader.exe"
           Write-Host "Built clip-relay.exe (CPUI): $([math]::Round($cpuiExe.Length / 1MB, 2)) MB"
+          Write-Host "Built clip-relay-reader.exe (CPUI Reader): $([math]::Round($readerExe.Length / 1MB, 2)) MB"
 
-      - name: Upload Windows Single-EXE Relay
+      - name: Upload Windows Single-EXE Relay & Reader
         uses: actions/upload-artifact@v7
         with:
           name: clip-relay-windows-exe
-          path: relay-app/target/release/clip-relay.exe
+          path: |
+            relay-app/target/release/clip-relay.exe
+            relay-app/target/release/clip-relay-reader.exe
           retention-days: 30
 
   bundle:
@@ -210,6 +214,7 @@ jobs:
 
           目录清单：
           - clip-relay.exe          Windows 单文件中转站（Rust + CPUI 纯 CPU 渲染，零 WebView2、零 GPU、极速冷启动、极低内存）
+          - clip-relay-reader.exe   Windows 独立只读数据库查看器与浏览器 Native Messaging 桥接助手（macOS 风格 CPUI，严格只读短连接、零网络端口）
           - chrome-extension/       Chrome / Edge / Brave MV3 浏览器扩展（直接加载整个目录）
           - firefox-extension/      Firefox MV3 浏览器扩展（临时载入其中的 manifest.json）
           - vscode/                 VS Code 插件（.vsix，支持纯文本与完整归档复制）

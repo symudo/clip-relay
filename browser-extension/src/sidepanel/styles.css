@@ -1298,6 +1298,85 @@ html.theme-transitioning .status-bar {
   }
 }
 
+/* Local SQLite Library Tab (Native Messaging Bridge) */
+.lib-kind-select {
+  width: 96px;
+  flex: none;
+}
+
+.lib-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+  background: var(--fill);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.lib-hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--text);
+}
+
+.lib-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lib-item-row:last-child {
+  border-bottom: none;
+}
+
+.lib-item-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lib-item-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.lib-item-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lib-item-meta {
+  font-size: 11px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lib-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.status-pill[data-state="idle"] .status-dot {
+  background: var(--muted);
+}
+
 @media (forced-colors: active) {
   .card,
   .btn,

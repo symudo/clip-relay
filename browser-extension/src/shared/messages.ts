@@ -39,6 +39,60 @@ export interface SerializedInjectChunk {
   sourceLabel?: string
 }
 
+export interface NativeDbItemSummary {
+  id: string
+  kind: 'archive' | 'code' | 'image' | 'file' | 'text'
+  title: string
+  mime: string
+  raw_size: number
+  file_count: number
+  media_count: number
+  pinned: boolean
+  created_at: number
+  updated_at: number
+  preview_text: string
+  blob_sha256: string
+}
+
+export interface NativeDbStats {
+  total_items: number
+  pinned_items: number
+  total_raw_bytes: number
+  total_stored_bytes: number
+}
+
+export interface NativeBridgeStatus {
+  connected: boolean
+  version?: string
+  dbPath?: string
+  dbExists?: boolean
+  extensionId?: string
+  error?: string
+}
+
+export interface BgNativeListResponse {
+  ok: boolean
+  connected: boolean
+  dbPath?: string
+  items: NativeDbItemSummary[]
+  stats?: NativeDbStats
+  error?: string
+}
+
+export interface BgNativeExportResponse {
+  ok: boolean
+  intent: 'inject' | 'workbench'
+  archiveName?: string
+  isPlainText?: boolean
+  text?: string
+  zipBase64?: string
+  downloadToken?: string
+  totalChunks?: number
+  totalBytes?: number
+  injectResult?: BgArchiveInjectResult
+  error?: string
+}
+
 export type BgRequest =
   | {
       type: 'bg:injectFiles'
@@ -62,6 +116,16 @@ export type BgRequest =
   | { type: 'bg:getPendingArchive'; id?: string }
   | { type: 'bg:clearPendingArchive'; id?: string }
   | { type: 'bg:readCompletedArchiveChunk'; token: string; chunkIndex: number }
+  | { type: 'bg:nativeStatus' }
+  | { type: 'bg:nativeListItems'; kind?: string; query?: string }
+  | {
+      type: 'bg:nativeExportItems'
+      itemIds: string[]
+      intent: 'inject' | 'workbench'
+      restoreMode?: RestoreMode
+      tabId?: number
+    }
+  | { type: 'bg:getExtensionId' }
   | { type: 'bg:getSettings' }
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
   | { type: 'bg:broadcastSettings'; settings: ExtensionSettings }
@@ -107,10 +171,21 @@ export interface BgReadCompletedArchiveChunkResponse {
   error?: string
 }
 
-export type SidepanelEvent = {
-  type: 'sp:pendingArchiveUpdated'
-  pending: PendingArchiveSummary | null
-}
+export type SidepanelEvent =
+  | {
+      type: 'sp:pendingArchiveUpdated'
+      pending: PendingArchiveSummary | null
+    }
+  | {
+      type: 'sp:nativeDbChanged'
+      dbPath: string
+      revision: number
+    }
+  | {
+      type: 'sp:nativePushResult'
+      ok: boolean
+      summary: string
+    }
 
 export type ContentRequest =
   | {
