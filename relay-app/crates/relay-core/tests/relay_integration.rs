@@ -1017,3 +1017,211 @@ fn read_only_short_connection_reads_live_wal_rejects_writes_and_unblocks_clean_c
         .expect("read after writer close");
     assert_eq!(after_close.len(), 1);
 }
+
+#[test]
+fn build_raw_export_from_loaded_matches_outbound_across_all_paths() {
+    use relay_core::ingest::{
+        build_outbound_payload_from_loaded, build_raw_export_from_loaded, LoadedRelayItem,
+    };
+    use relay_core::protocol::encode_archive_parts_call_count;
+
+    // 1. Empty selection error matches identically
+    let raw_empty_err = build_raw_export_from_loaded(vec![], 500).unwrap_err();
+    let out_empty_err = build_outbound_payload_from_loaded(vec![], 0, 500)
+        .err()
+        .expect("empty selection should error");
+    assert_eq!(raw_empty_err, out_empty_err);
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let proj = tmp.path().join("sample-proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/main.rs"), b"fn main() {}\n").unwrap();
+    std::fs::write(proj.join("logo.png"), sample_png_bytes()).unwrap();
+    std::fs::write(proj.join(".env.local"), b"SECRET=1\n").unwrap();
+
+    let db_file = tmp.path().join("relay.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let settings = RelaySettings::default();
+    let mut reassembler = ArchiveReassembler::default();
+
+    let (arch_meta, _) = ingest_paths(&mut db, &[proj], &settings).expect("ingest folder");
+    let arch_bytes = db.get_item_bytes(&arch_meta.id).expect("arch bytes");
+
+    let img_meta =
+        ingest_clipboard_image(&mut db, 2, 2, vec![128; 16], &settings).expect("ingest image");
+    let img_bytes = db.get_item_bytes(&img_meta.id).expect("img bytes");
+
+    let text_meta = match ingest_text(&mut db, &mut reassembler, "hello note".to_string(), &settings)
+        .expect("ingest text")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored text"),
+    };
+
+    // 2. Single plain text (with invalid UTF-8 bytes to verify lossy conversion parity)
+    let invalid_utf8 = vec![b'h', b'i', 0xFF, 0xFE, b'!'];
+    let calls_before = encode_archive_parts_call_count();
+    let raw_text = build_raw_export_from_loaded(
+        vec![LoadedRelayItem {
+            meta: text_meta.clone(),
+            raw_bytes: invalid_utf8.clone(),
+        }],
+        500,
+    )
+    .expect("raw text");
+    assert_eq!(encode_archive_parts_call_count(), calls_before);
+    let out_text = build_outbound_payload_from_loaded(
+        vec![LoadedRelayItem {
+            meta: text_meta.clone(),
+            raw_bytes: invalid_utf8,
+        }],
+        0,
+        500,
+    )
+    .expect("out text");
+    assert_eq!(raw_text.is_plain_text, out_text.is_plain_text);
+    assert!(raw_text.is_plain_text);
+    assert_eq!(raw_text.archive_name, out_text.archive_name);
+    assert_eq!(raw_text.file_count, out_text.file_count);
+    assert_eq!(raw_text.media_count, out_text.media_count);
+    assert_eq!(raw_text.raw_bytes, out_text.parts[0].as_bytes());
+
+    // 3. Single archive fast path (no unchecked files)
+    let mut full_arch_meta = arch_meta.clone();
+    full_arch_meta.unchecked_paths.clear();
+    let calls_before = encode_archive_parts_call_count();
+    let raw_full = build_raw_export_from_loaded(
+        vec![LoadedRelayItem {
+            meta: full_arch_meta.clone(),
+            raw_bytes: arch_bytes.clone(),
+        }],
+        500,
+    )
+    .expect("raw full arch");
+    assert_eq!(
+        encode_archive_parts_call_count(),
+        calls_before,
+        "build_raw_export_from_loaded must not call encode_archive_parts on single archive"
+    );
+    let out_full = build_outbound_payload_from_loaded(
+        vec![LoadedRelayItem {
+            meta: full_arch_meta.clone(),
+            raw_bytes: arch_bytes.clone(),
+        }],
+        0,
+        500,
+    )
+    .expect("out full arch");
+    assert_eq!(encode_archive_parts_call_count(), calls_before + 1);
+    assert_eq!(raw_full.archive_name, out_full.archive_name);
+    assert_eq!(raw_full.is_plain_text, out_full.is_plain_text);
+    assert_eq!(raw_full.file_count, out_full.file_count);
+    assert_eq!(raw_full.media_count, out_full.media_count);
+    assert_eq!(raw_full.raw_bytes, out_full.raw_zip_bytes.unwrap());
+
+    // 4. Single filtered archive path (with unchecked .env.local)
+    let calls_before = encode_archive_parts_call_count();
+    let raw_filtered = build_raw_export_from_loaded(
+        vec![LoadedRelayItem {
+            meta: arch_meta.clone(),
+            raw_bytes: arch_bytes.clone(),
+        }],
+        500,
+    )
+    .expect("raw filtered arch");
+    assert_eq!(encode_archive_parts_call_count(), calls_before);
+    let out_filtered = build_outbound_payload_from_loaded(
+        vec![LoadedRelayItem {
+            meta: arch_meta.clone(),
+            raw_bytes: arch_bytes.clone(),
+        }],
+        0,
+        500,
+    )
+    .expect("out filtered arch");
+    assert_eq!(raw_filtered.archive_name, out_filtered.archive_name);
+    assert_eq!(raw_filtered.is_plain_text, out_filtered.is_plain_text);
+    assert_eq!(raw_filtered.file_count, out_filtered.file_count);
+    assert_eq!(raw_filtered.media_count, out_filtered.media_count);
+    assert_eq!(raw_filtered.raw_bytes, out_filtered.raw_zip_bytes.unwrap());
+
+    // 4b. Single archive with all paths unchecked -> identical error
+    let mut all_unchecked = arch_meta.clone();
+    all_unchecked.unchecked_paths = all_unchecked.manifest.iter().map(|m| m.path.clone()).collect();
+    let raw_all_unchecked_err = build_raw_export_from_loaded(
+        vec![LoadedRelayItem {
+            meta: all_unchecked.clone(),
+            raw_bytes: arch_bytes.clone(),
+        }],
+        500,
+    )
+    .unwrap_err();
+    let out_all_unchecked_err = build_outbound_payload_from_loaded(
+        vec![LoadedRelayItem {
+            meta: all_unchecked,
+            raw_bytes: arch_bytes.clone(),
+        }],
+        0,
+        500,
+    )
+    .err()
+    .expect("all unchecked should error");
+    assert_eq!(raw_all_unchecked_err, out_all_unchecked_err);
+
+    // 5. Combined multi-item archive
+    let combo_items = || {
+        vec![
+            LoadedRelayItem {
+                meta: arch_meta.clone(),
+                raw_bytes: arch_bytes.clone(),
+            },
+            LoadedRelayItem {
+                meta: img_meta.clone(),
+                raw_bytes: img_bytes.clone(),
+            },
+            LoadedRelayItem {
+                meta: text_meta.clone(),
+                raw_bytes: b"hello note".to_vec(),
+            },
+        ]
+    };
+    let calls_before = encode_archive_parts_call_count();
+    let raw_combo = build_raw_export_from_loaded(combo_items(), 500).expect("raw combo");
+    assert_eq!(encode_archive_parts_call_count(), calls_before);
+    let out_combo = build_outbound_payload_from_loaded(combo_items(), 0, 500).expect("out combo");
+    assert!(raw_combo.archive_name.starts_with("combo_") && raw_combo.archive_name.ends_with(".zip"));
+    assert_eq!(raw_combo.is_plain_text, out_combo.is_plain_text);
+    assert_eq!(raw_combo.file_count, out_combo.file_count);
+    assert_eq!(raw_combo.media_count, out_combo.media_count);
+    assert_eq!(raw_combo.raw_bytes, out_combo.raw_zip_bytes.unwrap());
+
+    // 6. Multi-item max_archive_mb size cap enforcement matches identically
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let incompressible: Vec<u8> = (0..(1_300 * 1024))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state & 0xff) as u8
+        })
+        .collect();
+    let oversize_items = || {
+        vec![
+            LoadedRelayItem {
+                meta: img_meta.clone(),
+                raw_bytes: incompressible.clone(),
+            },
+            LoadedRelayItem {
+                meta: text_meta.clone(),
+                raw_bytes: b"note".to_vec(),
+            },
+        ]
+    };
+    let raw_cap_err = build_raw_export_from_loaded(oversize_items(), 1).unwrap_err();
+    let out_cap_err = build_outbound_payload_from_loaded(oversize_items(), 0, 1)
+        .err()
+        .expect("oversize combo should error");
+    assert_eq!(raw_cap_err, out_cap_err);
+    assert!(raw_cap_err.contains("超过上限"));
+}
+
