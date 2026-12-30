@@ -456,7 +456,7 @@ impl ClipRelayReaderApp {
                 PipeServerEvent::ClientsChanged(cnt) => {
                     send_ev(&tx_pipe, &w, ReaderEvent::PipeClientsChanged(cnt));
                 }
-                PipeServerEvent::PushAck { ok, summary, .. } => {
+                PipeServerEvent::PushAck { ok, summary } => {
                     send_ev(&tx_pipe, &w, ReaderEvent::PushAck { ok, summary });
                 }
             }

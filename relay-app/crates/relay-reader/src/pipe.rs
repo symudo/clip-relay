@@ -42,11 +42,7 @@ pub enum HostToGuiMessage {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum PipeServerEvent {
     ClientsChanged(usize),
-    PushAck {
-        transfer_id: String,
-        ok: bool,
-        summary: String,
-    },
+    PushAck { ok: bool, summary: String },
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -264,16 +260,8 @@ mod win_server {
                                                 let _ = tx_c.send(pong);
                                             }
                                         }
-                                        HostToGuiMessage::PushAck {
-                                            transfer_id,
-                                            ok,
-                                            summary,
-                                        } => {
-                                            cb_c(PipeServerEvent::PushAck {
-                                                transfer_id,
-                                                ok,
-                                                summary,
-                                            });
+                                        HostToGuiMessage::PushAck { ok, summary, .. } => {
+                                            cb_c(PipeServerEvent::PushAck { ok, summary });
                                         }
                                     }
                                 }
