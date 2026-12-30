@@ -22,8 +22,11 @@ export interface DeliverFilesOptions {
   doc?: Document
 }
 
+export type DeliveryConfirmation = 'confirmed' | 'unverified' | 'failed'
+
 export interface DeliverFileResult {
   ok: boolean
+  confirmation?: DeliveryConfirmation
   strategy?: DeliveryChannel
   injectedCount?: number
   failedCount?: number
@@ -416,7 +419,11 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
   const dropTarget = adapter.findDropTarget(editor, doc)
 
   if (!editor && !pickBestFileInput(scope, file, doc)) {
-    return { ok: false, error: `未找到 ${adapter.displayName} 输入框或文件上传入口` }
+    return {
+      ok: false,
+      confirmation: 'failed',
+      error: `未找到 ${adapter.displayName} 输入框或文件上传入口`
+    }
   }
 
   const rawChannels = buildChannelOrder(uploadMode, adapter.defaultOrder, preferredChannel)
@@ -425,6 +432,7 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
   if (channels.length === 0) {
     return {
       ok: false,
+      confirmation: 'failed',
       error: `未检测到 ${adapter.displayName} 附件挂载，请在侧边栏切换投递模式后重试`
     }
   }
@@ -453,23 +461,30 @@ export async function deliverFileToPage(options: DeliverFileOptions): Promise<De
 
     const confirmed = await watcher.promise
     if (confirmed) {
-      return { ok: true, strategy: channel, injectedCount: 1 }
+      return { ok: true, confirmation: 'confirmed', strategy: channel, injectedCount: 1 }
     }
 
     if (uploadMode !== 'auto') {
-      return { ok: true, strategy: channel, injectedCount: 1 }
+      return {
+        ok: false,
+        confirmation: 'unverified',
+        strategy: channel,
+        injectedCount: 0,
+        error: `已通过 ${channel} 派发到 ${adapter.displayName}，但未检测到页面附件确认；请检查页面是否已挂载或在侧边栏切换投递模式重试`
+      }
     }
   }
 
   return {
     ok: false,
+    confirmation: 'failed',
     error: `未检测到 ${adapter.displayName} 附件挂载，请在侧边栏切换投递模式后重试`
   }
 }
 
 export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<DeliverFileResult> {
   const { files } = options
-  if (files.length === 0) return { ok: false, error: '没有可注入的文件' }
+  if (files.length === 0) return { ok: false, confirmation: 'failed', error: '没有可注入的文件' }
   if (files.length === 1) {
     return deliverFileToPage({
       adapter: options.adapter,
@@ -497,8 +512,18 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
     if (attempt.ok) {
       setTimeout(() => attempt.release(), 5000)
       const confirmed = await watcher.promise
-      if (confirmed || uploadMode !== 'auto') {
-        return { ok: true, strategy: 'input', injectedCount: files.length, failedCount: 0 }
+      if (confirmed) {
+        return { ok: true, confirmation: 'confirmed', strategy: 'input', injectedCount: files.length, failedCount: 0 }
+      }
+      if (uploadMode !== 'auto') {
+        return {
+          ok: false,
+          confirmation: 'unverified',
+          strategy: 'input',
+          injectedCount: 0,
+          failedCount: files.length,
+          error: `已通过 input 批量派发 ${files.length} 个文件到 ${adapter.displayName}，但未检测到页面附件确认；请检查页面是否已挂载或在侧边栏切换投递模式重试`
+        }
       }
       batchInputFailed = true
     } else {
@@ -512,6 +537,7 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
   let winningChannel = batchInputFailed && preferredChannel === 'input' ? undefined : preferredChannel
   let injectedCount = 0
   let lastError: string | undefined
+  let lastConfirmation: DeliveryConfirmation | undefined
 
   for (let i = 0; i < files.length; i++) {
     if (i > 0) {
@@ -531,6 +557,7 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
       if (res.strategy) winningChannel = res.strategy
     } else {
       lastError = res.error
+      lastConfirmation = res.confirmation
     }
   }
 
@@ -538,11 +565,18 @@ export async function deliverFilesToPage(options: DeliverFilesOptions): Promise<
   if (injectedCount > 0) {
     return {
       ok: true,
+      confirmation: 'confirmed',
       strategy: winningChannel,
       injectedCount,
       failedCount,
       ...(failedCount > 0 && lastError ? { error: lastError } : {})
     }
   }
-  return { ok: false, injectedCount: 0, failedCount: files.length, error: lastError || '多文件注入失败' }
+  return {
+    ok: false,
+    confirmation: lastConfirmation ?? 'failed',
+    injectedCount: 0,
+    failedCount: files.length,
+    error: lastError || '多文件注入失败'
+  }
 }

@@ -104,6 +104,12 @@ pub enum AppEvent {
     },
     ExportDone(ExportOutcome),
     Preview(PreviewLoaded),
+    PreviewFailed {
+        seq: u64,
+        item_id: String,
+        entry_path: String,
+        error: String,
+    },
     Message {
         text: String,
         is_error: bool,
@@ -647,6 +653,8 @@ pub fn spawn_load_preview(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
+        let item_id_err = item_id.clone();
+        let entry_path_err = entry_path.clone();
         let res = core.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
@@ -715,11 +723,11 @@ pub fn spawn_load_preview(
             Err(err) => send_event(
                 &tx,
                 &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: false,
-                    clears_busy: false,
+                AppEvent::PreviewFailed {
+                    seq,
+                    item_id: item_id_err,
+                    entry_path: entry_path_err,
+                    error: err,
                 },
             ),
         }

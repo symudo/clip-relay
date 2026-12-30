@@ -18,6 +18,14 @@ export interface SerializedInjectChunk {
   sourceLabel?: string
 }
 
+export const LAST_BG_ERROR_SESSION_KEY = 'cliprelay_last_bg_error_v1'
+
+export interface PersistedBgError {
+  message: string
+  tabId?: number
+  timestamp: number
+}
+
 export type BgRequest =
   | {
       type: 'bg:injectFiles'
@@ -34,6 +42,8 @@ export type BgRequest =
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
   | { type: 'bg:broadcastSettings'; settings: ExtensionSettings }
   | { type: 'bg:getActiveTabInfo' }
+  | { type: 'bg:getLastError' }
+  | { type: 'bg:clearLastError'; tabId?: number }
 
 export type ContentRequest =
   | {
@@ -45,11 +55,18 @@ export type ContentRequest =
       type: 'cs:injectFileChunk'
     } & SerializedInjectChunk)
   | { type: 'cs:triggerClipboardAsFile'; customName?: string; restoreMode?: RestoreMode }
+  | {
+      type: 'cs:showToast'
+      message: string
+      kind?: 'info' | 'success' | 'warning' | 'error'
+      durationMs?: number
+    }
   | { type: 'cs:settingsUpdated'; settings: ExtensionSettings }
   | { type: 'cs:ping' }
 
 export interface ContentInjectResponse {
   ok: boolean
+  confirmation?: 'confirmed' | 'unverified' | 'failed'
   siteId?: string
   strategy?: string
   injectedCount?: number

@@ -76,7 +76,7 @@
     selectedId: null,
     checkedIds: new Set(),
     collapsedDirs: new Set(),
-    activePreview: null,
+    previewState: { status: 'empty' },
     previewRequestSeq: 0,
     imageActualSize: false,
     multipart: null,
@@ -550,23 +550,75 @@
     return out
   }
 
+  function activePreviewEntryPath(itemId) {
+    const ps = state.previewState
+    if (ps.status === 'ready' && ps.preview && ps.preview.itemId === itemId) {
+      return ps.preview.entryPath
+    }
+    if ((ps.status === 'loading' || ps.status === 'error') && ps.itemId === itemId) {
+      return ps.entryPath
+    }
+    return ''
+  }
+
+  function emptyPreviewPromptForItem(item) {
+    if (!item) return '选择左侧任意条目即可查看预览'
+    if (item.kind === 'archive' || item.kind === 'code') {
+      return '点击上方目录树中的任意文件即可实时预览代码或图片'
+    }
+    if (item.kind === 'image') {
+      return '当前图片暂无可显示预览'
+    }
+    if (item.kind === 'text') {
+      return '当前文本条目暂无可显示预览'
+    }
+    return '当前条目不支持内联预览'
+  }
+
   function renderPreviewPanelHtml() {
-    const p = state.activePreview
-    if (!p) {
+    const ps = state.previewState
+    if (ps.status === 'loading') {
       return `
-        <div id="preview-section" class="preview-section">
-          <div class="empty-state" style="padding:16px">
-            <div class="empty-sub">点击上方目录树中的任意文件即可实时预览代码或图片</div>
+        <div id="preview-section" class="preview-section" data-preview-state="loading">
+          <div class="empty-state preview-loading" role="status" aria-live="polite">
+            <span class="preview-spinner" aria-hidden="true"></span>
+            <div class="empty-title">正在加载预览…</div>
+            <div class="empty-sub">${escapeHtml(ps.entryPath || '')}</div>
           </div>
         </div>
       `
     }
 
+    if (ps.status === 'error') {
+      return `
+        <div id="preview-section" class="preview-section" data-preview-state="error">
+          <div class="empty-state preview-error" role="alert">
+            <div class="preview-error-title">预览加载失败</div>
+            <div class="empty-sub preview-error-detail">${escapeHtml(ps.message || '未知错误')}</div>
+            <button class="btn btn-outline btn-sm" id="btn-retry-preview" type="button" data-item-id="${escapeHtml(ps.itemId)}" data-entry-path="${escapeHtml(ps.entryPath)}">重试</button>
+          </div>
+        </div>
+      `
+    }
+
+    if (ps.status !== 'ready' || !ps.preview) {
+      const prompt = emptyPreviewPromptForItem(selectedItem())
+      return `
+        <div id="preview-section" class="preview-section" data-preview-state="empty">
+          <div class="empty-state" style="padding:16px">
+            <div class="empty-sub">${escapeHtml(prompt)}</div>
+          </div>
+        </div>
+      `
+    }
+
+    const p = ps.preview
+
     if (p.isImage && p.imageDataUrl) {
       const dimsText = p.width && p.height ? `${p.width} × ${p.height}` : ''
       const zoomLabel = state.imageActualSize ? '适应窗口' : '100% 原图'
       return `
-        <div id="preview-section" class="preview-section">
+        <div id="preview-section" class="preview-section" data-preview-state="ready">
           <div class="preview-bar">
             <div class="preview-path">${ICONS.imgSm}<span>${escapeHtml(p.entryPath)}</span></div>
             <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
@@ -595,7 +647,7 @@
       : ''
 
     return `
-      <div id="preview-section" class="preview-section">
+      <div id="preview-section" class="preview-section" data-preview-state="ready">
         <div class="preview-bar">
           <div class="preview-path">${ICONS.fileSm}<span>${escapeHtml(p.entryPath)}</span></div>
           <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
@@ -627,8 +679,7 @@
     const tree = buildFileTree(filteredEntries)
     computeTreeCounts(tree, uncheckedSet)
     const rows = []
-    const activeEntryPath =
-      state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
+    const activeEntryPath = activePreviewEntryPath(item.id)
     renderTreeRows(tree, 0, uncheckedSet, activeEntryPath, rows)
     return { rows, uncheckedSet }
   }
@@ -668,8 +719,7 @@
     const item = selectedItem()
     const treeScroll = document.getElementById('tree-scroll')
     if (item && treeScroll) {
-      const activePath =
-        state.activePreview && state.activePreview.itemId === item.id ? state.activePreview.entryPath : ''
+      const activePath = activePreviewEntryPath(item.id)
       treeScroll.querySelectorAll('.tree-row[data-preview-path]').forEach((row) => {
         row.classList.toggle('active', row.dataset.previewPath === activePath)
       })
@@ -819,23 +869,31 @@
 
   async function requestPreview(itemId, entryPath) {
     const seq = ++state.previewRequestSeq
+    state.previewState = { status: 'loading', itemId, entryPath }
+    renderPreviewOnly()
     try {
       const preview = await invoke('load_preview', { itemId, entryPath })
       if (seq !== state.previewRequestSeq || state.selectedId !== itemId) return
-      state.activePreview = preview
+      state.previewState = { status: 'ready', preview }
       state.imageActualSize = false
+      if (el.statusText.classList.contains('error')) {
+        setStatus('就绪', false)
+      }
       renderPreviewOnly()
     } catch (err) {
-      if (seq === state.previewRequestSeq) {
-        setStatus(String(err), true)
-      }
+      if (seq !== state.previewRequestSeq || state.selectedId !== itemId) return
+      const message = err instanceof Error ? err.message : String(err)
+      state.previewState = { status: 'error', itemId, entryPath, message }
+      setStatus(message, true)
+      renderPreviewOnly()
     }
   }
 
   function requestDefaultPreviewForSelected() {
     const item = selectedItem()
     if (!item) {
-      state.activePreview = null
+      state.previewRequestSeq++
+      state.previewState = { status: 'empty' }
       renderInspector()
       return
     }
@@ -846,7 +904,8 @@
     } else if ((item.kind === 'archive' || item.kind === 'code') && item.manifest.length > 0) {
       requestPreview(item.id, item.manifest[0].path)
     } else {
-      state.activePreview = null
+      state.previewRequestSeq++
+      state.previewState = { status: 'empty' }
       renderInspector()
     }
   }
@@ -1202,7 +1261,7 @@
         state.settings.selected_item_id = id
         state.collapsedDirs.clear()
         state.treeFilter = ''
-        state.activePreview = null
+        state.previewState = { status: 'empty' }
         el.queueList.querySelectorAll('.queue-card.selected').forEach((n) => n.classList.remove('selected'))
         card.classList.add('selected')
         renderInspector()
@@ -1246,6 +1305,14 @@
         if (msg && msg !== BUSY_ERROR_SENTINEL) {
           setStatus(msg, false)
           showToast(msg, false)
+        }
+        return
+      }
+
+      if (ev.target.closest('#btn-retry-preview')) {
+        const ps = state.previewState
+        if (ps.status === 'error' && ps.itemId && ps.entryPath) {
+          requestPreview(ps.itemId, ps.entryPath)
         }
         return
       }

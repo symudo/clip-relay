@@ -34,6 +34,7 @@ const OVERLAY_CSS = `
   backdrop-filter: blur(16px);
 }
 .bc-toast[data-kind="success"] { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(48, 209, 88, 0.45); }
+.bc-toast[data-kind="warning"] { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 159, 10, 0.55); }
 .bc-toast[data-kind="error"] { box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), 0 0 0 1px rgba(255, 69, 58, 0.5); }
 .bc-pill {
   position: fixed;
@@ -147,15 +148,18 @@ export class LazyOverlay {
 
   public showToast(
     message: string,
-    kind: 'info' | 'success' | 'error' = 'info',
+    kind: 'info' | 'success' | 'warning' | 'error' = 'info',
     durationMs = 2800,
     action?: PillAction
   ): void {
     const shadow = this.ensureMounted()
-    if (this.toastTimer) clearTimeout(this.toastTimer)
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer)
+      this.toastTimer = null
+    }
     if (this.toastEl) this.toastEl.remove()
 
-    const box = el('div', { class: 'bc-toast', 'data-kind': kind })
+    const box = el('div', { class: 'bc-toast', 'data-kind': kind, role: kind === 'error' ? 'alert' : 'status' })
     box.appendChild(el('span', {}, message))
     if (action) {
       const btn = el(
@@ -169,10 +173,17 @@ export class LazyOverlay {
       })
       box.appendChild(btn)
     }
+    if (kind === 'error' || kind === 'warning' || durationMs <= 0) {
+      const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭', 'aria-label': '关闭' }, '✕')
+      closeBtn.addEventListener('click', () => this.hideToast())
+      box.appendChild(closeBtn)
+    }
     shadow.appendChild(box)
     this.toastEl = box
 
-    this.toastTimer = setTimeout(() => this.hideToast(), durationMs)
+    if (durationMs > 0) {
+      this.toastTimer = setTimeout(() => this.hideToast(), durationMs)
+    }
   }
 
   public hideToast(): void {

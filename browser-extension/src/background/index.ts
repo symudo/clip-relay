@@ -7,9 +7,18 @@ import {
   isFirefoxRuntime,
   queryActiveTab,
   queryAllHttpTabs,
-  sendTabMessage
+  sendTabMessage,
+  sessionStorageGet,
+  sessionStorageRemove,
+  sessionStorageSet
 } from '../shared/browserApi'
-import type { BgRequest, ContentInjectResponse, SerializedInjectFile } from '../shared/messages'
+import {
+  type BgRequest,
+  type ContentInjectResponse,
+  LAST_BG_ERROR_SESSION_KEY,
+  type PersistedBgError,
+  type SerializedInjectFile
+} from '../shared/messages'
 import { type ExtensionSettings, loadSettings, saveSettings } from '../shared/settings'
 
 function describeRestrictedPage(url?: string): string | null {
@@ -117,8 +126,12 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
       try {
         const target = await resolveTargetTab(msg.tabId)
         const res = await injectFilesIntoTab(target.id, msg.files, msg.sourceLabel || 'ClipRelay', target.url)
+        if (res.ok) {
+          void clearActionError(target.id)
+        }
         return {
           ok: res.ok,
+          confirmation: res.confirmation,
           injectedCount: res.injectedCount ?? msg.files.length,
           failedCount: res.failedCount,
           strategy: res.strategy,
@@ -135,10 +148,14 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
         const target = await resolveTargetTab(msg.tabId)
         await ensureContentScriptOnTab(target.id, target.url)
         const { tabId: _tabId, type: _type, ...chunkPayload } = msg
-        return await sendTabMessage<ContentInjectResponse>(target.id, {
+        const res = await sendTabMessage<ContentInjectResponse>(target.id, {
           type: 'cs:injectFileChunk',
           ...chunkPayload
         })
+        if (res?.ok && !res.accepted) {
+          void clearActionError(target.id)
+        }
+        return res
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
@@ -167,8 +184,12 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
           attachments.length > 1 ? `Text (${attachments.length} parts)` : 'Text',
           target.url
         )
+        if (res.ok) {
+          void clearActionError(target.id)
+        }
         return {
           ok: res.ok,
+          confirmation: res.confirmation,
           fileName: attachments.length > 1 ? `${fileName} (${attachments.length} 份拆分)` : fileName,
           byteLength: totalBytes,
           injectedCount: res.injectedCount ?? attachments.length,
@@ -198,6 +219,16 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
     case 'bg:getActiveTabInfo': {
       const tab = await queryActiveTab()
       return { ok: true, tab }
+    }
+
+    case 'bg:getLastError': {
+      const error = await sessionStorageGet<PersistedBgError>(LAST_BG_ERROR_SESSION_KEY)
+      return { ok: true, error: error ?? null }
+    }
+
+    case 'bg:clearLastError': {
+      await clearActionError(msg.tabId)
+      return { ok: true }
     }
 
     default:
@@ -264,20 +295,51 @@ extApi.runtime?.onInstalled?.addListener(() => {
   } catch {}
 })
 
-function flashActionErrorBadge(tabId: number, err: unknown): void {
+async function clearActionError(tabId?: number): Promise<void> {
+  const prev = await sessionStorageGet<PersistedBgError>(LAST_BG_ERROR_SESSION_KEY)
+  await sessionStorageRemove(LAST_BG_ERROR_SESSION_KEY)
+  const targetTabIds = new Set<number>()
+  if (typeof tabId === 'number' && tabId >= 0) targetTabIds.add(tabId)
+  if (typeof prev?.tabId === 'number' && prev.tabId >= 0) targetTabIds.add(prev.tabId)
+  if (targetTabIds.size === 0) {
+    const active = await queryActiveTab()
+    if (typeof active?.id === 'number') targetTabIds.add(active.id)
+  }
+  for (const id of targetTabIds) {
+    try {
+      extApi.action?.setBadgeText?.({ tabId: id, text: '' })
+      extApi.action?.setTitle?.({ tabId: id, title: 'ClipRelay' })
+    } catch {}
+  }
+}
+
+async function reportActionError(tabId: number, err: unknown): Promise<void> {
   const detail = err instanceof Error ? err.message : String(err)
   console.warn('[ClipRelay]', detail)
+
+  const record: PersistedBgError = {
+    message: detail,
+    tabId,
+    timestamp: Date.now()
+  }
+  await sessionStorageSet(LAST_BG_ERROR_SESSION_KEY, record)
+
   try {
     extApi.action?.setBadgeBackgroundColor?.({ tabId, color: '#D70015' })
     extApi.action?.setBadgeText?.({ tabId, text: '!' })
     extApi.action?.setTitle?.({ tabId, title: `ClipRelay: ${detail}` })
-    setTimeout(() => {
-      try {
-        extApi.action?.setBadgeText?.({ tabId, text: '' })
-        extApi.action?.setTitle?.({ tabId, title: 'ClipRelay' })
-      } catch {}
-    }, 3500)
   } catch {}
+
+  try {
+    await sendTabMessage(tabId, {
+      type: 'cs:showToast',
+      message: `❌ ${detail}`,
+      kind: 'error',
+      durationMs: 0
+    })
+  } catch {
+    // Restricted pages or tabs without content script fall back to persistent badge + session error
+  }
 }
 
 extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
@@ -285,15 +347,21 @@ extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
   if (typeof tabId !== 'number') return
   try {
     await ensureContentScriptOnTab(tabId, tab?.url)
+    let res: { ok?: boolean; error?: string } | undefined
     if (info.menuItemId === 'cliprelay-inject-default') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
+      res = await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
     } else if (info.menuItemId === 'cliprelay-inject-zip') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'zip' })
+      res = await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'zip' })
     } else if (info.menuItemId === 'cliprelay-inject-hybrid') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'hybrid_md' })
+      res = await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'hybrid_md' })
+    }
+    if (res && res.ok === false) {
+      await reportActionError(tabId, res.error || '剪贴板注入失败')
+    } else {
+      await clearActionError(tabId)
     }
   } catch (err) {
-    flashActionErrorBadge(tabId, err)
+    await reportActionError(tabId, err)
   }
 })
 
@@ -304,13 +372,19 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
   if (typeof tabId !== 'number') return
   try {
     await ensureContentScriptOnTab(tabId, tab?.url)
+    let res: { ok?: boolean; error?: string } | undefined
     if (command === 'quick-inject-default') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
+      res = await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
     } else if (command === 'quick-inject-zip') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'zip' })
+      res = await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'zip' })
+    }
+    if (res && res.ok === false) {
+      await reportActionError(tabId, res.error || '剪贴板注入失败')
+    } else {
+      await clearActionError(tabId)
     }
   } catch (err) {
-    flashActionErrorBadge(tabId, err)
+    await reportActionError(tabId, err)
   }
 })
 

@@ -94,6 +94,101 @@ export async function storageSet(key: string, value: unknown): Promise<void> {
   })
 }
 
+function getStorageSession(): { area: any; isPromiseApi: boolean } {
+  const b = getRawBrowser()
+  if (typeof b?.storage?.session?.get === 'function' && typeof b?.runtime?.sendMessage === 'function') {
+    return { area: b.storage.session, isPromiseApi: true }
+  }
+  const c = getRawChrome()
+  if (typeof c?.storage?.session?.get === 'function') {
+    return { area: c.storage.session, isPromiseApi: false }
+  }
+  return { area: extApi?.storage?.session, isPromiseApi: hasPromiseBrowserApi }
+}
+
+export async function sessionStorageGet<T>(key: string): Promise<T | undefined> {
+  const { area, isPromiseApi } = getStorageSession()
+  if (!area || typeof area.get !== 'function') return undefined
+  return await new Promise<T | undefined>((resolve) => {
+    try {
+      let settled = false
+      const done = (items: Record<string, unknown> | undefined) => {
+        if (settled) return
+        settled = true
+        resolve(items?.[key] as T | undefined)
+      }
+      if (isPromiseApi) {
+        Promise.resolve(area.get(key))
+          .then((items) => done(items))
+          .catch(() => done(undefined))
+        return
+      }
+      const maybePromise = area.get(key, (items: Record<string, unknown>) => {
+        if (getRawChrome()?.runtime?.lastError) {
+          done(undefined)
+        } else {
+          done(items)
+        }
+      })
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then((items: Record<string, unknown>) => done(items)).catch(() => done(undefined))
+      }
+    } catch {
+      resolve(undefined)
+    }
+  })
+}
+
+export async function sessionStorageSet(key: string, value: unknown): Promise<void> {
+  const { area, isPromiseApi } = getStorageSession()
+  if (!area || typeof area.set !== 'function') return
+  await new Promise<void>((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    try {
+      if (isPromiseApi) {
+        Promise.resolve(area.set({ [key]: value })).then(done, done)
+        return
+      }
+      const maybePromise = area.set({ [key]: value }, done)
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(done, done)
+      }
+    } catch {
+      done()
+    }
+  })
+}
+
+export async function sessionStorageRemove(key: string): Promise<void> {
+  const { area, isPromiseApi } = getStorageSession()
+  if (!area || typeof area.remove !== 'function') return
+  await new Promise<void>((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    try {
+      if (isPromiseApi) {
+        Promise.resolve(area.remove(key)).then(done, done)
+        return
+      }
+      const maybePromise = area.remove(key, done)
+      if (maybePromise && typeof maybePromise.then === 'function') {
+        maybePromise.then(done, done)
+      }
+    } catch {
+      done()
+    }
+  })
+}
+
 export async function queryActiveTab(): Promise<{ id?: number; url?: string; title?: string } | null> {
   try {
     if (hasPromiseBrowserApi) {

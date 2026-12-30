@@ -204,11 +204,12 @@ export function initContentScript(): void {
               : `${injectedCount} 个附件`
         overlay.showToast(
           `${failedCount > 0 ? '⚠️' : '✅'} ${label}: ${desc} (${formatBytes(totalSize)})`,
-          failedCount > 0 ? 'info' : 'success',
+          failedCount > 0 ? 'warning' : 'success',
           failedCount > 0 ? 4000 : 3000
         )
         return {
           ok: true,
+          confirmation: res.confirmation ?? 'confirmed',
           siteId: adapter.id,
           strategy: res.strategy,
           injectedCount,
@@ -216,8 +217,21 @@ export function initContentScript(): void {
           ...(failedCount > 0 && res.error ? { error: res.error } : {})
         }
       }
-      overlay.showToast(`⚠️ ${res.error || '未能挂载附件'}`, 'error', 3600)
-      return { ok: false, siteId: adapter.id, error: res.error }
+      const isUnverified = res.confirmation === 'unverified'
+      overlay.showToast(
+        `⚠️ ${res.error || '未能挂载附件'}`,
+        isUnverified ? 'warning' : 'error',
+        isUnverified ? 5200 : 4200
+      )
+      return {
+        ok: false,
+        confirmation: res.confirmation ?? 'failed',
+        siteId: adapter.id,
+        strategy: res.strategy,
+        injectedCount: res.injectedCount ?? 0,
+        failedCount: res.failedCount ?? files.length,
+        error: res.error
+      }
     } finally {
       busy = false
     }
@@ -462,6 +476,14 @@ export function initContentScript(): void {
 
     if (msg.type === 'cs:settingsUpdated') {
       applySettingsSnapshot(sanitizeSettings(msg.settings))
+      const ack = { ok: true }
+      if (useFirefoxPromise) return Promise.resolve(ack)
+      sendResponse(ack)
+      return false
+    }
+
+    if (msg.type === 'cs:showToast') {
+      overlay.showToast(msg.message, msg.kind ?? 'error', msg.durationMs ?? 0)
       const ack = { ok: true }
       if (useFirefoxPromise) return Promise.resolve(ack)
       sendResponse(ack)

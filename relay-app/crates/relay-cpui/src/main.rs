@@ -158,6 +158,32 @@ struct PendingToast {
     is_error: bool,
 }
 
+enum PreviewState {
+    Empty,
+    Loading {
+        item_id: String,
+        entry_path: String,
+    },
+    Ready(PreviewLoaded),
+    Error {
+        item_id: String,
+        entry_path: String,
+        message: String,
+    },
+}
+
+fn empty_preview_prompt(kind: Option<ItemKind>) -> &'static str {
+    match kind {
+        Some(ItemKind::Archive | ItemKind::Code) => {
+            "点击上方目录树中的任意文件即可实时预览代码或图片"
+        }
+        Some(ItemKind::Image) => "当前图片暂无可显示预览",
+        Some(ItemKind::Text) => "当前文本条目暂无可显示预览",
+        Some(ItemKind::File) => "当前条目不支持内联预览",
+        None => "选择左侧任意条目即可查看预览",
+    }
+}
+
 struct ClipRelayApp {
     core: Arc<SharedCore>,
     tx: Sender<AppEvent>,
@@ -201,7 +227,7 @@ struct ClipRelayApp {
 
     // Active preview
     preview_seq: u64,
-    active_preview: Option<PreviewLoaded>,
+    preview_state: PreviewState,
     image_actual_size: bool,
     preview_word_wrap: bool,
 
@@ -283,7 +309,7 @@ impl ClipRelayApp {
             tree_version: 0,
             cached_tree_rows: Vec::new(),
             preview_seq: 0,
-            active_preview: None,
+            preview_state: PreviewState::Empty,
             image_actual_size: false,
             preview_word_wrap,
             multipart: None,
@@ -431,7 +457,25 @@ impl ClipRelayApp {
                         && self.selected_id.as_deref() == Some(preview.item_id.as_str())
                     {
                         self.image_actual_size = false;
-                        self.active_preview = Some(preview);
+                        self.preview_state = PreviewState::Ready(preview);
+                    }
+                }
+                AppEvent::PreviewFailed {
+                    seq,
+                    item_id,
+                    entry_path,
+                    error,
+                } => {
+                    if seq == self.preview_seq
+                        && self.selected_id.as_deref() == Some(item_id.as_str())
+                    {
+                        self.status_text = error.clone();
+                        self.status_is_error = true;
+                        self.preview_state = PreviewState::Error {
+                            item_id,
+                            entry_path,
+                            message: error,
+                        };
                     }
                 }
                 AppEvent::Message {
@@ -529,7 +573,7 @@ impl ClipRelayApp {
         self.collapsed_dirs.clear();
         self.tree_filter.clear();
         self.tree_version = self.tree_version.wrapping_add(1);
-        self.active_preview = None;
+        self.preview_state = PreviewState::Empty;
         self.save_settings_async(false);
         self.request_default_preview_for_selected();
     }
@@ -537,6 +581,10 @@ impl ClipRelayApp {
     fn request_preview(&mut self, item_id: String, entry_path: String) {
         self.preview_seq = self.preview_seq.wrapping_add(1);
         let seq = self.preview_seq;
+        self.preview_state = PreviewState::Loading {
+            item_id: item_id.clone(),
+            entry_path: entry_path.clone(),
+        };
         spawn_load_preview(
             Arc::clone(&self.core),
             seq,
@@ -549,7 +597,8 @@ impl ClipRelayApp {
 
     fn request_default_preview_for_selected(&mut self) {
         let Some(item) = self.selected_item().cloned() else {
-            self.active_preview = None;
+            self.preview_seq = self.preview_seq.wrapping_add(1);
+            self.preview_state = PreviewState::Empty;
             return;
         };
         match item.kind {
@@ -559,11 +608,13 @@ impl ClipRelayApp {
                 if let Some(first) = item.manifest.first() {
                     self.request_preview(item.id, first.path.clone());
                 } else {
-                    self.active_preview = None;
+                    self.preview_seq = self.preview_seq.wrapping_add(1);
+                    self.preview_state = PreviewState::Empty;
                 }
             }
             ItemKind::File => {
-                self.active_preview = None;
+                self.preview_seq = self.preview_seq.wrapping_add(1);
+                self.preview_state = PreviewState::Empty;
             }
         }
     }
@@ -1810,12 +1861,19 @@ impl ClipRelayApp {
                 ui.separator();
 
                 // Virtualized directory tree rows (scroll state natively preserved by CPUI)
-                let active_preview_path = self
-                    .active_preview
-                    .as_ref()
-                    .filter(|p| p.item_id == item.id)
-                    .map(|p| p.entry_path.as_str())
-                    .unwrap_or("");
+                let active_preview_path = match &self.preview_state {
+                    PreviewState::Ready(p) if p.item_id == item.id => p.entry_path.as_str(),
+                    PreviewState::Loading {
+                        item_id,
+                        entry_path,
+                    }
+                    | PreviewState::Error {
+                        item_id,
+                        entry_path,
+                        ..
+                    } if item_id == &item.id => entry_path.as_str(),
+                    _ => "",
+                };
                 let rows = &self.cached_tree_rows;
 
                 if rows.is_empty() {
@@ -1995,6 +2053,8 @@ impl ClipRelayApp {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         let mut toggle_wrap = false;
+        let mut retry_target: Option<(String, String)> = None;
+        let selected_kind = self.selected_item().map(|it| it.kind);
 
         ui.column()
             .fill()
@@ -2002,12 +2062,58 @@ impl ClipRelayApp {
             .border(1, t.border)
             .rounded_lg()
             .children(|ui| {
-                let Some(p) = self.active_preview.as_ref() else {
-                    ui.column().fill().center().p(16).children(|ui| {
-                        ui.text("点击上方目录树中的任意文件即可实时预览代码或图片")
-                            .text_sm()
-                            .muted();
-                    });
+                match &self.preview_state {
+                    PreviewState::Empty => {
+                        ui.column().fill().center().p(16).children(|ui| {
+                            ui.text(empty_preview_prompt(selected_kind))
+                                .text_sm()
+                                .muted();
+                        });
+                        return;
+                    }
+                    PreviewState::Loading { entry_path, .. } => {
+                        let path_label = entry_path.clone();
+                        ui.column().fill().center().gap(8).p(16).children(|ui| {
+                            ui.icon(IconName::Loader)
+                                .size(18)
+                                .text_color(t.muted_foreground);
+                            ui.text("正在加载预览…").font_medium();
+                            if !path_label.is_empty() {
+                                ui.text(&path_label).text_sm().muted();
+                            }
+                        });
+                        return;
+                    }
+                    PreviewState::Error {
+                        item_id,
+                        entry_path,
+                        message,
+                    } => {
+                        let retry_item_id = item_id.clone();
+                        let retry_entry_path = entry_path.clone();
+                        let err_msg = message.clone();
+                        ui.column().fill().center().gap(8).p(16).children(|ui| {
+                            ui.icon(IconName::Alert).size(18).text_color(sem.red_fg);
+                            ui.text("预览加载失败")
+                                .font_medium()
+                                .text_color(sem.red_fg);
+                            ui.text(&err_msg).text_sm().muted();
+                            if ui
+                                .button("重试")
+                                .icon(IconName::Refresh)
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                retry_target = Some((retry_item_id, retry_entry_path));
+                            }
+                        });
+                        return;
+                    }
+                    PreviewState::Ready(_) => {}
+                }
+
+                let PreviewState::Ready(p) = &self.preview_state else {
                     return;
                 };
 
@@ -2089,7 +2195,10 @@ impl ClipRelayApp {
 
                 // Preview body
                 if is_image {
-                    let bmp_opt = self.active_preview.as_ref().and_then(|x| x.bitmap.as_ref());
+                    let bmp_opt = match &self.preview_state {
+                        PreviewState::Ready(x) => x.bitmap.as_ref(),
+                        _ => None,
+                    };
                     if let Some(bmp) = bmp_opt {
                         let (bw, bh) = bmp.size();
                         let actual = self.image_actual_size;
@@ -2134,7 +2243,7 @@ impl ClipRelayApp {
                     }
 
                     let word_wrap = self.preview_word_wrap;
-                    if let Some(preview_mut) = self.active_preview.as_mut() {
+                    if let PreviewState::Ready(preview_mut) = &mut self.preview_state {
                         ui.column().fill().p(6).children(|ui| {
                             let mut area = ui
                                 .textarea(&mut preview_mut.text)
@@ -2158,6 +2267,9 @@ impl ClipRelayApp {
         if toggle_wrap {
             self.preview_word_wrap = !self.preview_word_wrap;
             self.save_settings_async(false);
+        }
+        if let Some((item_id, entry_path)) = retry_target {
+            self.request_preview(item_id, entry_path);
         }
     }
 
@@ -2811,5 +2923,85 @@ mod tests {
         assert!((app2.tree_pane_height - 310.0).abs() < 0.1);
         assert!(app2.preview_word_wrap);
         assert_eq!(app2.font_scale, FontScalePreset::Comfort);
+    }
+
+    #[test]
+    fn preview_state_distinguishes_loading_error_stale_seq_and_item_specific_empty_prompts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_preview_states.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let text_item = match ingest_text(&mut db, &mut ra, "hello preview".to_string(), &settings)
+            .expect("ingest text")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        // Item-specific empty prompts reserve directory-tree prompt for Archive/Code only
+        assert!(empty_preview_prompt(Some(ItemKind::Archive)).contains("目录树"));
+        assert!(empty_preview_prompt(Some(ItemKind::Code)).contains("目录树"));
+        assert!(!empty_preview_prompt(Some(ItemKind::Image)).contains("目录树"));
+        assert!(!empty_preview_prompt(Some(ItemKind::Text)).contains("目录树"));
+        assert!(!empty_preview_prompt(Some(ItemKind::File)).contains("目录树"));
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.initial_preview_requested = true;
+
+        // Requesting preview enters Loading state immediately
+        app.request_preview(text_item.id.clone(), "text".to_string());
+        assert!(matches!(
+            &app.preview_state,
+            PreviewState::Loading { item_id, entry_path }
+                if item_id == &text_item.id && entry_path == "text"
+        ));
+
+        // Simulate an in-flight request (without racing against the real DB worker)
+        app.preview_seq = app.preview_seq.wrapping_add(1);
+        let active_seq = app.preview_seq;
+        app.preview_state = PreviewState::Loading {
+            item_id: text_item.id.clone(),
+            entry_path: "text".to_string(),
+        };
+
+        // Offscreen render during Loading must succeed cleanly
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+        assert!(matches!(app.preview_state, PreviewState::Loading { .. }));
+
+        // Stale PreviewFailed with mismatched seq must be ignored
+        app.tx
+            .send(AppEvent::PreviewFailed {
+                seq: active_seq.wrapping_sub(1),
+                item_id: text_item.id.clone(),
+                entry_path: "text".to_string(),
+                error: "stale error".to_string(),
+            })
+            .expect("send stale");
+        app.drain_events();
+        assert!(matches!(app.preview_state, PreviewState::Loading { .. }));
+
+        // Matching PreviewFailed transitions to Error state and renders inline retry cleanly
+        app.tx
+            .send(AppEvent::PreviewFailed {
+                seq: active_seq,
+                item_id: text_item.id.clone(),
+                entry_path: "text".to_string(),
+                error: "disk read failed".to_string(),
+            })
+            .expect("send err");
+        app.drain_events();
+        assert!(matches!(
+            &app.preview_state,
+            PreviewState::Error { item_id, entry_path, message }
+                if item_id == &text_item.id
+                    && entry_path == "text"
+                    && message == "disk read failed"
+        ));
+        ctx.frame(&mut target, &mut app);
     }
 }
