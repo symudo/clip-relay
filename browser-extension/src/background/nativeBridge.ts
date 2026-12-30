@@ -5,6 +5,7 @@ import type { NativeBridgeErrorCode, NativeBridgeStatus, NativeDbItemSummary, Na
 import type { RestoreMode } from '../shared/settings'
 
 export const NATIVE_HOST_NAME = 'io.cliprelay.reader'
+export const NATIVE_LIST_PAGE_LIMIT = 500
 
 export interface NativeExportHeader {
   transferId: string
@@ -413,19 +414,52 @@ export class NativeReaderBridge {
     query = ''
   ): Promise<{ dbPath: string; items: NativeDbItemSummary[]; stats: NativeDbStats }> {
     const trimmed = query.trim()
-    const res = trimmed
-      ? await this.sendRequest('searchItems', { kind, query: trimmed }, 15_000)
-      : await this.sendRequest('listItems', { kind }, 15_000)
-    return {
-      dbPath: String(res.dbPath || ''),
-      items: Array.isArray(res.items) ? (res.items as NativeDbItemSummary[]) : [],
-      stats: (res.stats || {
-        total_items: 0,
-        pinned_items: 0,
-        total_raw_bytes: 0,
-        total_stored_bytes: 0
-      }) as NativeDbStats
+    const method = trimmed ? 'searchItems' : 'listItems'
+    const baseParams = trimmed ? { kind, query: trimmed } : { kind }
+
+    const items: NativeDbItemSummary[] = []
+    const seenIds = new Set<string>()
+    let offset = 0
+    let dbPath = ''
+    let stats: NativeDbStats = {
+      total_items: 0,
+      pinned_items: 0,
+      total_raw_bytes: 0,
+      total_stored_bytes: 0
     }
+
+    while (true) {
+      const res = await this.sendRequest(method, { ...baseParams, offset, limit: NATIVE_LIST_PAGE_LIMIT }, 15_000)
+      if (res.dbPath) {
+        dbPath = String(res.dbPath)
+      }
+      if (res.stats) {
+        stats = res.stats as NativeDbStats
+      }
+      const pageItems = Array.isArray(res.items) ? (res.items as NativeDbItemSummary[]) : []
+      for (const item of pageItems) {
+        if (item && typeof item.id === 'string') {
+          if (seenIds.has(item.id)) continue
+          seenIds.add(item.id)
+        }
+        items.push(item)
+      }
+
+      if (res.hasMore !== true) {
+        break
+      }
+
+      const nextOffset =
+        typeof res.nextOffset === 'number' && Number.isFinite(res.nextOffset)
+          ? res.nextOffset
+          : offset + pageItems.length
+      if (nextOffset <= offset || pageItems.length === 0) {
+        break
+      }
+      offset = nextOffset
+    }
+
+    return { dbPath, items, stats }
   }
 
   async exportItems(
