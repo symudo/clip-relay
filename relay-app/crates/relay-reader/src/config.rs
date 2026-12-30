@@ -1,6 +1,7 @@
-use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub use relay_core::register::parse_chrome_extension_ids;
 
 fn default_theme_mode() -> String {
     "system".to_string()
@@ -80,10 +81,7 @@ impl Default for ReaderConfig {
 
 impl ReaderConfig {
     pub fn config_dir() -> PathBuf {
-        if let Some(base) = BaseDirs::new() {
-            return base.config_dir().join("clip-relay");
-        }
-        PathBuf::from("clip-relay")
+        relay_core::register::config_dir()
     }
 
     pub fn config_path() -> PathBuf {
@@ -182,29 +180,6 @@ pub fn validate_local_db_path(path: &Path) -> Result<PathBuf, String> {
     }
 
     Ok(PathBuf::from(trimmed))
-}
-
-/// 解析用户输入的 Chrome/Edge 扩展 ID（支持逗号、分号、空格或换行分隔，兼容完整 chrome-extension:// URL）
-pub fn parse_chrome_extension_ids(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for part in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
-        let mut s = part.trim().to_ascii_lowercase();
-        if let Some(rest) = s.strip_prefix("chrome-extension://") {
-            s = rest.trim_end_matches('/').to_string();
-        }
-        if let Some(rest) = s.strip_prefix("extension://") {
-            s = rest.trim_end_matches('/').to_string();
-        }
-        let s = s.trim_matches('/');
-        if is_valid_chrome_extension_id(s) && !out.iter().any(|x| x == s) {
-            out.push(s.to_string());
-        }
-    }
-    out
-}
-
-pub fn is_valid_chrome_extension_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
 }
 
 #[cfg(test)]

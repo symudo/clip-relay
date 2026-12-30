@@ -127,7 +127,7 @@ impl NavSection {
             Self::Archives => "归档与代码",
             Self::MediaFiles => "图片与文件",
             Self::TextPinned => "文本与置顶",
-            Self::Bridge => "浏览器桥接",
+            Self::Bridge => "浏览器连接",
             Self::Preferences => "偏好设置",
         }
     }
@@ -312,6 +312,7 @@ struct ClipRelayReaderApp {
     reg_status: RegistrationStatus,
     chrome_ids_input: String,
     chunk_size_mb_input: u32,
+    show_bridge_tech_details: bool,
 
     // Feedback & transfers
     multipart: Option<MultipartState>,
@@ -408,8 +409,9 @@ impl ClipRelayReaderApp {
             reg_status,
             chrome_ids_input,
             chunk_size_mb_input,
+            show_bridge_tech_details: false,
             multipart: None,
-            status_text: "严格只读短连接模式 · 绝不写入或锁定主库 relay.db".to_string(),
+            status_text: "只读浏览模式 · 不会修改或锁定本地资料库".to_string(),
             status_is_error: false,
             busy_count: 0,
             pending_toasts: Vec::new(),
@@ -766,7 +768,7 @@ impl ClipRelayReaderApp {
         });
         if delivered == 0 {
             self.push_toast(
-                "尚未检测到浏览器扩展在线：请先在「浏览器桥接」完成 HKCU 注册并打开扩展侧边栏",
+                "尚未检测到浏览器扩展在线：请先在「浏览器连接」完成配对，并打开浏览器扩展侧边栏",
                 true,
             );
             self.nav = NavSection::Bridge;
@@ -1277,7 +1279,7 @@ impl ClipRelayReaderApp {
                             .font_medium()
                             .text_color(pill_fg);
                     });
-                ui.tooltip(&pill_resp, "点击查看 Native Messaging 零端口浏览器桥接配置");
+                ui.tooltip(&pill_resp, "点击查看并管理浏览器连接设置");
                 if pill_resp.clicked() {
                     self.nav = NavSection::Bridge;
                 }
@@ -1287,7 +1289,7 @@ impl ClipRelayReaderApp {
                     .icon(IconName::Zap)
                     .outline()
                     .small()
-                    .tooltip("使用只读短连接立即重新读取当前数据库 (F5 / Ctrl+R)")
+                    .tooltip("重新读取当前本地资料库 (F5 / Ctrl+R)")
                     .clicked()
                 {
                     self.trigger_refresh(false);
@@ -1542,7 +1544,7 @@ impl ClipRelayReaderApp {
                         ui.text("资料库概览")
                             .text_size(t.font_size_title)
                             .font_semibold();
-                        ui.text("只读短连接访问 SQLite 数据库，随时浏览、筛选并直发浏览器 AI 对话")
+                        ui.text("以只读方式浏览本地资料库，随时筛选并直接发送到浏览器 AI 对话")
                             .text_sm()
                             .muted();
                     });
@@ -1558,7 +1560,7 @@ impl ClipRelayReaderApp {
 
                 // Card 1: Current Database source
                 ui.column().w_fill().gap(6).children(|ui| {
-                    section_label(ui, "数据源（只读短连接）");
+                    section_label(ui, "本地资料库来源");
                     ui.column()
                         .w_fill()
                         .p(16)
@@ -1572,9 +1574,9 @@ impl ClipRelayReaderApp {
                                     tinted_tile(ui, IconName::Archive, pal.tile_blue_bg, pal.tile_blue_fg);
                                     ui.column().gap(2).children(|ui| {
                                         ui.text(if is_default {
-                                            "默认 ClipRelay 主数据库"
+                                            "默认 ClipRelay 本地资料库"
                                         } else {
-                                            "外部只读 SQLite 数据库"
+                                            "外部只读资料库文件"
                                         })
                                         .font_semibold();
                                         ui.text(&db_str).mono().text_sm().muted().selectable();
@@ -1601,7 +1603,7 @@ impl ClipRelayReaderApp {
                                             .text_color(pal.pill_danger_fg);
                                     });
                             } else {
-                                ui.text("支持直接将任意 .db 文件拖拽到此窗口只读查看；查询完毕立即释放 SQLite 句柄，绝不阻塞主程序清理 WAL。")
+                                ui.text("支持直接将任意资料库备份文件拖入此窗口只读查看，不会影响主程序正常保存。")
                                     .text_sm()
                                     .muted();
                             }
@@ -1642,7 +1644,7 @@ impl ClipRelayReaderApp {
 
                 // Card 3: Browser Bridge Quick Status
                 ui.column().w_fill().gap(6).children(|ui| {
-                    section_label(ui, "浏览器双向桥接（零网络端口）");
+                    section_label(ui, "浏览器连接");
                     ui.row()
                         .w_fill()
                         .p(16)
@@ -1659,20 +1661,20 @@ impl ClipRelayReaderApp {
                                     ui.text(if self.bridge_clients > 0 {
                                         format!("已连接 {} 个浏览器扩展通道", self.bridge_clients)
                                     } else {
-                                        "Native Messaging + Windows 命名管道就绪".to_string()
+                                        "桌面连接服务已就绪，等待浏览器扩展接入".to_string()
                                     })
                                     .font_semibold();
                                     ui.text(format!(
-                                        "宿主名称：{NATIVE_HOST_NAME} · Chrome {} / Edge {} / Firefox {}",
-                                        if self.reg_status.chrome_registered { "已注册" } else { "未注册" },
-                                        if self.reg_status.edge_registered { "已注册" } else { "未注册" },
-                                        if self.reg_status.firefox_registered { "已注册" } else { "未注册" },
+                                        "Chrome {} · Edge {} · Firefox {}",
+                                        if self.reg_status.chrome_registered { "已连接" } else { "未连接" },
+                                        if self.reg_status.edge_registered { "已连接" } else { "未连接" },
+                                        if self.reg_status.firefox_registered { "已连接" } else { "未连接" },
                                     ))
                                     .text_sm()
                                     .muted();
                                 });
                             });
-                            if ui.button("配置桥接").outline().small().clicked() {
+                            if ui.button("管理连接").outline().small().clicked() {
                                 goto_bridge = true;
                             }
                         });
@@ -1843,7 +1845,7 @@ impl ClipRelayReaderApp {
                         .outline()
                         .small()
                         .disabled(!can_send)
-                        .tooltip("保留原有剪贴板流程：编码为 CR-ARCHIVE-V1 复制到系统剪贴板")
+                        .tooltip("编码为 ClipRelay 归档并复制到系统剪贴板")
                         .clicked()
                     {
                         trigger_copy_ai = true;
@@ -1855,7 +1857,7 @@ impl ClipRelayReaderApp {
                         .primary()
                         .small()
                         .disabled(!can_send)
-                        .tooltip("经 Windows 命名管道 + Native Messaging 512 KB 分片直接注入当前 AI 网页")
+                        .tooltip("通过本地安全通道直接发送到当前 AI 对话")
                         .clicked()
                     {
                         trigger_send = true;
@@ -2534,36 +2536,38 @@ impl ClipRelayReaderApp {
         let mut do_register = false;
         let mut do_unregister = false;
         let mut do_recheck = false;
+        let current_exe_display = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
 
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(22).gap(18).children(|ui| {
                 ui.column().gap(2).children(|ui| {
-                    ui.text("浏览器双向桥接")
+                    ui.text("浏览器连接")
                         .text_size(t.font_size_title)
                         .font_semibold();
-                    ui.text("采用 Chrome/Firefox 标准 Native Messaging + Windows 命名管道，严格零网络端口")
+                    ui.text("无需开放网络端口，安全连接本地资料库与浏览器扩展")
                         .text_sm()
                         .muted();
                 });
 
                 // Status card
                 ui.column().w_fill().gap(6).children(|ui| {
-                    section_label(ui, "注册与连接状态");
+                    section_label(ui, "连接状态");
                     ui.column()
                         .w_fill()
                         .rounded_lg()
                         .bg(pal.card_bg)
                         .border(1, pal.card_border)
                         .children(|ui| {
-                            let current_pipe_name = pipe_name();
                             status_kv_row(
                                 ui,
-                                "命名管道服务端",
-                                &current_pipe_name,
+                                "实时通道",
+                                "用于从桌面直接发送到当前 AI 对话",
                                 if self.bridge_clients > 0 {
-                                    format!("在线（{} 个客户端）", self.bridge_clients)
+                                    format!("已连接（{} 个浏览器）", self.bridge_clients)
                                 } else {
-                                    "监听中（等待浏览器连接）".to_string()
+                                    "等待浏览器扩展连接".to_string()
                                 },
                                 self.bridge_clients > 0,
                                 &pal,
@@ -2571,12 +2575,12 @@ impl ClipRelayReaderApp {
                             ui.separator();
                             status_kv_row(
                                 ui,
-                                "Google Chrome (HKCU)",
-                                &self.reg_status.chrome_manifest_path.to_string_lossy(),
+                                "Google Chrome",
+                                "粘贴浏览器 ID 后即可配对",
                                 if self.reg_status.chrome_registered {
-                                    format!("已注册（{} 个扩展 ID）", self.reg_status.chrome_origins_count)
+                                    format!("已连接（{} 个扩展）", self.reg_status.chrome_origins_count)
                                 } else {
-                                    "未注册".to_string()
+                                    "未连接".to_string()
                                 },
                                 self.reg_status.chrome_registered,
                                 &pal,
@@ -2584,12 +2588,12 @@ impl ClipRelayReaderApp {
                             ui.separator();
                             status_kv_row(
                                 ui,
-                                "Microsoft Edge (HKCU)",
-                                &self.reg_status.chrome_manifest_path.to_string_lossy(),
+                                "Microsoft Edge",
+                                "与 Chrome 共用扩展配对配置",
                                 if self.reg_status.edge_registered {
-                                    "已注册".to_string()
+                                    "已连接".to_string()
                                 } else {
-                                    "未注册".to_string()
+                                    "未连接".to_string()
                                 },
                                 self.reg_status.edge_registered,
                                 &pal,
@@ -2597,19 +2601,17 @@ impl ClipRelayReaderApp {
                             ui.separator();
                             status_kv_row(
                                 ui,
-                                "Mozilla Firefox (HKCU)",
-                                &format!("自动绑定 {FIREFOX_EXTENSION_ID}"),
+                                "Mozilla Firefox",
+                                "自动配对，无需手动填写浏览器 ID",
                                 if self.reg_status.firefox_registered {
-                                    "已注册".to_string()
+                                    "已连接".to_string()
                                 } else {
-                                    "未注册".to_string()
+                                    "未连接".to_string()
                                 },
                                 self.reg_status.firefox_registered,
                                 &pal,
                             );
-                            let any_reg = self.reg_status.chrome_registered
-                                || self.reg_status.edge_registered
-                                || self.reg_status.firefox_registered;
+                            let any_reg = self.reg_status.any_registered();
                             if any_reg && !self.reg_status.exe_matches {
                                 ui.separator();
                                 ui.row()
@@ -2618,7 +2620,7 @@ impl ClipRelayReaderApp {
                                     .py(10)
                                     .bg(pal.pill_warn_bg)
                                     .children(|ui| {
-                                        ui.text("提示：已注册的 Native Host 路径与当前 clip-relay-reader.exe 位置不一致，建议重新点击下方「一键注册」更新路径。")
+                                        ui.text("提示：检测到应用所在文件夹已移动，请点击下方「重新连接」以自动更新浏览器连接。")
                                             .text_sm()
                                             .text_color(pal.pill_warn_fg);
                                     });
@@ -2628,7 +2630,7 @@ impl ClipRelayReaderApp {
 
                 // Registration form card
                 ui.column().w_fill().gap(6).children(|ui| {
-                    section_label(ui, "一键免管理员权限注册（HKCU）");
+                    section_label(ui, "连接浏览器扩展");
                     ui.column()
                         .w_fill()
                         .p(16)
@@ -2638,7 +2640,7 @@ impl ClipRelayReaderApp {
                         .border(1, pal.card_border)
                         .children(|ui| {
                             ui.column().w_fill().gap(4).children(|ui| {
-                                ui.text("Chrome / Edge 扩展 ID（可在浏览器扩展「本地库」页一键复制，支持逗号或空格填多个）")
+                                ui.text("Chrome / Edge 扩展 ID（在浏览器扩展「本地库」页点击「复制浏览器 ID」后粘贴，支持逗号或空格填多个）")
                                     .text_sm()
                                     .font_medium();
                                 let resp = ui
@@ -2652,49 +2654,126 @@ impl ClipRelayReaderApp {
                                 let parsed_cnt =
                                     parse_chrome_extension_ids(&self.chrome_ids_input).len();
                                 ui.text(format!(
-                                    "当前已识别有效 Chrome/Edge 扩展 ID：{parsed_cnt} 个（Firefox 固定绑定 {FIREFOX_EXTENSION_ID}，无需手填）"
+                                    "当前已识别有效 Chrome / Edge 扩展 ID：{parsed_cnt} 个（Firefox 会自动配对，无需手填）"
                                 ))
                                 .text_sm()
                                 .muted();
                             });
 
                             ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                let any_reg = self.reg_status.any_registered();
+                                let connect_btn_label = if any_reg && !self.reg_status.exe_matches {
+                                    "重新连接"
+                                } else {
+                                    "连接浏览器"
+                                };
                                 if ui
-                                    .button("一键注册到当前用户 (HKCU)")
+                                    .button(connect_btn_label)
                                     .icon(IconName::Shield)
                                     .primary()
                                     .clicked()
                                 {
                                     do_register = true;
                                 }
-                                if ui.button("刷新状态").outline().clicked() {
+                                if ui.button("检查状态").outline().clicked() {
                                     do_recheck = true;
                                 }
                                 ui.spacer();
-                                if ui.button("卸载本机注册").outline().clicked() {
+                                if ui.button("断开连接").outline().clicked() {
                                     do_unregister = true;
                                 }
                             });
                         });
                 });
 
-                // Security & isolation explainer card
+                // Collapsible Technical details disclosure (collapsed by default)
                 ui.column().w_fill().gap(6).children(|ui| {
-                    section_label(ui, "架构与隔离说明");
                     ui.column()
                         .w_fill()
-                        .p(16)
-                        .gap(6)
                         .rounded_lg()
                         .bg(pal.card_bg)
                         .border(1, pal.card_border)
                         .children(|ui| {
-                            ui.text("• 零本地监听端口：不启动 HTTP/WebSocket，规避防火墙拦截与跨站扫描风险。")
-                                .text_sm();
-                            ui.text("• 512 KB 分片协议：所有归档/媒体按 512 KiB 原始字节分片 Base64 传输并附 SHA-256 校验，严格低于 Chrome 1 MiB 单消息上限。")
-                                .text_sm();
-                            ui.text("• 纯增量隔离：即使未打开 clip-relay-reader.exe 窗口，浏览器扩展也可通过 Native Messaging 直接以只读短连接检索本地 relay.db。")
-                                .text_sm();
+                            let (_, toggle_resp) = ui
+                                .row()
+                                .w_fill()
+                                .px(16)
+                                .py(11)
+                                .gap(8)
+                                .items_center()
+                                .hover(|s| s.bg(t.muted))
+                                .children_with_response(|ui| {
+                                    ui.icon(if self.show_bridge_tech_details {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(13)
+                                    .text_color(t.muted_foreground);
+                                    ui.text("技术详情").text_sm().font_medium();
+                                    ui.spacer();
+                                    ui.text(if self.show_bridge_tech_details {
+                                        "收起"
+                                    } else {
+                                        "展开查看通道、清单路径与隔离机制"
+                                    })
+                                    .text_sm()
+                                    .muted();
+                                });
+                            if toggle_resp.clicked() {
+                                self.show_bridge_tech_details = !self.show_bridge_tech_details;
+                            }
+                            if self.show_bridge_tech_details {
+                                ui.separator();
+                                ui.column().w_fill().p(16).gap(8).children(|ui| {
+                                    ui.text(format!("宿主标识：{NATIVE_HOST_NAME}"))
+                                        .mono()
+                                        .text_sm()
+                                        .muted()
+                                        .selectable();
+                                    ui.text(format!("本地通道：{}", pipe_name()))
+                                        .mono()
+                                        .text_sm()
+                                        .muted()
+                                        .selectable();
+                                    ui.text(format!("当前可执行文件：{current_exe_display}"))
+                                        .mono()
+                                        .text_sm()
+                                        .muted()
+                                        .selectable();
+                                    ui.text(format!(
+                                        "Chrome / Edge 清单：{}",
+                                        self.reg_status.chrome_manifest_path.display()
+                                    ))
+                                    .mono()
+                                    .text_sm()
+                                    .muted()
+                                    .selectable();
+                                    ui.text(format!(
+                                        "Firefox 清单：{}",
+                                        self.reg_status.firefox_manifest_path.display()
+                                    ))
+                                    .mono()
+                                    .text_sm()
+                                    .muted()
+                                    .selectable();
+                                    ui.text(format!("Firefox 扩展 ID：{FIREFOX_EXTENSION_ID}"))
+                                        .mono()
+                                        .text_sm()
+                                        .muted()
+                                        .selectable();
+                                    ui.separator();
+                                    ui.text("• 零本地监听端口：不启动 HTTP/WebSocket，规避防火墙拦截与跨站扫描风险。")
+                                        .text_sm()
+                                        .muted();
+                                    ui.text("• 512 KB 分片校验：大文件按 512 KiB 原始字节分片传输并附 SHA-256 校验，满足浏览器单消息上限。")
+                                        .text_sm()
+                                        .muted();
+                                    ui.text("• 仅当前用户生效（无需管理员权限）：即使未打开阅读器窗口，浏览器扩展也可直接以只读方式检索本地资料库。")
+                                        .text_sm()
+                                        .muted();
+                                });
+                            }
                         });
                 });
             });
@@ -2726,7 +2805,7 @@ impl ClipRelayReaderApp {
         if do_recheck {
             let exe = std::env::current_exe().unwrap_or_default();
             self.reg_status = inspect_registration_status(&exe);
-            self.push_toast("已重新检测 HKCU 注册表状态", false);
+            self.push_toast("已更新浏览器连接状态", false);
         }
     }
 
@@ -2742,7 +2821,7 @@ impl ClipRelayReaderApp {
                     ui.text("偏好设置")
                         .text_size(t.font_size_title)
                         .font_semibold();
-                    ui.text("独立持久化至 reader-config.json，绝不向主数据库 relay.db 写入任何内容")
+                    ui.text("保存阅读器独立偏好设置，不会修改本地资料库内容")
                         .text_sm()
                         .muted();
                 });
@@ -2890,7 +2969,7 @@ impl ClipRelayReaderApp {
                         .border(1, pal.card_border)
                         .children(|ui| {
                             ui.text(&cfg_path).mono().text_sm().selectable();
-                            ui.text("命令行优雅退出：clip-relay-reader.exe --quit")
+                            ui.text("命令行优雅退出参数：--quit")
                                 .text_sm()
                                 .muted();
                         });
@@ -3000,7 +3079,7 @@ impl App for ClipRelayReaderApp {
         let dropped: Vec<PathBuf> = ui.dropped_files().to_vec();
         if let Some(first_db) = dropped.into_iter().find(|p| p.is_file()) {
             self.switch_db_path(first_db, true);
-            self.push_toast("已切换为拖入的只读 SQLite 数据库", false);
+            self.push_toast("已切换为拖入的只读资料库", false);
         }
 
         if let Some(paths) = ui.file_dialog_result("open-db").map(|s| s.to_vec()) {
@@ -3044,7 +3123,7 @@ impl App for ClipRelayReaderApp {
                             ui.icon(IconName::FolderOpen)
                                 .size(16)
                                 .text_color(t.accent_foreground);
-                            ui.text("松开鼠标，立即以只读模式打开此 SQLite 数据库文件")
+                            ui.text("松开鼠标，立即以只读模式打开此资料库文件")
                                 .font_medium()
                                 .text_color(t.accent_foreground);
                         });

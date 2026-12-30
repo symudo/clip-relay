@@ -49,5 +49,14 @@
   "Formatting and copying Clip Stack...": "正在格式化并复制暂存栈代码...",
   "Scanning files ({0} found)...": "正在扫描文件（已发现 {0} 个）...",
   "No file or folder selected.": "未选中任何文件或文件夹。",
-  "Clip stack is empty.": "暂存栈为空。"
+  "Clip stack is empty.": "暂存栈为空。",
+  "ClipRelay: Packing full archive (including images/binaries)...": "ClipRelay: 正在打包完整归档（含图片/二进制）…",
+  "No files found to pack.": "未找到可打包的文件。",
+  "Copied full archive {0} ({1} files, including {2} media/binary · ZIP {3}). Ready to paste into ClipRelay or AI web chat.": "✅ 已复制完整归档 {0}（{1} 文件，含 {2} 个图片/非文本 · ZIP {3}），可粘贴到 ClipRelay 或 AI 网页。",
+  "Copied full archive {0} ({1} files · ZIP {2}). Ready to paste into ClipRelay or AI web chat.": "✅ 已复制完整归档 {0}（{1} 文件 · ZIP {2}），可粘贴到 ClipRelay 或 AI 网页。",
+  "Failed to pack ClipRelay archive: {0}": "ClipRelay 归档打包失败: {0}",
+  "ClipRelay: Packing clip stack full archive...": "ClipRelay: 正在打包暂存栈完整归档…",
+  "Copied clip stack full archive {0} ({1} files, including {2} media/binary · ZIP {3}).": "✅ 已复制暂存栈完整归档 {0}（{1} 文件，含 {2} 个图片/非文本 · ZIP {3}）。",
+  "Copied clip stack full archive {0} ({1} files · ZIP {2}).": "✅ 已复制暂存栈完整归档 {0}（{1} 文件 · ZIP {2}）。",
+  "Failed to pack clip stack archive: {0}": "ClipRelay 暂存栈打包失败: {0}"
 }

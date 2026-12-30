@@ -1306,18 +1306,89 @@ html.theme-transitioning .status-bar {
 
 .lib-hint {
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.5;
   color: var(--muted);
   background: var(--fill);
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 10px 12px;
 }
 
-.lib-hint code {
+.setup-card-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 6px;
+}
+
+.setup-steps {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.setup-steps li {
+  color: var(--muted);
+}
+
+.tech-details {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--fill);
+  padding: 6px 10px;
+}
+
+.tech-details-summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.tech-details-summary::-webkit-details-marker {
+  display: none;
+}
+
+.tech-details-summary::after {
+  content: "▸";
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.tech-details[open] .tech-details-summary::after {
+  content: "▾";
+}
+
+.tech-details-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.lib-empty-title {
+  font-size: 13px;
+  font-weight: 500;
   color: var(--text);
+  margin-bottom: 4px;
+}
+
+.lib-empty-hint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
 }
 
 .lib-item-row {

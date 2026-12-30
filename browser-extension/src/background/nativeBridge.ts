@@ -1,6 +1,7 @@
 import { base64ToBytes, sha256Hex } from '../../../protocol/ts/archiveEnvelope'
+import { classifyNativeBridgeError } from '../shared/bridgeCopy'
 import { extApi } from '../shared/browserApi'
-import type { NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
+import type { NativeBridgeErrorCode, NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
 import type { RestoreMode } from '../shared/settings'
 
 export const NATIVE_HOST_NAME = 'io.cliprelay.reader'
@@ -114,6 +115,8 @@ export class NativeChunkAssembler {
 export class NativeReaderBridge {
   private port: NativePortLike | null = null
   private lastError: string | null = null
+  private lastErrorCode: NativeBridgeErrorCode | null = null
+  private lastDiagnosticDetail: string | null = null
   private reqSeq = 0
   private readonly pendingRpcs = new Map<string, PendingRpc>()
   private readonly exportAssembler = new NativeChunkAssembler()
@@ -135,7 +138,7 @@ export class NativeReaderBridge {
       deps?.connectNative ??
       ((hostName: string) => {
         if (!extApi?.runtime?.connectNative) {
-          throw new Error('当前浏览器环境不支持 Native Messaging')
+          throw new Error('Browser runtime does not support connectNative.')
         }
         return extApi.runtime.connectNative(hostName)
       })
@@ -147,6 +150,8 @@ export class NativeReaderBridge {
     const port = this.connectFn(NATIVE_HOST_NAME)
     this.port = port
     this.lastError = null
+    this.lastErrorCode = null
+    this.lastDiagnosticDetail = null
 
     port.onMessage.addListener((msg: any) => {
       void this.handleMessage(msg)
@@ -154,9 +159,10 @@ export class NativeReaderBridge {
 
     port.onDisconnect.addListener(() => {
       const runtimeErr = this.getLastRuntimeError()
-      this.lastError =
-        runtimeErr ||
-        '未检测到已注册的 clip-relay-reader.exe Native Messaging 宿主（请在读库软件「浏览器桥接」一键注册）'
+      const classified = classifyNativeBridgeError(runtimeErr)
+      this.lastErrorCode = classified.errorCode
+      this.lastDiagnosticDetail = classified.diagnosticDetail
+      this.lastError = runtimeErr || 'Desktop companion host disconnected.'
       this.port = null
       this.exportAssembler.clear()
       this.pushAssembler.clear()
@@ -273,7 +279,7 @@ export class NativeReaderBridge {
       const id = `nr_${Date.now()}_${++this.reqSeq}`
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id)
-        reject(new Error(`Native Messaging 请求超时 (${method})`))
+        reject(new Error(`Desktop companion request timed out (${method})`))
       }, timeoutMs)
 
       this.pendingRpcs.set(id, { resolve, reject, timer })
@@ -307,10 +313,17 @@ export class NativeReaderBridge {
         extensionId
       }
     } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : this.lastError || String(err)
+      const classified =
+        this.lastErrorCode && this.lastDiagnosticDetail
+          ? { errorCode: this.lastErrorCode, diagnosticDetail: this.lastDiagnosticDetail }
+          : classifyNativeBridgeError(rawMsg)
       return {
         connected: false,
         extensionId,
-        error: err instanceof Error ? err.message : this.lastError || String(err)
+        error: rawMsg,
+        errorCode: classified.errorCode,
+        diagnosticDetail: classified.diagnosticDetail
       }
     }
   }

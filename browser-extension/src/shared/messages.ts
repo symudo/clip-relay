@@ -62,6 +62,8 @@ export interface NativeDbStats {
   total_stored_bytes: number
 }
 
+export type NativeBridgeErrorCode = 'host_not_found' | 'browser_unsupported' | 'timeout' | 'disconnected' | 'unknown'
+
 export interface NativeBridgeStatus {
   connected: boolean
   version?: string
@@ -69,6 +71,8 @@ export interface NativeBridgeStatus {
   dbExists?: boolean
   extensionId?: string
   error?: string
+  errorCode?: NativeBridgeErrorCode
+  diagnosticDetail?: string
 }
 
 export interface BgNativeListResponse {
