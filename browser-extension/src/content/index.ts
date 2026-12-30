@@ -8,6 +8,7 @@ import {
 } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import type { ContentInjectResponse, ContentRequest } from '../shared/messages'
+import { buildDeliveryErrorActions } from '../shared/recovery'
 import {
   type ExtensionSettings,
   loadSettings,
@@ -112,6 +113,7 @@ export function initContentScript(): void {
   const reassembler = new ArchivePartReassembler()
   let busy = false
   let decodingArchive = false
+  let pendingFailedDelivery: { files: File[]; label: string } | null = null
 
   interface PendingChunkedTransfer {
     updatedAt: number
@@ -178,6 +180,7 @@ export function initContentScript(): void {
       overlay.showToast('正在处理上一批附件，请稍候…', 'info', 1800)
       return { ok: false, error: 'Busy' }
     }
+    pendingFailedDelivery = null
     busy = true
     try {
       const [settings, siteStrategies] = await Promise.all([
@@ -216,7 +219,22 @@ export function initContentScript(): void {
           ...(failedCount > 0 && res.error ? { error: res.error } : {})
         }
       }
-      overlay.showToast(`⚠️ ${res.error || '未能挂载附件'}`, 'error', 3600)
+      pendingFailedDelivery = { files, label }
+      const actions = buildDeliveryErrorActions({
+        isBusy: () => busy,
+        takeFailedPayload: () => {
+          const current = pendingFailedDelivery
+          pendingFailedDelivery = null
+          return current
+        },
+        onRetry: (retryFiles, retryLabel) => {
+          void deliverFilesWithFeedback(retryFiles, retryLabel)
+        },
+        files
+      })
+      overlay.showToast(`⚠️ ${res.error || '未能挂载附件'}`, 'error', 0, actions, () => {
+        pendingFailedDelivery = null
+      })
       return { ok: false, siteId: adapter.id, error: res.error }
     } finally {
       busy = false

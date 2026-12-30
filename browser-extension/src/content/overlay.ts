@@ -23,6 +23,7 @@ export const OVERLAY_CSS = `
   pointer-events: auto;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 10px 14px;
   border-radius: 12px;
@@ -184,10 +185,12 @@ export class LazyOverlay {
   private shadow: ShadowRoot | null = null
   private toastEl: HTMLElement | null = null
   private toastTextEl: HTMLElement | null = null
-  private toastActionBtn: HTMLElement | null = null
+  private toastActionBtns: HTMLElement[] = []
+  private toastCloseBtn: HTMLElement | null = null
   private pillEl: HTMLElement | null = null
   private readonly toastTimer = new DismissTimer(() => this.hideToast())
   private readonly pillTimer = new DismissTimer(() => this.hideActionPill())
+  private toastOnDismiss: (() => void) | null = null
 
   private ensureMounted(): ShadowRoot {
     if (this.host?.isConnected && this.shadow) return this.shadow
@@ -259,9 +262,16 @@ export class LazyOverlay {
     message: string,
     kind: 'info' | 'success' | 'error' = 'info',
     durationMs = 2800,
-    action?: PillAction
+    action?: PillAction | PillAction[],
+    onDismiss?: () => void
   ): void {
     const shadow = this.ensureMounted()
+
+    if (this.toastOnDismiss) {
+      const prevDismiss = this.toastOnDismiss
+      this.toastOnDismiss = null
+      prevDismiss()
+    }
 
     if (!this.toastEl || !this.toastTextEl) {
       const box = el('div', {
@@ -281,10 +291,19 @@ export class LazyOverlay {
     } else {
       this.toastEl.setAttribute('data-kind', kind)
       this.toastTextEl.textContent = message
-      if (this.toastActionBtn) {
-        this.toastActionBtn.remove()
-        this.toastActionBtn = null
-        // If focus was on the removed action button, sync focused state so the new timer isn't stuck paused
+      let removedControl = false
+      for (const btn of this.toastActionBtns) {
+        btn.remove()
+        removedControl = true
+      }
+      this.toastActionBtns = []
+      if (this.toastCloseBtn) {
+        this.toastCloseBtn.remove()
+        this.toastCloseBtn = null
+        removedControl = true
+      }
+      if (removedControl) {
+        // If focus was on a removed button, sync focused state so the new timer isn't stuck paused
         const active = this.shadow?.activeElement ?? null
         if (!active || !this.toastEl.contains(active)) {
           this.toastTimer.focused = false
@@ -292,32 +311,47 @@ export class LazyOverlay {
       }
     }
 
-    if (action) {
+    const actions = !action ? [] : Array.isArray(action) ? action : [action]
+    for (const act of actions) {
       const btn = el(
         'button',
-        { class: 'bc-btn', type: 'button', 'data-primary': action.primary ? '1' : '0' },
-        action.label
+        { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' },
+        act.label
       )
       btn.addEventListener('click', () => {
-        this.hideToast()
-        action.onClick()
+        this.hideToast(false)
+        act.onClick()
       })
       this.toastEl.appendChild(btn)
-      this.toastActionBtn = btn
+      this.toastActionBtns.push(btn)
     }
 
+    if (durationMs <= 0 || kind === 'error') {
+      const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭', 'aria-label': '关闭' }, '✕')
+      closeBtn.addEventListener('click', () => this.hideToast())
+      this.toastEl.appendChild(closeBtn)
+      this.toastCloseBtn = closeBtn
+    }
+
+    this.toastOnDismiss = onDismiss ?? null
     this.toastTimer.configure(durationMs)
   }
 
-  public hideToast(): void {
+  public hideToast(invokeOnDismiss = true): void {
     this.toastTimer.reset()
     if (this.toastEl) {
       this.toastEl.remove()
       this.toastEl = null
       this.toastTextEl = null
-      this.toastActionBtn = null
+      this.toastActionBtns = []
+      this.toastCloseBtn = null
     }
+    const dismiss = this.toastOnDismiss
+    this.toastOnDismiss = null
     this.maybeUnmount()
+    if (invokeOnDismiss && dismiss) {
+      dismiss()
+    }
   }
 
   public showActionPill(summary: string, actions: PillAction[], durationMs = 0): void {

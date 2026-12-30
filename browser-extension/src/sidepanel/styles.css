@@ -1110,6 +1110,53 @@ button:focus-visible {
   flex: none;
 }
 
+.status-recovery-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--danger-bg);
+  border-top: 1px solid var(--danger-border);
+}
+
+.status-recovery-label {
+  flex: 1;
+  min-width: 140px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--danger);
+  line-height: 1.35;
+}
+
+.status-recovery-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.recovery-close-btn {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: 6px;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.recovery-close-btn:hover {
+  background: var(--hover-1);
+  color: var(--text);
+}
+
 .status-bar {
   flex: none;
   padding: 8px 14px;

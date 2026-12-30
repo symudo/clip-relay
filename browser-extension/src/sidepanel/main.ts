@@ -20,6 +20,7 @@ import {
   splitPlainTextAttachment
 } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
+import { getDownloadActionLabel, type RecoveryAttachment, SidepanelRecoveryState } from '../shared/recovery'
 import {
   DEFAULT_SETTINGS,
   type ExtensionSettings,
@@ -104,9 +105,25 @@ const uncheckedIds = new Set<string>()
 let itemSeq = 0
 let lastArchiveSource: { bytes: Uint8Array; name: string; initialCount: number } | null = null
 const reassembler = new ArchivePartReassembler()
+const recoveryState = new SidepanelRecoveryState()
+let injectingAttachments = false
 
 function setStatus(text: string): void {
   $('status-bar').textContent = text
+}
+
+function clearRecoveryActions(): void {
+  recoveryState.clear()
+  document.getElementById('status-recovery-bar')?.classList.add('hidden')
+}
+
+function showRecoveryActions(attachments: RecoveryAttachment[], summary: string, sourceLabel: string): void {
+  recoveryState.set({ attachments, summary, sourceLabel })
+  const downloadBtn = document.getElementById('btn-recovery-download')
+  if (downloadBtn) {
+    downloadBtn.textContent = getDownloadActionLabel(attachments)
+  }
+  document.getElementById('status-recovery-bar')?.classList.remove('hidden')
 }
 
 function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
@@ -596,12 +613,19 @@ const DIRECT_IPC_MAX_RAW_BYTES = 16 * 1024 * 1024
 const IPC_CHUNK_RAW_BYTES = 12 * 1024 * 1024
 
 async function injectAttachmentsIntoActiveTab(
-  attachments: Array<{ fileName: string; mimeType: string; bytes: Uint8Array }>,
+  attachments: RecoveryAttachment[],
   summary: string,
   sourceLabel = 'ClipRelay'
 ): Promise<boolean> {
+  if (injectingAttachments) {
+    setStatus('正在注入上一批附件，请稍候…')
+    return false
+  }
+  clearRecoveryActions()
+  injectingAttachments = true
   const totalBytes = attachments.reduce((s, a) => s + a.bytes.byteLength, 0)
   if (isDemoMode) {
+    injectingAttachments = false
     const names = attachments.map((a) => a.fileName).join(', ')
     setStatus(`演示模式：已生成 ${attachments.length} 个附件 [${names}] (${formatBytes(totalBytes)})`)
     return true
@@ -654,6 +678,7 @@ async function injectAttachmentsIntoActiveTab(
     }
 
     if (injectRes?.ok) {
+      clearRecoveryActions()
       const okCount = injectRes.injectedCount ?? attachments.length
       const partialNote =
         injectRes.failedCount && injectRes.failedCount > 0 ? `（失败 ${injectRes.failedCount} 个）` : ''
@@ -662,12 +687,16 @@ async function injectAttachmentsIntoActiveTab(
       )
       return true
     }
+    showRecoveryActions(attachments, summary, sourceLabel)
     setStatus(`⚠️ 页面未接受注入：${injectRes?.error || '请刷新 AI 网页后重试'}`)
     return false
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err)
+    showRecoveryActions(attachments, summary, sourceLabel)
     setStatus(`⚠️ 注入失败：${detail || '请先打开并刷新 AI 网页后重试'}`)
     return false
+  } finally {
+    injectingAttachments = false
   }
 }
 
@@ -1115,11 +1144,37 @@ function bindEvents(): void {
     uncheckedIds.clear()
     lastArchiveSource = null
     reassembler.clear()
+    clearRecoveryActions()
     updateMultipartBanner()
     $<HTMLTextAreaElement>('bc-paste-input').value = ''
     $('plain-fallback-bar').classList.add('hidden')
     renderFileList()
     setStatus('已清空工作台')
+  })
+
+  $('btn-recovery-retry').addEventListener('click', () => {
+    if (injectingAttachments) return
+    const payload = recoveryState.take()
+    if (!payload) return
+    const retryBtn = $<HTMLButtonElement>('btn-recovery-retry')
+    retryBtn.disabled = true
+    void injectAttachmentsIntoActiveTab(payload.attachments, payload.summary, payload.sourceLabel).finally(() => {
+      retryBtn.disabled = false
+    })
+  })
+
+  $('btn-recovery-download').addEventListener('click', () => {
+    const payload = recoveryState.take()
+    clearRecoveryActions()
+    if (!payload) return
+    for (const att of payload.attachments) {
+      triggerDownload(att.bytes, att.fileName, att.mimeType)
+    }
+    setStatus(`✅ 已下载 ${payload.attachments.length} 个文件 (${payload.summary})`)
+  })
+
+  $('btn-recovery-dismiss').addEventListener('click', () => {
+    clearRecoveryActions()
   })
 
   $('btn-clip-quick-inject').addEventListener('click', () => void handleClipboardQuickInject())
