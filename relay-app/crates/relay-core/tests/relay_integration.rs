@@ -1017,3 +1017,388 @@ fn read_only_short_connection_reads_live_wal_rejects_writes_and_unblocks_clean_c
         .expect("read after writer close");
     assert_eq!(after_close.len(), 1);
 }
+
+#[test]
+fn fts5_full_text_search_matches_beyond_preview_and_handles_special_queries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("fts5_full_text.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    let long_log = concat!(
+        "Line 1: Application startup diagnostics header with extra padding to exceed preview length\n",
+        "Line 2: Loading configuration modules and initializing worker pool threads for runtime\n",
+        "Line 3: Connecting to primary storage engine and warming local caches before serving\n",
+        "Line 4: Late keyword FatalConnectionTimeoutError observed in shard-07\n",
+        "Line 5: 中文长日志关键字：数据库连接超时追踪，短词链路，短码q9\n",
+        "Line 6: Non-ASCII cased token: ÉclairException during request parsing\n",
+        "Line 7: Punctuation & operators: 100%_quoted \"AND OR NOT\" foo*bar (baz:qux)\n",
+    );
+    let long_item = match ingest_text(&mut db, &mut ra, long_log.to_string(), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    assert!(!long_item.preview_text.contains("FatalConnectionTimeoutError"));
+    assert!(!long_item.preview_text.contains("数据库连接超时追踪"));
+    assert!(!long_item.preview_text.contains("ÉclairException"));
+
+    // Second matching item (newer) and third pinned matching item to verify ordering & deduplication
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let newer_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "Short note mentioning FatalConnectionTimeoutError in title".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let pinned_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "Line 1\nLine 2\nLine 3\nLine 4: pinned FatalConnectionTimeoutError body".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    db.set_pinned(&pinned_item.id, true).unwrap();
+
+    // Matches beyond line 3 / char 140, preserving pinned DESC, updated_at DESC, deduplicated
+    assert_eq!(
+        db.search_item_ids("fatalconnectiontimeouterror").unwrap(),
+        vec![
+            pinned_item.id.clone(),
+            newer_item.id.clone(),
+            long_item.id.clone()
+        ]
+    );
+    assert_eq!(
+        db.search_item_ids("SHARD-07").unwrap(),
+        vec![long_item.id.clone()]
+    );
+
+    // 3+ char CJK, 2-char CJK, and 2-char ASCII queries
+    assert_eq!(
+        db.search_item_ids("数据库连接超时追踪").unwrap(),
+        vec![long_item.id.clone()]
+    );
+    assert_eq!(
+        db.search_item_ids("链路").unwrap(),
+        vec![long_item.id.clone()]
+    );
+    assert_eq!(
+        db.search_item_ids("Q9").unwrap(),
+        vec![long_item.id.clone()]
+    );
+
+    // Non-ASCII cased Unicode beyond preview_text
+    assert_eq!(
+        db.search_item_ids("éclairException").unwrap(),
+        vec![long_item.id.clone()]
+    );
+    assert_eq!(
+        db.search_item_ids("ÉCLAIR").unwrap(),
+        vec![long_item.id.clone()]
+    );
+
+    // Punctuation, quotes, wildcards, and FTS5 boolean operators must be treated as literals
+    assert_eq!(
+        db.search_item_ids("100%_quoted").unwrap(),
+        vec![long_item.id.clone()]
+    );
+    assert!(db.search_item_ids("100%Xquoted").unwrap().is_empty());
+    assert_eq!(
+        db.search_item_ids("\"AND OR NOT\"").unwrap(),
+        vec![long_item.id.clone()]
+    );
+    assert_eq!(
+        db.search_item_ids("foo*bar").unwrap(),
+        vec![long_item.id.clone()]
+    );
+    assert!(db.search_item_ids("fooXbar").unwrap().is_empty());
+    assert_eq!(
+        db.search_item_ids("(baz:qux)").unwrap(),
+        vec![long_item.id.clone()]
+    );
+
+    // Read-only connection on migrated DB returns identical full-text matches
+    let ro_ids = RelayDb::with_read_only_retry(&db_file, |ro| {
+        ro.search_item_ids("fatalconnectiontimeouterror")
+    })
+    .expect("read-only search");
+    assert_eq!(
+        ro_ids,
+        vec![pinned_item.id, newer_item.id, long_item.id]
+    );
+}
+
+#[test]
+fn fts5_deletions_cleanup_index_on_delete_clear_and_retention() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("fts5_cleanup.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    let mk_long = |tag: &str| {
+        format!(
+            "Header line 1\nHeader line 2\nHeader line 3\nBody beyond preview with unique token {tag}"
+        )
+    };
+
+    let item_delete = match ingest_text(&mut db, &mut ra, mk_long("TOK_DELETE_ONE"), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let item_pinned = match ingest_text(&mut db, &mut ra, mk_long("TOK_PINNED_KEEP"), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    db.set_pinned(&item_pinned.id, true).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _item_clear = match ingest_text(&mut db, &mut ra, mk_long("TOK_CLEAR_UNPIN"), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    // 1. delete_item cleans up item_text_fts
+    assert_eq!(
+        db.search_item_ids("TOK_DELETE_ONE").unwrap(),
+        vec![item_delete.id.clone()]
+    );
+    db.delete_item(&item_delete.id).unwrap();
+    assert!(db.search_item_ids("TOK_DELETE_ONE").unwrap().is_empty());
+
+    // 2. clear_unpinned cleans up unpinned item_text_fts rows while preserving pinned rows
+    assert_eq!(db.clear_unpinned().unwrap(), 1);
+    assert!(db.search_item_ids("TOK_CLEAR_UNPIN").unwrap().is_empty());
+    assert_eq!(
+        db.search_item_ids("TOK_PINNED_KEEP").unwrap(),
+        vec![item_pinned.id.clone()]
+    );
+
+    // 3. enforce_retention_protecting cleans up evicted item_text_fts rows
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let _evict_me = match ingest_text(&mut db, &mut ra, mk_long("TOK_RETENTION_EVICT"), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let keep_me = match ingest_text(&mut db, &mut ra, mk_long("TOK_RETENTION_KEEP"), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    // max_items = 2 keeps pinned + keep_me, evicting _evict_me
+    let evicted = db
+        .enforce_retention_protecting(2, 500, Some(&keep_me.id))
+        .unwrap();
+    assert_eq!(evicted, 1);
+    assert!(db.search_item_ids("TOK_RETENTION_EVICT").unwrap().is_empty());
+    assert_eq!(
+        db.search_item_ids("TOK_RETENTION_KEEP").unwrap(),
+        vec![keep_me.id.clone()]
+    );
+
+    // Inspect item_text_fts directly to confirm no orphan rows remain
+    let raw_conn = rusqlite::Connection::open(&db_file).expect("open raw sqlite");
+    let fts_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM item_text_fts", [], |r| r.get(0))
+        .expect("count fts rows");
+    assert_eq!(fts_count, 2);
+}
+
+#[test]
+fn fts5_backfills_legacy_db_on_open_and_supports_unmigrated_read_only_fallback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("legacy_no_fts.db");
+
+    // Create a pre-existing database without item_text_fts
+    let legacy_body = concat!(
+        "Legacy clip line 1 with enough characters to fill the first line of preview\n",
+        "Legacy clip line 2 with additional context text to push the keyword further down\n",
+        "Legacy clip line 3 filling up the remaining preview characters safely\n",
+        "Legacy clip line 4: DeepLegacyNeedle 深度历史关键字 短词 ÉclairLegacy\n",
+    );
+    let legacy_bytes = legacy_body.as_bytes();
+    let legacy_sha = sha256_hex(legacy_bytes);
+    let compressed = zstd::bulk::compress(legacy_bytes, 3).expect("zstd compress");
+
+    {
+        let conn = rusqlite::Connection::open(&db_file).expect("create legacy db");
+        conn.execute_batch(
+            "
+            CREATE TABLE blobs (
+                sha256 TEXT PRIMARY KEY,
+                compression TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_count INTEGER NOT NULL DEFAULT 1,
+                media_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                thumb_png BLOB,
+                blob_sha256 TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '[]',
+                unchecked_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )
+        .expect("init legacy schema");
+
+        conn.execute(
+            "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, 'zstd', ?2, ?3)",
+            rusqlite::params![&legacy_sha, legacy_bytes.len() as i64, &compressed],
+        )
+        .expect("insert legacy blob");
+        conn.execute(
+            "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json, unchecked_json)
+             VALUES ('legacy-text-1', 'text', 'Legacy clip line 1', 'text/plain', ?1, 1, 0, 0, 1000, 1000, 'Legacy clip line 1 Legacy clip line 2', NULL, ?2, '[]', '[]')",
+            rusqlite::params![legacy_bytes.len() as i64, &legacy_sha],
+        )
+        .expect("insert legacy text item");
+
+        // Also insert a non-text item to ensure backfill skips it
+        let dummy_sha = sha256_hex(b"zip-bytes");
+        conn.execute(
+            "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, 'none', 9, ?2)",
+            rusqlite::params![&dummy_sha, b"zip-bytes".as_slice()],
+        )
+        .expect("insert archive blob");
+        conn.execute(
+            "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json, unchecked_json)
+             VALUES ('legacy-arch-1', 'archive', 'Legacy archive', 'application/zip', 9, 1, 0, 0, 900, 900, 'archive preview', NULL, ?1, '[{\"path\":\"src/legacy_mod.rs\",\"size\":9,\"is_binary\":false,\"is_sensitive\":false}]', '[]')",
+            rusqlite::params![&dummy_sha],
+        )
+        .expect("insert legacy archive item");
+    }
+
+    // 1. Open unmigrated DB strictly read-only: must succeed, return full-text matches, and NOT create item_text_fts
+    let ro = RelayDb::open_read_only(&db_file).expect("open unmigrated db read-only");
+    assert_eq!(
+        ro.search_item_ids("deeplegacyneedle").unwrap(),
+        vec!["legacy-text-1".to_string()]
+    );
+    assert_eq!(
+        ro.search_item_ids("深度历史关键字").unwrap(),
+        vec!["legacy-text-1".to_string()]
+    );
+    assert_eq!(
+        ro.search_item_ids("短词").unwrap(),
+        vec!["legacy-text-1".to_string()]
+    );
+    assert_eq!(
+        ro.search_item_ids("éclairlegacy").unwrap(),
+        vec!["legacy-text-1".to_string()]
+    );
+    assert_eq!(
+        ro.search_item_ids("legacy_mod.rs").unwrap(),
+        vec!["legacy-arch-1".to_string()]
+    );
+    assert!(ro.search_item_ids("is_sensitive").unwrap().is_empty());
+    drop(ro);
+
+    // Confirm item_text_fts was NOT created by open_read_only
+    {
+        let raw_conn = rusqlite::Connection::open(&db_file).expect("open raw sqlite");
+        let fts_tables: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'item_text_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check fts table");
+        assert_eq!(fts_tables, 0);
+    }
+
+    // 2. Open with RelayDb::open_path: creates item_text_fts and backfills only kind = 'text'
+    let db = RelayDb::open_path(&db_file).expect("open_path migrates & backfills");
+    assert_eq!(
+        db.search_item_ids("deeplegacyneedle").unwrap(),
+        vec!["legacy-text-1".to_string()]
+    );
+    assert_eq!(
+        db.search_item_ids("深度历史关键字").unwrap(),
+        vec!["legacy-text-1".to_string()]
+    );
+    drop(db);
+
+    // Re-opening must be idempotent (still exactly 1 backfilled row in item_text_fts)
+    let _db2 = RelayDb::open_path(&db_file).expect("reopen migrated db");
+    let raw_conn = rusqlite::Connection::open(&db_file).expect("open raw sqlite");
+    let fts_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM item_text_fts", [], |r| r.get(0))
+        .expect("count fts rows");
+    assert_eq!(fts_count, 1);
+}
+
+#[test]
+fn fts5_caps_indexed_text_at_one_mib_utf8_boundary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("fts5_cap.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // Build a > 1 MiB text clip with multi-byte UTF-8 characters straddling the 1 MiB boundary
+    let mut huge = String::with_capacity(1024 * 1024 + 4096);
+    huge.push_str("Line 1\nLine 2\nLine 3\nIndexedKeywordWithinLimit\n");
+    while huge.len() < 1024 * 1024 - 2 {
+        huge.push('a');
+    }
+    // 3-byte UTF-8 char right across the 1 MiB boundary
+    huge.push('中');
+    huge.push_str("\nBeyondOneMibSentinelToken");
+
+    let item = match ingest_text(&mut db, &mut ra, huge, &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    assert_eq!(
+        db.search_item_ids("IndexedKeywordWithinLimit").unwrap(),
+        vec![item.id.clone()]
+    );
+    assert!(
+        db.search_item_ids("BeyondOneMibSentinelToken")
+            .unwrap()
+            .is_empty(),
+        "text beyond the 1 MiB FTS5 cap should not be indexed"
+    );
+
+    let raw_conn = rusqlite::Connection::open(&db_file).expect("open raw sqlite");
+    let indexed_bytes: i64 = raw_conn
+        .query_row(
+            "SELECT LENGTH(CAST(body AS BLOB)) FROM item_text_fts WHERE item_id = ?1",
+            rusqlite::params![&item.id],
+            |r| r.get(0),
+        )
+        .expect("query indexed byte length");
+    assert!(
+        indexed_bytes <= 1024 * 1024,
+        "indexed FTS body should be capped at 1 MiB, got {indexed_bytes}"
+    );
+}
+
