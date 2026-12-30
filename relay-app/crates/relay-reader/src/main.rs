@@ -14,7 +14,7 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Locale, Options, Shortcut,
     Style, Ui, Waker, Window,
 };
-use pipe::{GuiToHostMessage, PipeServer, PipeServerEvent, PIPE_NAME};
+use pipe::{pipe_name, GuiToHostMessage, PipeServer, PipeServerEvent};
 use register::{
     inspect_registration_status, register_native_host, unregister_native_host, RegistrationStatus,
     FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME,
@@ -2567,10 +2567,11 @@ impl ClipRelayReaderApp {
                         .bg(pal.card_bg)
                         .border(1, pal.card_border)
                         .children(|ui| {
+                            let current_pipe_name = pipe_name();
                             status_kv_row(
                                 ui,
                                 "命名管道服务端",
-                                PIPE_NAME,
+                                &current_pipe_name,
                                 if self.bridge_clients > 0 {
                                     format!("在线（{} 个客户端）", self.bridge_clients)
                                 } else {

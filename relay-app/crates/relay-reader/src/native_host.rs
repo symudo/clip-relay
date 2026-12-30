@@ -1,4 +1,4 @@
-use crate::config::ReaderConfig;
+use crate::config::{validate_local_db_path, ReaderConfig};
 use crate::pipe::{GuiToHostMessage, HostToGuiMessage, PipeClientHandle};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -23,8 +23,6 @@ struct HostRequest {
     #[serde(default)]
     id: Option<String>,
     method: String,
-    #[serde(default)]
-    db_path: Option<String>,
     #[serde(default)]
     query: Option<String>,
     #[serde(default)]
@@ -104,14 +102,17 @@ fn send_locked(stdout: &Arc<Mutex<io::Stdout>>, msg: &Value) -> io::Result<()> {
     write_native_message(&mut *out, msg)
 }
 
-fn resolve_db_path(req_path: Option<&str>) -> PathBuf {
-    if let Some(p) = req_path {
-        let trimmed = p.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+fn resolve_push_db_path(pipe_db_path: &str, cfg: &ReaderConfig) -> Result<PathBuf, String> {
+    let configured = cfg.validated_db_path()?;
+    let requested = validate_local_db_path(Path::new(pipe_db_path.trim()))?;
+    let canon_configured = std::fs::canonicalize(&configured)
+        .map_err(|e| format!("无法解析已配置数据库路径 {}: {e}", configured.display()))?;
+    let canon_requested = std::fs::canonicalize(&requested)
+        .map_err(|e| format!("无法解析推送请求数据库路径 {}: {e}", requested.display()))?;
+    if canon_requested != canon_configured {
+        return Err("拒绝推送非当前配置的数据库路径".to_string());
     }
-    ReaderConfig::load().resolved_db_path()
+    Ok(configured)
 }
 
 fn prepare_export_bytes(
@@ -265,7 +266,21 @@ pub fn run_native_host() -> i32 {
             let stdout_bg = Arc::clone(&stdout_pipe);
             std::thread::spawn(move || {
                 let cfg = ReaderConfig::load();
-                let path = PathBuf::from(&db_path);
+                let path = match resolve_push_db_path(&db_path, &cfg) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = send_locked(
+                            &stdout_bg,
+                            &json!({
+                                "type": "event",
+                                "event": "pushError",
+                                "transferId": transfer_id,
+                                "error": err,
+                            }),
+                        );
+                        return;
+                    }
+                };
                 match prepare_export_bytes(
                     &path,
                     &item_ids,
@@ -346,6 +361,25 @@ fn handle_request(
     stdout: &Arc<Mutex<io::Stdout>>,
     pipe_client: &PipeClientHandle,
 ) -> Value {
+    let cfg = ReaderConfig::load();
+    handle_request_with_config(
+        req,
+        &cfg,
+        |frame| send_locked(stdout, frame),
+        |msg| pipe_client.send(&msg),
+    )
+}
+
+fn handle_request_with_config<FSend, FPushAck>(
+    req: HostRequest,
+    cfg: &ReaderConfig,
+    mut send_frame: FSend,
+    mut send_push_ack: FPushAck,
+) -> Value
+where
+    FSend: FnMut(&Value) -> io::Result<()>,
+    FPushAck: FnMut(HostToGuiMessage),
+{
     let req_id = req.id.clone();
     let wrap_err = |err: String| {
         json!({
@@ -358,7 +392,10 @@ fn handle_request(
 
     match req.method.as_str() {
         "ping" => {
-            let db_path = resolve_db_path(req.db_path.as_deref());
+            let db_path = match cfg.validated_db_path() {
+                Ok(p) => p,
+                Err(err) => return wrap_err(err),
+            };
             json!({
                 "id": req_id,
                 "type": "response",
@@ -369,7 +406,10 @@ fn handle_request(
             })
         }
         "listItems" => {
-            let db_path = resolve_db_path(req.db_path.as_deref());
+            let db_path = match cfg.validated_db_path() {
+                Ok(p) => p,
+                Err(err) => return wrap_err(err),
+            };
             let kind_filter = req.kind.as_deref().unwrap_or("all");
             match RelayDb::with_read_only_retry(&db_path, |db| {
                 let mut items = db.list_item_summaries()?;
@@ -389,7 +429,10 @@ fn handle_request(
             }
         }
         "searchItems" => {
-            let db_path = resolve_db_path(req.db_path.as_deref());
+            let db_path = match cfg.validated_db_path() {
+                Ok(p) => p,
+                Err(err) => return wrap_err(err),
+            };
             let query = req.query.as_deref().unwrap_or("");
             let kind_filter = req.kind.as_deref().unwrap_or("all");
             match RelayDb::with_read_only_retry(&db_path, |db| {
@@ -414,7 +457,10 @@ fn handle_request(
             }
         }
         "getItemDetail" => {
-            let db_path = resolve_db_path(req.db_path.as_deref());
+            let db_path = match cfg.validated_db_path() {
+                Ok(p) => p,
+                Err(err) => return wrap_err(err),
+            };
             let Some(item_id) = req.item_id.as_deref() else {
                 return wrap_err("缺少 itemId 参数".to_string());
             };
@@ -448,13 +494,15 @@ fn handle_request(
             }
         }
         "exportItems" => {
-            let db_path = resolve_db_path(req.db_path.as_deref());
+            let db_path = match cfg.validated_db_path() {
+                Ok(p) => p,
+                Err(err) => return wrap_err(err),
+            };
             let item_ids = req
                 .item_ids
                 .or_else(|| req.item_id.map(|id| vec![id]))
                 .unwrap_or_default();
             let overrides = req.unchecked_overrides.unwrap_or_default();
-            let cfg = ReaderConfig::load();
             match prepare_export_bytes(
                 &db_path,
                 &item_ids,
@@ -484,7 +532,7 @@ fn handle_request(
                     );
                     let total_chunks = frames.len().saturating_sub(2);
                     for frame in frames {
-                        if let Err(err) = send_locked(stdout, &frame) {
+                        if let Err(err) = send_frame(&frame) {
                             return wrap_err(format!("发送分片失败: {err}"));
                         }
                     }
@@ -503,7 +551,7 @@ fn handle_request(
             }
         }
         "pushAck" => {
-            pipe_client.send(&HostToGuiMessage::PushAck {
+            send_push_ack(HostToGuiMessage::PushAck {
                 transfer_id: req.transfer_id.unwrap_or_default(),
                 ok: req.ok.unwrap_or(false),
                 summary: req.summary.unwrap_or_default(),
@@ -591,5 +639,197 @@ mod tests {
         }
         assert_eq!(reassembled, raw);
         assert_eq!(sha256_hex(&reassembled), expected_sha);
+    }
+
+    fn create_test_db_with_text(path: &Path, text: &str) -> String {
+        let mut db = RelayDb::open_path(path).expect("open test db");
+        let mut ra = relay_core::protocol::ArchiveReassembler::default();
+        let settings = relay_core::storage::RelaySettings::default();
+        let _ = relay_core::ingest::ingest_text(&mut db, &mut ra, text.to_string(), &settings)
+            .expect("ingest text");
+        let items = db.list_item_summaries().expect("list items");
+        let id = items.first().expect("inserted item").id.clone();
+        db.prepare_clean_close();
+        id
+    }
+
+    #[test]
+    fn native_host_methods_ignore_caller_supplied_db_path_and_use_configured_db() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let configured_db = tmp.path().join("configured.db");
+        let other_db = tmp.path().join("other.db");
+
+        let configured_id = create_test_db_with_text(&configured_db, "configured-secret-alpha");
+        let other_id = create_test_db_with_text(&other_db, "other-db-secret-beta");
+
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(configured_db.to_string_lossy().into_owned());
+
+        let hostile_paths = [
+            other_db.to_string_lossy().into_owned(),
+            format!("{}/../other.db", tmp.path().display()),
+            r"\\attacker-host\share\relay.db".to_string(),
+            r"\\.\pipe\ClipRelay_Reader_v1".to_string(),
+        ];
+
+        for hostile in &hostile_paths {
+            // ping must always report configured dbPath
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": "p1",
+                "method": "ping",
+                "dbPath": hostile,
+            }))
+            .expect("parse ping");
+            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["dbPath"], configured_db.to_string_lossy().as_ref());
+            assert_eq!(resp["dbExists"], true);
+
+            // listItems must only list items from configured_db
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": "l1",
+                "method": "listItems",
+                "dbPath": hostile,
+            }))
+            .expect("parse listItems");
+            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["dbPath"], configured_db.to_string_lossy().as_ref());
+            let items = resp["items"].as_array().expect("items array");
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["id"], configured_id);
+
+            // searchItems must not find text from other_db
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": "s1",
+                "method": "searchItems",
+                "query": "other-db-secret-beta",
+                "dbPath": hostile,
+            }))
+            .expect("parse searchItems");
+            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["items"].as_array().expect("items").len(), 0);
+
+            // getItemDetail must not find item from other_db
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": "g1",
+                "method": "getItemDetail",
+                "itemId": other_id,
+                "dbPath": hostile,
+            }))
+            .expect("parse getItemDetail");
+            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            assert_eq!(resp["ok"], false);
+
+            // exportItems must not export item from other_db
+            let mut frames = Vec::new();
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": "e1",
+                "method": "exportItems",
+                "itemIds": [other_id],
+                "dbPath": hostile,
+            }))
+            .expect("parse exportItems");
+            let resp = handle_request_with_config(
+                req,
+                &cfg,
+                |frame| {
+                    frames.push(frame.clone());
+                    Ok(())
+                },
+                |_| {},
+            );
+            assert_eq!(resp["ok"], false);
+            assert!(frames.is_empty());
+        }
+
+        // Valid export from configured_db still succeeds even if hostile dbPath is sent
+        let mut frames = Vec::new();
+        let req: HostRequest = serde_json::from_value(json!({
+            "id": "e2",
+            "method": "exportItems",
+            "itemIds": [configured_id],
+            "dbPath": r"\\attacker-host\share\relay.db",
+        }))
+        .expect("parse exportItems");
+        let resp = handle_request_with_config(
+            req,
+            &cfg,
+            |frame| {
+                frames.push(frame.clone());
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(resp["ok"], true);
+        assert!(!frames.is_empty());
+    }
+
+    #[test]
+    fn ping_handles_missing_local_db_and_rejects_invalid_configured_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_local = tmp.path().join("does-not-exist.db");
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(missing_local.to_string_lossy().into_owned());
+
+        let req: HostRequest = serde_json::from_value(json!({
+            "id": "p-missing",
+            "method": "ping",
+        }))
+        .expect("parse ping");
+        let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["dbExists"], false);
+
+        for invalid in [
+            r"\\evil\share\relay.db",
+            r"\\.\pipe\ClipRelay_Reader_v1",
+            "relative/relay.db",
+            "/tmp/a/../b/relay.db",
+        ] {
+            cfg.db_path = Some(invalid.to_string());
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": "p-bad",
+                "method": "ping",
+            }))
+            .expect("parse ping");
+            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            assert_eq!(
+                resp["ok"], false,
+                "invalid configured path must be rejected: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn push_to_browser_pins_db_path_to_configured_database_and_rejects_unc_or_mismatch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let configured_db = tmp.path().join("configured.db");
+        let other_db = tmp.path().join("other.db");
+        let _ = create_test_db_with_text(&configured_db, "alpha");
+        let _ = create_test_db_with_text(&other_db, "beta");
+
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(configured_db.to_string_lossy().into_owned());
+
+        let ok_path = resolve_push_db_path(&configured_db.to_string_lossy(), &cfg)
+            .expect("matching configured DB path must be accepted");
+        assert_eq!(ok_path, configured_db);
+
+        for rejected in [
+            other_db.to_string_lossy().into_owned(),
+            r"\\attacker\share\relay.db".to_string(),
+            "//attacker/share/relay.db".to_string(),
+            r"\\.\pipe\ClipRelay_Reader_v1".to_string(),
+            r"\\?\C:\relay.db".to_string(),
+            "relative.db".to_string(),
+            format!("{}/../other.db", tmp.path().display()),
+        ] {
+            assert!(
+                resolve_push_db_path(&rejected, &cfg).is_err(),
+                "PushToBrowser must reject untrusted or mismatched db_path: {rejected:?}"
+            );
+        }
     }
 }
