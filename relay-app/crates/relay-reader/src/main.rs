@@ -949,8 +949,8 @@ impl ClipRelayReaderApp {
                 let mut meta = db
                     .get_item_meta(&item_id)?
                     .ok_or_else(|| "记录不存在".to_string())?;
-                if let Some(ov) = override_unchecked {
-                    meta.unchecked_paths = ov;
+                if let Some(ov) = &override_unchecked {
+                    meta.unchecked_paths = ov.clone();
                 }
                 let raw = db.get_item_bytes(&item_id)?;
                 Ok((meta, raw))
@@ -1413,12 +1413,9 @@ impl ClipRelayReaderApp {
             .children(|ui| {
                 // Group 1: Library
                 ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("资料库")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(8)
-                        .pb(2);
+                    ui.row().px(8).pb(2).children(|ui| {
+                        ui.text("资料库").text_sm().font_semibold().muted();
+                    });
                     let lib_items = [
                         (NavSection::Overview, IconName::Layers, None),
                         (
@@ -1451,12 +1448,9 @@ impl ClipRelayReaderApp {
 
                 // Group 2: System & Bridge
                 ui.column().w_fill().gap(4).children(|ui| {
-                    ui.text("连接与系统")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(8)
-                        .pb(2);
+                    ui.row().px(8).pb(2).children(|ui| {
+                        ui.text("连接与系统").text_sm().font_semibold().muted();
+                    });
                     if nav_row(
                         ui,
                         NavSection::Bridge.title(),
@@ -1578,11 +1572,7 @@ impl ClipRelayReaderApp {
 
                 // Card 1: Current Database source
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("数据源（只读短连接）")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(4);
+                    section_label(ui, "数据源（只读短连接）");
                     ui.column()
                         .w_fill()
                         .p(16)
@@ -1666,11 +1656,7 @@ impl ClipRelayReaderApp {
 
                 // Card 3: Browser Bridge Quick Status
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("浏览器双向桥接（零网络端口）")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(4);
+                    section_label(ui, "浏览器双向桥接（零网络端口）");
                     ui.row()
                         .w_fill()
                         .p(16)
@@ -2549,7 +2535,7 @@ impl ClipRelayReaderApp {
                 "save-item",
                 FileDialog::save_file()
                     .title("另存为本地文件")
-                    .default_name(suggested),
+                    .file_name(&suggested),
             );
         }
     }
@@ -2574,11 +2560,7 @@ impl ClipRelayReaderApp {
 
                 // Status card
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("注册与连接状态")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(4);
+                    section_label(ui, "注册与连接状态");
                     ui.column()
                         .w_fill()
                         .rounded_lg()
@@ -2657,11 +2639,7 @@ impl ClipRelayReaderApp {
 
                 // Registration form card
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("一键免管理员权限注册（HKCU）")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(4);
+                    section_label(ui, "一键免管理员权限注册（HKCU）");
                     ui.column()
                         .w_fill()
                         .p(16)
@@ -2713,11 +2691,7 @@ impl ClipRelayReaderApp {
 
                 // Security & isolation explainer card
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("架构与隔离说明")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(4);
+                    section_label(ui, "架构与隔离说明");
                     ui.column()
                         .w_fill()
                         .p(16)
@@ -2786,7 +2760,7 @@ impl ClipRelayReaderApp {
 
                 // Group 1: Appearance
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("外观").text_sm().font_semibold().muted().px(4);
+                    section_label(ui, "外观");
                     ui.column()
                         .w_fill()
                         .rounded_lg()
@@ -2855,11 +2829,7 @@ impl ClipRelayReaderApp {
 
                 // Group 2: Refresh & Clipboard Export
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("读库刷新与复制导出")
-                        .text_sm()
-                        .font_semibold()
-                        .muted()
-                        .px(4);
+                    section_label(ui, "读库刷新与复制导出");
                     ui.column()
                         .w_fill()
                         .rounded_lg()
@@ -2921,7 +2891,7 @@ impl ClipRelayReaderApp {
 
                 // Group 3: Config file location
                 ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("独立配置文件").text_sm().font_semibold().muted().px(4);
+                    section_label(ui, "独立配置文件");
                     ui.column()
                         .w_fill()
                         .p(14)
@@ -3122,6 +3092,12 @@ impl App for ClipRelayReaderApp {
             self.checked_ids.clear();
         }
     }
+}
+
+fn section_label(ui: &mut Ui<'_>, title: &str) {
+    ui.row().px(4).children(|ui| {
+        ui.text(title).text_sm().font_semibold().muted();
+    });
 }
 
 fn nav_row(
