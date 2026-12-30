@@ -213,6 +213,11 @@ struct ClipRelayApp {
     image_actual_size: bool,
     preview_word_wrap: bool,
 
+    // Optimistic mutation tracking
+    next_mutation_seq: u64,
+    pin_mutation_seq: HashMap<String, u64>,
+    unchecked_mutation_seq: HashMap<String, u64>,
+
     // Status, feedback & modals
     multipart: Option<MultipartState>,
     status_text: String,
@@ -303,6 +308,9 @@ impl ClipRelayApp {
             active_preview: None,
             image_actual_size: false,
             preview_word_wrap,
+            next_mutation_seq: 0,
+            pin_mutation_seq: HashMap::new(),
+            unchecked_mutation_seq: HashMap::new(),
             multipart: None,
             status_text: "就绪 · 按 Ctrl+V 粘贴入站，按 Enter 复制送入 AI".to_string(),
             status_is_error: false,
@@ -553,6 +561,55 @@ impl ClipRelayApp {
                         self.pending_toasts.push(PendingToast { text, is_error });
                     }
                 }
+                AppEvent::RollbackPinned {
+                    item_id,
+                    pinned,
+                    seq,
+                    error,
+                } => {
+                    if self.pin_mutation_seq.get(&item_id) != Some(&seq) {
+                        continue;
+                    }
+                    self.pin_mutation_seq.remove(&item_id);
+                    if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
+                        item.pinned = pinned;
+                        self.stats.pinned_items =
+                            self.items.iter().filter(|it| it.pinned).count();
+                        self.items.sort_by(|a, b| {
+                            b.pinned
+                                .cmp(&a.pinned)
+                                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                        });
+                        self.items_version = self.items_version.wrapping_add(1);
+                    }
+                    self.status_text = error.clone();
+                    self.status_is_error = true;
+                    self.pending_toasts.push(PendingToast {
+                        text: error,
+                        is_error: true,
+                    });
+                }
+                AppEvent::RollbackUnchecked {
+                    item_id,
+                    unchecked,
+                    seq,
+                    error,
+                } => {
+                    if self.unchecked_mutation_seq.get(&item_id) != Some(&seq) {
+                        continue;
+                    }
+                    self.unchecked_mutation_seq.remove(&item_id);
+                    if let Some(detail) = self.detail_cache.get_mut(&item_id) {
+                        detail.unchecked_paths = unchecked;
+                        self.tree_version = self.tree_version.wrapping_add(1);
+                    }
+                    self.status_text = error.clone();
+                    self.status_is_error = true;
+                    self.pending_toasts.push(PendingToast {
+                        text: error,
+                        is_error: true,
+                    });
+                }
             }
         }
     }
@@ -560,6 +617,8 @@ impl ClipRelayApp {
     fn apply_snapshot(&mut self, snap: SnapshotPayload) {
         self.items = snap.items;
         self.stats = snap.stats;
+        self.pin_mutation_seq.clear();
+        self.unchecked_mutation_seq.clear();
         self.items_version = self.items_version.wrapping_add(1);
         self.tree_version = self.tree_version.wrapping_add(1);
 
@@ -823,28 +882,48 @@ impl ClipRelayApp {
 
     fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
         if let Some(detail) = self.detail_cache.get_mut(item_id) {
+            let prev = detail.unchecked_paths.clone();
             detail.unchecked_paths = next.clone();
             self.tree_version = self.tree_version.wrapping_add(1);
-            persist_unchecked_async(Arc::clone(&self.core), item_id.to_string(), next);
+            self.next_mutation_seq = self.next_mutation_seq.wrapping_add(1);
+            let seq = self.next_mutation_seq;
+            self.unchecked_mutation_seq.insert(item_id.to_string(), seq);
+            persist_unchecked_async(
+                Arc::clone(&self.core),
+                item_id.to_string(),
+                next,
+                prev,
+                seq,
+                self.tx.clone(),
+                self.waker.clone(),
+            );
         }
     }
 
     fn toggle_pin(&mut self, item_id: &str) {
         if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-            let next = !item.pinned;
+            let prev = item.pinned;
+            let next = !prev;
             item.pinned = next;
-            if next {
-                self.stats.pinned_items += 1;
-            } else {
-                self.stats.pinned_items = self.stats.pinned_items.saturating_sub(1);
-            }
+            self.stats.pinned_items = self.items.iter().filter(|it| it.pinned).count();
             self.items.sort_by(|a, b| {
                 b.pinned
                     .cmp(&a.pinned)
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             });
             self.items_version = self.items_version.wrapping_add(1);
-            persist_pinned_async(Arc::clone(&self.core), item_id.to_string(), next);
+            self.next_mutation_seq = self.next_mutation_seq.wrapping_add(1);
+            let seq = self.next_mutation_seq;
+            self.pin_mutation_seq.insert(item_id.to_string(), seq);
+            persist_pinned_async(
+                Arc::clone(&self.core),
+                item_id.to_string(),
+                next,
+                prev,
+                seq,
+                self.tx.clone(),
+                self.waker.clone(),
+            );
         }
     }
 
@@ -1866,24 +1945,21 @@ impl ClipRelayApp {
                         });
 
                         ui.row().gap(8).items_center().children(|ui| {
-                            if ui
-                                .button("原生复制")
-                                .icon(IconName::Copy)
-                                .outline()
-                                .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
-                                .clicked()
+                            if matches!(item.kind, ItemKind::Image | ItemKind::Text)
+                                && ui
+                                    .button("原生复制")
+                                    .icon(IconName::Copy)
+                                    .outline()
+                                    .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
+                                    .clicked()
                             {
-                                if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
-                                    self.busy_count += 1;
-                                    spawn_copy_native(
-                                        Arc::clone(&self.core),
-                                        item.id.clone(),
-                                        self.tx.clone(),
-                                        self.waker.clone(),
-                                    );
-                                } else {
-                                    self.trigger_export_ai(Some(vec![item.id.clone()]));
-                                }
+                                self.busy_count += 1;
+                                spawn_copy_native(
+                                    Arc::clone(&self.core),
+                                    item.id.clone(),
+                                    self.tx.clone(),
+                                    self.waker.clone(),
+                                );
                             }
                             if ui
                                 .button("另存为")
@@ -3451,5 +3527,149 @@ mod tests {
         let db2 = RelayDb::open_path(&db_path).expect("reopen db");
         assert!(db2.get_item_meta(&pinned_item.id).expect("meta").is_some());
         assert!(db2.get_item_meta(&unpinned_item.id).expect("meta").is_none());
+    }
+
+    #[test]
+    fn reverts_pin_and_unchecked_state_when_sqlite_write_fails() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("rollback_test.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let bc = "File: src/app.rs\n```rust\npub fn hi() {}\n```\n\nFile: src/lib.rs\n```rust\npub fn lib() {}\n```\n";
+        let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings)
+            .expect("ingest code")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored archive"),
+        };
+        let text_item = match ingest_text(&mut db, &mut ra, "第二条文本".to_string(), &settings)
+            .expect("ingest text")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored text"),
+        };
+        let archive_id = archive_item.id.clone();
+        let text_id = text_item.id.clone();
+
+        // Install a SQLite trigger via a separate connection so UPDATE on items always fails,
+        // while SELECT still succeeds (exercising the refreshed rollback path).
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("raw sqlite");
+            conn.execute_batch(
+                "CREATE TRIGGER fail_items_update BEFORE UPDATE ON items
+                 BEGIN
+                   SELECT RAISE(ABORT, 'simulated sqlite write failure');
+                 END;",
+            )
+            .expect("create trigger");
+        }
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings.clone());
+        let initial_order: Vec<String> = app.items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(app.stats.pinned_items, 0);
+
+        // 1. Toggle pin on the second item -> optimistic update moves it to top & increments pinned_items
+        let target_pin_id = initial_order[1].clone();
+        app.toggle_pin(&target_pin_id);
+        assert_eq!(app.stats.pinned_items, 1);
+        assert_eq!(app.items[0].id, target_pin_id);
+        assert!(app.items[0].pinned);
+
+        // Wait for async worker failure event and drain
+        let ev = app
+            .rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected rollback snapshot event for pin failure");
+        app.tx.send(ev).expect("requeue");
+        app.drain_events();
+
+        // Must revert pin status, pin count, sort order, and emit error toast + status
+        assert_eq!(app.stats.pinned_items, 0);
+        let reverted_order: Vec<String> = app.items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(reverted_order, initial_order);
+        assert!(!app.items.iter().any(|i| i.pinned));
+        assert!(app.status_is_error);
+        assert!(app.status_text.contains("simulated sqlite write failure"));
+        assert!(app
+            .pending_toasts
+            .iter()
+            .any(|t| t.is_error && t.text.contains("simulated sqlite write failure")));
+        app.pending_toasts.clear();
+
+        // Load archive detail on demand before toggling unchecked paths
+        app.select_item(archive_id.clone());
+        let detail_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < detail_deadline {
+            app.drain_events();
+            if app.detail_cache.contains_key(&archive_id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.detail_cache.contains_key(&archive_id));
+        app.pending_toasts.clear();
+
+        // 2. Toggle unchecked paths on archive -> optimistic update adds path, then reverts on failure
+        app.update_unchecked(&archive_id, vec!["src/app.rs".to_string()]);
+        assert_eq!(
+            app.detail_cache
+                .get(&archive_id)
+                .unwrap()
+                .unchecked_paths,
+            vec!["src/app.rs".to_string()]
+        );
+
+        let ev = app
+            .rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected RollbackUnchecked event for unchecked failure");
+        app.tx.send(ev).expect("requeue");
+        app.drain_events();
+
+        assert!(app
+            .detail_cache
+            .get(&archive_id)
+            .unwrap()
+            .unchecked_paths
+            .is_empty());
+        assert!(app.status_is_error);
+        assert!(app
+            .pending_toasts
+            .iter()
+            .any(|t| t.is_error && t.text.contains("simulated sqlite write failure")));
+        app.pending_toasts.clear();
+
+        // 3. Fallback path when DB handle is unavailable (closed) -> AppEvent::Rollback* reverts state
+        core.close_cleanly(settings);
+        app.toggle_pin(&text_id);
+        assert_eq!(app.stats.pinned_items, 1);
+        let ev = app
+            .rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected RollbackPinned event");
+        app.tx.send(ev).expect("requeue");
+        app.drain_events();
+        assert_eq!(app.stats.pinned_items, 0);
+        assert!(!app.items.iter().find(|i| i.id == text_id).unwrap().pinned);
+        assert!(app.pending_toasts.iter().any(|t| t.is_error));
+        app.pending_toasts.clear();
+
+        app.update_unchecked(&archive_id, vec!["src/lib.rs".to_string()]);
+        let ev = app
+            .rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected RollbackUnchecked event");
+        app.tx.send(ev).expect("requeue");
+        app.drain_events();
+        assert!(app
+            .detail_cache
+            .get(&archive_id)
+            .unwrap()
+            .unchecked_paths
+            .is_empty());
+        assert!(app.pending_toasts.iter().any(|t| t.is_error));
     }
 }
