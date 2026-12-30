@@ -194,7 +194,7 @@ describe('extension symlink traversal protection', () => {
     }
   })
 
-  it('skips outside-workspace file, directory, and .env symlinks during copyFolderCode and copyAsArchive', async () => {
+  it('skips outside-workspace file, directory, and .env symlinks during copyFolderCode and copyAsArchive', async (t) => {
     const docsDir = path.join(workspaceRoot, 'docs')
     const nestedDir = path.join(docsDir, 'nested')
     const outsideDir = path.join(tempRoot, 'outside')
@@ -211,9 +211,17 @@ describe('extension symlink traversal protection', () => {
     await fsp.writeFile(outsideFile, 'outside_file_symlink', 'utf8')
     await fsp.writeFile(path.join(outsideSubDir, 'leak.txt'), 'outside_dir_symlink', 'utf8')
 
-    await fsp.symlink(outsideFile, path.join(docsDir, 'note.txt'))
-    await fsp.symlink(path.join('..', '.env'), path.join(docsDir, 'config.txt'))
-    await fsp.symlink(outsideSubDir, path.join(docsDir, 'ext'))
+    try {
+      await fsp.symlink(outsideFile, path.join(docsDir, 'note.txt'))
+      await fsp.symlink(path.join('..', '.env'), path.join(docsDir, 'config.txt'))
+      await fsp.symlink(outsideSubDir, path.join(docsDir, 'ext'))
+    } catch (err: any) {
+      if (process.platform === 'win32' && err?.code === 'EPERM') {
+        t.skip('Windows symlink creation requires Developer Mode or elevated privileges')
+        return
+      }
+      throw err
+    }
 
     const copyFolderCmd = registeredCommands.get('copy-code-with-path.copyFolderCode')
     assert.ok(copyFolderCmd, 'copyFolderCode command must be registered')
