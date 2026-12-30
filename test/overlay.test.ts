@@ -129,7 +129,8 @@ class FakeShadowRoot extends FakeNode {
 }
 
 function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | null; restore: () => void } {
-  const prevDocument = (globalThis as any).document
+  const g = globalThis as unknown as { document?: unknown }
+  const prevDocument = g.document
   const body = new FakeNode('body')
   const documentElement = new FakeNode('html')
   documentElement.appendChild(body)
@@ -153,13 +154,13 @@ function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | n
     }
   }
 
-  ;(globalThis as any).document = fakeDoc
+  g.document = fakeDoc
 
   return {
     body,
     getShadow: () => fakeDoc.getElementById(OVERLAY_HOST_ID)?.shadowRootRef ?? null,
     restore: () => {
-      ;(globalThis as any).document = prevDocument
+      g.document = prevDocument
     }
   }
 }

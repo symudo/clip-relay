@@ -43,7 +43,10 @@ mod platform {
     const DEFAULT_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_GracefulQuit_v1";
 
     fn encode_wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     pub struct QuitSignalGuard {

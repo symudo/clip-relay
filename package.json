@@ -9,12 +9,22 @@
     "build:vscode": "node scripts/build-all.mjs --only=vscode",
     "build:tests": "node scripts/build-all.mjs --only=tests",
     "test:ts": "node scripts/build-all.mjs --only=tests && node --test out/tests/*.test.cjs",
-    "test:rust": "cargo test --manifest-path relay-app/Cargo.toml --workspace",
+    "test:rust": "cargo test --manifest-path relay-app/Cargo.toml --workspace --locked",
+    "fmt:rust": "cargo fmt --manifest-path relay-app/Cargo.toml --all -- --check",
+    "lint:rust": "cargo clippy --manifest-path relay-app/Cargo.toml --workspace --all-targets --locked -- -D warnings",
     "test:all": "pnpm run test:ts && pnpm run test:rust",
-    "lint": "biome check --no-errors-on-unmatched",
+    "lint": "biome check --error-on-warnings --no-errors-on-unmatched",
     "lint:fix": "biome check --write --no-errors-on-unmatched",
     "typecheck": "tsc --noEmit",
-    "package:vscode": "pnpm run build:vscode -- --production && cd ide-plugins/vscode && pnpm exec vsce package --no-dependencies"
+    "package:vscode": "pnpm run build:vscode -- --production && cd ide-plugins/vscode && pnpm exec vsce package --no-dependencies",
+    "prepare": "node -e \"if (!process.env.CI || process.env.CI === 'false' || process.env.CI === '0') require('node:child_process').execSync('simple-git-hooks', { stdio: 'inherit' })\""
+  },
+  "simple-git-hooks": {
+    "pre-commit": "pnpm exec lint-staged"
+  },
+  "lint-staged": {
+    "*.{js,ts,tsx,jsx,mjs,cjs}": "biome check --write",
+    "*.{json,css,html}": "biome format --write"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.2.4",
@@ -23,6 +33,8 @@
     "@vscode/vsce": "^3.3.2",
     "esbuild": "^0.25.0",
     "ignore": "^7.0.5",
+    "lint-staged": "^16.1.6",
+    "simple-git-hooks": "^2.13.1",
     "typescript": "^5.8.2"
   }
 }

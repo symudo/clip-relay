@@ -11,26 +11,32 @@ import {
   storageSet
 } from '../browser-extension/src/shared/browserApi'
 
-const prevBrowser = (globalThis as any).browser
-const prevChrome = (globalThis as any).chrome
+interface TestExtensionGlobal {
+  browser?: unknown
+  chrome?: unknown
+}
+
+const g = globalThis as unknown as TestExtensionGlobal
+const prevBrowser = g.browser
+const prevChrome = g.chrome
 
 function resetGlobals(): void {
   if (prevBrowser === undefined) {
-    delete (globalThis as any).browser
+    delete g.browser
   } else {
-    ;(globalThis as any).browser = prevBrowser
+    g.browser = prevBrowser
   }
   if (prevChrome === undefined) {
-    delete (globalThis as any).chrome
+    delete g.chrome
   } else {
-    ;(globalThis as any).chrome = prevChrome
+    g.chrome = prevChrome
   }
 }
 
-function setRuntimeGlobal(namespace: 'browser' | 'chrome', api: any): void {
-  delete (globalThis as any).browser
-  delete (globalThis as any).chrome
-  ;(globalThis as any)[namespace] = api
+function setRuntimeGlobal(namespace: 'browser' | 'chrome', api: unknown): void {
+  delete g.browser
+  delete g.chrome
+  g[namespace] = api
 }
 
 describe('browserApi MV3 Promise helpers', () => {
@@ -188,8 +194,8 @@ describe('browserApi MV3 Promise helpers', () => {
   }
 
   it('returns safe fallbacks or throws Error when extension APIs are missing', async () => {
-    delete (globalThis as any).browser
-    delete (globalThis as any).chrome
+    delete g.browser
+    delete g.chrome
 
     assert.equal(await storageGet('missing'), undefined)
     assert.equal(await queryActiveTab(), null)
@@ -211,8 +217,8 @@ describe('browserApi MV3 Promise helpers', () => {
   })
 
   it('detects Firefox runtime only when browser.runtime.sendMessage and sidebarAction exist', () => {
-    delete (globalThis as any).browser
-    delete (globalThis as any).chrome
+    delete g.browser
+    delete g.chrome
     assert.equal(isFirefoxRuntime(), false)
 
     setRuntimeGlobal('chrome', {

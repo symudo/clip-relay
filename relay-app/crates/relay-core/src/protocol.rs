@@ -323,10 +323,7 @@ pub fn infer_language(rel_path: &str) -> String {
     if base == "makefile" {
         return "makefile".to_string();
     }
-    let ext = base
-        .rsplit_once('.')
-        .map(|(_, e)| e)
-        .unwrap_or("");
+    let ext = base.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
     let mapped = match ext {
         "ts" => "typescript",
         "tsx" => "tsx",
@@ -401,7 +398,10 @@ pub fn is_image_path(rel_path: &str) -> bool {
         .rsplit_once('.')
         .map(|(_, e)| e.to_lowercase())
         .unwrap_or_default();
-    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    )
 }
 
 pub fn detect_binary(rel_path: &str, bytes: &[u8]) -> bool {
@@ -492,11 +492,25 @@ fn is_already_compressed_ext(rel_path: &str) -> bool {
         .unwrap_or_default();
     matches!(
         ext.as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "zip" | "gz" | "7z" | "rar" | "mp4" | "mp3" | "woff2" | "pdf"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "zip"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "mp4"
+            | "mp3"
+            | "woff2"
+            | "pdf"
     )
 }
 
-pub fn build_zip_from_entries(entries: &[ZipBuildEntry]) -> Result<(Vec<u8>, Vec<ArchiveEntryMeta>), String> {
+pub fn build_zip_from_entries(
+    entries: &[ZipBuildEntry],
+) -> Result<(Vec<u8>, Vec<ArchiveEntryMeta>), String> {
     let mut buf = Cursor::new(Vec::new());
     let mut seen = HashSet::new();
     let mut metas = Vec::with_capacity(entries.len());
@@ -718,7 +732,9 @@ pub fn filter_zip_raw_copy(
                 continue;
             }
             let clean = normalize_rel_path(file.name());
-            if clean.is_empty() || !seen.insert(clean.clone()) || skip_paths.contains(clean.as_str())
+            if clean.is_empty()
+                || !seen.insert(clean.clone())
+                || skip_paths.contains(clean.as_str())
             {
                 continue;
             }
@@ -789,11 +805,7 @@ pub fn encode_archive_parts(
         let header_json = serde_json::to_string(&header).unwrap_or_default();
         let b64_len = slice.len().div_ceil(3) * 4;
         let mut part = String::with_capacity(
-            ARCHIVE_START_MARKER.len()
-                + header_json.len()
-                + b64_len
-                + ARCHIVE_END_MARKER.len()
-                + 3,
+            ARCHIVE_START_MARKER.len() + header_json.len() + b64_len + ARCHIVE_END_MARKER.len() + 3,
         );
         part.push_str(ARCHIVE_START_MARKER);
         part.push('\n');
@@ -833,7 +845,8 @@ pub fn probe_archive_envelope(text: &str) -> Option<ArchiveEnvelopeHeader> {
 }
 
 pub fn parse_archive_part(text: &str) -> Result<ParsedArchivePart, String> {
-    let header = probe_archive_envelope(text).ok_or_else(|| "Invalid CR-ARCHIVE-V1 envelope".to_string())?;
+    let header =
+        probe_archive_envelope(text).ok_or_else(|| "Invalid CR-ARCHIVE-V1 envelope".to_string())?;
     let clean = text.trim_start_matches('\u{feff}').trim();
     let first_nl = clean.find('\n').ok_or("Missing header newline")?;
     let rest = &clean[first_nl + 1..];
@@ -878,9 +891,11 @@ pub fn decode_single_part_archive(text: &str) -> Result<(ArchiveEnvelopeHeader, 
     Ok((parsed.header, parsed.chunk_bytes))
 }
 
+type PendingReassembly = (ArchiveEnvelopeHeader, BTreeMap<usize, Vec<u8>>, Instant);
+
 #[derive(Default)]
 pub struct ArchiveReassembler {
-    pending: HashMap<String, (ArchiveEnvelopeHeader, BTreeMap<usize, Vec<u8>>, Instant)>,
+    pending: HashMap<String, PendingReassembly>,
 }
 
 impl ArchiveReassembler {
@@ -1038,7 +1053,9 @@ fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
     let leading_spaces = line.len() - trimmed.len();
     leading_spaces <= 3
         && trimmed.len() >= fence_len
-        && trimmed.chars().all(|c| c == fence_char || c.is_whitespace())
+        && trimmed
+            .chars()
+            .all(|c| c == fence_char || c.is_whitespace())
         && trimmed.trim_end().chars().all(|c| c == fence_char)
         && trimmed.trim_end().len() >= fence_len
 }

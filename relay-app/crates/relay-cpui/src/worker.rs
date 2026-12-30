@@ -11,9 +11,7 @@ use relay_core::ingest::{
 use relay_core::protocol::{
     format_bytes, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
 };
-use relay_core::storage::{
-    ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
-};
+use relay_core::storage::{ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -213,9 +211,8 @@ pub fn ingest_clipboard_payload(
     toast: bool,
 ) -> Result<SnapshotPayload, String> {
     if matches!(payload, ClipboardPayload::Empty) {
-        return core.with_db(|db| {
-            build_snapshot(db, None, Some("剪贴板为空".to_string()), false, toast)
-        });
+        return core
+            .with_db(|db| build_snapshot(db, None, Some("剪贴板为空".to_string()), false, toast));
     }
 
     let settings = core.with_db(|db| Ok(db.load_settings()))?;
@@ -593,10 +590,9 @@ pub fn spawn_copy_native(
                 Ok((item, raw_bytes, settings))
             })?;
             let data = match item.kind {
-                ItemKind::Image => NativeData::Image(
-                    raw_bytes,
-                    format!("已按原生位图复制 {}", item.title),
-                ),
+                ItemKind::Image => {
+                    NativeData::Image(raw_bytes, format!("已按原生位图复制 {}", item.title))
+                }
                 ItemKind::Text => {
                     let s = String::from_utf8_lossy(&raw_bytes).into_owned();
                     NativeData::Text(s, format!("已按纯文本复制 {}", item.title))
@@ -684,7 +680,11 @@ pub fn spawn_save_item(
                 Ok((item, raw_bytes))
             })?;
             let len = save_item_bytes_to_disk(&item, raw_bytes, &target)?;
-            Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
+            Ok(format!(
+                "已保存到 {} ({})",
+                target.display(),
+                format_bytes(len)
+            ))
         })();
         match res {
             Ok(msg) => send_event(
@@ -1167,7 +1167,7 @@ mod tests {
                     _ => {}
                 }
             }
-            core.with_db(|db| db.set_pinned(&initial_id, concurrent_pins % 2 == 0))
+            core.with_db(|db| db.set_pinned(&initial_id, concurrent_pins.is_multiple_of(2)))
                 .expect("concurrent pin");
             concurrent_pins += 1;
             assert!(Instant::now() < deadline, "timed out waiting for ingest");
@@ -1199,7 +1199,10 @@ mod tests {
             tx.clone(),
             None,
         );
-        match rx.recv_timeout(Duration::from_secs(5)).expect("preview event") {
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("preview event")
+        {
             AppEvent::Preview(p) => {
                 assert!(p.is_image);
                 assert_eq!(p.image_dims, Some((16, 16)));

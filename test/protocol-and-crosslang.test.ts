@@ -280,8 +280,9 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
 
   it('persists and reloads browser extension settings via chrome.storage.local Promise API', async () => {
     const store: Record<string, unknown> = {}
-    const prevChrome = (globalThis as any).chrome
-    ;(globalThis as any).chrome = {
+    const g = globalThis as unknown as { chrome?: unknown }
+    const prevChrome = g.chrome
+    g.chrome = {
       runtime: {},
       storage: {
         local: {
@@ -315,7 +316,7 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
       assert.equal(reloaded.excludeSensitiveByDefault, false)
       assert.equal(strategies['workbuddy-cn'], 'paste')
     } finally {
-      ;(globalThis as any).chrome = prevChrome
+      g.chrome = prevChrome
     }
   })
 
@@ -1258,8 +1259,9 @@ describe('Attachment Confirmation Incremental MutationObserver', () => {
   }
 
   function withMiniDom<T>(doc: MiniDocument, fn: () => Promise<T>): Promise<T> {
-    const prevMO = (globalThis as any).MutationObserver
-    const prevNF = (globalThis as any).NodeFilter
+    const g = globalThis as unknown as { MutationObserver?: unknown; NodeFilter?: unknown }
+    const prevMO = g.MutationObserver
+    const prevNF = g.NodeFilter
 
     class MockMutationObserver {
       private entry: {
@@ -1293,8 +1295,8 @@ describe('Attachment Confirmation Incremental MutationObserver', () => {
       }
     }
 
-    ;(globalThis as any).MutationObserver = MockMutationObserver
-    ;(globalThis as any).NodeFilter = {
+    g.MutationObserver = MockMutationObserver
+    g.NodeFilter = {
       SHOW_ELEMENT: 1,
       SHOW_TEXT: 4,
       FILTER_ACCEPT: 1,
@@ -1303,8 +1305,8 @@ describe('Attachment Confirmation Incremental MutationObserver', () => {
     }
 
     return fn().finally(() => {
-      ;(globalThis as any).MutationObserver = prevMO
-      ;(globalThis as any).NodeFilter = prevNF
+      g.MutationObserver = prevMO
+      g.NodeFilter = prevNF
     })
   }
 

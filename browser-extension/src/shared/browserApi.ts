@@ -1,12 +1,89 @@
-function getRawBrowser(): any {
-  return (globalThis as any).browser
+export interface ExtensionPortLike {
+  postMessage: (msg: unknown) => void
+  disconnect?: () => void
+  onMessage: { addListener: (cb: (msg: unknown) => void) => void }
+  onDisconnect: { addListener: (cb: () => void) => void }
 }
 
-function getRawChrome(): any {
-  return (globalThis as any).chrome
+export interface StorageChangeLike {
+  newValue?: unknown
+  oldValue?: unknown
 }
 
-function getExtApi(): any {
+export interface ExtensionTabLike {
+  id?: number
+  url?: string
+  title?: string
+}
+
+export interface ExtensionApi {
+  runtime?: {
+    id?: string
+    lastError?: { message?: string }
+    sendMessage?: (message: unknown, callback?: () => void) => Promise<unknown> | undefined
+    connectNative?: (hostName: string) => ExtensionPortLike
+    onInstalled?: { addListener: (cb: () => void) => void }
+    onMessage?: {
+      addListener: <M = never>(
+        cb: (msg: M, sender: { tab?: ExtensionTabLike } | undefined, sendResponse: (res: unknown) => void) => unknown
+      ) => void
+    }
+  }
+  storage?: {
+    local?: {
+      get?: (key: string) => Promise<Record<string, unknown> | undefined>
+      set?: (items: Record<string, unknown>) => Promise<void>
+    }
+    onChanged?: {
+      addListener?: (cb: (changes: Record<string, StorageChangeLike>, areaName?: string) => void) => void
+    }
+  }
+  tabs?: {
+    query?: (queryInfo: Record<string, unknown>) => Promise<ExtensionTabLike[] | undefined>
+    get?: (tabId: number) => Promise<ExtensionTabLike | null | undefined>
+    sendMessage?: (tabId: number, message: unknown) => Promise<unknown>
+  }
+  scripting?: {
+    executeScript?: (injection: { target: { tabId: number }; files: string[] }) => Promise<unknown>
+  }
+  sidePanel?: {
+    setPanelBehavior?: (options: { openPanelOnActionClick: boolean }) => Promise<void>
+  }
+  sidebarAction?: {
+    toggle?: () => void
+  }
+  action?: {
+    onClicked?: { addListener: (cb: () => void) => void }
+    setBadgeBackgroundColor?: (details: { tabId: number; color: string }) => void
+    setBadgeText?: (details: { tabId: number; text: string }) => void
+    setTitle?: (details: { tabId: number; title: string }) => void
+  }
+  contextMenus?: {
+    create?: (def: Record<string, unknown>) => void
+    removeAll?: () => Promise<void> | undefined
+    onClicked?: {
+      addListener: (cb: (info: { menuItemId?: string | number }, tab?: ExtensionTabLike) => void) => void
+    }
+  }
+  commands?: {
+    onCommand?: { addListener: (cb: (command: string) => void) => void }
+  }
+}
+
+interface ExtensionGlobalThis {
+  browser?: ExtensionApi
+  chrome?: ExtensionApi
+}
+
+function getRawBrowser(): ExtensionApi | undefined {
+  return (globalThis as ExtensionGlobalThis).browser
+}
+
+function getRawChrome(): ExtensionApi | undefined {
+  return (globalThis as ExtensionGlobalThis).chrome
+}
+
+function getExtApi(): ExtensionApi | undefined {
   return getRawBrowser() ?? getRawChrome()
 }
 
@@ -14,7 +91,7 @@ function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err))
 }
 
-export const extApi: any = getExtApi()
+export const extApi: ExtensionApi = getExtApi() ?? {}
 
 export const isFirefoxRuntime = (): boolean =>
   typeof getRawBrowser()?.runtime?.sendMessage === 'function' && typeof getRawBrowser()?.sidebarAction !== 'undefined'
@@ -68,7 +145,7 @@ export async function getTabById(tabId: number): Promise<{ id?: number; url?: st
   }
 }
 
-export async function sendTabMessage<T = any>(tabId: number, message: unknown): Promise<T> {
+export async function sendTabMessage<T = unknown>(tabId: number, message: unknown): Promise<T> {
   const tabs = getExtApi()?.tabs
   if (!tabs || typeof tabs.sendMessage !== 'function') {
     throw new Error('Extension tabs.sendMessage API is unavailable')
@@ -80,7 +157,7 @@ export async function sendTabMessage<T = any>(tabId: number, message: unknown): 
   }
 }
 
-export async function sendRuntimeMessage<T = any>(message: unknown): Promise<T> {
+export async function sendRuntimeMessage<T = unknown>(message: unknown): Promise<T> {
   const runtime = getExtApi()?.runtime
   if (!runtime || typeof runtime.sendMessage !== 'function') {
     throw new Error('Extension runtime.sendMessage API is unavailable')

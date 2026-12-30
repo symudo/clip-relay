@@ -31,7 +31,6 @@ pub struct RegistrationStatus {
     pub edge_registered: bool,
     pub firefox_registered: bool,
     pub chrome_manifest_path: PathBuf,
-    pub firefox_manifest_path: PathBuf,
     pub chrome_origins_count: usize,
     pub exe_matches: bool,
 }
@@ -84,11 +83,13 @@ mod win_reg {
         "Software\\Google\\Chrome\\NativeMessagingHosts\\io.cliprelay.reader";
     pub const EDGE_SUBKEY: &str =
         "Software\\Microsoft\\Edge\\NativeMessagingHosts\\io.cliprelay.reader";
-    pub const FIREFOX_SUBKEY: &str =
-        "Software\\Mozilla\\NativeMessagingHosts\\io.cliprelay.reader";
+    pub const FIREFOX_SUBKEY: &str = "Software\\Mozilla\\NativeMessagingHosts\\io.cliprelay.reader";
 
     fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
     }
 
     pub fn set_default_string(subkey: &str, value: &str) -> Result<(), String> {
@@ -135,9 +136,8 @@ mod win_reg {
     pub fn read_default_string(subkey: &str) -> Option<String> {
         let subkey_w = wide(subkey);
         let mut hkey: HKEY = null_mut();
-        let rc = unsafe {
-            RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey)
-        };
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc != ERROR_SUCCESS {
             return None;
         }
@@ -159,7 +159,7 @@ mod win_reg {
             }
             return None;
         }
-        let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
         let q2 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -199,7 +199,6 @@ pub fn inspect_registration_status(current_exe: &Path) -> RegistrationStatus {
         edge_registered: false,
         firefox_registered: false,
         chrome_manifest_path: chrome_path.clone(),
-        firefox_manifest_path: firefox_path.clone(),
         chrome_origins_count: 0,
         exe_matches: false,
     };
@@ -250,7 +249,10 @@ pub fn register_native_host(exe_path: &Path, chrome_ids: &[String]) -> Result<St
         .map_err(|e| format!("序列化 Firefox 清单失败: {e}"))?;
     std::fs::write(&ff_path, ff_json).map_err(|e| format!("写入 Firefox 清单失败: {e}"))?;
 
-    let mut registered = Vec::new();
+    #[cfg(windows)]
+    let mut registered: Vec<&str> = Vec::new();
+    #[cfg(not(windows))]
+    let registered: Vec<&str> = Vec::new();
 
     #[cfg(windows)]
     {
@@ -263,8 +265,7 @@ pub fn register_native_host(exe_path: &Path, chrome_ids: &[String]) -> Result<St
         let ch_manifest = build_chrome_manifest(exe_path, chrome_ids);
         let ch_json = serde_json::to_string_pretty(&ch_manifest)
             .map_err(|e| format!("序列化 Chrome/Edge 清单失败: {e}"))?;
-        std::fs::write(&ch_path, ch_json)
-            .map_err(|e| format!("写入 Chrome/Edge 清单失败: {e}"))?;
+        std::fs::write(&ch_path, ch_json).map_err(|e| format!("写入 Chrome/Edge 清单失败: {e}"))?;
 
         #[cfg(windows)]
         {

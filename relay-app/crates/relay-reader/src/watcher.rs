@@ -168,12 +168,12 @@ fn run_watcher_loop<F>(
                 dir_handle = open_dir_notify(tracked_dir.as_deref());
             }
         } else if (dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_null())
-            && tracked_dir.as_deref().map(Path::exists).unwrap_or(false)
+            && tracked_dir.as_deref().is_some_and(Path::exists)
         {
             dir_handle = open_dir_notify(tracked_dir.as_deref());
         }
 
-        let triggered_by_os = if dir_handle != INVALID_HANDLE_VALUE && !dir_handle.is_null() {
+        if dir_handle != INVALID_HANDLE_VALUE && !dir_handle.is_null() {
             let wait = unsafe { WaitForSingleObject(dir_handle, 1800) };
             if wait == WAIT_OBJECT_0 {
                 unsafe {
@@ -184,14 +184,10 @@ fn run_watcher_loop<F>(
                 }
                 // 250ms debounce to coalesce bursts of WAL writes
                 std::thread::sleep(Duration::from_millis(250));
-                true
-            } else {
-                false
             }
         } else {
             std::thread::sleep(Duration::from_millis(1800));
-            false
-        };
+        }
 
         if shutdown.load(Ordering::SeqCst) {
             break;
@@ -204,8 +200,6 @@ fn run_watcher_loop<F>(
         if now_fp != last_fp {
             last_fp = now_fp.clone();
             on_change(tracked_path.clone(), now_fp);
-        } else if triggered_by_os {
-            // Directory changed for an unrelated file (e.g., reader-config.json); skip DB read
         }
     }
 

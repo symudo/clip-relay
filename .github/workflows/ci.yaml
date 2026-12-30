@@ -142,18 +142,26 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "relay-app -> target"
 
+      - name: Check Rust formatting (rustfmt)
+        run: cargo fmt --manifest-path relay-app/Cargo.toml --all -- --check
+
+      - name: Run Rust lints (clippy)
+        run: cargo clippy --manifest-path relay-app/Cargo.toml --workspace --all-targets --locked -- -D warnings
+
       - name: Run Rust Integration, Persistence, CPUI Offscreen & Cross-Language Golden Tests
-        run: cargo test --manifest-path relay-app/Cargo.toml --workspace -- --nocapture
+        run: cargo test --manifest-path relay-app/Cargo.toml --workspace --locked -- --nocapture
 
       - name: Build Standalone Windows EXEs (CPUI Relay + Read-Only Reader)
         run: |
-          cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-reader
+          cargo build --manifest-path relay-app/Cargo.toml --release --locked --bin clip-relay --bin clip-relay-reader
           $cpuiExe = Get-Item "relay-app\target\release\clip-relay.exe"
           $readerExe = Get-Item "relay-app\target\release\clip-relay-reader.exe"
           Write-Host "Built clip-relay.exe (CPUI): $([math]::Round($cpuiExe.Length / 1MB, 2)) MB"

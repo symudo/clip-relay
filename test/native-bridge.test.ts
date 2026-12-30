@@ -10,12 +10,12 @@ import {
 import { bytesToBase64, sha256Hex } from '../protocol/ts/archiveEnvelope'
 
 function createMockPort() {
-  const messageListeners: Array<(msg: any) => void> = []
+  const messageListeners: Array<(msg: unknown) => void> = []
   const disconnectListeners: Array<() => void> = []
-  const posted: any[] = []
+  const posted: Array<Record<string, unknown>> = []
   const port: NativePortLike = {
-    postMessage: (msg: any) => {
-      posted.push(msg)
+    postMessage: (msg: unknown) => {
+      posted.push(msg as Record<string, unknown>)
     },
     disconnect: () => {
       for (const fn of disconnectListeners) fn()
@@ -30,7 +30,7 @@ function createMockPort() {
   return {
     port,
     posted,
-    emitMessage: (msg: any) => {
+    emitMessage: (msg: unknown) => {
       for (const fn of messageListeners) fn(msg)
     },
     emitDisconnect: () => {

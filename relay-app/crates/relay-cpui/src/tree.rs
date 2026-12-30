@@ -99,7 +99,7 @@ impl<'a> DirNode<'a> {
         }
 
         let mut sorted_files = self.files.clone();
-        sorted_files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        sorted_files.sort_by_key(|a| a.0.to_lowercase());
         for (file_name, meta) in sorted_files {
             out.push(FlatTreeRow {
                 name: file_name,
@@ -144,18 +144,19 @@ pub fn build_flat_tree_rows(
             } else {
                 format!("{}/{seg}", cur.full_path)
             };
-            cur = cur
-                .dirs
-                .entry(seg.to_string())
-                .or_insert_with(|| DirNode {
-                    full_path: next_path,
-                    dirs: BTreeMap::new(),
-                    files: Vec::new(),
-                    checked_count: 0,
-                    total_count: 0,
-                });
+            cur = cur.dirs.entry(seg.to_string()).or_insert_with(|| DirNode {
+                full_path: next_path,
+                dirs: BTreeMap::new(),
+                files: Vec::new(),
+                checked_count: 0,
+                total_count: 0,
+            });
         }
-        let file_name = parts.last().copied().unwrap_or(entry.path.as_str()).to_string();
+        let file_name = parts
+            .last()
+            .copied()
+            .unwrap_or(entry.path.as_str())
+            .to_string();
         cur.files.push((file_name, entry));
     }
 

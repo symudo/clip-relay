@@ -20,7 +20,7 @@ export interface NativeExportHeader {
 export interface NativePortLike {
   postMessage: (msg: unknown) => void
   disconnect?: () => void
-  onMessage: { addListener: (cb: (msg: any) => void) => void }
+  onMessage: { addListener: (cb: (msg: unknown) => void) => void }
   onDisconnect: { addListener: (cb: () => void) => void }
 }
 
@@ -31,7 +31,7 @@ interface PendingChunkTransfer {
 }
 
 interface PendingRpc {
-  resolve: (value: any) => void
+  resolve: (value: Record<string, unknown>) => void
   reject: (err: Error) => void
   timer: ReturnType<typeof setTimeout>
 }
@@ -148,7 +148,7 @@ export class NativeReaderBridge {
     this.port = port
     this.lastError = null
 
-    port.onMessage.addListener((msg: any) => {
+    port.onMessage.addListener((msg: unknown) => {
       void this.handleMessage(msg)
     })
 
@@ -171,18 +171,21 @@ export class NativeReaderBridge {
     return port
   }
 
-  private async handleMessage(msg: any): Promise<void> {
-    if (!msg || typeof msg !== 'object') return
+  private async handleMessage(rawMsg: unknown): Promise<void> {
+    if (!rawMsg || typeof rawMsg !== 'object') return
+    const msg = rawMsg as Record<string, unknown>
 
     if (msg.type === 'event') {
+      const header =
+        msg.header && typeof msg.header === 'object' ? (msg.header as Partial<NativeExportHeader>) : undefined
       switch (msg.event) {
         case 'dbChanged':
           this.callbacks.onDbChanged?.(String(msg.dbPath || ''), Number(msg.revision || 0))
           return
 
         case 'exportStart':
-          if (msg.header?.transferId) {
-            this.exportAssembler.start(msg.header as NativeExportHeader)
+          if (header?.transferId) {
+            this.exportAssembler.start(header as NativeExportHeader)
           }
           return
 
@@ -206,8 +209,8 @@ export class NativeReaderBridge {
           return
 
         case 'pushStart':
-          if (msg.header?.transferId) {
-            this.pushAssembler.start(msg.header as NativeExportHeader)
+          if (header?.transferId) {
+            this.pushAssembler.start(header as NativeExportHeader)
           }
           return
 
@@ -261,7 +264,11 @@ export class NativeReaderBridge {
     }
   }
 
-  private sendRequest(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<any> {
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 30_000
+  ): Promise<Record<string, unknown>> {
     return new Promise((resolve, reject) => {
       let port: NativePortLike
       try {

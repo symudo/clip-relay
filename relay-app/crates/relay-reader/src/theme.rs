@@ -233,9 +233,8 @@ impl MacPalette {
     pub fn for_theme(theme: &Theme) -> Self {
         const LIGHT_LUM: f32 = 0.961; // #F5F5F7
         const DARK_LUM: f32 = 0.111; // #1C1C1E
-        let bg_lum = 0.2126 * theme.background.r
-            + 0.7152 * theme.background.g
-            + 0.0722 * theme.background.b;
+        let bg_lum =
+            0.2126 * theme.background.r + 0.7152 * theme.background.g + 0.0722 * theme.background.b;
         let t = ((LIGHT_LUM - bg_lum) / (LIGHT_LUM - DARK_LUM)).clamp(0.0, 1.0);
         if t <= 0.001 {
             return Self::LIGHT;
@@ -256,13 +255,19 @@ impl MacPalette {
             pill_ok_fg: Self::LIGHT.pill_ok_fg.mix(Self::DARK.pill_ok_fg, t),
             pill_ok_dot: Self::LIGHT.pill_ok_dot.mix(Self::DARK.pill_ok_dot, t),
             pill_idle_bg: Self::LIGHT.pill_idle_bg.mix(Self::DARK.pill_idle_bg, t),
-            pill_idle_border: Self::LIGHT.pill_idle_border.mix(Self::DARK.pill_idle_border, t),
+            pill_idle_border: Self::LIGHT
+                .pill_idle_border
+                .mix(Self::DARK.pill_idle_border, t),
             pill_idle_fg: Self::LIGHT.pill_idle_fg.mix(Self::DARK.pill_idle_fg, t),
             pill_warn_bg: Self::LIGHT.pill_warn_bg.mix(Self::DARK.pill_warn_bg, t),
-            pill_warn_border: Self::LIGHT.pill_warn_border.mix(Self::DARK.pill_warn_border, t),
+            pill_warn_border: Self::LIGHT
+                .pill_warn_border
+                .mix(Self::DARK.pill_warn_border, t),
             pill_warn_fg: Self::LIGHT.pill_warn_fg.mix(Self::DARK.pill_warn_fg, t),
             pill_danger_bg: Self::LIGHT.pill_danger_bg.mix(Self::DARK.pill_danger_bg, t),
-            pill_danger_border: Self::LIGHT.pill_danger_border.mix(Self::DARK.pill_danger_border, t),
+            pill_danger_border: Self::LIGHT
+                .pill_danger_border
+                .mix(Self::DARK.pill_danger_border, t),
             pill_danger_fg: Self::LIGHT.pill_danger_fg.mix(Self::DARK.pill_danger_fg, t),
             tile_blue_bg: Self::LIGHT.tile_blue_bg.mix(Self::DARK.tile_blue_bg, t),
             tile_blue_fg: Self::LIGHT.tile_blue_fg.mix(Self::DARK.tile_blue_fg, t),

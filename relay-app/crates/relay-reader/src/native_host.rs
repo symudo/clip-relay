@@ -100,7 +100,7 @@ pub fn write_native_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result
 fn send_locked(stdout: &Arc<Mutex<io::Stdout>>, msg: &Value) -> io::Result<()> {
     let mut out = stdout
         .lock()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "stdout lock poisoned"))?;
+        .map_err(|_| io::Error::other("stdout lock poisoned"))?;
     write_native_message(&mut *out, msg)
 }
 
@@ -162,22 +162,35 @@ fn prepare_export_bytes(
     ))
 }
 
-fn build_chunk_frames(
-    kind_prefix: &str,
-    req_id: Option<&str>,
-    transfer_id: &str,
-    bytes: &[u8],
+struct ChunkFrameParams<'a> {
+    kind_prefix: &'a str,
+    req_id: Option<&'a str>,
+    transfer_id: &'a str,
+    bytes: &'a [u8],
     archive_name: String,
     is_plain_text: bool,
     file_count: usize,
     media_count: usize,
     restore_mode: Option<String>,
-) -> Vec<Value> {
+}
+
+fn build_chunk_frames(params: ChunkFrameParams<'_>) -> Vec<Value> {
+    let ChunkFrameParams {
+        kind_prefix,
+        req_id,
+        transfer_id,
+        bytes,
+        archive_name,
+        is_plain_text,
+        file_count,
+        media_count,
+        restore_mode,
+    } = params;
     let sha = sha256_hex(bytes);
     let total_chunks = if bytes.is_empty() {
         1
     } else {
-        (bytes.len() + NATIVE_CHUNK_RAW_BYTES - 1) / NATIVE_CHUNK_RAW_BYTES
+        bytes.len().div_ceil(NATIVE_CHUNK_RAW_BYTES)
     };
     let header = ExportHeaderInfo {
         transfer_id: transfer_id.to_string(),
@@ -273,17 +286,17 @@ pub fn run_native_host() -> i32 {
                     cfg.max_archive_mb.max(500),
                 ) {
                     Ok((bytes, archive_name, is_plain_text, file_count, media_count)) => {
-                        let frames = build_chunk_frames(
-                            "push",
-                            None,
-                            &transfer_id,
-                            &bytes,
+                        let frames = build_chunk_frames(ChunkFrameParams {
+                            kind_prefix: "push",
+                            req_id: None,
+                            transfer_id: &transfer_id,
+                            bytes: &bytes,
                             archive_name,
                             is_plain_text,
                             file_count,
                             media_count,
                             restore_mode,
-                        );
+                        });
                         for frame in frames {
                             if send_locked(&stdout_bg, &frame).is_err() {
                                 break;
@@ -393,8 +406,7 @@ fn handle_request(
             let query = req.query.as_deref().unwrap_or("");
             let kind_filter = req.kind.as_deref().unwrap_or("all");
             match RelayDb::with_read_only_retry(&db_path, |db| {
-                let matched_ids: HashSet<String> =
-                    db.search_item_ids(query)?.into_iter().collect();
+                let matched_ids: HashSet<String> = db.search_item_ids(query)?.into_iter().collect();
                 let mut items = db.list_item_summaries()?;
                 let stats = db.stats()?;
                 items.retain(|it| {
@@ -455,12 +467,8 @@ fn handle_request(
                 .unwrap_or_default();
             let overrides = req.unchecked_overrides.unwrap_or_default();
             let cfg = ReaderConfig::load();
-            match prepare_export_bytes(
-                &db_path,
-                &item_ids,
-                &overrides,
-                cfg.max_archive_mb.max(500),
-            ) {
+            match prepare_export_bytes(&db_path, &item_ids, &overrides, cfg.max_archive_mb.max(500))
+            {
                 Ok((bytes, archive_name, is_plain_text, file_count, media_count)) => {
                     let transfer_id = req_id.clone().unwrap_or_else(|| {
                         format!(
@@ -471,17 +479,17 @@ fn handle_request(
                                 .as_millis()
                         )
                     });
-                    let frames = build_chunk_frames(
-                        "export",
-                        req_id.as_deref(),
-                        &transfer_id,
-                        &bytes,
-                        archive_name.clone(),
+                    let frames = build_chunk_frames(ChunkFrameParams {
+                        kind_prefix: "export",
+                        req_id: req_id.as_deref(),
+                        transfer_id: &transfer_id,
+                        bytes: &bytes,
+                        archive_name: archive_name.clone(),
                         is_plain_text,
                         file_count,
                         media_count,
-                        req.restore_mode,
-                    );
+                        restore_mode: req.restore_mode,
+                    });
                     let total_chunks = frames.len().saturating_sub(2);
                     for frame in frames {
                         if let Err(err) = send_locked(stdout, &frame) {
@@ -561,17 +569,17 @@ mod tests {
             .collect();
         let expected_sha = sha256_hex(&raw);
 
-        let frames = build_chunk_frames(
-            "export",
-            Some("req-42"),
-            "tx-42",
-            &raw,
-            "large.zip".to_string(),
-            false,
-            12,
-            2,
-            Some("zip".to_string()),
-        );
+        let frames = build_chunk_frames(ChunkFrameParams {
+            kind_prefix: "export",
+            req_id: Some("req-42"),
+            transfer_id: "tx-42",
+            bytes: &raw,
+            archive_name: "large.zip".to_string(),
+            is_plain_text: false,
+            file_count: 12,
+            media_count: 2,
+            restore_mode: Some("zip".to_string()),
+        });
         // 1 start + 3 chunks + 1 end
         assert_eq!(frames.len(), 5);
         assert_eq!(frames[0]["header"]["totalChunks"], 3);

@@ -317,7 +317,7 @@ async function resolveQuickInjectTargetTab(
   throw new Error('未找到当前活动标签页，请先点击选中 AI 对话标签页')
 }
 
-async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
+async function handleBgRequest(msg: BgRequest, sender?: { tab?: { id?: number } }): Promise<unknown> {
   switch (msg.type) {
     case 'bg:injectFiles': {
       try {
@@ -769,22 +769,24 @@ function flashActionErrorBadge(tabId: number, err: unknown): void {
   } catch {}
 }
 
-extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
-  const tabId = tab?.id
-  if (typeof tabId !== 'number') return
-  try {
-    await ensureContentScriptOnTab(tabId, tab?.url)
-    if (info.menuItemId === 'cliprelay-inject-default') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
-    } else if (info.menuItemId === 'cliprelay-inject-zip') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'zip' })
-    } else if (info.menuItemId === 'cliprelay-inject-hybrid') {
-      await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'hybrid_md' })
+extApi.contextMenus?.onClicked?.addListener(
+  async (info: { menuItemId?: string | number }, tab?: { id?: number; url?: string }) => {
+    const tabId = tab?.id
+    if (typeof tabId !== 'number') return
+    try {
+      await ensureContentScriptOnTab(tabId, tab?.url)
+      if (info.menuItemId === 'cliprelay-inject-default') {
+        await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile' })
+      } else if (info.menuItemId === 'cliprelay-inject-zip') {
+        await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'zip' })
+      } else if (info.menuItemId === 'cliprelay-inject-hybrid') {
+        await sendTabMessage(tabId, { type: 'cs:triggerClipboardAsFile', restoreMode: 'hybrid_md' })
+      }
+    } catch (err) {
+      flashActionErrorBadge(tabId, err)
     }
-  } catch (err) {
-    flashActionErrorBadge(tabId, err)
   }
-})
+)
 
 // Keyboard shortcuts
 extApi.commands?.onCommand?.addListener(async (command: string) => {
@@ -803,14 +805,16 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
   }
 })
 
-extApi.runtime?.onMessage?.addListener((msg: BgRequest, sender: any, sendResponse: (res: any) => void) => {
-  if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('bg:')) return false
-  const promise = handleBgRequest(msg, sender)
-  if (isFirefoxRuntime()) {
-    return promise
+extApi.runtime?.onMessage?.addListener(
+  (msg: BgRequest, sender: { tab?: { id?: number } } | undefined, sendResponse: (res: unknown) => void) => {
+    if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('bg:')) return false
+    const promise = handleBgRequest(msg, sender)
+    if (isFirefoxRuntime()) {
+      return promise
+    }
+    void promise.then(sendResponse, (err) => {
+      sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
+    })
+    return true
   }
-  void promise.then(sendResponse, (err) => {
-    sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) })
-  })
-  return true
-})
+)

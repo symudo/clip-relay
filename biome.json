@@ -18,34 +18,7 @@
   "linter": {
     "enabled": true,
     "rules": {
-      "preset": "recommended",
-      "a11y": {
-        "useValidAriaRole": "off",
-        "useButtonType": "off"
-      },
-      "suspicious": {
-        "noEmptyInterface": "off",
-        "noExplicitAny": "off",
-        "noConfusingVoidType": "off",
-        "useIterableCallbackReturn": "off"
-      },
-      "correctness": {
-        "noUnusedVariables": "off"
-      },
-      "complexity": {
-        "noBannedTypes": "off",
-        "noArguments": "off",
-        "noImportantStyles": "off"
-      },
-      "style": {
-        "noNonNullAssertion": "off",
-        "useConst": "off",
-        "useTemplate": "off",
-        "useShorthandFunctionType": "off"
-      },
-      "performance": {
-        "useDomNodeTextContent": "off"
-      }
+      "preset": "recommended"
     }
   },
   "javascript": {

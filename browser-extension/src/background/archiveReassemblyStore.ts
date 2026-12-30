@@ -357,7 +357,8 @@ export class ArchiveReassemblyStore {
     const merged = new Uint8Array(totalBytes)
     let offset = 0
     for (let i = 1; i <= header.total; i++) {
-      const partBytes = partMap.get(i)!
+      const partBytes = partMap.get(i)
+      if (!partBytes) continue
       merged.set(partBytes, offset)
       offset += partBytes.byteLength
     }

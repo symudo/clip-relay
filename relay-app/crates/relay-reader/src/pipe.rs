@@ -39,6 +39,7 @@ pub enum HostToGuiMessage {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub enum PipeServerEvent {
     ClientsChanged(usize),
     PushAck {
@@ -48,6 +49,7 @@ pub enum PipeServerEvent {
     },
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct ClientSlot {
     id: u64,
     tx: Sender<String>,
@@ -124,7 +126,10 @@ impl Drop for PipeServer {
         // Unblock waiting ConnectNamedPipe call cleanly on Windows
         #[cfg(windows)]
         {
-            let _ = std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME);
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(PIPE_NAME);
         }
     }
 }
@@ -329,11 +334,8 @@ impl Drop for PipeClientHandle {
     }
 }
 
-fn run_client_loop<F>(
-    out_rx: mpsc::Receiver<String>,
-    shutdown: Arc<AtomicBool>,
-    on_message: Arc<F>,
-) where
+fn run_client_loop<F>(out_rx: mpsc::Receiver<String>, shutdown: Arc<AtomicBool>, on_message: Arc<F>)
+where
     F: Fn(GuiToHostMessage) + Send + Sync + 'static,
 {
     use std::io::{BufRead, BufReader, Write};

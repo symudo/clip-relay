@@ -347,7 +347,9 @@ async function pushArchivePartToBackground(
 
 function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
   const byPath = new Map<string, number>()
-  items.forEach((it, idx) => byPath.set(it.relativePath, idx))
+  items.forEach((it, idx) => {
+    byPath.set(it.relativePath, idx)
+  })
   let added = 0
 
   for (const next of incoming) {
@@ -1658,7 +1660,7 @@ function bindEvents(): void {
   prefersDarkMedia?.addEventListener?.('change', () => {
     if (settings.themeMode === 'system') applyThemeWithTransition('system', null)
   })
-  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
+  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, { newValue?: unknown }>, areaName?: string) => {
     if (areaName && areaName !== 'local') return
     if (pendingSettingsSaves > 0) return
     const next = changes?.[SETTINGS_STORAGE_KEY]?.newValue

@@ -155,9 +155,7 @@ pub fn build_flat_tree_rows(
                     total_count: 0,
                 });
         }
-        cursor
-            .files
-            .push((parts[parts.len() - 1].to_string(), m));
+        cursor.files.push((parts[parts.len() - 1].to_string(), m));
     }
 
     root.compute_counts(&unchecked);

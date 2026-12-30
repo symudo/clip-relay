@@ -163,11 +163,13 @@ mod tests {
     fn roundtrips_config_and_parses_extension_ids() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("reader-config.json");
-        let mut cfg = ReaderConfig::default();
-        cfg.theme_mode = "dark".to_string();
-        cfg.chrome_extension_ids = parse_chrome_extension_ids(
-            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb invalid_id",
-        );
+        let cfg = ReaderConfig {
+            theme_mode: "dark".to_string(),
+            chrome_extension_ids: parse_chrome_extension_ids(
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb invalid_id",
+            ),
+            ..ReaderConfig::default()
+        };
         assert_eq!(cfg.chrome_extension_ids.len(), 2);
         cfg.save_to(&path).expect("save");
         let loaded = ReaderConfig::load_from(&path);

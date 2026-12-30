@@ -32,7 +32,7 @@ impl ItemKind {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_str_lossy(s: &str) -> Self {
         match s {
             "archive" => ItemKind::Archive,
             "code" => ItemKind::Code,
@@ -343,7 +343,12 @@ impl RelayDb {
         const BACKOFF_MS: [u64; 3] = [50, 150, 400];
         let path_ref = path.as_ref();
         let mut last_err = String::new();
-        for attempt in 0..=BACKOFF_MS.len() {
+        for delay_ms in BACKOFF_MS
+            .iter()
+            .copied()
+            .map(Some)
+            .chain(std::iter::once(None))
+        {
             let res = Self::open_read_only(path_ref).and_then(|db| f(&db));
             match res {
                 Ok(val) => return Ok(val),
@@ -353,10 +358,12 @@ impl RelayDb {
                         || lower.contains("busy")
                         || lower.contains("database is locked")
                         || lower.contains("database table is locked");
-                    if retryable && attempt < BACKOFF_MS.len() {
-                        std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
-                        last_err = err;
-                        continue;
+                    if retryable {
+                        if let Some(ms) = delay_ms {
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                            last_err = err;
+                            continue;
+                        }
                     }
                     return Err(err);
                 }
@@ -384,7 +391,8 @@ impl RelayDb {
     }
 
     pub fn save_settings(&self, settings: &RelaySettings) -> Result<(), String> {
-        let json = serde_json::to_string(settings).map_err(|e| format!("Serialize settings: {e}"))?;
+        let json =
+            serde_json::to_string(settings).map_err(|e| format!("Serialize settings: {e}"))?;
         self.conn
             .execute(
                 "INSERT INTO app_state(key, value) VALUES ('settings_v1', ?1)
@@ -419,7 +427,12 @@ impl RelayDb {
         if !blob_exists {
             let skip_zstd = matches!(
                 input.mime.as_str(),
-                "application/zip" | "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf"
+                "application/zip"
+                    | "image/png"
+                    | "image/jpeg"
+                    | "image/webp"
+                    | "image/gif"
+                    | "application/pdf"
             ) || raw_size < 256;
 
             let (compression, stored_bytes): (&str, std::borrow::Cow<'_, [u8]>) = if skip_zstd {
@@ -491,7 +504,8 @@ impl RelayDb {
             id
         };
 
-        tx.commit().map_err(|e| format!("Commit insert failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Commit insert failed: {e}"))?;
 
         self.get_item_meta(&item_id)?
             .ok_or_else(|| "Inserted item disappeared".to_string())
@@ -587,8 +601,7 @@ impl RelayDb {
 
             let mut out = Vec::new();
             for r in rows {
-                let (id, manifest_opt) =
-                    r.map_err(|e| format!("Read search row failed: {e}"))?;
+                let (id, manifest_opt) = r.map_err(|e| format!("Read search row failed: {e}"))?;
                 match manifest_opt {
                     None => out.push(id),
                     Some(manifest_json) if manifest_paths_contain(&manifest_json, &q) => {
@@ -638,7 +651,7 @@ impl RelayDb {
         let kind_str: String = row.get(1)?;
         Ok(RelayItemSummary {
             id: row.get(0)?,
-            kind: ItemKind::from_str(&kind_str),
+            kind: ItemKind::from_str_lossy(&kind_str),
             title: row.get(2)?,
             mime: row.get(3)?,
             raw_size: row.get::<_, i64>(4)?.max(0) as usize,
@@ -681,7 +694,7 @@ impl RelayDb {
         let unchecked_json: String = row.get(14)?;
         Ok(RelayItemMeta {
             id: row.get(0)?,
-            kind: ItemKind::from_str(&kind_str),
+            kind: ItemKind::from_str_lossy(&kind_str),
             title: row.get(2)?,
             mime: row.get(3)?,
             raw_size: row.get::<_, i64>(4)?.max(0) as usize,
@@ -714,8 +727,7 @@ impl RelayDb {
             let bound = (raw_size.max(0) as usize)
                 .saturating_add(1024)
                 .min(MAX_DECOMPRESSED_BLOB_BYTES);
-            zstd::bulk::decompress(&data, bound)
-                .map_err(|e| format!("Zstd decompress failed: {e}"))
+            zstd::bulk::decompress(&data, bound).map_err(|e| format!("Zstd decompress failed: {e}"))
         } else {
             Ok(data)
         }
@@ -780,7 +792,8 @@ impl RelayDb {
         )
         .map_err(|e| format!("Delete item failed: {e}"))?;
         Self::gc_orphan_blobs(&tx)?;
-        tx.commit().map_err(|e| format!("Commit delete failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Commit delete failed: {e}"))?;
         self.reclaim_space();
         Ok(())
     }
@@ -794,12 +807,17 @@ impl RelayDb {
             .execute("DELETE FROM items WHERE pinned = 0", [])
             .map_err(|e| format!("Clear unpinned failed: {e}"))?;
         Self::gc_orphan_blobs(&tx)?;
-        tx.commit().map_err(|e| format!("Commit clear failed: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("Commit clear failed: {e}"))?;
         self.reclaim_space();
         Ok(deleted)
     }
 
-    pub fn enforce_retention(&mut self, max_items: usize, max_total_mb: usize) -> Result<usize, String> {
+    pub fn enforce_retention(
+        &mut self,
+        max_items: usize,
+        max_total_mb: usize,
+    ) -> Result<usize, String> {
         self.enforce_retention_protecting(max_items, max_total_mb, None)
     }
 
@@ -846,7 +864,7 @@ impl RelayDb {
         }
         drop(stmt);
 
-        unpinned.sort_by(|a, b| b.1.cmp(&a.1));
+        unpinned.sort_by_key(|a| std::cmp::Reverse(a.1));
 
         let mut to_delete: HashSet<String> = HashSet::new();
         let mut kept_count = pinned_count;

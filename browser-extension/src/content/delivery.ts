@@ -248,7 +248,7 @@ function dispatchInputChannelMany(
     if (filesSetter) {
       filesSetter.call(input, dt.files)
     } else {
-      ;(input as any).files = dt.files
+      Object.defineProperty(input, 'files', { value: dt.files, configurable: true })
     }
     input.dispatchEvent(new Event('input', { bubbles: true, composed: true }))
     input.dispatchEvent(new Event('change', { bubbles: true, composed: true }))
@@ -647,7 +647,8 @@ export function waitForAttachmentConfirmation(
 
             const stack: Node[] = [added]
             while (stack.length > 0) {
-              const current = stack.pop()!
+              const current = stack.pop()
+              if (!current) break
               if (--budget < 0) {
                 needsFallback = true
                 break

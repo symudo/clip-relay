@@ -81,7 +81,10 @@ fn should_skip_dir_name(name: &str) -> bool {
     HARD_IGNORED_DIRS.contains(&name)
 }
 
-fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Result<(String, Vec<ZipBuildEntry>, usize), String> {
+fn collect_entries_from_paths(
+    paths: &[PathBuf],
+    max_total_bytes: usize,
+) -> Result<(String, Vec<ZipBuildEntry>, usize), String> {
     let mut entries: Vec<ZipBuildEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut running_bytes = 0usize;
@@ -246,11 +249,8 @@ pub fn commit_prepared_item(
     settings: &RelaySettings,
 ) -> Result<RelayItemMeta, String> {
     let item = db.insert_item(input)?;
-    let _ = db.enforce_retention_protecting(
-        settings.max_items,
-        settings.max_total_mb,
-        Some(&item.id),
-    );
+    let _ =
+        db.enforce_retention_protecting(settings.max_items, settings.max_total_mb, Some(&item.id));
     Ok(item)
 }
 
@@ -693,7 +693,11 @@ pub struct OutboundRelayPayload {
 
 fn ensure_zip_name(title: &str) -> String {
     let stripped = strip_zip_suffix(title);
-    let base = if stripped.is_empty() { "archive" } else { stripped };
+    let base = if stripped.is_empty() {
+        "archive"
+    } else {
+        stripped
+    };
     format!("{base}.zip")
 }
 
@@ -824,10 +828,7 @@ pub fn build_outbound_payload_from_loaded(
                 });
             }
             ItemKind::Text => {
-                let base_name = format!(
-                    "notes/{}.txt",
-                    sanitize_simple_name(&item.title, "note")
-                );
+                let base_name = format!("notes/{}.txt", sanitize_simple_name(&item.title, "note"));
                 let unique = make_unique_path(&base_name, &mut used_paths);
                 combined.push(ZipBuildEntry {
                     relative_path: unique,
@@ -964,7 +965,11 @@ pub fn save_item_bytes_to_disk(
     Ok(bytes.len())
 }
 
-pub fn save_item_to_disk(db: &RelayDb, item: &RelayItemMeta, target: &Path) -> Result<usize, String> {
+pub fn save_item_to_disk(
+    db: &RelayDb,
+    item: &RelayItemMeta,
+    target: &Path,
+) -> Result<usize, String> {
     let raw = db.get_item_bytes(&item.id)?;
     save_item_bytes_to_disk(item, raw, target)
 }

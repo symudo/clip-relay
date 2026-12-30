@@ -233,21 +233,25 @@ export function probeArchiveEnvelope(text: string): ArchiveProbeResult {
   const headerLine = clean.slice(firstNl + 1, secondNl).trim()
   try {
     const parsed = JSON.parse(headerLine) as Partial<ArchiveEnvelopeHeader>
+    const { part, total, rawSize } = parsed
     if (
       parsed.v !== 1 ||
       typeof parsed.id !== 'string' ||
       !parsed.id ||
       typeof parsed.name !== 'string' ||
       !parsed.name ||
-      !Number.isInteger(parsed.part) ||
-      !Number.isInteger(parsed.total) ||
-      parsed.part! < 1 ||
-      parsed.total! < 1 ||
-      parsed.part! > parsed.total! ||
-      parsed.total! > 512 ||
-      !Number.isInteger(parsed.rawSize) ||
-      parsed.rawSize! < 0 ||
-      parsed.rawSize! > 512 * 1024 * 1024 ||
+      typeof part !== 'number' ||
+      typeof total !== 'number' ||
+      !Number.isInteger(part) ||
+      !Number.isInteger(total) ||
+      part < 1 ||
+      total < 1 ||
+      part > total ||
+      total > 512 ||
+      typeof rawSize !== 'number' ||
+      !Number.isInteger(rawSize) ||
+      rawSize < 0 ||
+      rawSize > 512 * 1024 * 1024 ||
       typeof parsed.sha256 !== 'string' ||
       !/^[0-9a-f]{64}$/i.test(parsed.sha256)
     ) {
@@ -259,9 +263,9 @@ export function probeArchiveEnvelope(text: string): ArchiveProbeResult {
         v: 1,
         id: parsed.id,
         name: parsed.name,
-        part: parsed.part!,
-        total: parsed.total!,
-        rawSize: parsed.rawSize!,
+        part,
+        total,
+        rawSize,
         sha256: parsed.sha256.toLowerCase(),
         files: typeof parsed.files === 'number' ? parsed.files : undefined,
         mediaCount: typeof parsed.mediaCount === 'number' ? parsed.mediaCount : undefined
@@ -390,7 +394,8 @@ export class ArchivePartReassembler {
     const merged = new Uint8Array(totalBytes)
     let offset = 0
     for (let i = 1; i <= header.total; i++) {
-      const partBytes = entry.parts.get(i)!
+      const partBytes = entry.parts.get(i)
+      if (!partBytes) continue
       merged.set(partBytes, offset)
       offset += partBytes.byteLength
     }

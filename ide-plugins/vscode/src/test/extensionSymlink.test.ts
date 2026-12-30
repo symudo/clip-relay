@@ -38,12 +38,13 @@ const nodeInflate = (bytes: Uint8Array) => {
 }
 
 describe('extension symlink traversal protection', () => {
-  const registeredCommands = new Map<string, (...args: any[]) => Promise<void> | void>()
+  const registeredCommands = new Map<string, (...args: unknown[]) => Promise<void> | void>()
   let clipboardText = ''
   let workspaceRoot = ''
   let tempRoot = ''
-  let originalLoad: any
-  let extensionModule: { activate: (ctx: any) => void; deactivate: () => void } | undefined
+  type ModuleLoadFn = (request: string, parent: unknown, isMain: boolean) => unknown
+  let originalLoad: ModuleLoadFn | undefined
+  let extensionModule: { activate: (ctx: { subscriptions: unknown[] }) => void; deactivate: () => void } | undefined
 
   before(async () => {
     tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'clip-relay-symlink-test-'))
@@ -81,11 +82,11 @@ describe('extension symlink traversal protection', () => {
         }
       },
       commands: {
-        registerCommand: (id: string, cb: (...args: any[]) => Promise<void> | void) => {
+        registerCommand: (id: string, cb: (...args: unknown[]) => Promise<void> | void) => {
           registeredCommands.set(id, cb)
           return { dispose: () => {} }
         },
-        executeCommand: async (id: string, ...args: any[]) => {
+        executeCommand: async (id: string, ...args: unknown[]) => {
           const cb = registeredCommands.get(id)
           if (cb) {
             await cb(...args)
@@ -102,7 +103,10 @@ describe('extension symlink traversal protection', () => {
           hide: () => {},
           dispose: () => {}
         }),
-        withProgress: async (_opts: unknown, task: (progress: any, token: any) => Promise<any>) => {
+        withProgress: async <T>(
+          _opts: unknown,
+          task: (progress: { report: () => void }, token: { isCancellationRequested: boolean }) => Promise<T>
+        ) => {
           const progress = { report: () => {} }
           const token = { isCancellationRequested: false }
           return task(progress, token)
@@ -171,13 +175,13 @@ describe('extension symlink traversal protection', () => {
       }
     }
 
-    const modAny = Module as any
-    originalLoad = modAny._load
-    modAny._load = function (request: string, parent: unknown, isMain: boolean) {
+    const modInternal = Module as unknown as { _load: ModuleLoadFn }
+    originalLoad = modInternal._load
+    modInternal._load = function (request: string, parent: unknown, isMain: boolean) {
       if (request === 'vscode') {
         return mockVscode
       }
-      return originalLoad.call(this, request, parent, isMain)
+      return originalLoad?.call(this, request, parent, isMain)
     }
 
     extensionModule = require('../extension')
@@ -187,7 +191,7 @@ describe('extension symlink traversal protection', () => {
   after(async () => {
     extensionModule?.deactivate()
     if (originalLoad) {
-      ;(Module as any)._load = originalLoad
+      ;(Module as unknown as { _load: ModuleLoadFn })._load = originalLoad
     }
     if (tempRoot) {
       await fsp.rm(tempRoot, { recursive: true, force: true })
@@ -215,8 +219,10 @@ describe('extension symlink traversal protection', () => {
       await fsp.symlink(outsideFile, path.join(docsDir, 'note.txt'))
       await fsp.symlink(path.join('..', '.env'), path.join(docsDir, 'config.txt'))
       await fsp.symlink(outsideSubDir, path.join(docsDir, 'ext'))
-    } catch (err: any) {
-      if (process.platform === 'win32' && err?.code === 'EPERM') {
+    } catch (err: unknown) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err ? (err as { code?: unknown }).code : undefined
+      if (process.platform === 'win32' && code === 'EPERM') {
         t.skip('Windows symlink creation requires Developer Mode or elevated privileges')
         return
       }

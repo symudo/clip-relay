@@ -785,7 +785,10 @@ impl ClipRelayReaderApp {
             );
             self.nav = NavSection::Bridge;
         } else {
-            self.status_text = format!("已向浏览器扩展发送 {} 条记录，正在 512 KB 分片直注当前 AI 对话…", ids.len());
+            self.status_text = format!(
+                "已向浏览器扩展发送 {} 条记录，正在 512 KB 分片直注当前 AI 对话…",
+                ids.len()
+            );
             self.status_is_error = false;
             self.push_toast("已发送至浏览器扩展，正在注入当前 AI 页面…", false);
         }
@@ -1026,7 +1029,8 @@ impl ClipRelayReaderApp {
 
                     let valid_ids: HashSet<&str> =
                         self.items.iter().map(|i| i.id.as_str()).collect();
-                    self.checked_ids.retain(|id| valid_ids.contains(id.as_str()));
+                    self.checked_ids
+                        .retain(|id| valid_ids.contains(id.as_str()));
                     self.detail_cache
                         .retain(|id, _| valid_ids.contains(id.as_str()));
                     self.temp_unchecked_overrides
@@ -1150,7 +1154,9 @@ impl ClipRelayReaderApp {
                             last_copied_idx: 0,
                         });
                         self.push_toast(
-                            format!("大归档「{archive_name}」已拆为 {total} 片，第 1 片已写入剪贴板"),
+                            format!(
+                                "大归档「{archive_name}」已拆为 {total} 片，第 1 片已写入剪贴板"
+                            ),
                             false,
                         );
                     }
@@ -1192,18 +1198,14 @@ impl ClipRelayReaderApp {
                 if let Some(ids) = &self.search_match_ids {
                     return ids.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q)
-                    || it.preview_text.to_lowercase().contains(&q)
+                it.title.to_lowercase().contains(&q) || it.preview_text.to_lowercase().contains(&q)
             })
             .map(|(i, _)| i)
             .collect()
     }
 
     fn count_for_nav(&self, nav: NavSection) -> usize {
-        self.items
-            .iter()
-            .filter(|it| nav.matches_item(it))
-            .count()
+        self.items.iter().filter(|it| nav.matches_item(it)).count()
     }
 
     fn render_title_bar(&mut self, ui: &mut Ui<'_>) {
@@ -1285,7 +1287,11 @@ impl ClipRelayReaderApp {
                     .bg(pill_bg)
                     .border(1, pill_border)
                     .children_with_response(|ui| {
-                        ui.row().size(7, 7).rounded_lg().bg(dot_color).children(|_| {});
+                        ui.row()
+                            .size(7, 7)
+                            .rounded_lg()
+                            .bg(dot_color)
+                            .children(|_| {});
                         ui.text(bridge_text)
                             .text_sm()
                             .font_medium()
@@ -1493,13 +1499,17 @@ impl ClipRelayReaderApp {
                     .bg(pal.card_bg)
                     .border(1, pal.card_border)
                     .children(|ui| {
-                        ui.row().w_fill().items_center().justify_between().children(|ui| {
-                            ui.text(db_name).text_sm().font_semibold();
-                            ui.text(format!("{} 条", self.stats.total_items))
-                                .text_sm()
-                                .muted()
-                                .tabular_nums(true);
-                        });
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .children(|ui| {
+                                ui.text(db_name).text_sm().font_semibold();
+                                ui.text(format!("{} 条", self.stats.total_items))
+                                    .text_sm()
+                                    .muted()
+                                    .tabular_nums(true);
+                            });
                         let refresh_txt = self
                             .last_refresh_at
                             .as_deref()
@@ -1516,9 +1526,9 @@ impl ClipRelayReaderApp {
                 if let Some(&first_idx) = filtered.first() {
                     let id = self.items[first_idx].id.clone();
                     if self.selected_id.is_none()
-                        || !filtered
-                            .iter()
-                            .any(|&idx| self.items[idx].id.as_str() == self.selected_id.as_deref().unwrap_or(""))
+                        || !filtered.iter().any(|&idx| {
+                            self.items[idx].id.as_str() == self.selected_id.as_deref().unwrap_or("")
+                        })
                     {
                         self.select_item(id);
                     }
@@ -1539,7 +1549,15 @@ impl ClipRelayReaderApp {
             .items
             .iter()
             .take(6)
-            .map(|it| (it.id.clone(), it.title.clone(), it.kind, it.raw_size, it.updated_at))
+            .map(|it| {
+                (
+                    it.id.clone(),
+                    it.title.clone(),
+                    it.kind,
+                    it.raw_size,
+                    it.updated_at,
+                )
+            })
             .collect();
         let mut jump_to_item: Option<String> = None;
         let mut open_picker = false;
@@ -2151,11 +2169,22 @@ impl ClipRelayReaderApp {
                             .muted();
                         });
                         if matches!(item.kind, ItemKind::Text | ItemKind::Image)
-                            && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
+                            && ui
+                                .button("原生复制")
+                                .icon(IconName::Copy)
+                                .outline()
+                                .small()
+                                .clicked()
                         {
                             do_copy_native = true;
                         }
-                        if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
+                        if ui
+                            .button("另存为")
+                            .icon(IconName::Save)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
                             do_save_dialog = true;
                         }
                     });
@@ -2176,10 +2205,8 @@ impl ClipRelayReaderApp {
                             self.tree_cache_sig = sig;
                         }
 
-                        let checked_total = detail
-                            .manifest
-                            .len()
-                            .saturating_sub(cur_unchecked.len());
+                        let checked_total =
+                            detail.manifest.len().saturating_sub(cur_unchecked.len());
                         ui.column().w_fill().h(200).children(|ui| {
                             ui.row()
                                 .w_fill()
@@ -2191,7 +2218,9 @@ impl ClipRelayReaderApp {
                                 .children(|ui| {
                                     let tf_resp = ui
                                         .text_input(&mut self.tree_filter)
-                                        .placeholder("筛选归档内路径…（仅临时过滤导出，不修改数据库）")
+                                        .placeholder(
+                                            "筛选归档内路径…（仅临时过滤导出，不修改数据库）",
+                                        )
                                         .icon(IconName::Filter)
                                         .clearable()
                                         .small()
@@ -2228,155 +2257,146 @@ impl ClipRelayReaderApp {
                                     ui.text("无匹配文件").text_sm().muted();
                                 });
                             } else {
-                                ui.list(rows.len())
-                                    .row_height(26.0)
-                                    .fill()
-                                    .show(|ui, idx| {
-                                        let row = &rows[idx];
-                                        let indent = 10.0 + (row.depth as f32) * 14.0;
-                                        match &row.kind {
-                                            FlatTreeRowKind::Dir {
-                                                full_path,
-                                                collapsed,
-                                                checked_count,
-                                                total_count,
-                                                check_state,
-                                            } => {
-                                                let mut chk = *check_state == CheckState::All;
-                                                let (_, resp) = ui
-                                                    .row()
-                                                    .w_fill()
-                                                    .h(26)
-                                                    .pl(indent)
-                                                    .pr(10)
-                                                    .gap(6)
-                                                    .items_center()
-                                                    .bg(pal.card_bg)
-                                                    .hover(|s| s.bg(t.muted.alpha(0.5)))
-                                                    .children_with_response(|ui| {
-                                                        ui.icon(if *collapsed {
-                                                            IconName::ChevronRight
-                                                        } else {
-                                                            IconName::ChevronDown
-                                                        })
-                                                        .size(12)
-                                                        .text_color(t.muted_foreground);
-                                                        if ui.checkbox(&mut chk, "").changed() {
-                                                            next_unchecked =
-                                                                Some(toggle_dir_unchecked(
-                                                                    &detail.manifest,
-                                                                    &cur_unchecked,
-                                                                    full_path,
-                                                                    chk,
-                                                                    &self.tree_filter,
-                                                                ));
-                                                        }
-                                                        ui.icon(if *collapsed {
-                                                            IconName::Folder
-                                                        } else {
-                                                            IconName::FolderOpen
-                                                        })
-                                                        .size(13)
-                                                        .text_color(pal.tile_blue_fg);
-                                                        ui.text(&row.name).text_sm().font_medium();
-                                                        ui.spacer();
-                                                        ui.text(format!(
-                                                            "{checked_count}/{total_count}"
-                                                        ))
-                                                        .text_sm()
-                                                        .muted();
-                                                    });
-                                                if resp.clicked() {
-                                                    toggle_collapse_dir = Some(full_path.clone());
-                                                }
-                                            }
-                                            FlatTreeRowKind::File {
-                                                full_path,
-                                                size,
-                                                checked,
-                                                is_binary,
-                                                is_media,
-                                                is_sensitive,
-                                            } => {
-                                                let mut chk = *checked;
-                                                let active_file = self
-                                                    .active_preview
-                                                    .as_ref()
-                                                    .map(|p| {
-                                                        p.item_id == item.id
-                                                            && p.entry_path == *full_path
-                                                    })
-                                                    .unwrap_or(false);
-                                                let (_, resp) = ui
-                                                    .row()
-                                                    .w_fill()
-                                                    .h(26)
-                                                    .pl(indent + 16.0)
-                                                    .pr(10)
-                                                    .gap(6)
-                                                    .items_center()
-                                                    .bg(if active_file {
-                                                        pal.nav_active_bg
+                                ui.list(rows.len()).row_height(26.0).fill().show(|ui, idx| {
+                                    let row = &rows[idx];
+                                    let indent = 10.0 + (row.depth as f32) * 14.0;
+                                    match &row.kind {
+                                        FlatTreeRowKind::Dir {
+                                            full_path,
+                                            collapsed,
+                                            checked_count,
+                                            total_count,
+                                            check_state,
+                                        } => {
+                                            let mut chk = *check_state == CheckState::All;
+                                            let (_, resp) = ui
+                                                .row()
+                                                .w_fill()
+                                                .h(26)
+                                                .pl(indent)
+                                                .pr(10)
+                                                .gap(6)
+                                                .items_center()
+                                                .bg(pal.card_bg)
+                                                .hover(|s| s.bg(t.muted.alpha(0.5)))
+                                                .children_with_response(|ui| {
+                                                    ui.icon(if *collapsed {
+                                                        IconName::ChevronRight
                                                     } else {
-                                                        pal.card_bg
+                                                        IconName::ChevronDown
                                                     })
-                                                    .hover(|s| {
-                                                        if active_file {
-                                                            s.bg(pal.nav_active_bg)
+                                                    .size(12)
+                                                    .text_color(t.muted_foreground);
+                                                    if ui.checkbox(&mut chk, "").changed() {
+                                                        next_unchecked =
+                                                            Some(toggle_dir_unchecked(
+                                                                &detail.manifest,
+                                                                &cur_unchecked,
+                                                                full_path,
+                                                                chk,
+                                                                &self.tree_filter,
+                                                            ));
+                                                    }
+                                                    ui.icon(if *collapsed {
+                                                        IconName::Folder
+                                                    } else {
+                                                        IconName::FolderOpen
+                                                    })
+                                                    .size(13)
+                                                    .text_color(pal.tile_blue_fg);
+                                                    ui.text(&row.name).text_sm().font_medium();
+                                                    ui.spacer();
+                                                    ui.text(format!(
+                                                        "{checked_count}/{total_count}"
+                                                    ))
+                                                    .text_sm()
+                                                    .muted();
+                                                });
+                                            if resp.clicked() {
+                                                toggle_collapse_dir = Some(full_path.clone());
+                                            }
+                                        }
+                                        FlatTreeRowKind::File {
+                                            full_path,
+                                            size,
+                                            checked,
+                                            is_binary,
+                                            is_media,
+                                            is_sensitive,
+                                        } => {
+                                            let mut chk = *checked;
+                                            let active_file = self
+                                                .active_preview
+                                                .as_ref()
+                                                .map(|p| {
+                                                    p.item_id == item.id
+                                                        && p.entry_path == *full_path
+                                                })
+                                                .unwrap_or(false);
+                                            let (_, resp) = ui
+                                                .row()
+                                                .w_fill()
+                                                .h(26)
+                                                .pl(indent + 16.0)
+                                                .pr(10)
+                                                .gap(6)
+                                                .items_center()
+                                                .bg(if active_file {
+                                                    pal.nav_active_bg
+                                                } else {
+                                                    pal.card_bg
+                                                })
+                                                .hover(|s| {
+                                                    if active_file {
+                                                        s.bg(pal.nav_active_bg)
+                                                    } else {
+                                                        s.bg(t.muted.alpha(0.5))
+                                                    }
+                                                })
+                                                .children_with_response(|ui| {
+                                                    if ui.checkbox(&mut chk, "").changed() {
+                                                        let mut set: HashSet<String> =
+                                                            cur_unchecked.iter().cloned().collect();
+                                                        if chk {
+                                                            set.remove(full_path);
                                                         } else {
-                                                            s.bg(t.muted.alpha(0.5))
+                                                            set.insert(full_path.clone());
                                                         }
-                                                    })
-                                                    .children_with_response(|ui| {
-                                                        if ui.checkbox(&mut chk, "").changed() {
-                                                            let mut set: HashSet<String> =
-                                                                cur_unchecked
-                                                                    .iter()
-                                                                    .cloned()
-                                                                    .collect();
-                                                            if chk {
-                                                                set.remove(full_path);
-                                                            } else {
-                                                                set.insert(full_path.clone());
-                                                            }
-                                                            let mut v: Vec<String> =
-                                                                set.into_iter().collect();
-                                                            v.sort();
-                                                            next_unchecked = Some(v);
-                                                        }
-                                                        let fic = if *is_media
-                                                            || is_image_path(full_path)
-                                                        {
+                                                        let mut v: Vec<String> =
+                                                            set.into_iter().collect();
+                                                        v.sort();
+                                                        next_unchecked = Some(v);
+                                                    }
+                                                    let fic =
+                                                        if *is_media || is_image_path(full_path) {
                                                             IconName::FileImage
                                                         } else if *is_binary {
                                                             IconName::FileBinary
                                                         } else {
                                                             IconName::FileCode
                                                         };
-                                                        ui.icon(fic)
-                                                            .size(13)
-                                                            .text_color(t.muted_foreground);
-                                                        ui.text(&row.name)
-                                                            .text_sm()
-                                                            .truncate()
-                                                            .text_color(if *is_sensitive {
-                                                                pal.pill_warn_fg
-                                                            } else if active_file {
-                                                                pal.nav_active_fg
-                                                            } else {
-                                                                t.foreground
-                                                            });
-                                                        ui.spacer();
-                                                        ui.text(format_bytes(*size))
-                                                            .text_sm()
-                                                            .muted();
-                                                    });
-                                                if resp.clicked() {
-                                                    preview_entry_req = Some(full_path.clone());
-                                                }
+                                                    ui.icon(fic)
+                                                        .size(13)
+                                                        .text_color(t.muted_foreground);
+                                                    ui.text(&row.name)
+                                                        .text_sm()
+                                                        .truncate()
+                                                        .text_color(if *is_sensitive {
+                                                            pal.pill_warn_fg
+                                                        } else if active_file {
+                                                            pal.nav_active_fg
+                                                        } else {
+                                                            t.foreground
+                                                        });
+                                                    ui.spacer();
+                                                    ui.text(format_bytes(*size)).text_sm().muted();
+                                                });
+                                            if resp.clicked() {
+                                                preview_entry_req = Some(full_path.clone());
                                             }
                                         }
-                                    });
+                                    }
+                                });
                             }
                         });
                         ui.separator();
@@ -2462,7 +2482,9 @@ impl ClipRelayReaderApp {
                                 });
                             } else {
                                 ui.column().fill().center().p(16).children(|ui| {
-                                    ui.text("图片解码失败，原始字节仍完整保留").text_sm().muted();
+                                    ui.text("图片解码失败，原始字节仍完整保留")
+                                        .text_sm()
+                                        .muted();
                                 });
                             }
                         } else if is_bin {
@@ -2481,18 +2503,16 @@ impl ClipRelayReaderApp {
                                     .bg(pal.pill_warn_bg)
                                     .border(1, pal.pill_warn_border)
                                     .children(|ui| {
-                                        ui.text("预览已截断前 80 KB；发送或复制时始终导出完整无损内容")
-                                            .text_sm()
-                                            .text_color(pal.pill_warn_fg);
+                                        ui.text(
+                                            "预览已截断前 80 KB；发送或复制时始终导出完整无损内容",
+                                        )
+                                        .text_sm()
+                                        .text_color(pal.pill_warn_fg);
                                     });
                             }
                             if self.preview_word_wrap {
                                 ui.scroll().fill().p(14).children(|ui| {
-                                    ui.text(&text_owned)
-                                        .mono()
-                                        .text_sm()
-                                        .selectable()
-                                        .w_fill();
+                                    ui.text(&text_owned).mono().text_sm().selectable().w_fill();
                                 });
                             } else {
                                 ui.scroll().both_axes().fill().p(14).children(|ui| {
@@ -2926,14 +2946,13 @@ impl ClipRelayReaderApp {
             .items_center()
             .bg(pal.canvas_bg)
             .children(|ui| {
-                ui.text(&self.status_text)
-                    .text_sm()
-                    .truncate()
-                    .text_color(if self.status_is_error {
+                ui.text(&self.status_text).text_sm().truncate().text_color(
+                    if self.status_is_error {
                         pal.pill_danger_fg
                     } else {
                         t.muted_foreground
-                    });
+                    },
+                );
                 ui.spacer();
                 if self.busy_count > 0 {
                     ui.text("处理中…").text_sm().text_color(pal.nav_active_fg);
@@ -3063,19 +3082,24 @@ impl App for ClipRelayReaderApp {
 
                 ui.container(Style::row().fill()).children(|ui| {
                     self.render_nav_sidebar(ui);
-                    ui.column().fill().bg(pal.canvas_bg).children(|ui| match self.nav {
-                        NavSection::Overview => self.render_overview_view(ui),
-                        NavSection::AllItems
-                        | NavSection::Archives
-                        | NavSection::MediaFiles
-                        | NavSection::TextPinned => {
-                            self.render_items_view(ui, &mut any_input_focused);
-                        }
-                        NavSection::Bridge => self.render_bridge_view(ui, &mut any_input_focused),
-                        NavSection::Preferences => {
-                            self.render_preferences_view(ui, &mut any_input_focused);
-                        }
-                    });
+                    ui.column()
+                        .fill()
+                        .bg(pal.canvas_bg)
+                        .children(|ui| match self.nav {
+                            NavSection::Overview => self.render_overview_view(ui),
+                            NavSection::AllItems
+                            | NavSection::Archives
+                            | NavSection::MediaFiles
+                            | NavSection::TextPinned => {
+                                self.render_items_view(ui, &mut any_input_focused);
+                            }
+                            NavSection::Bridge => {
+                                self.render_bridge_view(ui, &mut any_input_focused)
+                            }
+                            NavSection::Preferences => {
+                                self.render_preferences_view(ui, &mut any_input_focused);
+                            }
+                        });
                 });
 
                 self.render_status_bar(ui);
@@ -3136,19 +3160,22 @@ fn nav_row(
             }
         })
         .children_with_response(|ui| {
-            ui.icon(icon)
-                .size(15)
-                .text_color(if active { pal.nav_active_fg } else { t.muted_foreground });
-            ui.text(label)
-                .text_sm()
-                .font_medium()
-                .text_color(fg);
+            ui.icon(icon).size(15).text_color(if active {
+                pal.nav_active_fg
+            } else {
+                t.muted_foreground
+            });
+            ui.text(label).text_sm().font_medium().text_color(fg);
             ui.spacer();
             if let Some(cnt) = count {
                 ui.text(cnt.to_string())
                     .text_sm()
                     .tabular_nums(true)
-                    .text_color(if active { pal.nav_active_fg } else { t.muted_foreground });
+                    .text_color(if active {
+                        pal.nav_active_fg
+                    } else {
+                        t.muted_foreground
+                    });
             }
         });
     resp.clicked()
@@ -3209,12 +3236,20 @@ fn status_kv_row(
                 .py(4)
                 .rounded_lg()
                 .bg(if ok { pal.pill_ok_bg } else { pal.pill_idle_bg })
-                .border(1, if ok { pal.pill_ok_border } else { pal.pill_idle_border })
+                .border(
+                    1,
+                    if ok {
+                        pal.pill_ok_border
+                    } else {
+                        pal.pill_idle_border
+                    },
+                )
                 .children(|ui| {
-                    ui.text(badge)
-                        .text_sm()
-                        .font_medium()
-                        .text_color(if ok { pal.pill_ok_fg } else { pal.pill_idle_fg });
+                    ui.text(badge).text_sm().font_medium().text_color(if ok {
+                        pal.pill_ok_fg
+                    } else {
+                        pal.pill_idle_fg
+                    });
                 });
         });
 }
@@ -3354,8 +3389,13 @@ mod tests {
 
         let bc = "File: src/app.rs\n```rust\npub fn demo() -> u32 { 7 }\n```\n\nFile: .env\n```dotenv\nTOKEN=secret\n```\n";
         let _ = ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code");
-        let _ = ingest_text(&mut db, &mut ra, "只读模式纯文本条目".to_string(), &settings)
-            .expect("ingest text");
+        let _ = ingest_text(
+            &mut db,
+            &mut ra,
+            "只读模式纯文本条目".to_string(),
+            &settings,
+        )
+        .expect("ingest text");
         db.prepare_clean_close();
         drop(db);
 

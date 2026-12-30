@@ -641,8 +641,8 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   flex-wrap: wrap;
 }
 
-.hidden {
-  display: none !important;
+.hidden[class] {
+  display: none;
 }
 
 .sr-only {
@@ -1288,13 +1288,13 @@ html.theme-transitioning .status-bar {
   *,
   *::before,
   *::after {
-    animation-duration: 0.001ms !important;
-    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms;
+    transition-duration: 0.001ms;
   }
 
   ::view-transition-old(root),
   ::view-transition-new(root) {
-    animation: none !important;
+    animation: none;
   }
 }
 

@@ -99,8 +99,9 @@ function installFakeDom() {
     }
   }
 
-  const prevDoc = (globalThis as any).document
-  ;(globalThis as any).document = fakeDoc
+  const g = globalThis as unknown as { document?: unknown }
+  const prevDoc = g.document
+  g.document = fakeDoc
 
   return {
     body,
@@ -108,7 +109,7 @@ function installFakeDom() {
     getShadow: () => lastShadow,
     restore() {
       FakeElement.prototype.attachShadow = origAttach
-      ;(globalThis as any).document = prevDoc
+      g.document = prevDoc
     }
   }
 }
@@ -116,9 +117,10 @@ function installFakeDom() {
 describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
   it('renders multiple actions in order, skips auto-dismiss when durationMs <= 0, and invokes onDismiss on close', () => {
     const dom = installFakeDom()
+    const g = globalThis as unknown as { setTimeout: unknown }
     const origSetTimeout = globalThis.setTimeout
     const scheduledTimers: Array<{ delay: number; fn: () => void }> = []
-    ;(globalThis as any).setTimeout = (fn: () => void, delay = 0) => {
+    g.setTimeout = (fn: () => void, delay = 0) => {
       scheduledTimers.push({ delay, fn })
       return scheduledTimers.length
     }
@@ -158,16 +160,17 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
       assert.deepEqual(events, ['dismissed'])
       assert.equal(dom.body.children.length, 0, 'overlay host should unmount after close')
     } finally {
-      ;(globalThis as any).setTimeout = origSetTimeout
+      g.setTimeout = origSetTimeout
       dom.restore()
     }
   })
 
   it('preserves single-action success toast behavior with auto-dismiss and no close button', () => {
     const dom = installFakeDom()
+    const g = globalThis as unknown as { setTimeout: unknown }
     const origSetTimeout = globalThis.setTimeout
     const scheduledTimers: Array<{ delay: number; fn: () => void }> = []
-    ;(globalThis as any).setTimeout = (fn: () => void, delay = 0) => {
+    g.setTimeout = (fn: () => void, delay = 0) => {
       scheduledTimers.push({ delay, fn })
       return scheduledTimers.length
     }
@@ -185,8 +188,10 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
       assert.equal(scheduledTimers.length, 1)
       assert.equal(scheduledTimers[0].delay, 3500)
 
-      const shadow = dom.getShadow()!
-      const toast = shadow.children.find((c) => c.getAttribute('class') === 'bc-toast')!
+      const shadow = dom.getShadow()
+      assert.ok(shadow, 'shadow root should be mounted')
+      const toast = shadow.children.find((c) => c.getAttribute('class') === 'bc-toast')
+      assert.ok(toast, 'toast container should be rendered')
       const buttons = toast.children.filter((c) => c.tagName === 'button')
       assert.equal(buttons.length, 1, 'non-error timed toast should not render .bc-close')
       assert.equal(buttons[0].textContent, '改贴原文')
@@ -195,15 +200,16 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
       assert.equal(clicked, true)
       assert.equal(dom.body.children.length, 0, 'clicking action should hide toast and unmount host')
     } finally {
-      ;(globalThis as any).setTimeout = origSetTimeout
+      g.setTimeout = origSetTimeout
       dom.restore()
     }
   })
 
   it('does not invoke onDismiss when an action button is clicked, but invokes previous onDismiss when replaced', () => {
     const dom = installFakeDom()
+    const g = globalThis as unknown as { setTimeout: unknown }
     const origSetTimeout = globalThis.setTimeout
-    ;(globalThis as any).setTimeout = () => 1
+    g.setTimeout = () => 1
 
     try {
       const overlay = new LazyOverlay()
@@ -228,13 +234,16 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
       assert.deepEqual(events, ['dismiss-1'])
 
       // Clicking action on toast 2 should run retry-2 without invoking dismiss-2
-      const shadow = dom.getShadow()!
-      const toast = shadow.children.find((c) => c.getAttribute('class') === 'bc-toast')!
-      const retryBtn = toast.children.find((c) => c.textContent === 'Retry')!
+      const shadow = dom.getShadow()
+      assert.ok(shadow, 'shadow root should be mounted')
+      const toast = shadow.children.find((c) => c.getAttribute('class') === 'bc-toast')
+      assert.ok(toast, 'toast container should be rendered')
+      const retryBtn = toast.children.find((c) => c.textContent === 'Retry')
+      assert.ok(retryBtn, 'retry button should be rendered')
       retryBtn.click()
       assert.deepEqual(events, ['dismiss-1', 'retry-2'])
     } finally {
-      ;(globalThis as any).setTimeout = origSetTimeout
+      g.setTimeout = origSetTimeout
       dom.restore()
     }
   })
@@ -313,12 +322,16 @@ describe('Delivery recovery actions & download helpers', () => {
     const revokedUrls: string[] = []
     let seq = 0
 
-    ;(URL as any).createObjectURL = () => {
+    const urlObj = URL as unknown as {
+      createObjectURL: typeof URL.createObjectURL
+      revokeObjectURL: typeof URL.revokeObjectURL
+    }
+    urlObj.createObjectURL = () => {
       const url = `blob:fake-${++seq}`
       createdUrls.push(url)
       return url
     }
-    ;(URL as any).revokeObjectURL = (url: string) => {
+    urlObj.revokeObjectURL = (url: string) => {
       revokedUrls.push(url)
     }
 
@@ -335,8 +348,8 @@ describe('Delivery recovery actions & download helpers', () => {
       assert.equal(dom.createdAnchors[1].download, 'code.zip')
       assert.equal(dom.createdAnchors[1].clicked, true)
     } finally {
-      ;(URL as any).createObjectURL = origCreate
-      ;(URL as any).revokeObjectURL = origRevoke
+      urlObj.createObjectURL = origCreate
+      urlObj.revokeObjectURL = origRevoke
       dom.restore()
     }
   })

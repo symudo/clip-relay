@@ -64,7 +64,7 @@ function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: stri
     return false
   }
 
-  const currentNorm = (editor.innerText || editor.textContent || '').replace(/\r\n/g, '\n').trim()
+  const currentNorm = (editor.textContent || '').replace(/\r\n/g, '\n').trim()
   if (!currentNorm) return false
   editor.focus()
 
@@ -90,7 +90,7 @@ function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: stri
   try {
     const beforeLen = currentNorm.length
     if (beforeLen >= normPasted.trim().length && document.execCommand('undo')) {
-      const afterNorm = (editor.innerText || editor.textContent || '').replace(/\r\n/g, '\n').trim()
+      const afterNorm = (editor.textContent || '').replace(/\r\n/g, '\n').trim()
       if (afterNorm.length < beforeLen) {
         editor.dispatchEvent(new Event('input', { bubbles: true }))
         return true
@@ -352,7 +352,7 @@ export function initContentScript(): void {
 
   void loadFreshSettings()
 
-  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
+  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, { newValue?: unknown }>, areaName?: string) => {
     if (areaName && areaName !== 'local') return
     const next = changes?.[SETTINGS_STORAGE_KEY]?.newValue
     if (next) {
@@ -460,150 +460,155 @@ export function initContentScript(): void {
   window.addEventListener('paste', onPaste, true)
 
   // Handle commands from Background / Side Panel
-  const useFirefoxPromise = typeof (globalThis as any).browser !== 'undefined'
-  extApi?.runtime?.onMessage?.addListener?.((msg: ContentRequest, _sender: any, sendResponse: (resp: any) => void) => {
-    if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('cs:')) return false
+  const useFirefoxPromise = typeof (globalThis as { browser?: unknown }).browser !== 'undefined'
+  extApi?.runtime?.onMessage?.addListener?.(
+    (msg: ContentRequest, _sender: unknown, sendResponse: (resp: unknown) => void) => {
+      if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('cs:')) return false
 
-    if (msg.type === 'cs:ping') {
-      const pong = { ok: true, siteId: adapter.id, displayName: adapter.displayName }
-      if (useFirefoxPromise) return Promise.resolve(pong)
-      sendResponse(pong)
-      return false
-    }
+      if (msg.type === 'cs:ping') {
+        const pong = { ok: true, siteId: adapter.id, displayName: adapter.displayName }
+        if (useFirefoxPromise) return Promise.resolve(pong)
+        sendResponse(pong)
+        return false
+      }
 
-    if (msg.type === 'cs:settingsUpdated') {
-      applySettingsSnapshot(sanitizeSettings(msg.settings))
-      const ack = { ok: true }
-      if (useFirefoxPromise) return Promise.resolve(ack)
-      sendResponse(ack)
-      return false
-    }
+      if (msg.type === 'cs:settingsUpdated') {
+        applySettingsSnapshot(sanitizeSettings(msg.settings))
+        const ack = { ok: true }
+        if (useFirefoxPromise) return Promise.resolve(ack)
+        sendResponse(ack)
+        return false
+      }
 
-    if (msg.type === 'cs:injectFiles') {
-      const promise = (async (): Promise<ContentInjectResponse> => {
-        try {
-          const files = msg.files.map((item) => {
-            const bytes = base64ToBytes(item.dataBase64)
-            const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
-            return new File([buf], item.fileName, { type: item.mimeType || getMimeType(item.fileName) })
-          })
-          const label = msg.sourceLabel ? `${msg.sourceLabel} 已注入` : '已注入附件'
-          return await deliverFilesWithFeedback(files, label)
-        } catch (err) {
-          return { ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) }
-        }
-      })()
-      if (useFirefoxPromise) return promise
-      void promise.then(sendResponse, (err) => {
-        sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
-      })
-      return true
-    }
+      if (msg.type === 'cs:injectFiles') {
+        const promise = (async (): Promise<ContentInjectResponse> => {
+          try {
+            const files = msg.files.map((item) => {
+              const bytes = base64ToBytes(item.dataBase64)
+              const buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+              return new File([buf], item.fileName, { type: item.mimeType || getMimeType(item.fileName) })
+            })
+            const label = msg.sourceLabel ? `${msg.sourceLabel} 已注入` : '已注入附件'
+            return await deliverFilesWithFeedback(files, label)
+          } catch (err) {
+            return { ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) }
+          }
+        })()
+        if (useFirefoxPromise) return promise
+        void promise.then(sendResponse, (err) => {
+          sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
+        })
+        return true
+      }
 
-    if (msg.type === 'cs:injectFileChunk') {
-      const promise = (async (): Promise<ContentInjectResponse> => {
-        try {
-          pruneExpiredTransfers()
-          let tx = chunkTransfers.get(msg.transferId)
-          if (!tx) {
-            tx = {
-              updatedAt: Date.now(),
-              fileCount: msg.fileCount,
-              sourceLabel: msg.sourceLabel || 'ClipRelay',
-              files: new Map()
+      if (msg.type === 'cs:injectFileChunk') {
+        const promise = (async (): Promise<ContentInjectResponse> => {
+          try {
+            pruneExpiredTransfers()
+            let tx = chunkTransfers.get(msg.transferId)
+            if (!tx) {
+              tx = {
+                updatedAt: Date.now(),
+                fileCount: msg.fileCount,
+                sourceLabel: msg.sourceLabel || 'ClipRelay',
+                files: new Map()
+              }
+              chunkTransfers.set(msg.transferId, tx)
             }
-            chunkTransfers.set(msg.transferId, tx)
-          }
-          tx.updatedAt = Date.now()
-          let fileSlot = tx.files.get(msg.fileIndex)
-          if (!fileSlot) {
-            fileSlot = {
-              fileName: msg.fileName,
-              mimeType: msg.mimeType || getMimeType(msg.fileName),
-              totalChunks: msg.totalChunks,
-              chunks: new Map()
+            tx.updatedAt = Date.now()
+            let fileSlot = tx.files.get(msg.fileIndex)
+            if (!fileSlot) {
+              fileSlot = {
+                fileName: msg.fileName,
+                mimeType: msg.mimeType || getMimeType(msg.fileName),
+                totalChunks: msg.totalChunks,
+                chunks: new Map()
+              }
+              tx.files.set(msg.fileIndex, fileSlot)
             }
-            tx.files.set(msg.fileIndex, fileSlot)
-          }
-          fileSlot.chunks.set(msg.chunkIndex, base64ToBytes(msg.dataBase64))
+            fileSlot.chunks.set(msg.chunkIndex, base64ToBytes(msg.dataBase64))
 
-          // Check whether all files and all chunks in this transfer have arrived
-          if (tx.files.size < tx.fileCount) {
-            return { ok: true, accepted: true, siteId: adapter.id }
-          }
-          for (let fi = 0; fi < tx.fileCount; fi++) {
-            const slot = tx.files.get(fi)
-            if (!slot || slot.chunks.size < slot.totalChunks) {
+            // Check whether all files and all chunks in this transfer have arrived
+            if (tx.files.size < tx.fileCount) {
               return { ok: true, accepted: true, siteId: adapter.id }
             }
-          }
-
-          chunkTransfers.delete(msg.transferId)
-          const assembledFiles: File[] = []
-          for (let fi = 0; fi < tx.fileCount; fi++) {
-            const slot = tx.files.get(fi)!
-            let totalLen = 0
-            for (let ci = 0; ci < slot.totalChunks; ci++) {
-              totalLen += slot.chunks.get(ci)!.byteLength
+            for (let fi = 0; fi < tx.fileCount; fi++) {
+              const slot = tx.files.get(fi)
+              if (!slot || slot.chunks.size < slot.totalChunks) {
+                return { ok: true, accepted: true, siteId: adapter.id }
+              }
             }
-            const merged = new Uint8Array(totalLen)
-            let off = 0
-            for (let ci = 0; ci < slot.totalChunks; ci++) {
-              const part = slot.chunks.get(ci)!
-              merged.set(part, off)
-              off += part.byteLength
-            }
-            assembledFiles.push(new File([merged.buffer], slot.fileName, { type: slot.mimeType }))
-          }
-          const label = tx.sourceLabel ? `${tx.sourceLabel} 已注入` : '已注入附件'
-          return await deliverFilesWithFeedback(assembledFiles, label)
-        } catch (err) {
-          chunkTransfers.delete(msg.transferId)
-          return { ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) }
-        }
-      })()
-      if (useFirefoxPromise) return promise
-      void promise.then(sendResponse, (err) => {
-        sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
-      })
-      return true
-    }
 
-    if (msg.type === 'cs:triggerClipboardAsFile') {
-      const promise = (async () => {
-        try {
-          const text = await navigator.clipboard.readText()
-          if (!text?.trim()) {
-            overlay.showToast('剪贴板为空，未检测到文本', 'info', 2200)
-            return { ok: false, error: 'Empty clipboard' }
+            chunkTransfers.delete(msg.transferId)
+            const assembledFiles: File[] = []
+            for (let fi = 0; fi < tx.fileCount; fi++) {
+              const slot = tx.files.get(fi)
+              if (!slot) continue
+              let totalLen = 0
+              for (let ci = 0; ci < slot.totalChunks; ci++) {
+                const part = slot.chunks.get(ci)
+                if (part) totalLen += part.byteLength
+              }
+              const merged = new Uint8Array(totalLen)
+              let off = 0
+              for (let ci = 0; ci < slot.totalChunks; ci++) {
+                const part = slot.chunks.get(ci)
+                if (!part) continue
+                merged.set(part, off)
+                off += part.byteLength
+              }
+              assembledFiles.push(new File([merged.buffer], slot.fileName, { type: slot.mimeType }))
+            }
+            const label = tx.sourceLabel ? `${tx.sourceLabel} 已注入` : '已注入附件'
+            return await deliverFilesWithFeedback(assembledFiles, label)
+          } catch (err) {
+            chunkTransfers.delete(msg.transferId)
+            return { ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) }
           }
-          if (probeArchiveEnvelope(text).match) {
-            const ok = await decodeAndDeliverArchiveText(text, msg.restoreMode)
+        })()
+        if (useFirefoxPromise) return promise
+        void promise.then(sendResponse, (err) => {
+          sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
+        })
+        return true
+      }
+
+      if (msg.type === 'cs:triggerClipboardAsFile') {
+        const promise = (async () => {
+          try {
+            const text = await navigator.clipboard.readText()
+            if (!text?.trim()) {
+              overlay.showToast('剪贴板为空，未检测到文本', 'info', 2200)
+              return { ok: false, error: 'Empty clipboard' }
+            }
+            if (probeArchiveEnvelope(text).match) {
+              const ok = await decodeAndDeliverArchiveText(text, msg.restoreMode)
+              return { ok, siteId: adapter.id }
+            }
+            const isBlockClip = estimateBlockClipForChat(text, 1).match
+            const parsed = isBlockClip ? parseBlockClipText(text) : []
+            const settings = await loadFreshSettings()
+            const ok =
+              parsed.length > 0
+                ? await packBlockClipTextAndDeliver(text, msg.restoreMode || settings.restoreMode)
+                : await deliverPlainTextAsFile(text, msg.customName || '')
             return { ok, siteId: adapter.id }
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err)
+            overlay.showToast('请打开 ClipRelay 侧边栏点「⚡ 读剪贴板一键直注」或在输入框直接 Ctrl+V', 'error', 3600)
+            return { ok: false, error: errMsg }
           }
-          const isBlockClip = estimateBlockClipForChat(text, 1).match
-          const parsed = isBlockClip ? parseBlockClipText(text) : []
-          const settings = await loadFreshSettings()
-          const ok =
-            parsed.length > 0
-              ? await packBlockClipTextAndDeliver(text, msg.restoreMode || settings.restoreMode)
-              : await deliverPlainTextAsFile(text, msg.customName || '')
-          return { ok, siteId: adapter.id }
-        } catch (err) {
-          const errMsg = err instanceof Error ? err.message : String(err)
-          overlay.showToast('请打开 ClipRelay 侧边栏点「⚡ 读剪贴板一键直注」或在输入框直接 Ctrl+V', 'error', 3600)
-          return { ok: false, error: errMsg }
-        }
-      })()
-      if (useFirefoxPromise) return promise
-      void promise.then(sendResponse, (err) => {
-        sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
-      })
-      return true
-    }
+        })()
+        if (useFirefoxPromise) return promise
+        void promise.then(sendResponse, (err) => {
+          sendResponse({ ok: false, siteId: adapter.id, error: err instanceof Error ? err.message : String(err) })
+        })
+        return true
+      }
 
-    return false
-  })
+      return false
+    }
+  )
 }
 
 initContentScript()
