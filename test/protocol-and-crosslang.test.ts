@@ -272,19 +272,18 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.equal(restored.attachments[2].fileName, 'app__b__logo.png')
   })
 
-  it('persists and reloads browser extension settings via chrome.storage.local callback API', async () => {
+  it('persists and reloads browser extension settings via chrome.storage.local Promise API', async () => {
     const store: Record<string, unknown> = {}
     const prevChrome = (globalThis as any).chrome
     ;(globalThis as any).chrome = {
       runtime: {},
       storage: {
         local: {
-          get(key: string, cb: (items: Record<string, unknown>) => void) {
-            cb({ [key]: store[key] })
+          async get(key: string) {
+            return { [key]: store[key] }
           },
-          set(obj: Record<string, unknown>, cb: () => void) {
+          async set(obj: Record<string, unknown>) {
             Object.assign(store, obj)
-            cb()
           }
         }
       }

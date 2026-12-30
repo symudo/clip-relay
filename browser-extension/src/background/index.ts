@@ -221,7 +221,7 @@ if (isFirefoxRuntime() && extApi.action?.onClicked) {
   })
 }
 
-// Context menus (compatible with both Chrome callback API and Firefox Promise API)
+// Context menus (MV3 Promise API; Promise.resolve also handles Chromium 114-122 returning undefined)
 function createContextMenus(): void {
   const defs = [
     {
@@ -254,13 +254,9 @@ extApi.runtime?.onInstalled?.addListener(() => {
       createContextMenus()
       return
     }
-    if (isFirefoxRuntime()) {
-      Promise.resolve(removeAll.call(extApi.contextMenus))
-        .catch(() => {})
-        .finally(() => createContextMenus())
-      return
-    }
-    removeAll.call(extApi.contextMenus, () => createContextMenus())
+    Promise.resolve(removeAll.call(extApi.contextMenus))
+      .catch(() => {})
+      .finally(() => createContextMenus())
   } catch {}
 })
 
