@@ -246,9 +246,26 @@ export class MemoryReassemblyBackend implements ReassemblyPersistenceBackend {
 
 export class ArchiveReassemblyStore {
   private readonly backend: ReassemblyPersistenceBackend
+  private queueTail: Promise<void> = Promise.resolve()
 
   constructor(backend: ReassemblyPersistenceBackend = new IndexedDbReassemblyBackend()) {
     this.backend = backend
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = this.queueTail
+    let release!: () => void
+    this.queueTail = new Promise<void>((resolve) => {
+      release = resolve
+    })
+
+    return previous.then(async () => {
+      try {
+        return await operation()
+      } finally {
+        release()
+      }
+    })
   }
 
   private async pruneStale(now: number, reserveSlotForNewTransfer: boolean): Promise<void> {
@@ -277,7 +294,14 @@ export class ArchiveReassemblyStore {
     return this.pushPart(parsed, options)
   }
 
-  public async pushPart(
+  public pushPart(
+    parsed: ParsedArchivePart,
+    options: PushArchivePartOptions = {}
+  ): Promise<BackgroundReassemblyResult> {
+    return this.enqueue(() => this.pushPartLocked(parsed, options))
+  }
+
+  private async pushPartLocked(
     parsed: ParsedArchivePart,
     options: PushArchivePartOptions = {}
   ): Promise<BackgroundReassemblyResult> {
@@ -375,28 +399,33 @@ export class ArchiveReassemblyStore {
     }
   }
 
-  public async getPending(id?: string, now = Date.now()): Promise<PendingArchiveSummary | null> {
-    await this.pruneStale(now, false)
-    if (id) {
-      const entry = await this.backend.getTransfer(id)
-      return entry ? toSummary(entry) : null
-    }
-    const all = await this.backend.getAllTransfers()
-    if (all.length === 0) return null
-    let latest = all[0]
-    for (const candidate of all) {
-      if (candidate.updatedAt >= latest.updatedAt) {
-        latest = candidate
+  public getPending(id?: string, now?: number): Promise<PendingArchiveSummary | null> {
+    return this.enqueue(async () => {
+      const effectiveNow = now ?? Date.now()
+      await this.pruneStale(effectiveNow, false)
+      if (id) {
+        const entry = await this.backend.getTransfer(id)
+        return entry ? toSummary(entry) : null
       }
-    }
-    return toSummary(latest)
+      const all = await this.backend.getAllTransfers()
+      if (all.length === 0) return null
+      let latest = all[0]
+      for (const candidate of all) {
+        if (candidate.updatedAt >= latest.updatedAt) {
+          latest = candidate
+        }
+      }
+      return toSummary(latest)
+    })
   }
 
-  public async clear(id?: string): Promise<void> {
-    if (id) {
-      await this.backend.deleteTransfer(id)
-    } else {
-      await this.backend.clearAll()
-    }
+  public clear(id?: string): Promise<void> {
+    return this.enqueue(async () => {
+      if (id) {
+        await this.backend.deleteTransfer(id)
+      } else {
+        await this.backend.clearAll()
+      }
+    })
   }
 }
