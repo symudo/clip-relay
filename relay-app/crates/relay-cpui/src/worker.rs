@@ -4,8 +4,9 @@ use relay_core::clipboard::{
     write_clipboard_text, ClipboardPayload,
 };
 use relay_core::ingest::{
-    build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
-    save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
+    build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
+    prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest,
+    save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
 };
 use relay_core::protocol::{format_bytes, truncate_utf8_preview, ArchiveReassembler};
 use relay_core::storage::{
@@ -175,11 +176,20 @@ pub fn ingest_clipboard_payload(
     payload: ClipboardPayload,
     toast: bool,
 ) -> Result<SnapshotPayload, String> {
-    core.with_db(|db| {
-        let settings = db.load_settings();
-        match payload {
-            ClipboardPayload::Files(paths) => {
-                let (item, skipped) = ingest_paths(db, &paths, &settings)?;
+    if matches!(payload, ClipboardPayload::Empty) {
+        return core.with_db(|db| {
+            build_snapshot(db, None, Some("剪贴板为空".to_string()), false, toast)
+        });
+    }
+
+    let settings = core.with_db(|db| Ok(db.load_settings()))?;
+
+    match payload {
+        ClipboardPayload::Files(paths) => {
+            let (input, skipped) = prepare_paths_ingest(&paths, &settings)?;
+            core.with_db(|db| {
+                let latest = db.load_settings();
+                let item = commit_prepared_item(db, input, &latest)?;
                 let msg = format!(
                     "已入库 {} ({} 文件 · {}){}",
                     item.title,
@@ -192,48 +202,59 @@ pub fn ingest_clipboard_payload(
                     }
                 );
                 build_snapshot(db, Some(item.id), Some(msg), false, toast)
-            }
-            ClipboardPayload::Image {
-                width,
-                height,
-                rgba,
-            } => {
-                let item = ingest_clipboard_image(db, width, height, rgba, &settings)?;
+            })
+        }
+        ClipboardPayload::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            let input = prepare_clipboard_image_ingest(width, height, rgba, &settings)?;
+            core.with_db(|db| {
+                let latest = db.load_settings();
+                let item = commit_prepared_item(db, input, &latest)?;
                 let msg = format!(
                     "已捕获截图 {} ({width}×{height} · {})",
                     item.title,
                     format_bytes(item.raw_size)
                 );
                 build_snapshot(db, Some(item.id), Some(msg), false, toast)
-            }
-            ClipboardPayload::Text(text) => {
+            })
+        }
+        ClipboardPayload::Text(text) => {
+            let prepared = {
                 let mut reassembler = core
                     .reassembler
                     .lock()
                     .map_err(|_| "分片拼装器锁异常".to_string())?;
-                match ingest_text(db, &mut reassembler, text, &settings)? {
-                    TextIngestOutcome::Stored(item) => {
-                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
-                        build_snapshot(db, Some(item.id), Some(msg), false, toast)
-                    }
-                    TextIngestOutcome::PartialPart {
-                        name,
-                        received,
-                        total,
-                    } => build_snapshot(
+                prepare_text_ingest(&mut reassembler, text, &settings)?
+            };
+            match prepared {
+                PreparedTextIngest::Ready(input) => core.with_db(|db| {
+                    let latest = db.load_settings();
+                    let item = commit_prepared_item(db, input, &latest)?;
+                    let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
+                    build_snapshot(db, Some(item.id), Some(msg), false, toast)
+                }),
+                PreparedTextIngest::PartialPart {
+                    name,
+                    received,
+                    total,
+                } => core.with_db(|db| {
+                    build_snapshot(
                         db,
                         None,
-                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
+                        Some(format!(
+                            "已收到分片 {received}/{total} ({name})，请继续粘贴下一片"
+                        )),
                         false,
                         toast,
-                    ),
-                }
-            }
-            ClipboardPayload::Empty => {
-                build_snapshot(db, None, Some("剪贴板为空".to_string()), false, toast)
+                    )
+                }),
             }
         }
-    })
+        ClipboardPayload::Empty => unreachable!(),
+    }
 }
 
 pub fn ingest_clipboard_sync(core: &SharedCore, toast: bool) -> Result<SnapshotPayload, String> {
@@ -333,22 +354,26 @@ pub fn spawn_ingest_paths(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
-            let settings = db.load_settings();
-            let (item, skipped) = ingest_paths(db, &paths, &settings)?;
-            let msg = format!(
-                "已打包入库 {} ({} 文件 · {}){}",
-                item.title,
-                item.file_count,
-                format_bytes(item.raw_size),
-                if skipped > 0 {
-                    format!(" · 跳过 {skipped} 个不可读项")
-                } else {
-                    String::new()
-                }
-            );
-            build_snapshot(db, Some(item.id), Some(msg), false, true)
-        });
+        let res = (|| -> Result<SnapshotPayload, String> {
+            let settings = core.with_db(|db| Ok(db.load_settings()))?;
+            let (input, skipped) = prepare_paths_ingest(&paths, &settings)?;
+            core.with_db(|db| {
+                let latest = db.load_settings();
+                let item = commit_prepared_item(db, input, &latest)?;
+                let msg = format!(
+                    "已打包入库 {} ({} 文件 · {}){}",
+                    item.title,
+                    item.file_count,
+                    format_bytes(item.raw_size),
+                    if skipped > 0 {
+                        format!(" · 跳过 {skipped} 个不可读项")
+                    } else {
+                        String::new()
+                    }
+                );
+                build_snapshot(db, Some(item.id), Some(msg), false, true)
+            })
+        })();
         match res {
             Ok(snap) => send_event(
                 &tx,
@@ -380,12 +405,13 @@ pub fn spawn_export_ai(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<ExportOutcome, String> {
-            let payload = core.with_db(|db| {
+            let (loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
                 let settings = db.load_settings();
                 let mut targets = Vec::with_capacity(item_ids.len());
                 for id in &item_ids {
                     if let Some(meta) = db.get_item_meta(id)? {
-                        targets.push(meta);
+                        let raw_bytes = db.get_item_bytes(&meta.id)?;
+                        targets.push(LoadedRelayItem { meta, raw_bytes });
                     }
                 }
                 if targets.is_empty() {
@@ -396,8 +422,10 @@ pub fn spawn_export_ai(
                 } else {
                     settings.chunk_size_mb.saturating_mul(1024 * 1024)
                 };
-                build_outbound_payload(db, &targets, chunk_bytes)
+                Ok((targets, chunk_bytes, settings.max_archive_mb))
             })?;
+            let payload =
+                build_outbound_payload_from_loaded(loaded_items, chunk_bytes, max_archive_mb)?;
             let total = payload.parts.len();
             let (first_len, first_chars, parts_for_ui) = if total <= 1 {
                 let first = payload.parts.into_iter().next().unwrap_or_default();
@@ -516,49 +544,54 @@ pub fn spawn_copy_native(
             Text(String, String),
         }
         let res = (|| -> Result<String, String> {
-            let data = core.with_db(|db| {
+            let (item, raw_bytes, settings) = core.with_db(|db| {
                 let item = db
                     .get_item_meta(&item_id)?
                     .ok_or_else(|| "条目不存在".to_string())?;
-                match item.kind {
-                    ItemKind::Image => {
-                        let bytes = db.get_item_bytes(&item.id)?;
-                        Ok(NativeData::Image(
-                            bytes,
-                            format!("已按原生位图复制 {}", item.title),
-                        ))
-                    }
-                    ItemKind::Text => {
-                        let bytes = db.get_item_bytes(&item.id)?;
-                        let s = String::from_utf8_lossy(&bytes).into_owned();
-                        Ok(NativeData::Text(
-                            s,
-                            format!("已按纯文本复制 {}", item.title),
-                        ))
-                    }
-                    _ => {
-                        let settings = db.load_settings();
-                        let chunk = if settings.chunk_size_mb == 0 {
-                            0
-                        } else {
-                            settings.chunk_size_mb * 1024 * 1024
-                        };
-                        let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
-                        if payload.parts.len() > 1 {
-                            return Err(format!(
-                                "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
-                                item.title,
-                                payload.parts.len()
-                            ));
-                        }
-                        let first = payload.parts.first().cloned().unwrap_or_default();
-                        Ok(NativeData::Text(
-                            first,
-                            format!("已复制 {} 的传输信封到剪贴板", item.title),
-                        ))
-                    }
-                }
+                let raw_bytes = db.get_item_bytes(&item.id)?;
+                let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+                    None
+                } else {
+                    Some(db.load_settings())
+                };
+                Ok((item, raw_bytes, settings))
             })?;
+            let data = match item.kind {
+                ItemKind::Image => NativeData::Image(
+                    raw_bytes,
+                    format!("已按原生位图复制 {}", item.title),
+                ),
+                ItemKind::Text => {
+                    let s = String::from_utf8_lossy(&raw_bytes).into_owned();
+                    NativeData::Text(s, format!("已按纯文本复制 {}", item.title))
+                }
+                _ => {
+                    let settings = settings.unwrap_or_default();
+                    let chunk = if settings.chunk_size_mb == 0 {
+                        0
+                    } else {
+                        settings.chunk_size_mb.saturating_mul(1024 * 1024)
+                    };
+                    let title = item.title.clone();
+                    let payload = build_outbound_payload_from_loaded(
+                        vec![LoadedRelayItem {
+                            meta: item,
+                            raw_bytes,
+                        }],
+                        chunk,
+                        settings.max_archive_mb,
+                    )?;
+                    if payload.parts.len() > 1 {
+                        return Err(format!(
+                            "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
+                            title,
+                            payload.parts.len()
+                        ));
+                    }
+                    let first = payload.parts.first().cloned().unwrap_or_default();
+                    NativeData::Text(first, format!("已复制 {} 的传输信封到剪贴板", title))
+                }
+            };
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             match data {
                 NativeData::Image(bytes, status) => {
@@ -606,13 +639,17 @@ pub fn spawn_save_item(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
-            let item = db
-                .get_item_meta(&item_id)?
-                .ok_or_else(|| "条目不存在".to_string())?;
-            let len = save_item_to_disk(db, &item, &target)?;
+        let res = (|| -> Result<String, String> {
+            let (item, raw_bytes) = core.with_db(|db| {
+                let item = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "条目不存在".to_string())?;
+                let raw_bytes = db.get_item_bytes(&item.id)?;
+                Ok((item, raw_bytes))
+            })?;
+            let len = save_item_bytes_to_disk(&item, raw_bytes, &target)?;
             Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
-        });
+        })();
         match res {
             Ok(msg) => send_event(
                 &tx,
@@ -647,11 +684,15 @@ pub fn spawn_load_preview(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
-            let item = db
-                .get_item_meta(&item_id)?
-                .ok_or_else(|| "条目不存在".to_string())?;
-            let loaded = load_entry_preview(db, &item, &entry_path)?;
+        let res = (|| -> Result<PreviewLoaded, String> {
+            let (item, raw_bytes) = core.with_db(|db| {
+                let item = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "条目不存在".to_string())?;
+                let raw_bytes = db.get_item_bytes(&item.id)?;
+                Ok((item, raw_bytes))
+            })?;
+            let loaded = load_entry_preview_from_bytes(&item, raw_bytes, &entry_path)?;
             if loaded.is_image {
                 let decoded = decode_bitmap_from_bytes(&loaded.bytes);
                 let (bitmap, image_dims) = match decoded {
@@ -709,7 +750,7 @@ pub fn spawn_load_preview(
                 lang: loaded.lang,
                 truncated,
             })
-        });
+        })();
         match res {
             Ok(preview) => send_event(&tx, &waker, AppEvent::Preview(preview)),
             Err(err) => send_event(
@@ -882,4 +923,140 @@ pub fn toggle_dir_unchecked(
         }
     }
     set.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use relay_core::ingest::encode_rgba_to_png;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    #[test]
+    fn worker_ingest_save_preview_run_off_lock_and_handle_stale_items() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("worker_test.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        // Seed an initial text item to pin concurrently
+        let initial_snap = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text("initial note".to_string()),
+            false,
+        )
+        .expect("seed text");
+        let initial_id = initial_snap.select_id.expect("initial id");
+
+        // Build a multi-file folder including a small PNG
+        let folder = tmp.path().join("proj");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        let mut rgba = Vec::with_capacity(16 * 16 * 4);
+        for _ in 0..(16 * 16) {
+            rgba.extend_from_slice(&[10, 120, 220, 255]);
+        }
+        let png = encode_rgba_to_png(16, 16, rgba).expect("png");
+        std::fs::write(folder.join("logo.png"), &png).unwrap();
+        for i in 0..8 {
+            let body = format!("// file {i}\n{}", "const x = 123456789;\n".repeat(4000));
+            std::fs::write(folder.join(format!("src/f_{i}.ts")), body).unwrap();
+        }
+
+        // Spawn heavy folder ingest and run fast pin updates concurrently
+        let (tx, rx) = mpsc::channel();
+        spawn_ingest_paths(Arc::clone(&core), vec![folder], tx.clone(), None);
+
+        let mut concurrent_pins = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ingested_id = loop {
+            if let Ok(ev) = rx.try_recv() {
+                match ev {
+                    AppEvent::Snapshot { payload, .. } => {
+                        break payload.select_id.expect("ingested item id");
+                    }
+                    AppEvent::Message { text, is_error, .. } if is_error => {
+                        panic!("spawn_ingest_paths failed: {text}");
+                    }
+                    _ => {}
+                }
+            }
+            core.with_db(|db| db.set_pinned(&initial_id, concurrent_pins % 2 == 0))
+                .expect("concurrent pin");
+            concurrent_pins += 1;
+            assert!(Instant::now() < deadline, "timed out waiting for ingest");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert!(concurrent_pins > 0);
+
+        // Save ingested archive to disk off-lock
+        let save_target = tmp.path().join("saved.zip");
+        spawn_save_item(
+            Arc::clone(&core),
+            ingested_id.clone(),
+            save_target.clone(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("save event") {
+            AppEvent::Message { is_error, .. } => assert!(!is_error),
+            _ => panic!("expected Message event from spawn_save_item"),
+        }
+        assert!(save_target.exists());
+
+        // Load image preview off-lock (including decode_bitmap_from_bytes)
+        spawn_load_preview(
+            Arc::clone(&core),
+            1,
+            ingested_id.clone(),
+            "proj/logo.png".to_string(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("preview event") {
+            AppEvent::Preview(p) => {
+                assert!(p.is_image);
+                assert_eq!(p.image_dims, Some((16, 16)));
+                assert!(p.bitmap.is_some());
+            }
+            AppEvent::Message { text, .. } => panic!("preview failed: {text}"),
+            _ => panic!("expected Preview event"),
+        }
+
+        // Delete item and verify stale-item race returns missing-item error cleanly
+        core.with_db(|db| db.delete_item(&ingested_id))
+            .expect("delete item");
+        spawn_save_item(
+            Arc::clone(&core),
+            ingested_id.clone(),
+            tmp.path().join("stale.zip"),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("stale save") {
+            AppEvent::Message { text, is_error, .. } => {
+                assert!(is_error);
+                assert!(text.contains("条目不存在"), "unexpected error: {text}");
+            }
+            _ => panic!("expected error Message for stale save"),
+        }
+
+        spawn_load_preview(
+            Arc::clone(&core),
+            2,
+            ingested_id,
+            "proj/logo.png".to_string(),
+            tx,
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stale preview")
+        {
+            AppEvent::Message { text, is_error, .. } => {
+                assert!(is_error);
+                assert!(text.contains("条目不存在"), "unexpected error: {text}");
+            }
+            _ => panic!("expected error Message for stale preview"),
+        }
+    }
 }

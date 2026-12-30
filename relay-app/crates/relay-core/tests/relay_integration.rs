@@ -557,3 +557,272 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     assert!(progress.complete);
     assert_eq!(progress.zip_bytes.as_deref(), Some(big_bytes.as_slice()));
 }
+
+#[test]
+fn two_phase_prepare_commit_and_read_process_helpers_preserve_behavior() {
+    use relay_core::ingest::{
+        build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
+        prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest,
+        save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let proj = tmp.path().join("split-demo");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/lib.rs"), "pub fn answer() -> u32 { 42 }\n").unwrap();
+    std::fs::write(proj.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(proj.join("icon.png"), sample_png_bytes()).unwrap();
+
+    let db_file = tmp.path().join("split.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let settings = RelaySettings::default();
+
+    // 1. Two-phase paths ingest
+    let (prepared_dir, skipped) = prepare_paths_ingest(&[proj], &settings).expect("prepare paths");
+    assert_eq!(skipped, 0);
+    let dir_item = commit_prepared_item(&mut db, prepared_dir, &settings).expect("commit paths");
+    assert_eq!(dir_item.kind, ItemKind::Archive);
+    assert!(dir_item.unchecked_paths.contains(&"split-demo/.env".to_string()));
+
+    // 2. Two-phase clipboard image ingest
+    let prepared_img =
+        prepare_clipboard_image_ingest(4, 4, vec![200; 64], &settings).expect("prepare img");
+    let img_item = commit_prepared_item(&mut db, prepared_img, &settings).expect("commit img");
+    assert_eq!(img_item.kind, ItemKind::Image);
+
+    // 3. Read-then-process outbound payload
+    let dir_bytes = db.get_item_bytes(&dir_item.id).expect("read dir bytes");
+    let outbound = build_outbound_payload_from_loaded(
+        vec![LoadedRelayItem {
+            meta: dir_item.clone(),
+            raw_bytes: dir_bytes.clone(),
+        }],
+        64 * 1024,
+        settings.max_archive_mb,
+    )
+    .expect("build outbound from loaded");
+    assert!(!outbound.is_plain_text);
+    assert_eq!(outbound.file_count, 2); // .env excluded
+
+    // 4. Two-phase multi-part text reassembly
+    let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
+    let big_payload: Vec<u8> = (0..(150 * 1024))
+        .map(|_| {
+            prng ^= prng << 13;
+            prng ^= prng >> 7;
+            prng ^= prng << 17;
+            (prng & 0xff) as u8
+        })
+        .collect();
+    let (big_zip, _) = build_zip_from_entries(&[ZipBuildEntry {
+        relative_path: "blob.bin".to_string(),
+        bytes: big_payload,
+    }])
+    .unwrap();
+    let parts = encode_archive_parts(&big_zip, "parts.zip", Some(1), Some(1), 64 * 1024);
+    assert!(parts.len() >= 2);
+    let mut ra = ArchiveReassembler::default();
+    let first = prepare_text_ingest(&mut ra, parts[0].clone(), &settings).expect("part 1");
+    assert!(matches!(first, PreparedTextIngest::PartialPart { .. }));
+    let mut final_input = None;
+    for part in &parts[1..] {
+        match prepare_text_ingest(&mut ra, part.clone(), &settings).expect("next part") {
+            PreparedTextIngest::PartialPart { .. } => {}
+            PreparedTextIngest::Ready(input) => final_input = Some(input),
+        }
+    }
+    let reassembled_item =
+        commit_prepared_item(&mut db, final_input.expect("completed reassembly"), &settings)
+            .expect("commit reassembled");
+    assert_eq!(reassembled_item.title, "parts.zip");
+
+    // 5. Read-then-process save to disk & preview
+    let save_path = tmp.path().join("out.zip");
+    let written = save_item_bytes_to_disk(&dir_item, dir_bytes.clone(), &save_path)
+        .expect("save bytes to disk");
+    assert!(written > 0);
+    let saved_entries = extract_all_zip_entries(&std::fs::read(&save_path).unwrap()).unwrap();
+    assert!(!saved_entries.iter().any(|e| e.relative_path.ends_with(".env")));
+
+    let text_preview =
+        load_entry_preview_from_bytes(&dir_item, dir_bytes.clone(), "split-demo/src/lib.rs")
+            .expect("preview text");
+    assert!(!text_preview.is_image && !text_preview.is_binary);
+    assert!(String::from_utf8_lossy(&text_preview.bytes).contains("answer"));
+
+    let img_preview =
+        load_entry_preview_from_bytes(&dir_item, dir_bytes, "split-demo/icon.png")
+            .expect("preview image");
+    assert!(img_preview.is_image);
+}
+
+#[test]
+fn concurrency_and_mutex_hold_time_benchmark_for_split_ingest_and_export() {
+    use relay_core::ingest::{
+        build_outbound_payload_from_loaded, commit_prepared_item, prepare_paths_ingest,
+        LoadedRelayItem,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let big_dir = tmp.path().join("large-workspace");
+    std::fs::create_dir_all(big_dir.join("src")).unwrap();
+
+    // Generate ~6 MB of varied source files so ZIP compression + Base64 export does real CPU work
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for f in 0..24 {
+        let mut content = String::with_capacity(260 * 1024);
+        for line in 0..3200 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            content.push_str(&format!(
+                "export const v_{f}_{line} = \"{:016x}_{:016x}\";\n",
+                state,
+                state.rotate_left(19)
+            ));
+        }
+        std::fs::write(big_dir.join(format!("src/module_{f:02}.ts")), content).unwrap();
+    }
+
+    let settings = RelaySettings::default();
+
+    // --- BEFORE (single-phase: full ingest & export inside DB mutex) ---
+    let db_before_path = tmp.path().join("before.db");
+    let db_before = Arc::new(Mutex::new(Some(
+        RelayDb::open_path(&db_before_path).expect("open before db"),
+    )));
+
+    let t_before_ingest = Instant::now();
+    let before_item = {
+        let mut guard = db_before.lock().unwrap();
+        let db = guard.as_mut().unwrap();
+        let s = db.load_settings();
+        let (item, _) = ingest_paths(db, &[big_dir.clone()], &s).expect("before ingest");
+        item
+    };
+    let before_ingest_hold = t_before_ingest.elapsed();
+
+    let t_before_export = Instant::now();
+    let _before_outbound = {
+        let mut guard = db_before.lock().unwrap();
+        let db = guard.as_mut().unwrap();
+        let meta = db.get_item_meta(&before_item.id).unwrap().unwrap();
+        build_outbound_payload(db, &[meta], 6 * 1024 * 1024).expect("before export")
+    };
+    let before_export_hold = t_before_export.elapsed();
+
+    // --- AFTER (two-phase: prepare/encode off-lock, SQLite only under DB mutex) ---
+    let db_after_path = tmp.path().join("after.db");
+    let db_after = Arc::new(Mutex::new(Some(
+        RelayDb::open_path(&db_after_path).expect("open after db"),
+    )));
+
+    // Seed an existing item that a concurrent UI thread will repeatedly pin/unpin
+    let existing_id = {
+        let mut guard = db_after.lock().unwrap();
+        let db = guard.as_mut().unwrap();
+        let mut ra = ArchiveReassembler::default();
+        match ingest_text(db, &mut ra, "existing item".to_string(), &settings).unwrap() {
+            TextIngestOutcome::Stored(it) => it.id,
+            _ => panic!("expected stored"),
+        }
+    };
+
+    let done = Arc::new(AtomicBool::new(false));
+    let fast_ops_completed = Arc::new(AtomicUsize::new(0));
+    let max_fast_op_wait = Arc::new(Mutex::new(Duration::ZERO));
+
+    let db_ui = Arc::clone(&db_after);
+    let done_ui = Arc::clone(&done);
+    let fast_ops_ui = Arc::clone(&fast_ops_completed);
+    let max_wait_ui = Arc::clone(&max_fast_op_wait);
+    let pin_id = existing_id.clone();
+
+    let ui_thread = std::thread::spawn(move || {
+        let mut pinned = false;
+        while !done_ui.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            {
+                let mut guard = db_ui.lock().unwrap();
+                let db = guard.as_mut().unwrap();
+                pinned = !pinned;
+                db.set_pinned(&pin_id, pinned).unwrap();
+            }
+            let elapsed = t0.elapsed();
+            let mut max_w = max_wait_ui.lock().unwrap();
+            if elapsed > *max_w {
+                *max_w = elapsed;
+            }
+            fast_ops_ui.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+
+    // Two-phase ingest
+    let t_load_s = Instant::now();
+    let loaded_settings = {
+        let mut guard = db_after.lock().unwrap();
+        guard.as_mut().unwrap().load_settings()
+    };
+    let mut after_ingest_hold = t_load_s.elapsed();
+
+    let (prepared_input, _) =
+        prepare_paths_ingest(&[big_dir.clone()], &loaded_settings).expect("after prepare");
+
+    let t_commit = Instant::now();
+    let after_item = {
+        let mut guard = db_after.lock().unwrap();
+        let db = guard.as_mut().unwrap();
+        let latest = db.load_settings();
+        commit_prepared_item(db, prepared_input, &latest).expect("after commit")
+    };
+    after_ingest_hold += t_commit.elapsed();
+
+    // Two-phase export
+    let t_read_export = Instant::now();
+    let (loaded_item, max_archive_mb) = {
+        let mut guard = db_after.lock().unwrap();
+        let db = guard.as_mut().unwrap();
+        let s = db.load_settings();
+        let meta = db.get_item_meta(&after_item.id).unwrap().unwrap();
+        let raw_bytes = db.get_item_bytes(&meta.id).unwrap();
+        (LoadedRelayItem { meta, raw_bytes }, s.max_archive_mb)
+    };
+    let after_export_hold = t_read_export.elapsed();
+
+    let after_outbound =
+        build_outbound_payload_from_loaded(vec![loaded_item], 6 * 1024 * 1024, max_archive_mb)
+            .expect("after export");
+    assert_eq!(after_outbound.file_count, 24);
+
+    done.store(true, Ordering::Relaxed);
+    ui_thread.join().unwrap();
+
+    let ops = fast_ops_completed.load(Ordering::Relaxed);
+    let max_wait = *max_fast_op_wait.lock().unwrap();
+    println!(
+        "BENCHMARK mutex hold (ingest): before={before_ingest_hold:?}, after={after_ingest_hold:?}"
+    );
+    println!(
+        "BENCHMARK mutex hold (export): before={before_export_hold:?}, after={after_export_hold:?}"
+    );
+    println!(
+        "CONCURRENCY: {ops} fast UI pin ops completed during heavy ingest+export (max wait={max_wait:?})"
+    );
+
+    assert!(
+        ops >= 5,
+        "expected fast DB operations to proceed concurrently during heavy ingest+export, only got {ops}"
+    );
+    assert!(
+        after_ingest_hold < before_ingest_hold / 3,
+        "expected split ingest DB hold ({after_ingest_hold:?}) to be much smaller than single-phase ({before_ingest_hold:?})"
+    );
+    assert!(
+        after_export_hold < before_export_hold / 3,
+        "expected split export DB hold ({after_export_hold:?}) to be much smaller than single-phase ({before_export_hold:?})"
+    );
+}
