@@ -1,7 +1,6 @@
 package com.symudo.blockclip
 
 import com.intellij.notification.NotificationAction
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -40,7 +39,7 @@ class CopyStackAction : AnAction(), DumbAware {
             val stackService = ClipStackService.getInstance(project)
 
             if (stackService.count() == 0) {
-                notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
+                BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
                 return
             }
 
@@ -63,7 +62,7 @@ class CopyStackAction : AnAction(), DumbAware {
                             } else {
                                 BlockClipBundle.message("notification.stack.no.readable")
                             }
-                            notify(project, warnMsg, NotificationType.WARNING)
+                            BlockClipActionSupport.notify(project, warnMsg, NotificationType.WARNING)
                             return
                         }
 
@@ -79,21 +78,23 @@ class CopyStackAction : AnAction(), DumbAware {
                         }
 
                         val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
-                        val notification = NotificationGroupManager.getInstance()
-                            .getNotificationGroup("BlockClip Notification")
-                            .createNotification(message, type)
-
-                        notification.addAction(
+                        BlockClipActionSupport.notify(
+                            project,
+                            message,
+                            type,
                             NotificationAction.createSimpleExpiring(BlockClipBundle.message("action.ClearStack.short.text")) {
                                 if (project.isDisposed) return@createSimpleExpiring
                                 stackService.clear()
-                                notify(project, BlockClipBundle.message("notification.stack.cleared"), NotificationType.INFORMATION)
+                                BlockClipActionSupport.notify(
+                                    project,
+                                    BlockClipBundle.message("notification.stack.cleared"),
+                                    NotificationType.INFORMATION
+                                )
                             }
                         )
-                        notification.notify(project)
                     } catch (ex: Exception) {
                         if (ex is ProcessCanceledException) throw ex
-                        notify(
+                        BlockClipActionSupport.notify(
                             project,
                             BlockClipBundle.message("notification.error.file", ex.message ?: "Unknown error"),
                             NotificationType.ERROR
@@ -101,14 +102,6 @@ class CopyStackAction : AnAction(), DumbAware {
                     }
                 }
             })
-        }
-
-        private fun notify(project: Project?, content: String, type: NotificationType) {
-            if (project != null && project.isDisposed) return
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("BlockClip Notification")
-                .createNotification(content, type)
-                .notify(project)
         }
     }
 }

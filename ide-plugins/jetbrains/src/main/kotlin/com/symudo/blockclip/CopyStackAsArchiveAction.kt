@@ -33,7 +33,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
         val stackService = ClipStackService.getInstance(project)
         val items = stackService.getItems()
         if (items.isEmpty()) {
-            CopyAsArchiveAction.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
+            BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
             return
         }
 
@@ -69,7 +69,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                             val remaining = if (enforceLimit) (rawScanLimit - effectiveRunning).coerceAtLeast(0L) else Long.MAX_VALUE
                             val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file, remaining)
                             if (bytes === CopyAsArchiveAction.SIZE_LIMIT_EXCEEDED) {
-                                CopyAsArchiveAction.notify(
+                                BlockClipActionSupport.notify(
                                     project,
                                     BlockClipBundle.message("notification.error.too.large", maxSizeMB),
                                     NotificationType.WARNING
@@ -81,7 +81,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                             wholeFiles[rel] = bytes
                         }
                         if (enforceLimit && runningBytes > rawScanLimit) {
-                            CopyAsArchiveAction.notify(
+                            BlockClipActionSupport.notify(
                                 project,
                                 BlockClipBundle.message("notification.error.too.large", maxSizeMB),
                                 NotificationType.WARNING
@@ -101,7 +101,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                     }
 
                     if (entries.isEmpty()) {
-                        CopyAsArchiveAction.notify(
+                        BlockClipActionSupport.notify(
                             project,
                             BlockClipBundle.message("notification.stack.no.readable"),
                             NotificationType.WARNING
@@ -113,7 +113,7 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                         indicator.checkCanceled()
                     }
                     if (enforceLimit && output.zipBytes.size.toLong() > maxArchiveBytes) {
-                        CopyAsArchiveAction.notify(
+                        BlockClipActionSupport.notify(
                             project,
                             BlockClipBundle.message("notification.error.too.large", maxSizeMB),
                             NotificationType.WARNING
@@ -124,14 +124,14 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
 
                     val mediaSuffix = if (output.mediaCount > 0) " (含 ${output.mediaCount} 媒体/非文本)" else ""
-                    CopyAsArchiveAction.notify(
+                    BlockClipActionSupport.notify(
                         project,
                         "✅ 已复制暂存栈完整归档 ${output.archiveName}：${output.fileCount} 文件$mediaSuffix · ZIP ${ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())}",
                         NotificationType.INFORMATION
                     )
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) throw ex
-                    CopyAsArchiveAction.notify(
+                    BlockClipActionSupport.notify(
                         project,
                         "ClipRelay 暂存栈打包失败: ${ex.message ?: "Unknown error"}",
                         NotificationType.ERROR

@@ -14,7 +14,7 @@ use relay_core::protocol::{
 use relay_core::storage::{
     ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
-use std::collections::HashSet;
+use relay_ui_common::decode_bitmap_from_bytes;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
@@ -147,26 +147,6 @@ pub enum AppEvent {
         seq: u64,
         error: String,
     },
-}
-
-pub fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<(Bitmap, (u32, u32))> {
-    if let Ok(bmp) = Bitmap::from_png(bytes) {
-        let sz = bmp.size();
-        return Some((bmp, sz));
-    }
-    if let Ok(bmp) = Bitmap::from_jpeg(bytes) {
-        let sz = bmp.size();
-        return Some((bmp, sz));
-    }
-    if let Ok(bmp) = Bitmap::from_webp(bytes) {
-        let sz = bmp.size();
-        return Some((bmp, sz));
-    }
-    let decoded = image::load_from_memory(bytes).ok()?;
-    let rgba = decoded.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    let bmp = Bitmap::from_rgba(w, h, rgba.into_raw())?;
-    Some((bmp, (w, h)))
 }
 
 fn build_snapshot(
@@ -1088,28 +1068,6 @@ pub fn persist_unchecked_async(
             ),
         }
     });
-}
-
-pub fn toggle_dir_unchecked(
-    manifest: &[relay_core::protocol::ArchiveEntryMeta],
-    current: &[String],
-    dir_path: &str,
-    check_all: bool,
-    filter: &str,
-) -> Vec<String> {
-    let prefix = format!("{dir_path}/");
-    let tf = filter.trim().to_lowercase();
-    let mut set: HashSet<String> = current.iter().cloned().collect();
-    for m in manifest {
-        if m.path.starts_with(&prefix) && (tf.is_empty() || m.path.to_lowercase().contains(&tf)) {
-            if check_all {
-                set.remove(&m.path);
-            } else {
-                set.insert(m.path.clone());
-            }
-        }
-    }
-    set.into_iter().collect()
 }
 
 #[cfg(test)]

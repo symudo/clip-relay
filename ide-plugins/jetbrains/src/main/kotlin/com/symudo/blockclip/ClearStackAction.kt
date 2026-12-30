@@ -1,6 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -28,19 +27,19 @@ class ClearStackAction : AnAction(), DumbAware {
         fun executeClearStack(project: Project) {
             val stackService = ClipStackService.getInstance(project)
             if (stackService.count() == 0) {
-                notify(project, BlockClipBundle.message("notification.stack.already.empty"), NotificationType.INFORMATION)
+                BlockClipActionSupport.notify(
+                    project,
+                    BlockClipBundle.message("notification.stack.already.empty"),
+                    NotificationType.INFORMATION
+                )
                 return
             }
             stackService.clear()
-            notify(project, BlockClipBundle.message("notification.stack.cleared"), NotificationType.INFORMATION)
-        }
-
-        private fun notify(project: Project?, content: String, type: NotificationType) {
-            if (project != null && project.isDisposed) return
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("BlockClip Notification")
-                .createNotification(content, type)
-                .notify(project)
+            BlockClipActionSupport.notify(
+                project,
+                BlockClipBundle.message("notification.stack.cleared"),
+                NotificationType.INFORMATION
+            )
         }
     }
 }

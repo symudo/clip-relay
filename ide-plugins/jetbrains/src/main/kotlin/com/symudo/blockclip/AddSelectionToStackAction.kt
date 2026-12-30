@@ -1,12 +1,9 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
-import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.DumbAware
@@ -20,27 +17,18 @@ class AddSelectionToStackAction : AnAction(), DumbAware {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     override fun update(e: AnActionEvent) {
-        val editor = getSelectionEditor(e)
+        val editor = BlockClipActionSupport.getSelectionEditor(e)
         e.presentation.isEnabledAndVisible = editor != null
         e.presentation.text = BlockClipBundle.message("action.AddToStack.selection.text")
     }
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        val editor = getSelectionEditor(e) ?: return
+        val editor = BlockClipActionSupport.getSelectionEditor(e) ?: return
         addEditorSelectionToStack(project, editor)
     }
 
     companion object {
-        fun getSelectionEditor(e: AnActionEvent): Editor? {
-            if (e.place == ActionPlaces.PROJECT_VIEW_POPUP || e.place == ActionPlaces.EDITOR_TAB_POPUP) {
-                return null
-            }
-            val editor = e.getData(CommonDataKeys.EDITOR) ?: return null
-            if (editor.isDisposed) return null
-            return if (editor.selectionModel.hasSelection()) editor else null
-        }
-
         fun addEditorSelectionToStack(project: Project, editor: Editor): Boolean {
             if (project.isDisposed || editor.isDisposed) return false
             val selectionModel = editor.selectionModel
@@ -68,13 +56,11 @@ class AddSelectionToStackAction : AnAction(), DumbAware {
                     previewText = preview
                 )
             )
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("BlockClip Notification")
-                .createNotification(
-                    BlockClipBundle.message("notification.stack.added.snippet", lineRange, stackService.count()),
-                    NotificationType.INFORMATION
-                )
-                .notify(project)
+            BlockClipActionSupport.notify(
+                project,
+                BlockClipBundle.message("notification.stack.added.snippet", lineRange, stackService.count()),
+                NotificationType.INFORMATION
+            )
             return true
         }
     }

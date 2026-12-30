@@ -31,7 +31,6 @@ import {
   saveSiteStrategy
 } from '../browser-extension/src/shared/settings'
 import {
-  ArchivePartReassembler,
   decodeSinglePartArchive,
   encodeArchiveParts,
   MAX_PENDING_TRANSFERS,
@@ -119,45 +118,6 @@ describe('CR-ARCHIVE-V1 Protocol & Dual-Mode Restoration', () => {
     assert.deepEqual(hybridRestore.attachments[1].bytes, pngBytes)
     assert.equal(hybridRestore.attachments[2].fileName, 'spec.pdf')
     assert.equal(hybridRestore.attachments[2].mimeType, 'application/pdf')
-  })
-
-  it('splits large archives into multiple parts, reassembles out-of-order, and rejects tampered data', async () => {
-    // 180 KB incompressible pseudo-random bytes -> 3 parts at 64 KB chunk size
-    const raw = new Uint8Array(180 * 1024)
-    let state = 0x12345678
-    for (let i = 0; i < raw.length; i++) {
-      state = (Math.imul(state, 1664525) + 1013904223) >>> 0
-      raw[i] = state >>> 24
-    }
-
-    const { parts } = await encodeArchiveParts(raw, {
-      name: 'large.zip',
-      partRawBytes: 64 * 1024
-    })
-    assert.equal(parts.length, 3)
-
-    const reassembler = new ArchivePartReassembler()
-    const p3 = await reassembler.pushText(parts[2])
-    assert.equal(p3.complete, false)
-    assert.deepEqual(p3.receivedParts, [3])
-
-    const p1 = await reassembler.pushText(parts[0])
-    assert.equal(p1.complete, false)
-    assert.deepEqual(p1.receivedParts, [1, 3])
-
-    const p2 = await reassembler.pushText(parts[1])
-    assert.equal(p2.complete, true)
-    assert.ok(p2.zipBytes)
-    assert.equal(sha256HexSync(p2.zipBytes), sha256HexSync(raw))
-
-    // Tampered payload byte on final part must trigger SHA-256 mismatch rejection
-    const lines = parts[2].split('\n')
-    const flipChar = lines[2][0] === 'A' ? 'B' : 'A'
-    const tamperedPart3 = [lines[0], lines[1], `${flipChar}${lines[2].slice(1)}`, lines[3]].join('\n')
-    const badReassembler = new ArchivePartReassembler()
-    await badReassembler.pushText(parts[0])
-    await badReassembler.pushText(parts[1])
-    await assert.rejects(() => badReassembler.pushText(tamperedPart3), /SHA-256 mismatch/)
   })
 
   it('decodes cross-language golden CR-ARCHIVE-V1 vector produced by Rust relay-app byte-for-byte', async () => {
@@ -350,7 +310,7 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.equal(inferArchiveFileName(['a.ts'], '.md', 'foo.zip').fileName, 'foo.md')
   })
 
-  it('cancels dangling File: header on ordinary prose and returns most-recent pending reassembly', async () => {
+  it('cancels dangling File: header on ordinary prose and encodes unsplit archive when partRawBytes is 0', async () => {
     const proseLog = [
       'Error in File: config.yaml',
       'File: config.yaml',
@@ -373,18 +333,6 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     const zipA = await buildZipArchive([{ relativePath: 'a.bin', content: makeNoise(1, 140_000) }], {
       deflateRaw: nodeDeflate
     })
-    const zipB = await buildZipArchive([{ relativePath: 'b.bin', content: makeNoise(2, 140_000) }], {
-      deflateRaw: nodeDeflate
-    })
-    const partsA = await encodeArchiveParts(zipA.bytes, { name: 'alpha.zip', partRawBytes: 64 * 1024 })
-    const partsB = await encodeArchiveParts(zipB.bytes, { name: 'beta.zip', partRawBytes: 64 * 1024 })
-    assert.ok(partsA.parts.length >= 2 && partsB.parts.length >= 2)
-    const ra = new ArchivePartReassembler()
-    await ra.pushText(partsA.parts[0])
-    await new Promise((r) => setTimeout(r, 10))
-    await ra.pushText(partsB.parts[0])
-    const latest = ra.getPending()
-    assert.equal(latest?.name, 'beta.zip')
 
     // partRawBytes === 0 must emit a single unsplit part regardless of archive size
     const unsplit = await encodeArchiveParts(zipA.bytes, { name: 'unsplit.zip', partRawBytes: 0 })
@@ -1693,10 +1641,8 @@ describe('Background IndexedDB Multipart Reassembly & Unified Sidepanel', () => 
     assert.equal(backend.getPartCount(), 0)
   })
 
-  it('unifies sidepanel into Workbench, Local Library, and Settings tabs without duplicate controls or local reassemblers', () => {
+  it('unifies sidepanel into Workbench, Local Library, and Settings tabs without duplicate controls', () => {
     const html = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html'), 'utf8')
-    const contentTs = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/content/index.ts'), 'utf8')
-    const sidepanelTs = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts'), 'utf8')
 
     // Three top-level tabs: pack (Workbench), library (Local SQLite Reader), and settings
     const tabMatches = [...html.matchAll(/data-tab="([^"]+)"/g)].map((m) => m[1])
@@ -1733,9 +1679,5 @@ describe('Background IndexedDB Multipart Reassembly & Unified Sidepanel', () => 
     ]) {
       assert.ok(html.includes(`id="${requiredId}"`), `Expected #${requiredId} to exist in sidepanel HTML`)
     }
-
-    // No local ArchivePartReassembler in content script or sidepanel
-    assert.equal(contentTs.includes('ArchivePartReassembler'), false)
-    assert.equal(sidepanelTs.includes('ArchivePartReassembler'), false)
   })
 })

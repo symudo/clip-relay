@@ -1,0 +1,16 @@
+[package]
+name = "relay-ui-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared archive tree, time formatting, locale, and bitmap decoding helpers for ClipRelay desktop apps"
+
+[lib]
+name = "relay_ui_common"
+path = "src/lib.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+cpui = { version = "0.4.3", features = ["jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+relay-core = { path = "../relay-core" }
