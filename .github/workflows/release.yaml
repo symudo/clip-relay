@@ -6,7 +6,11 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-ts-ide:
@@ -14,11 +18,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10.14.0
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
           cache: "pnpm"
@@ -46,7 +50,7 @@ jobs:
           ' "$TAG_VER"
       - run: pnpm run lint && pnpm run typecheck && pnpm run test:ts && pnpm run build:all -- --production
       - run: cd ide-plugins/vscode && ../../node_modules/.bin/vsce package --no-dependencies
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: "temurin"
           java-version: "21"
@@ -62,7 +66,7 @@ jobs:
           (cd browser-extension/dist/firefox && zip -qr ../../../dist-release/clip-relay-firefox-extension.zip .)
           cp ide-plugins/vscode/*.vsix dist-release/
           cp ide-plugins/jetbrains/build/distributions/*.zip dist-release/
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-ts-ide
           path: dist-release/*
@@ -72,14 +76,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: "relay-app -> target"
       - run: cargo test --manifest-path relay-app/Cargo.toml --workspace
       - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-rust-win
           path: relay-app/target/release/clip-relay.exe
@@ -89,12 +93,16 @@ jobs:
     needs: [build-ts-ide, build-rust-win]
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-ts-ide
           path: assets
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-rust-win
           path: assets
@@ -125,44 +133,34 @@ jobs:
           (cd "$BUNDLE" && zip -qr "../assets/clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip" .)
           (cd assets && sha256sum * > SHA256SUMS.txt)
           ls -lh assets/
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "assets/*"
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          cat <<'EOF' > release-notes.md
-          ## ClipRelay ${GITHUB_REF_NAME}
-
-          全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + CPUI 主力版 & Tauri v2 备选版双单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。
-
-          ### 本次版本亮点
-
-          #### 1. 浏览器扩展：ZIP/页面注入根治、macOS 分组风格 UI 与单附件语义拆分
-          - **根治「选 ZIP 仍按 MD 粘贴」与「不能访问页面内容」**：为 Chrome/Firefox MV3 清单补齐 `host_permissions` 支持任意 AI 网页动态脚本注入；站点投递策略缓存拆至独立存储键，侧边栏改配置后主动广播至已打开页面，并自动解绑扩展重载后的失效旧监听。
-          - **全局「单附件体积上限 (MB)」与无损语义拆分**：新增单附件上限配置（默认 `0 = 不限`，提供 `不限 / 10 / 20 / 50 MB` 快捷档），严守无损底线、不做自动有损压缩——超限时 ZIP 模式按目录局部性装箱为多个独立可解压 `.zip`（含单超大文本切分及同名避碰），混合 Markdown 模式按完整文件/行边界拆分并完整保留目录树与伴生媒体映射，不可拆超大二进制给出清晰报错提示。
-          - **macOS System Settings 风格重构与丝滑主题过渡**：采用浅灰画布 + 1px 细边白色分组面板 + Apple 蓝色克制强调色，支持跟随系统 / 浅色 / 深色三档，集成 View Transitions 顶栏按钮圆形光波扩散与全局 Crossfade，消除侧边栏深色首帧闪烁与连点竞态。
-          - **投递可靠性提升**：批量 `input` 通道未确认回退顺序投递时跳过已失败的 `input` 防重复上传；右键菜单与快捷键出错时给出明确提示与红色徽标反馈。
-
-          #### 2. 桌面双端：命令行 `--quit` 优雅秒关、分片阈值放开与 shadcn Zinc 视觉精雕
-          - **原生命令行优雅退出**：新增跨进程命名事件引擎（`Local\ClipRelay_GracefulQuit_v1`），执行 `clip-relay.exe --quit`（兼容 `-q` / `--exit` / `--stop` / `quit` / `exit` / `stop` / `/quit`）即可通知所有运行中的 CPUI 与 WebView 实例落盘窗口几何、截断合并 SQLite WAL 并安全释放句柄退出，替代 `taskkill /f`。
-          - **放开自动分片上限与大归档零拷贝优化**：分片阈值放开至 `0–5000 MB`（设为 `0` 不分片直出）；Rust 端编解码改用原地预分配与单分片零拷贝取出，Tauri 版单分片导出免大包回传 IPC 防 WebView2 OOM。
-          - **shadcn/ui Zinc 双端视觉精雕**：同步精校 CPUI 与 WebView 版 Zinc 浅/暗中性色令牌、圆角体系（6 / 8 / 12px）与动效节奏，并统一双端 `theme_mode` 配置存储格式。
-
-          #### 3. 全仓发布前审计加固
-          - 修复 CPUI `--quit` 空闲唤醒竞态、首帧默认预览无 `Waker` 与 release 编译 `dead_code` 警告。
-          - 修复 Tauri 多分片复制失败漏判 `BUSY_ERROR_SENTINEL`、设置数值越界未回写及样式重复规则。
-          - 修复 JetBrains 插件文件大小格式化受系统 Locale 影响的问题（固定 `Locale.ROOT`）与 CI 说明文档缩进。
-
-          ### 附件说明
-          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 单文件桌面端 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）
-          - `clip-relay.exe`：Windows **CPUI 极致性能单文件版**（零 WebView2、零 GPU）
-          - `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包
-          - `clip-relay-vscode-${VER}.vsix`：VS Code 插件安装包
-          - `clip-relay-jetbrains-${VER}.zip`：JetBrains 全系列插件安装包
-          - `SHA256SUMS.txt`：全部发布附件的 SHA-256 校验和清单
-          EOF
-          sed -i "s/^          //; s/\${GITHUB_REF_NAME}/${GITHUB_REF_NAME}/g; s/\${VER}/${VER}/g" release-notes.md
-          gh release create "${GITHUB_REF_NAME}" assets/* \
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          {
+            printf '## ClipRelay %s\n\n' "${TAG}"
+            printf '全媒体高速剪贴板中转与 AI 网页无损还原套件（**Rust + CPUI 单文件 Windows 中转站 + Chrome/Firefox MV3 扩展 + VS Code / JetBrains 插件**）。\n\n'
+            printf '### 附件说明\n'
+            printf -- '- `clip-relay-%s-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 单文件桌面端 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）\n' "${TAG}"
+            printf -- '- `clip-relay.exe`：Windows **CPUI 极致性能单文件版**（零 WebView2、零 GPU）\n'
+            printf -- '- `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包\n'
+            printf -- '- `clip-relay-vscode-%s.vsix`：VS Code 插件安装包\n' "${VER}"
+            printf -- '- `clip-relay-jetbrains-%s.zip`：JetBrains 全系列插件安装包\n' "${VER}"
+            printf -- '- `SHA256SUMS.txt`：全部发布附件的 SHA-256 校验和清单\n\n'
+            printf '### 校验与来源验证\n'
+            printf '```bash\n'
+            printf 'sha256sum -c SHA256SUMS.txt\n'
+            printf 'gh attestation verify clip-relay.exe --repo %s\n' "${GITHUB_REPOSITORY}"
+            printf '```\n'
+          } > release-notes.md
+          gh release create "${TAG}" assets/* \
             -R "${GITHUB_REPOSITORY}" \
-            --title "ClipRelay ${GITHUB_REF_NAME}" \
-            --notes-file release-notes.md
+            --title "ClipRelay ${TAG}" \
+            --notes-file release-notes.md \
+            --generate-notes
