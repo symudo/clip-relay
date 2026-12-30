@@ -1,7 +1,7 @@
 plugins {
     id("java")
     kotlin("jvm") version "1.9.25"
-    id("org.jetbrains.intellij.platform") version "2.1.0"
+    id("org.jetbrains.intellij.platform") version "2.2.1"
 }
 
 group = "com.symudo"
@@ -18,7 +18,6 @@ repositories {
 dependencies {
     intellijPlatform {
         intellijIdeaCommunity("2024.1.4")
-        instrumentationTools()
     }
     testImplementation(platform("org.junit:junit-bom:5.10.2"))
     testImplementation("org.junit.jupiter:junit-jupiter")
