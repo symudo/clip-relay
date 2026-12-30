@@ -130,6 +130,58 @@ impl ReaderConfig {
         }
         relay_core::storage::default_db_path()
     }
+
+    pub fn validated_db_path(&self) -> Result<PathBuf, String> {
+        let path = self.resolved_db_path();
+        validate_local_db_path(&path)
+    }
+}
+
+/// 校验数据库路径必须为本机绝对路径，拒绝 UNC 网络路径、Windows 设备/扩展路径、相对路径及 `..` 遍历段。
+pub fn validate_local_db_path(path: &Path) -> Result<PathBuf, String> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("数据库路径不能为空".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("数据库路径包含非法空字符".to_string());
+    }
+
+    // Reject Windows UNC paths (\\server\share, //server/share), device paths (\\.\, //./),
+    // and verbatim/extended paths (\\?\, //?/), including mixed slash forms, on all platforms.
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+    {
+        return Err(format!("拒绝访问 UNC 或设备路径: {trimmed}"));
+    }
+
+    // Reject any `..` traversal segment in both platform-native components and backslash/slash splits.
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(format!("数据库路径不允许包含上级目录跳转 (..): {trimmed}"));
+        }
+        #[cfg(windows)]
+        if let std::path::Component::Prefix(prefix) = comp {
+            if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) {
+                return Err(format!("拒绝访问非本地磁盘前缀路径: {trimmed}"));
+            }
+        }
+    }
+    if trimmed
+        .split(|c| c == '/' || c == '\\')
+        .any(|seg| seg == "..")
+    {
+        return Err(format!("数据库路径不允许包含上级目录跳转 (..): {trimmed}"));
+    }
+
+    if !path.is_absolute() {
+        return Err(format!("数据库路径必须为本地绝对路径: {trimmed}"));
+    }
+
+    Ok(PathBuf::from(trimmed))
 }
 
 /// 解析用户输入的 Chrome/Edge 扩展 ID（支持逗号、分号、空格或换行分隔，兼容完整 chrome-extension:// URL）
@@ -173,5 +225,40 @@ mod tests {
         let loaded = ReaderConfig::load_from(&path);
         assert_eq!(loaded.theme_mode, "dark");
         assert_eq!(loaded.chrome_extension_ids, cfg.chrome_extension_ids);
+    }
+
+    #[test]
+    fn validates_local_db_paths_and_rejects_unc_device_relative_and_traversal() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let valid_path = tmp.path().join("relay.db");
+        assert_eq!(
+            validate_local_db_path(&valid_path).expect("valid local absolute path"),
+            valid_path
+        );
+
+        let rejected = [
+            "",
+            "   ",
+            "relay.db",
+            "./relay.db",
+            "../relay.db",
+            r"\\server\share\relay.db",
+            "//server/share/relay.db",
+            r"\/server\share\relay.db",
+            r"\\.\pipe\ClipRelay_Reader_v1",
+            r"\\?\C:\Users\alice\relay.db",
+            r"\\?\UNC\server\share\relay.db",
+            "//./pipe/foo",
+            "//?/C:/relay.db",
+            "/tmp/clip-relay/../other/relay.db",
+            r"C:\Users\alice\..\bob\relay.db",
+        ];
+
+        for bad in rejected {
+            assert!(
+                validate_local_db_path(Path::new(bad)).is_err(),
+                "expected path to be rejected: {bad:?}"
+            );
+        }
     }
 }
