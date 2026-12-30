@@ -101,11 +101,19 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "relay-app -> target"
+
+      - name: Check Rust Formatting (cargo fmt)
+        run: cargo fmt --manifest-path relay-app/Cargo.toml --all -- --check
+
+      - name: Lint Rust Workspace (cargo clippy)
+        run: cargo clippy --manifest-path relay-app/Cargo.toml --workspace --all-targets -- -D warnings
 
       - name: Run Rust Integration, Persistence, CPUI Offscreen & Cross-Language Golden Tests
         run: cargo test --manifest-path relay-app/Cargo.toml --workspace -- --nocapture

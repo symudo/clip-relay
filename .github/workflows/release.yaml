@@ -73,9 +73,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "relay-app -> target"
+      - run: cargo fmt --manifest-path relay-app/Cargo.toml --all -- --check
+      - run: cargo clippy --manifest-path relay-app/Cargo.toml --workspace --all-targets -- -D warnings
       - run: cargo test --manifest-path relay-app/Cargo.toml --workspace
       - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-webview
       - uses: actions/upload-artifact@v7

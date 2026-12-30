@@ -43,7 +43,13 @@ fn archive_envelope_single_and_multipart_roundtrip_with_integrity_checks() {
     assert_eq!(metas.iter().filter(|m| m.is_media).count(), 2);
 
     // Single-part roundtrip
-    let parts = encode_archive_parts(&zip_bytes, "demo_project.zip", Some(3), Some(2), 1024 * 1024);
+    let parts = encode_archive_parts(
+        &zip_bytes,
+        "demo_project.zip",
+        Some(3),
+        Some(2),
+        1024 * 1024,
+    );
     assert_eq!(parts.len(), 1);
     let (hdr, decoded) = decode_single_part_archive(&parts[0]).expect("decode single");
     assert_eq!(hdr.name, "demo_project.zip");
@@ -65,7 +71,11 @@ fn archive_envelope_single_and_multipart_roundtrip_with_integrity_checks() {
     }];
     let (big_zip, _) = build_zip_from_entries(&big_entries).expect("build big zip");
     let multi_parts = encode_archive_parts(&big_zip, "weights.zip", Some(1), Some(1), 64 * 1024);
-    assert!(multi_parts.len() >= 3, "expected >= 3 parts, got {}", multi_parts.len());
+    assert!(
+        multi_parts.len() >= 3,
+        "expected >= 3 parts, got {}",
+        multi_parts.len()
+    );
 
     let mut reassembler = ArchiveReassembler::default();
     // Feed out-of-order: part 2, part 3, then part 1!
@@ -97,7 +107,11 @@ fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
     std::fs::write(proj.join("ignored.log"), "should be ignored").unwrap();
     std::fs::write(proj.join("node_modules/pkg/index.js"), "ignored dep").unwrap();
     std::fs::write(proj.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
-    std::fs::write(proj.join("src/utils/math.ts"), "export const add = (a: number, b: number) => a + b;\n").unwrap();
+    std::fs::write(
+        proj.join("src/utils/math.ts"),
+        "export const add = (a: number, b: number) => a + b;\n",
+    )
+    .unwrap();
     std::fs::write(proj.join(".env.local"), "API_SECRET=super-secret\n").unwrap();
     std::fs::write(proj.join("assets/logo.png"), sample_png_bytes()).unwrap();
     std::fs::write(proj.join("spec.pdf"), b"%PDF-1.4\nhello pdf\n%%EOF\n").unwrap();
@@ -106,7 +120,8 @@ fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
     let mut db = RelayDb::open_path(&db_file).expect("open db");
     let settings = RelaySettings::default();
 
-    let (item, _skipped) = ingest_paths(&mut db, &[proj.clone()], &settings).expect("ingest folder");
+    let (item, _skipped) =
+        ingest_paths(&mut db, std::slice::from_ref(&proj), &settings).expect("ingest folder");
     assert_eq!(item.kind, ItemKind::Archive);
     assert_eq!(item.title, "my-app.zip");
 
@@ -120,12 +135,15 @@ fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
     assert!(!paths.iter().any(|p| p.ends_with("ignored.log")));
 
     // Sensitive file auto-unchecked by default
-    assert!(item.unchecked_paths.contains(&"my-app/.env.local".to_string()));
+    assert!(item
+        .unchecked_paths
+        .contains(&"my-app/.env.local".to_string()));
     // Thumbnail auto-generated from first image in archive!
     assert!(item.thumb_png.is_some());
 
     // Outbound export should exclude unchecked `.env.local` while preserving hierarchy + PNG + PDF!
-    let outbound = build_outbound_payload(&db, &[item.clone()], 6 * 1024 * 1024).expect("export");
+    let outbound =
+        build_outbound_payload(&db, std::slice::from_ref(&item), 6 * 1024 * 1024).expect("export");
     assert!(!outbound.is_plain_text);
     let (_hdr, zip_bytes) = decode_single_part_archive(&outbound.parts[0]).expect("decode");
     let out_entries = inspect_zip_bytes(&zip_bytes).expect("inspect out");
@@ -148,10 +166,11 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
 
         // 1. Ingest BlockClip code
         let bc = "File: src/index.ts\n```ts\nexport const ok = 1\n```\n";
-        let code_item = match ingest_text(&mut db, &mut reassembler, bc.to_string(), &settings).unwrap() {
-            TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored"),
-        };
+        let code_item =
+            match ingest_text(&mut db, &mut reassembler, bc.to_string(), &settings).unwrap() {
+                TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored"),
+            };
         assert_eq!(code_item.kind, ItemKind::Code);
 
         // 2. Ingest clipboard screenshot
@@ -159,7 +178,14 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
         assert_eq!(img_item.kind, ItemKind::Image);
 
         // 3. Ingest plain text note
-        let text_item = match ingest_text(&mut db, &mut reassembler, "Bug reproduction note".to_string(), &settings).unwrap() {
+        let text_item = match ingest_text(
+            &mut db,
+            &mut reassembler,
+            "Bug reproduction note".to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
             TextIngestOutcome::Stored(it) => it,
             _ => panic!("expected stored"),
         };
@@ -188,8 +214,12 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
     let entries = inspect_zip_bytes(&zip_bytes).unwrap();
     let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     assert!(paths.contains(&"src/index.ts"));
-    assert!(paths.iter().any(|p| p.starts_with("attachments/") && p.ends_with(".png")));
-    assert!(paths.iter().any(|p| p.starts_with("notes/") && p.ends_with(".txt")));
+    assert!(paths
+        .iter()
+        .any(|p| p.starts_with("attachments/") && p.ends_with(".png")));
+    assert!(paths
+        .iter()
+        .any(|p| p.starts_with("notes/") && p.ends_with(".txt")));
 
     // Retention test: keep max 2 items -> oldest unpinned evicted, pinned item preserved!
     let evicted = db.enforce_retention(2, 500).unwrap();
@@ -223,7 +253,11 @@ fn performance_and_dedup_stress_test() {
     let items = db.list_items().unwrap();
     let list_elapsed = t1.elapsed();
 
-    assert_eq!(items.len(), 200, "retention cap should keep exactly 200 items");
+    assert_eq!(
+        items.len(),
+        200,
+        "retention cap should keep exactly 200 items"
+    );
     assert!(
         list_elapsed.as_millis() < 150,
         "list_items(200) took too long: {list_elapsed:?}"
@@ -251,7 +285,9 @@ fn verifies_cross_language_golden_archive_vector() {
         let entries = vec![
             ZipBuildEntry {
                 relative_path: "src/hello.ts".to_string(),
-                bytes: "export const msg = \"你好 ClipRelay\"\n".as_bytes().to_vec(),
+                bytes: "export const msg = \"你好 ClipRelay\"\n"
+                    .as_bytes()
+                    .to_vec(),
             },
             ZipBuildEntry {
                 relative_path: "中文目录/说明.md".to_string(),
@@ -268,7 +304,13 @@ fn verifies_cross_language_golden_archive_vector() {
         ];
         let (zip_bytes, metas) = build_zip_from_entries(&entries).unwrap();
         let media = metas.iter().filter(|m| m.is_media).count();
-        let parts = encode_archive_parts(&zip_bytes, "golden_project.zip", Some(metas.len()), Some(media), 6 * 1024 * 1024);
+        let parts = encode_archive_parts(
+            &zip_bytes,
+            "golden_project.zip",
+            Some(metas.len()),
+            Some(media),
+            6 * 1024 * 1024,
+        );
         std::fs::write(&vector_path, &parts[0]).unwrap();
     }
 
@@ -279,8 +321,13 @@ fn verifies_cross_language_golden_archive_vector() {
     assert_eq!(hdr.media_count, Some(2));
     let entries = extract_all_zip_entries(&zip_bytes).expect("extract golden zip");
     assert_eq!(entries.len(), 4);
-    assert!(entries.iter().any(|e| e.relative_path == "中文目录/说明.md"));
-    assert!(entries.iter().any(|e| e.relative_path == "assets/dot.png" && e.bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47])));
+    assert!(entries
+        .iter()
+        .any(|e| e.relative_path == "中文目录/说明.md"));
+    assert!(entries
+        .iter()
+        .any(|e| e.relative_path == "assets/dot.png"
+            && e.bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47])));
 }
 
 #[test]
@@ -323,7 +370,7 @@ fn guards_against_spoofed_raw_size_extensionless_mime_and_prose_markdown() {
 
     // 4. Archive exceeding max_archive_mb must be rejected on ingest_text
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut db = RelayDb::open_path(&tmp.path().join("limit.db")).expect("open db");
+    let mut db = RelayDb::open_path(tmp.path().join("limit.db")).expect("open db");
     let mut ra = ArchiveReassembler::default();
     // Ensure zip > 1 MB by using incompressible pseudo-random bytes
     let mut state: u64 = 0x1234_5678_9abc_def0;
@@ -399,8 +446,14 @@ fn compacts_wal_on_clear_and_leaves_single_compact_db_file_on_clean_close() {
     }
 
     // After clean drop/close, sidecar `-wal` and `-shm` files must be gone and main db compact
-    assert!(!wal_file.exists(), "relay.db-wal should be removed on clean close");
-    assert!(!shm_file.exists(), "relay.db-shm should be removed on clean close");
+    assert!(
+        !wal_file.exists(),
+        "relay.db-wal should be removed on clean close"
+    );
+    assert!(
+        !shm_file.exists(),
+        "relay.db-shm should be removed on clean close"
+    );
     let final_size = std::fs::metadata(&db_file).expect("db exists").len();
     assert!(
         final_size < 128 * 1024,
@@ -418,8 +471,10 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     let db_file = tmp.path().join("retention_protect.db");
     let mut db = RelayDb::open_path(&db_file).expect("open db");
     let mut ra = ArchiveReassembler::default();
-    let mut settings = RelaySettings::default();
-    settings.max_items = 1; // Tight cap: 1 pinned item already fills max_items
+    let settings = RelaySettings {
+        max_items: 1, // Tight cap: 1 pinned item already fills max_items
+        ..Default::default()
+    };
 
     let pinned_item = match ingest_text(&mut db, &mut ra, "pinned-content".to_string(), &settings)
         .expect("ingest pinned")
@@ -473,9 +528,17 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     let proj_dir = tmp.path().join("no_git_project");
     std::fs::create_dir_all(proj_dir.join("ignored_cache")).unwrap();
     std::fs::write(proj_dir.join(".gitignore"), "ignored_cache/\n*.giant\n").unwrap();
-    std::fs::write(proj_dir.join("main.rs"), "fn main() { println!(\"ok\"); }\n").unwrap();
+    std::fs::write(
+        proj_dir.join("main.rs"),
+        "fn main() { println!(\"ok\"); }\n",
+    )
+    .unwrap();
     // Write a 2 MB ignored artifact while max_archive_mb is capped at 1 MB
-    std::fs::write(proj_dir.join("ignored_cache/huge.bin"), vec![0x5au8; 2 * 1024 * 1024]).unwrap();
+    std::fs::write(
+        proj_dir.join("ignored_cache/huge.bin"),
+        vec![0x5au8; 2 * 1024 * 1024],
+    )
+    .unwrap();
     std::fs::write(proj_dir.join("dump.giant"), vec![0x7fu8; 2 * 1024 * 1024]).unwrap();
 
     let tight = RelaySettings {
@@ -484,9 +547,18 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     };
     let (ingested, _) = ingest_paths(&mut db, &[proj_dir], &tight)
         .expect("ignored huge files must be excluded before size limit check");
-    assert!(ingested.manifest.iter().any(|m| m.path.ends_with("main.rs")));
-    assert!(!ingested.manifest.iter().any(|m| m.path.contains("huge.bin")));
-    assert!(!ingested.manifest.iter().any(|m| m.path.contains("dump.giant")));
+    assert!(ingested
+        .manifest
+        .iter()
+        .any(|m| m.path.ends_with("main.rs")));
+    assert!(!ingested
+        .manifest
+        .iter()
+        .any(|m| m.path.contains("huge.bin")));
+    assert!(!ingested
+        .manifest
+        .iter()
+        .any(|m| m.path.contains("dump.giant")));
 }
 
 #[test]
@@ -519,9 +591,11 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     };
     assert!(stored.unchecked_paths.contains(&".env".to_string()));
 
-    let outbound = build_outbound_payload(&db, &[stored.clone()], 6 * 1024 * 1024).expect("export");
+    let outbound = build_outbound_payload(&db, std::slice::from_ref(&stored), 6 * 1024 * 1024)
+        .expect("export");
     assert_eq!(outbound.archive_name, "DEMO.zip");
-    let exported_entries = extract_all_zip_entries(outbound.raw_zip_bytes.as_ref().unwrap()).unwrap();
+    let exported_entries =
+        extract_all_zip_entries(outbound.raw_zip_bytes.as_ref().unwrap()).unwrap();
     assert_eq!(exported_entries.len(), 1);
     assert_eq!(exported_entries[0].relative_path, "src/app.rs");
 
@@ -553,7 +627,9 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     let unsplit_parts = encode_archive_parts(&big_bytes, "unsplit.zip", Some(1), Some(0), 0);
     assert_eq!(unsplit_parts.len(), 1);
     let mut ra2 = ArchiveReassembler::default();
-    let progress = ra2.push_text(&unsplit_parts[0]).expect("reassemble unsplit");
+    let progress = ra2
+        .push_text(&unsplit_parts[0])
+        .expect("reassemble unsplit");
     assert!(progress.complete);
     assert_eq!(progress.zip_bytes.as_deref(), Some(big_bytes.as_slice()));
 }

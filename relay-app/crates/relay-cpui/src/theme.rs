@@ -207,9 +207,8 @@ impl SemanticPalette {
     pub fn for_theme(theme: &Theme) -> Self {
         const LIGHT_BG_LUM: f32 = 1.0; // #ffffff
         const DARK_BG_LUM: f32 = 0.0359; // #09090b
-        let bg_lum = 0.2126 * theme.background.r
-            + 0.7152 * theme.background.g
-            + 0.0722 * theme.background.b;
+        let bg_lum =
+            0.2126 * theme.background.r + 0.7152 * theme.background.g + 0.0722 * theme.background.b;
         let t = ((LIGHT_BG_LUM - bg_lum) / (LIGHT_BG_LUM - DARK_BG_LUM)).clamp(0.0, 1.0);
         if t <= 0.001 {
             return Self {

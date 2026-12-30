@@ -94,7 +94,10 @@ fn should_prefer_image_over_text(text: &str) -> bool {
     // Browsers / chat apps copying an image often place a single-line URL or short alt text
     // alongside CF_DIB, whereas tabular/multiline copies (e.g. Excel / IDE) contain tabs or newlines.
     let trimmed = text.trim();
-    !trimmed.contains('\n') && !trimmed.contains('\r') && !trimmed.contains('\t') && trimmed.len() <= 2048
+    !trimmed.contains('\n')
+        && !trimmed.contains('\r')
+        && !trimmed.contains('\t')
+        && trimmed.len() <= 2048
 }
 
 pub fn read_system_clipboard() -> Result<ClipboardPayload, String> {

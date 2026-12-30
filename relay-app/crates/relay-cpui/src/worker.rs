@@ -8,9 +8,7 @@ use relay_core::ingest::{
     save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
 };
 use relay_core::protocol::{format_bytes, truncate_utf8_preview, ArchiveReassembler};
-use relay_core::storage::{
-    ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
-};
+use relay_core::storage::{ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -213,7 +211,8 @@ pub fn ingest_clipboard_payload(
                     .map_err(|_| "分片拼装器锁异常".to_string())?;
                 match ingest_text(db, &mut reassembler, text, &settings)? {
                     TextIngestOutcome::Stored(item) => {
-                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
+                        let msg =
+                            format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
                         build_snapshot(db, Some(item.id), Some(msg), false, toast)
                     }
                     TextIngestOutcome::PartialPart {
@@ -223,7 +222,9 @@ pub fn ingest_clipboard_payload(
                     } => build_snapshot(
                         db,
                         None,
-                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
+                        Some(format!(
+                            "已收到分片 {received}/{total} ({name})，请继续粘贴下一片"
+                        )),
                         false,
                         toast,
                     ),
@@ -543,7 +544,8 @@ pub fn spawn_copy_native(
                         } else {
                             settings.chunk_size_mb * 1024 * 1024
                         };
-                        let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
+                        let payload =
+                            build_outbound_payload(db, std::slice::from_ref(&item), chunk)?;
                         if payload.parts.len() > 1 {
                             return Err(format!(
                                 "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
@@ -611,7 +613,11 @@ pub fn spawn_save_item(
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
             let len = save_item_to_disk(db, &item, &target)?;
-            Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
+            Ok(format!(
+                "已保存到 {} ({})",
+                target.display(),
+                format_bytes(len)
+            ))
         });
         match res {
             Ok(msg) => send_event(

@@ -14,8 +14,8 @@ use relay_core::ipc::{
     QuitSignalGuard,
 };
 use relay_core::protocol::{
-    format_bytes, infer_mime, sanitize_suggested_filename, truncate_utf8_preview,
-    ArchiveEntryMeta, ArchiveReassembler,
+    format_bytes, infer_mime, sanitize_suggested_filename, truncate_utf8_preview, ArchiveEntryMeta,
+    ArchiveReassembler,
 };
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
@@ -264,7 +264,8 @@ fn ingest_clipboard_payload(
                     .map_err(|_| "分片拼装器锁异常".to_string())?;
                 match ingest_text(db, &mut reassembler, text, &settings)? {
                     TextIngestOutcome::Stored(item) => {
-                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
+                        let msg =
+                            format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
                         build_snapshot(db, Some(item.id), Some(msg), false)
                     }
                     TextIngestOutcome::PartialPart {
@@ -274,12 +275,16 @@ fn ingest_clipboard_payload(
                     } => build_snapshot(
                         db,
                         None,
-                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
+                        Some(format!(
+                            "已收到分片 {received}/{total} ({name})，请继续粘贴下一片"
+                        )),
                         false,
                     ),
                 }
             }
-            ClipboardPayload::Empty => build_snapshot(db, None, Some("剪贴板为空".to_string()), false),
+            ClipboardPayload::Empty => {
+                build_snapshot(db, None, Some("剪贴板为空".to_string()), false)
+            }
         }
     })
 }
@@ -482,7 +487,9 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
                 format_bytes(first_len)
             )
         } else {
-            format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
+            format!(
+                "归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收"
+            )
         };
 
         Ok(ExportDto {
@@ -557,7 +564,7 @@ async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<Stri
                     } else {
                         settings.chunk_size_mb * 1024 * 1024
                     };
-                    let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
+                    let payload = build_outbound_payload(db, std::slice::from_ref(&item), chunk)?;
                     if payload.parts.len() > 1 {
                         return Err(format!(
                             "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
@@ -595,7 +602,10 @@ async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<Stri
 }
 
 #[tauri::command]
-async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result<Option<String>, String> {
+async fn save_item_dialog(
+    state: State<'_, AppState>,
+    item_id: String,
+) -> Result<Option<String>, String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
         let item = core.with_db(|db| {
@@ -603,10 +613,7 @@ async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result
                 .ok_or_else(|| "条目不存在".to_string())
         })?;
         let suggested = sanitize_suggested_filename(&item.title, item.kind == ItemKind::Text);
-        let Some(target) = rfd::FileDialog::new()
-            .set_file_name(&suggested)
-            .save_file()
-        else {
+        let Some(target) = rfd::FileDialog::new().set_file_name(&suggested).save_file() else {
             return Ok(None);
         };
         let len = core.with_db(|db| save_item_to_disk(db, &item, &target))?;
@@ -692,7 +699,11 @@ async fn load_preview(
 }
 
 #[tauri::command]
-async fn set_pinned(state: State<'_, AppState>, item_id: String, pinned: bool) -> Result<(), String> {
+async fn set_pinned(
+    state: State<'_, AppState>,
+    item_id: String,
+    pinned: bool,
+) -> Result<(), String> {
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || core.with_db(|db| db.set_pinned(&item_id, pinned)))
         .await
