@@ -2,7 +2,7 @@ use crate::config::ReaderConfig;
 use crate::pipe::{GuiToHostMessage, HostToGuiMessage, PipeClientHandle};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use relay_core::ingest::{build_outbound_payload_from_loaded, LoadedRelayItem};
+use relay_core::ingest::{build_outbound_raw_from_loaded, LoadedRelayItem};
 use relay_core::protocol::sha256_hex;
 use relay_core::storage::{ItemKind, RelayDb};
 use serde::{Deserialize, Serialize};
@@ -83,9 +83,7 @@ pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Value>>
     Ok(Some(val))
 }
 
-pub fn write_native_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
-    let bytes = serde_json::to_vec(msg)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JSON 序列化失败: {e}")))?;
+fn write_native_frame_bytes<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -93,8 +91,21 @@ pub fn write_native_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result
         )
     })?;
     writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&bytes)?;
+    writer.write_all(bytes)?;
     writer.flush()
+}
+
+pub fn write_native_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
+    let bytes = serde_json::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JSON 序列化失败: {e}")))?;
+    write_native_frame_bytes(writer, &bytes)
+}
+
+fn send_frame_bytes_locked(stdout: &Arc<Mutex<io::Stdout>>, bytes: &[u8]) -> io::Result<()> {
+    let mut out = stdout
+        .lock()
+        .map_err(|_| io::Error::new(io::ErrorKind::Other, "stdout lock poisoned"))?;
+    write_native_frame_bytes(&mut *out, bytes)
 }
 
 fn send_locked(stdout: &Arc<Mutex<io::Stdout>>, msg: &Value) -> io::Result<()> {
@@ -138,31 +149,70 @@ fn prepare_export_bytes(
         Ok(out)
     })?;
 
-    // chunk_size_bytes = 0 (unsplit) because we extract the raw ZIP/text bytes and chunk them at 512 KiB for Native Messaging
-    let payload = build_outbound_payload_from_loaded(loaded, 0, max_archive_mb)?;
-    let bytes = if payload.is_plain_text {
-        payload
-            .parts
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .into_bytes()
-    } else {
-        payload
-            .raw_zip_bytes
-            .ok_or_else(|| "导出归档字节为空".to_string())?
-    };
+    let raw = build_outbound_raw_from_loaded(loaded, max_archive_mb)?;
 
     Ok((
-        bytes,
-        payload.archive_name,
-        payload.is_plain_text,
-        payload.file_count,
-        payload.media_count,
+        raw.bytes,
+        raw.archive_name,
+        raw.is_plain_text,
+        raw.file_count,
+        raw.media_count,
     ))
 }
 
-fn build_chunk_frames(
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StartEventFrame<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: &'a str,
+    header: ExportHeaderInfo,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkEventFrame<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: &'a str,
+    transfer_id: &'a str,
+    chunk_index: usize,
+    total_chunks: usize,
+    data_base64: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EndEventFrame<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: &'a str,
+    transfer_id: &'a str,
+    ok: bool,
+}
+
+fn serialize_and_emit<T: Serialize, F>(
+    json_buf: &mut Vec<u8>,
+    frame: &T,
+    send_frame: &mut F,
+) -> io::Result<()>
+where
+    F: FnMut(&[u8]) -> io::Result<()>,
+{
+    json_buf.clear();
+    serde_json::to_writer(&mut *json_buf, frame).map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("JSON 序列化失败: {e}"))
+    })?;
+    send_frame(json_buf)
+}
+
+fn stream_chunk_frames<F>(
     kind_prefix: &str,
     req_id: Option<&str>,
     transfer_id: &str,
@@ -172,7 +222,11 @@ fn build_chunk_frames(
     file_count: usize,
     media_count: usize,
     restore_mode: Option<String>,
-) -> Vec<Value> {
+    mut send_frame: F,
+) -> io::Result<usize>
+where
+    F: FnMut(&[u8]) -> io::Result<()>,
+{
     let sha = sha256_hex(bytes);
     let total_chunks = if bytes.is_empty() {
         1
@@ -191,16 +245,21 @@ fn build_chunk_frames(
         restore_mode,
     };
 
-    let mut frames = Vec::with_capacity(total_chunks + 2);
-    let mut start_msg = json!({
-        "type": "event",
-        "event": format!("{kind_prefix}Start"),
-        "header": header,
-    });
-    if let Some(id) = req_id {
-        start_msg["id"] = json!(id);
-    }
-    frames.push(start_msg);
+    let start_event = format!("{kind_prefix}Start");
+    let chunk_event = format!("{kind_prefix}Chunk");
+    let end_event = format!("{kind_prefix}End");
+
+    let max_b64_len = (NATIVE_CHUNK_RAW_BYTES.min(bytes.len()) + 2) / 3 * 4;
+    let mut b64_buf = String::with_capacity(max_b64_len);
+    let mut json_buf = Vec::with_capacity(max_b64_len + 256);
+
+    let start_frame = StartEventFrame {
+        id: req_id,
+        frame_type: "event",
+        event: &start_event,
+        header,
+    };
+    serialize_and_emit(&mut json_buf, &start_frame, &mut send_frame)?;
 
     for chunk_idx in 0..total_chunks {
         let start = chunk_idx * NATIVE_CHUNK_RAW_BYTES;
@@ -210,31 +269,30 @@ fn build_chunk_frames(
         } else {
             &[]
         };
-        let mut chunk_msg = json!({
-            "type": "event",
-            "event": format!("{kind_prefix}Chunk"),
-            "transferId": transfer_id,
-            "chunkIndex": chunk_idx,
-            "totalChunks": total_chunks,
-            "dataBase64": BASE64.encode(slice),
-        });
-        if let Some(id) = req_id {
-            chunk_msg["id"] = json!(id);
-        }
-        frames.push(chunk_msg);
+        b64_buf.clear();
+        BASE64.encode_string(slice, &mut b64_buf);
+        let chunk_frame = ChunkEventFrame {
+            id: req_id,
+            frame_type: "event",
+            event: &chunk_event,
+            transfer_id,
+            chunk_index: chunk_idx,
+            total_chunks,
+            data_base64: &b64_buf,
+        };
+        serialize_and_emit(&mut json_buf, &chunk_frame, &mut send_frame)?;
     }
 
-    let mut end_msg = json!({
-        "type": "event",
-        "event": format!("{kind_prefix}End"),
-        "transferId": transfer_id,
-        "ok": true,
-    });
-    if let Some(id) = req_id {
-        end_msg["id"] = json!(id);
-    }
-    frames.push(end_msg);
-    frames
+    let end_frame = EndEventFrame {
+        id: req_id,
+        frame_type: "event",
+        event: &end_event,
+        transfer_id,
+        ok: true,
+    };
+    serialize_and_emit(&mut json_buf, &end_frame, &mut send_frame)?;
+
+    Ok(total_chunks)
 }
 
 /// 启动无头 Native Messaging 宿主主循环（严格零 GUI、零端口、绝不向 stdout 打印任何非协议字符）
@@ -273,7 +331,7 @@ pub fn run_native_host() -> i32 {
                     cfg.max_archive_mb.max(500),
                 ) {
                     Ok((bytes, archive_name, is_plain_text, file_count, media_count)) => {
-                        let frames = build_chunk_frames(
+                        let _ = stream_chunk_frames(
                             "push",
                             None,
                             &transfer_id,
@@ -283,12 +341,8 @@ pub fn run_native_host() -> i32 {
                             file_count,
                             media_count,
                             restore_mode,
+                            |frame_bytes| send_frame_bytes_locked(&stdout_bg, frame_bytes),
                         );
-                        for frame in frames {
-                            if send_locked(&stdout_bg, &frame).is_err() {
-                                break;
-                            }
-                        }
                     }
                     Err(err) => {
                         let _ = send_locked(
@@ -471,7 +525,7 @@ fn handle_request(
                                 .as_millis()
                         )
                     });
-                    let frames = build_chunk_frames(
+                    let total_chunks = match stream_chunk_frames(
                         "export",
                         req_id.as_deref(),
                         &transfer_id,
@@ -481,13 +535,11 @@ fn handle_request(
                         file_count,
                         media_count,
                         req.restore_mode,
-                    );
-                    let total_chunks = frames.len().saturating_sub(2);
-                    for frame in frames {
-                        if let Err(err) = send_locked(stdout, &frame) {
-                            return wrap_err(format!("发送分片失败: {err}"));
-                        }
-                    }
+                        |frame_bytes| send_frame_bytes_locked(stdout, frame_bytes),
+                    ) {
+                        Ok(n) => n,
+                        Err(err) => return wrap_err(format!("发送分片失败: {err}")),
+                    };
                     json!({
                         "id": req_id,
                         "type": "response",
@@ -554,14 +606,15 @@ mod tests {
     }
 
     #[test]
-    fn chunks_large_payload_strictly_under_chrome_1mib_limit_with_sha256_integrity() {
+    fn streams_large_payload_strictly_under_chrome_1mib_limit_with_sha256_integrity() {
         // 1.35 MiB deterministic payload -> must split into 3 chunks (512 KiB + 512 KiB + remainder)
         let raw: Vec<u8> = (0..(1_350 * 1024))
             .map(|i| ((i * 31 + 17) % 251) as u8)
             .collect();
         let expected_sha = sha256_hex(&raw);
 
-        let frames = build_chunk_frames(
+        let mut frames: Vec<Value> = Vec::new();
+        let total_chunks = stream_chunk_frames(
             "export",
             Some("req-42"),
             "tx-42",
@@ -571,25 +624,88 @@ mod tests {
             12,
             2,
             Some("zip".to_string()),
-        );
+            |frame_bytes| {
+                assert!(
+                    frame_bytes.len() < 1024 * 1024,
+                    "every Native Messaging frame must stay strictly below Chrome 1 MiB limit, got {}",
+                    frame_bytes.len()
+                );
+                frames.push(serde_json::from_slice(frame_bytes).unwrap());
+                Ok(())
+            },
+        )
+        .expect("stream frames");
+
+        assert_eq!(total_chunks, 3);
         // 1 start + 3 chunks + 1 end
         assert_eq!(frames.len(), 5);
+        assert_eq!(frames[0]["id"], "req-42");
+        assert_eq!(frames[0]["event"], "exportStart");
         assert_eq!(frames[0]["header"]["totalChunks"], 3);
         assert_eq!(frames[0]["header"]["sha256"], expected_sha);
+        assert_eq!(frames[4]["event"], "exportEnd");
+        assert_eq!(frames[4]["ok"], true);
 
         let mut reassembled = Vec::new();
         for frame in &frames {
-            let wire_len = serde_json::to_vec(frame).unwrap().len();
-            assert!(
-                wire_len < 1024 * 1024,
-                "every Native Messaging frame must stay strictly below Chrome 1 MiB limit, got {wire_len}"
-            );
             if frame["event"] == "exportChunk" {
+                assert_eq!(frame["id"], "req-42");
                 let b64 = frame["dataBase64"].as_str().unwrap();
                 reassembled.extend_from_slice(&BASE64.decode(b64).unwrap());
             }
         }
         assert_eq!(reassembled, raw);
         assert_eq!(sha256_hex(&reassembled), expected_sha);
+    }
+
+    #[test]
+    fn streams_empty_payload_as_single_chunk_and_aborts_immediately_on_write_error() {
+        let mut empty_frames: Vec<Value> = Vec::new();
+        let total = stream_chunk_frames(
+            "push",
+            None,
+            "tx-empty",
+            &[],
+            "empty.txt".to_string(),
+            true,
+            1,
+            0,
+            None,
+            |frame_bytes| {
+                empty_frames.push(serde_json::from_slice(frame_bytes).unwrap());
+                Ok(())
+            },
+        )
+        .expect("stream empty");
+        assert_eq!(total, 1);
+        assert_eq!(empty_frames.len(), 3);
+        assert!(empty_frames[0].get("id").is_none());
+        assert_eq!(empty_frames[1]["dataBase64"], "");
+        assert_eq!(empty_frames[2]["event"], "pushEnd");
+
+        // Abort mid-stream on write error without encoding remaining chunks
+        let raw = vec![0xABu8; NATIVE_CHUNK_RAW_BYTES * 4];
+        let mut emitted = 0usize;
+        let err = stream_chunk_frames(
+            "export",
+            Some("req-err"),
+            "tx-err",
+            &raw,
+            "abort.zip".to_string(),
+            false,
+            1,
+            0,
+            None,
+            |_| {
+                emitted += 1;
+                if emitted == 2 {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"));
+                }
+                Ok(())
+            },
+        )
+        .expect_err("should stop on broken pipe");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(emitted, 2);
     }
 }

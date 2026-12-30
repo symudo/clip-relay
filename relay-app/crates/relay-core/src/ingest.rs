@@ -682,6 +682,14 @@ fn infer_code_bundle_title(manifest: &[ArchiveEntryMeta]) -> String {
     format!("code_{}.zip", Local::now().format("%H%M%S"))
 }
 
+pub struct OutboundRawPayload {
+    pub archive_name: String,
+    pub bytes: Vec<u8>,
+    pub is_plain_text: bool,
+    pub file_count: usize,
+    pub media_count: usize,
+}
+
 pub struct OutboundRelayPayload {
     pub archive_name: String,
     pub parts: Vec<String>,
@@ -711,13 +719,13 @@ pub struct LoadedRelayItem {
     pub raw_bytes: Vec<u8>,
 }
 
-/// Build the outbound plain-text clipboard payload from already-loaded item metadata and raw bytes.
-/// Runs completely off the database lock.
-pub fn build_outbound_payload_from_loaded(
+/// Build the raw outbound payload (plain-text UTF-8 bytes or lossless ZIP bytes) from
+/// already-loaded item metadata and raw bytes, without computing CR-ARCHIVE-V1 Base64
+/// envelopes or SHA-256 checksums. Runs completely off the database lock.
+pub fn build_outbound_raw_from_loaded(
     mut items: Vec<LoadedRelayItem>,
-    chunk_size_bytes: usize,
     max_archive_mb: usize,
-) -> Result<OutboundRelayPayload, String> {
+) -> Result<OutboundRawPayload, String> {
     if items.is_empty() {
         return Err("请先选中或勾选至少 1 条记录".to_string());
     }
@@ -725,34 +733,28 @@ pub fn build_outbound_payload_from_loaded(
     // Fast path: single plain text item
     if items.len() == 1 && items[0].meta.kind == ItemKind::Text {
         let single = items.remove(0);
-        let text = String::from_utf8_lossy(&single.raw_bytes).into_owned();
-        return Ok(OutboundRelayPayload {
+        let bytes = match String::from_utf8(single.raw_bytes) {
+            Ok(s) => s.into_bytes(),
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned().into_bytes(),
+        };
+        return Ok(OutboundRawPayload {
             archive_name: single.meta.title,
-            parts: vec![text],
-            raw_zip_bytes: None,
+            bytes,
             is_plain_text: true,
             file_count: 1,
             media_count: 0,
         });
     }
 
-    // Fast path: single Archive/Code item with NO unchecked files -> encode existing ZIP bytes directly (zero re-compression!)
+    // Fast path: single Archive/Code item -> reuse existing ZIP bytes directly (zero re-compression!)
     if items.len() == 1 && matches!(items[0].meta.kind, ItemKind::Archive | ItemKind::Code) {
         let single = items.remove(0);
         let archive_name = ensure_zip_name(&single.meta.title);
         let raw_zip = single.raw_bytes;
         if single.meta.unchecked_paths.is_empty() {
-            let parts = encode_archive_parts(
-                &raw_zip,
-                &archive_name,
-                Some(single.meta.file_count),
-                Some(single.meta.media_count),
-                chunk_size_bytes,
-            );
-            return Ok(OutboundRelayPayload {
+            return Ok(OutboundRawPayload {
                 archive_name,
-                parts,
-                raw_zip_bytes: Some(raw_zip),
+                bytes: raw_zip,
                 is_plain_text: false,
                 file_count: single.meta.file_count,
                 media_count: single.meta.media_count,
@@ -768,17 +770,9 @@ pub fn build_outbound_payload_from_loaded(
             .collect();
         let (filtered_zip, kept_files, kept_media) =
             filter_zip_raw_copy(&raw_zip, &unchecked, &single.meta.manifest)?;
-        let parts = encode_archive_parts(
-            &filtered_zip,
-            &archive_name,
-            Some(kept_files),
-            Some(kept_media),
-            chunk_size_bytes,
-        );
-        return Ok(OutboundRelayPayload {
+        return Ok(OutboundRawPayload {
             archive_name,
-            parts,
-            raw_zip_bytes: Some(filtered_zip),
+            bytes: filtered_zip,
             is_plain_text: false,
             file_count: kept_files,
             media_count: kept_media,
@@ -856,21 +850,52 @@ pub fn build_outbound_payload_from_loaded(
     } else {
         format!("combo_{}.zip", Local::now().format("%H%M%S"))
     };
+
+    Ok(OutboundRawPayload {
+        archive_name,
+        bytes: zip_bytes,
+        is_plain_text: false,
+        file_count: manifest.len(),
+        media_count,
+    })
+}
+
+/// Build the outbound plain-text clipboard payload from already-loaded item metadata and raw bytes.
+/// Runs completely off the database lock.
+pub fn build_outbound_payload_from_loaded(
+    items: Vec<LoadedRelayItem>,
+    chunk_size_bytes: usize,
+    max_archive_mb: usize,
+) -> Result<OutboundRelayPayload, String> {
+    let raw = build_outbound_raw_from_loaded(items, max_archive_mb)?;
+    if raw.is_plain_text {
+        let text = String::from_utf8(raw.bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        return Ok(OutboundRelayPayload {
+            archive_name: raw.archive_name,
+            parts: vec![text],
+            raw_zip_bytes: None,
+            is_plain_text: true,
+            file_count: raw.file_count,
+            media_count: raw.media_count,
+        });
+    }
+
     let parts = encode_archive_parts(
-        &zip_bytes,
-        &archive_name,
-        Some(manifest.len()),
-        Some(media_count),
+        &raw.bytes,
+        &raw.archive_name,
+        Some(raw.file_count),
+        Some(raw.media_count),
         chunk_size_bytes,
     );
 
     Ok(OutboundRelayPayload {
-        archive_name,
+        archive_name: raw.archive_name,
         parts,
-        raw_zip_bytes: Some(zip_bytes),
+        raw_zip_bytes: Some(raw.bytes),
         is_plain_text: false,
-        file_count: manifest.len(),
-        media_count,
+        file_count: raw.file_count,
+        media_count: raw.media_count,
     })
 }
 

@@ -16,6 +16,18 @@ export interface ZipBuildResult {
   engine: string
 }
 
+export interface PreparedZipEntry {
+  readonly path: string
+  readonly nameBytes: Uint8Array
+  readonly rawSize: number
+  readonly crc32: number
+  readonly method: 0 | 8
+  readonly payload: Uint8Array
+  /** Exact total bytes this entry adds to a ZIP archive (local header + payload + central directory header). */
+  readonly zipByteLength: number
+}
+
+export const ZIP_EOCD_BYTE_LENGTH = 22
 const ZIP_MAX_ENTRIES = 65535
 const ZIP_MAX_UINT32 = 0xffffffff
 const SHARED_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
@@ -129,27 +141,95 @@ function encodeDosTimeDate(now: Date): { dosTime: number; dosDate: number } {
   return { dosTime, dosDate }
 }
 
-export async function buildZipArchive(
+export async function prepareZipEntry(
+  entry: ZipInputEntry,
+  options: ZipBuildOptions = {}
+): Promise<PreparedZipEntry | null> {
+  const path = normalizePath(entry.relativePath)
+  if (!path) return null
+
+  const rawBytes = typeof entry.content === 'string' ? encodeUtf8Bytes(entry.content) : entry.content
+  if (rawBytes.byteLength > ZIP_MAX_UINT32) {
+    throw new Error(`File exceeds 4GB ZIP32 limit: ${path}`)
+  }
+
+  const nameBytes = encodeUtf8Bytes(path)
+  const crc32 = computeCrc32(rawBytes)
+  const deflateFn = options.deflateRaw ?? defaultBrowserDeflateRaw
+
+  let method: 0 | 8 = 0 // STORE
+  let payload = rawBytes
+  if (rawBytes.byteLength >= 32 && !isAlreadyCompressedPath(path)) {
+    const deflated = await deflateFn(rawBytes)
+    if (deflated && deflated.byteLength < rawBytes.byteLength) {
+      method = 8 // DEFLATE
+      payload = deflated
+    }
+  }
+
+  // Local File Header (30 + name) + payload + Central Directory Header (46 + name)
+  const zipByteLength = 76 + nameBytes.byteLength * 2 + payload.byteLength
+
+  return {
+    path,
+    nameBytes,
+    rawSize: rawBytes.byteLength,
+    crc32,
+    method,
+    payload,
+    zipByteLength
+  }
+}
+
+export async function prepareZipEntries(
   entries: ZipInputEntry[],
   options: ZipBuildOptions = {}
-): Promise<ZipBuildResult> {
+): Promise<PreparedZipEntry[]> {
   const seen = new Set<string>()
-  const cleaned: Array<{ path: string; rawBytes: Uint8Array }> = []
+  const uniqueInputs: Array<{ path: string; content: string | Uint8Array }> = []
   for (const entry of entries) {
     const path = normalizePath(entry.relativePath)
     if (!path || seen.has(path)) continue
     seen.add(path)
-    cleaned.push({
-      path,
-      rawBytes: typeof entry.content === 'string' ? encodeUtf8Bytes(entry.content) : entry.content
-    })
+    uniqueInputs.push({ path, content: entry.content })
   }
 
-  if (cleaned.length > ZIP_MAX_ENTRIES) {
+  if (uniqueInputs.length > ZIP_MAX_ENTRIES) {
     throw new Error(`ZIP entry count exceeds standard limit (${ZIP_MAX_ENTRIES})`)
   }
 
-  const deflateFn = options.deflateRaw ?? defaultBrowserDeflateRaw
+  const prepared: PreparedZipEntry[] = []
+  for (const item of uniqueInputs) {
+    const p = await prepareZipEntry({ relativePath: item.path, content: item.content }, options)
+    if (p) prepared.push(p)
+  }
+  return prepared
+}
+
+export function calculatePreparedZipSize(entries: readonly PreparedZipEntry[]): number {
+  let total = ZIP_EOCD_BYTE_LENGTH
+  for (const item of entries) {
+    total += item.zipByteLength
+  }
+  return total
+}
+
+export function assembleZipArchive(
+  entries: readonly PreparedZipEntry[],
+  options: Pick<ZipBuildOptions, 'now'> = {}
+): ZipBuildResult {
+  const seen = new Set<string>()
+  const unique: PreparedZipEntry[] = []
+  for (const entry of entries) {
+    if (!entry.path || seen.has(entry.path)) continue
+    seen.add(entry.path)
+    unique.push(entry)
+  }
+
+  if (unique.length > ZIP_MAX_ENTRIES) {
+    throw new Error(`ZIP entry count exceeds standard limit (${ZIP_MAX_ENTRIES})`)
+  }
+
   const { dosTime, dosDate } = encodeDosTimeDate(options.now ?? new Date())
 
   const localParts: Uint8Array[] = []
@@ -157,24 +237,9 @@ export async function buildZipArchive(
   let offset = 0
   let usedDeflate = false
 
-  for (const item of cleaned) {
-    const nameBytes = encodeUtf8Bytes(item.path)
-    const rawBytes = item.rawBytes
-    if (rawBytes.byteLength > ZIP_MAX_UINT32) {
-      throw new Error(`File exceeds 4GB ZIP32 limit: ${item.path}`)
-    }
-    const crc = computeCrc32(rawBytes)
-
-    let method = 0 // STORE
-    let payload = rawBytes
-    if (rawBytes.byteLength >= 32 && !isAlreadyCompressedPath(item.path)) {
-      const deflated = await deflateFn(rawBytes)
-      if (deflated && deflated.byteLength < rawBytes.byteLength) {
-        method = 8 // DEFLATE
-        payload = deflated
-        usedDeflate = true
-      }
-    }
+  for (const item of unique) {
+    const { nameBytes, rawSize, crc32, method, payload } = item
+    if (method === 8) usedDeflate = true
 
     if (offset > ZIP_MAX_UINT32) {
       throw new Error('ZIP archive offset exceeds 4GB ZIP32 limit')
@@ -189,9 +254,9 @@ export async function buildZipArchive(
     lv.setUint16(8, method, true)
     lv.setUint16(10, dosTime, true)
     lv.setUint16(12, dosDate, true)
-    lv.setUint32(14, crc, true)
+    lv.setUint32(14, crc32, true)
     lv.setUint32(18, payload.byteLength, true)
-    lv.setUint32(22, rawBytes.byteLength, true)
+    lv.setUint32(22, rawSize, true)
     lv.setUint16(26, nameBytes.byteLength, true)
     lv.setUint16(28, 0, true)
     localHeader.set(nameBytes, 30)
@@ -208,9 +273,9 @@ export async function buildZipArchive(
     cv.setUint16(10, method, true)
     cv.setUint16(12, dosTime, true)
     cv.setUint16(14, dosDate, true)
-    cv.setUint32(16, crc, true)
+    cv.setUint32(16, crc32, true)
     cv.setUint32(20, payload.byteLength, true)
-    cv.setUint32(24, rawBytes.byteLength, true)
+    cv.setUint32(24, rawSize, true)
     cv.setUint16(28, nameBytes.byteLength, true)
     cv.setUint16(30, 0, true)
     cv.setUint16(32, 0, true)
@@ -231,13 +296,13 @@ export async function buildZipArchive(
   }
 
   // End of Central Directory Record (22 bytes)
-  const eocd = new Uint8Array(22)
+  const eocd = new Uint8Array(ZIP_EOCD_BYTE_LENGTH)
   const ev = new DataView(eocd.buffer)
   ev.setUint32(0, 0x06054b50, true)
   ev.setUint16(4, 0, true)
   ev.setUint16(6, 0, true)
-  ev.setUint16(8, cleaned.length, true)
-  ev.setUint16(10, cleaned.length, true)
+  ev.setUint16(8, unique.length, true)
+  ev.setUint16(10, unique.length, true)
   ev.setUint32(12, centralSize, true)
   ev.setUint32(16, offset, true)
   ev.setUint16(20, 0, true)
@@ -257,7 +322,15 @@ export async function buildZipArchive(
 
   return {
     bytes: out,
-    fileCount: cleaned.length,
+    fileCount: unique.length,
     engine: usedDeflate ? 'Native DEFLATE' : 'Native STORE'
   }
+}
+
+export async function buildZipArchive(
+  entries: ZipInputEntry[],
+  options: ZipBuildOptions = {}
+): Promise<ZipBuildResult> {
+  const prepared = await prepareZipEntries(entries, options)
+  return assembleZipArchive(prepared, options)
 }

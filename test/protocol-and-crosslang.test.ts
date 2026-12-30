@@ -41,7 +41,12 @@ import {
 } from '../protocol/ts/archiveEnvelope'
 import { parseBlockClipText } from '../protocol/ts/blockclipParser'
 import { inferArchiveFileName } from '../protocol/ts/fileNaming'
-import { buildZipArchive } from '../protocol/ts/zipBuilder'
+import {
+  assembleZipArchive,
+  buildZipArchive,
+  calculatePreparedZipSize,
+  prepareZipEntries
+} from '../protocol/ts/zipBuilder'
 import { readZipArchive, readZipManifest } from '../protocol/ts/zipReader'
 
 const nodeDeflate = (bytes: Uint8Array) => {
@@ -889,6 +894,87 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     const badMethod = baseZip.bytes.slice()
     new DataView(badMethod.buffer).setUint16(centralOffset + 10, 99, true)
     await assertSameError(badMethod, /Unsupported ZIP compression method 99/)
+  })
+
+  it('caches prepared ZIP entries (CRC32 + DEFLATE) once during multi-part ZIP splitting and matches buildZipArchive byte-for-byte', async () => {
+    const fixedNow = new Date('2026-01-15T10:20:30Z')
+    const rawInputs = [
+      { relativePath: 'src/alpha.ts', content: 'export const alpha = "hello world"\n'.repeat(120) },
+      { relativePath: 'src/beta.ts', content: 'export const beta = "clip relay"\n'.repeat(120) },
+      { relativePath: 'assets/icon.png', content: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5, 6, 7, 8]) }
+    ]
+
+    const prepared = await prepareZipEntries(rawInputs, { deflateRaw: nodeDeflate })
+    const assembled = assembleZipArchive(prepared, { now: fixedNow })
+    const direct = await buildZipArchive(rawInputs, { deflateRaw: nodeDeflate, now: fixedNow })
+
+    assert.equal(calculatePreparedZipSize(prepared), assembled.bytes.byteLength)
+    assert.deepEqual(assembled.bytes, direct.bytes)
+    assert.equal(assembled.fileCount, direct.fileCount)
+    assert.equal(assembled.engine, direct.engine)
+
+    // Multi-file split under a tight byte budget: deflateRaw must run AT MOST ONCE per compressible file
+    const fileCount = 16
+    let rng = 0x9e3779b9
+    const nextByte = () => {
+      rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0
+      return (rng >>> 24) & 0xff
+    }
+    const compressibleEntries = Array.from({ length: fileCount }, (_, idx) => {
+      // Semi-compressible text so each file compresses to ~1.5-2.5 KB (guaranteed to split across many 5 KB parts)
+      const noise = Array.from({ length: 1400 }, () => String.fromCharCode(65 + (nextByte() % 26))).join('')
+      const text = `// file ${idx}\nexport const payload_${idx} = "${noise}"\n${'const pad = 1234567890;\n'.repeat(40)}`
+      return {
+        relativePath: `packages/mod_${String(idx).padStart(2, '0')}/index.ts`,
+        bytes: new TextEncoder().encode(text),
+        isBinary: false,
+        isMedia: false,
+        isSensitive: false,
+        mimeType: 'text/plain',
+        language: 'ts',
+        textContent: text
+      }
+    })
+
+    let deflateCalls = 0
+    const countingDeflate = (bytes: Uint8Array) => {
+      deflateCalls++
+      return nodeDeflate(bytes)
+    }
+
+    const limit = 5 * 1024
+    const splitOut = await buildRestoreAttachments(
+      compressibleEntries,
+      'zip',
+      'cached_split.zip',
+      undefined,
+      undefined,
+      {
+        maxAttachmentBytes: limit,
+        zipBuildOptions: { deflateRaw: countingDeflate }
+      }
+    )
+
+    assert.ok(splitOut.attachments.length >= 4, `expected >=4 split ZIPs, got ${splitOut.attachments.length}`)
+    assert.equal(
+      deflateCalls,
+      fileCount,
+      `expected deflateRaw to be called once per file (${fileCount}), got ${deflateCalls}`
+    )
+
+    const recovered = new Map<string, string>()
+    for (const att of splitOut.attachments) {
+      assert.ok(att.bytes.byteLength <= limit, `${att.fileName} exceeded ${limit}: ${att.bytes.byteLength}`)
+      const unpacked = await readZipArchive(att.bytes, { inflateRaw: nodeInflate })
+      for (const f of unpacked) {
+        assert.equal(recovered.has(f.relativePath), false, `duplicate path ${f.relativePath}`)
+        recovered.set(f.relativePath, f.textContent ?? '')
+      }
+    }
+    assert.equal(recovered.size, fileCount)
+    for (const orig of compressibleEntries) {
+      assert.equal(recovered.get(orig.relativePath), orig.textContent)
+    }
   })
 })
 

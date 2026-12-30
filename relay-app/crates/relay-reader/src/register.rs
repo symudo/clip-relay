@@ -250,7 +250,8 @@ pub fn register_native_host(exe_path: &Path, chrome_ids: &[String]) -> Result<St
         .map_err(|e| format!("序列化 Firefox 清单失败: {e}"))?;
     std::fs::write(&ff_path, ff_json).map_err(|e| format!("写入 Firefox 清单失败: {e}"))?;
 
-    let mut registered = Vec::new();
+    #[allow(unused_mut)]
+    let mut registered: Vec<&str> = Vec::new();
 
     #[cfg(windows)]
     {

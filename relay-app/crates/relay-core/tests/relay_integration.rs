@@ -1017,3 +1017,106 @@ fn read_only_short_connection_reads_live_wal_rejects_writes_and_unblocks_clean_c
         .expect("read after writer close");
     assert_eq!(after_close.len(), 1);
 }
+
+#[test]
+fn build_outbound_raw_from_loaded_matches_outbound_payload_bytes_for_text_archive_and_combo() {
+    use relay_core::ingest::{
+        build_outbound_payload_from_loaded, build_outbound_raw_from_loaded, LoadedRelayItem,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("raw_export.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // 1. Plain text
+    let text_item = match ingest_text(&mut db, &mut ra, "hello raw export\n".to_string(), &settings)
+        .expect("ingest text")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored text"),
+    };
+    let text_bytes = db.get_item_bytes(&text_item.id).unwrap();
+    let raw_text = build_outbound_raw_from_loaded(
+        vec![LoadedRelayItem {
+            meta: text_item.clone(),
+            raw_bytes: text_bytes.clone(),
+        }],
+        settings.max_archive_mb,
+    )
+    .expect("raw text");
+    assert!(raw_text.is_plain_text);
+    assert_eq!(raw_text.bytes, b"hello raw export\n");
+    assert_eq!(raw_text.file_count, 1);
+    assert_eq!(raw_text.media_count, 0);
+
+    // 2. Single archive (unfiltered and filtered)
+    let bc = concat!(
+        "File: src/a.rs\n```rust\npub fn a() {}\n```\n\n",
+        "File: src/b.rs\n```rust\npub fn b() {}\n```\n"
+    );
+    let mut archive_item =
+        match ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code") {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored code"),
+        };
+    let archive_bytes = db.get_item_bytes(&archive_item.id).unwrap();
+
+    let raw_unfiltered = build_outbound_raw_from_loaded(
+        vec![LoadedRelayItem {
+            meta: archive_item.clone(),
+            raw_bytes: archive_bytes.clone(),
+        }],
+        settings.max_archive_mb,
+    )
+    .expect("raw unfiltered");
+    assert!(!raw_unfiltered.is_plain_text);
+    assert_eq!(raw_unfiltered.bytes, archive_bytes);
+    assert_eq!(raw_unfiltered.file_count, 2);
+
+    archive_item.unchecked_paths = vec!["src/b.rs".to_string()];
+    let raw_filtered = build_outbound_raw_from_loaded(
+        vec![LoadedRelayItem {
+            meta: archive_item.clone(),
+            raw_bytes: archive_bytes.clone(),
+        }],
+        settings.max_archive_mb,
+    )
+    .expect("raw filtered");
+    let payload_filtered = build_outbound_payload_from_loaded(
+        vec![LoadedRelayItem {
+            meta: archive_item.clone(),
+            raw_bytes: archive_bytes.clone(),
+        }],
+        0,
+        settings.max_archive_mb,
+    )
+    .expect("payload filtered");
+    assert_eq!(raw_filtered.file_count, 1);
+    assert_eq!(
+        raw_filtered.bytes,
+        payload_filtered.raw_zip_bytes.expect("raw zip bytes")
+    );
+
+    // 3. Multi-item combo
+    let raw_combo = build_outbound_raw_from_loaded(
+        vec![
+            LoadedRelayItem {
+                meta: archive_item,
+                raw_bytes: archive_bytes,
+            },
+            LoadedRelayItem {
+                meta: text_item,
+                raw_bytes: text_bytes,
+            },
+        ],
+        settings.max_archive_mb,
+    )
+    .expect("raw combo");
+    assert!(!raw_combo.is_plain_text);
+    assert_eq!(raw_combo.file_count, 2);
+    let combo_manifest = inspect_zip_bytes(&raw_combo.bytes).expect("valid combo zip");
+    assert_eq!(combo_manifest.len(), 2);
+}
+
