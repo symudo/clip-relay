@@ -211,4 +211,409 @@ describe('Native Messaging reader bridge', () => {
     assert.equal(status.diagnosticDetail, 'Specified native messaging host not found.')
     assert.equal(status.extensionId, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
   })
+
+  async function withUnhandledRejectionGuard(run: () => Promise<void>): Promise<void> {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      await run()
+      await new Promise((resolve) => setImmediate(resolve))
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+    assert.deepEqual(unhandled, [], `expected zero unhandled rejections, got: ${String(unhandled[0])}`)
+  }
+
+  function getBridgeExportCounts(bridge: NativeReaderBridge): { transfers: number; activeExports: number } {
+    const internal = bridge as unknown as {
+      exportAssembler: { transfers: Map<string, unknown> }
+      activeExports: Map<string, unknown>
+    }
+    return {
+      transfers: internal.exportAssembler.transfers.size,
+      activeExports: internal.activeExports.size
+    }
+  }
+
+  it('aborts export chunks on out-of-bounds exportChunk error without unhandled rejections or leaks', async () => {
+    await withUnhandledRejectionGuard(async () => {
+      const mock = createMockPort()
+      const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+      const payload = new TextEncoder().encode('partial-chunk-data')
+      const sha = await sha256Hex(payload)
+      const exportPromise = bridge.exportItems(['item-1'])
+      const reqId = mock.posted[0].id as string
+
+      mock.emitMessage({
+        id: reqId,
+        type: 'event',
+        event: 'exportStart',
+        header: {
+          transferId: reqId,
+          archiveName: 'broken.zip',
+          isPlainText: false,
+          totalBytes: payload.length,
+          totalChunks: 2,
+          sha256: sha,
+          fileCount: 1,
+          mediaCount: 0
+        }
+      })
+      mock.emitMessage({
+        id: reqId,
+        type: 'event',
+        event: 'exportChunk',
+        transferId: reqId,
+        chunkIndex: 0,
+        totalChunks: 2,
+        dataBase64: bytesToBase64(payload)
+      })
+      assert.equal(getBridgeExportCounts(bridge).transfers, 1)
+
+      // Out-of-bounds chunk should immediately abort buffered chunks and record settled error
+      mock.emitMessage({
+        id: reqId,
+        type: 'event',
+        event: 'exportChunk',
+        transferId: reqId,
+        chunkIndex: 99,
+        totalChunks: 2,
+        dataBase64: bytesToBase64(payload)
+      })
+      assert.equal(getBridgeExportCounts(bridge).transfers, 0)
+
+      // Subsequent chunks and exportEnd for the failed transfer must be ignored
+      mock.emitMessage({
+        id: reqId,
+        type: 'event',
+        event: 'exportChunk',
+        transferId: reqId,
+        chunkIndex: 1,
+        totalChunks: 2,
+        dataBase64: bytesToBase64(payload)
+      })
+      mock.emitMessage({
+        id: reqId,
+        type: 'event',
+        event: 'exportEnd',
+        transferId: reqId,
+        ok: true
+      })
+
+      mock.emitMessage({
+        id: reqId,
+        type: 'response',
+        ok: true,
+        transferId: reqId
+      })
+
+      await assert.rejects(() => exportPromise, /分片索引越界: 99\/2/)
+      assert.deepEqual(getBridgeExportCounts(bridge), { transfers: 0, activeExports: 0 })
+    })
+  })
+
+  it('rejects exportEnd SHA-256 and byte-length mismatches without unhandled rejections', async () => {
+    await withUnhandledRejectionGuard(async () => {
+      const mock = createMockPort()
+      const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+      // Case 1: SHA-256 mismatch with delayed ok: true RPC response
+      const payload = new TextEncoder().encode('corrupted-export-payload')
+      const exportPromise1 = bridge.exportItems(['item-sha'])
+      const reqId1 = mock.posted[0].id as string
+
+      mock.emitMessage({
+        id: reqId1,
+        type: 'event',
+        event: 'exportStart',
+        header: {
+          transferId: reqId1,
+          archiveName: 'bad-sha.txt',
+          isPlainText: true,
+          totalBytes: payload.length,
+          totalChunks: 1,
+          sha256: '0'.repeat(64),
+          fileCount: 1,
+          mediaCount: 0
+        }
+      })
+      mock.emitMessage({
+        id: reqId1,
+        type: 'event',
+        event: 'exportChunk',
+        transferId: reqId1,
+        chunkIndex: 0,
+        totalChunks: 1,
+        dataBase64: bytesToBase64(payload)
+      })
+      mock.emitMessage({
+        id: reqId1,
+        type: 'event',
+        event: 'exportEnd',
+        transferId: reqId1,
+        ok: true
+      })
+
+      // Allow async SHA-256 verification to reject before RPC response arrives
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      mock.emitMessage({
+        id: reqId1,
+        type: 'response',
+        ok: true,
+        transferId: reqId1
+      })
+
+      await assert.rejects(() => exportPromise1, /SHA-256/)
+      assert.deepEqual(getBridgeExportCounts(bridge), { transfers: 0, activeExports: 0 })
+
+      // Case 2: byte-length mismatch followed by ok: false RPC response
+      const exportPromise2 = bridge.exportItems(['item-len'])
+      const reqId2 = mock.posted[1].id as string
+
+      mock.emitMessage({
+        id: reqId2,
+        type: 'event',
+        event: 'exportStart',
+        header: {
+          transferId: reqId2,
+          archiveName: 'bad-len.txt',
+          isPlainText: true,
+          totalBytes: payload.length + 100,
+          totalChunks: 1,
+          sha256: await sha256Hex(payload),
+          fileCount: 1,
+          mediaCount: 0
+        }
+      })
+      mock.emitMessage({
+        id: reqId2,
+        type: 'event',
+        event: 'exportChunk',
+        transferId: reqId2,
+        chunkIndex: 0,
+        totalChunks: 1,
+        dataBase64: bytesToBase64(payload)
+      })
+      mock.emitMessage({
+        id: reqId2,
+        type: 'event',
+        event: 'exportEnd',
+        transferId: reqId2,
+        ok: true
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      mock.emitMessage({
+        id: reqId2,
+        type: 'response',
+        ok: false,
+        error: '导出写入中断'
+      })
+
+      await assert.rejects(() => exportPromise2, /导出写入中断/)
+      assert.deepEqual(getBridgeExportCounts(bridge), { transfers: 0, activeExports: 0 })
+    })
+  })
+
+  it('discards late export frames after exportItems timeout without retaining buffers', async (t) => {
+    await withUnhandledRejectionGuard(async () => {
+      const mock = createMockPort()
+      const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+      const payload = new Uint8Array(64 * 1024).fill(0xab)
+      const sha = await sha256Hex(payload)
+
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      try {
+        const exportPromise = bridge.exportItems(['item-slow'])
+        const reqId = mock.posted[0].id as string
+
+        // Trigger the 60s RPC timeout
+        t.mock.timers.tick(60_000)
+
+        // Emit late exportStart, exportChunk, and exportEnd frames immediately after timeout
+        mock.emitMessage({
+          id: reqId,
+          type: 'event',
+          event: 'exportStart',
+          header: {
+            transferId: reqId,
+            archiveName: 'late.zip',
+            isPlainText: false,
+            totalBytes: payload.length,
+            totalChunks: 1,
+            sha256: sha,
+            fileCount: 1,
+            mediaCount: 0
+          }
+        })
+        mock.emitMessage({
+          id: reqId,
+          type: 'event',
+          event: 'exportChunk',
+          transferId: reqId,
+          chunkIndex: 0,
+          totalChunks: 1,
+          dataBase64: bytesToBase64(payload)
+        })
+        mock.emitMessage({
+          id: reqId,
+          type: 'event',
+          event: 'exportEnd',
+          transferId: reqId,
+          ok: true
+        })
+
+        await assert.rejects(() => exportPromise, /timed out \(exportItems\)/)
+        assert.deepEqual(getBridgeExportCounts(bridge), { transfers: 0, activeExports: 0 })
+      } finally {
+        t.mock.timers.reset()
+      }
+    })
+  })
+
+  it('aborts partial export chunks on ok: false RPC response and supports concurrent exportItems', async () => {
+    await withUnhandledRejectionGuard(async () => {
+      const mock = createMockPort()
+      const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+      const okPayload = new TextEncoder().encode('concurrent-success-payload')
+      const okSha = await sha256Hex(okPayload)
+      const partialPayload = new TextEncoder().encode('partial-chunk-before-error')
+
+      const exportFail = bridge.exportItems(['item-fail'])
+      const exportOk = bridge.exportItems(['item-ok'])
+      const failReqId = mock.posted[0].id as string
+      const okReqId = mock.posted[1].id as string
+
+      mock.emitMessage({
+        id: failReqId,
+        type: 'event',
+        event: 'exportStart',
+        header: {
+          transferId: failReqId,
+          archiveName: 'fail.zip',
+          isPlainText: false,
+          totalBytes: partialPayload.length * 2,
+          totalChunks: 2,
+          sha256: '1'.repeat(64),
+          fileCount: 1,
+          mediaCount: 0
+        }
+      })
+      mock.emitMessage({
+        id: failReqId,
+        type: 'event',
+        event: 'exportChunk',
+        transferId: failReqId,
+        chunkIndex: 0,
+        totalChunks: 2,
+        dataBase64: bytesToBase64(partialPayload)
+      })
+      mock.emitMessage({
+        id: okReqId,
+        type: 'event',
+        event: 'exportStart',
+        header: {
+          transferId: okReqId,
+          archiveName: 'ok.txt',
+          isPlainText: true,
+          totalBytes: okPayload.length,
+          totalChunks: 1,
+          sha256: okSha,
+          fileCount: 1,
+          mediaCount: 0
+        }
+      })
+      assert.deepEqual(getBridgeExportCounts(bridge), { transfers: 2, activeExports: 2 })
+
+      // Fail first export via ok: false RPC response -> only first transfer is aborted
+      mock.emitMessage({
+        id: failReqId,
+        type: 'response',
+        ok: false,
+        error: '发送分片失败: broken pipe'
+      })
+      await assert.rejects(() => exportFail, /发送分片失败/)
+      assert.deepEqual(getBridgeExportCounts(bridge), { transfers: 1, activeExports: 1 })
+
+      // Complete second concurrent export cleanly
+      mock.emitMessage({
+        id: okReqId,
+        type: 'event',
+        event: 'exportChunk',
+        transferId: okReqId,
+        chunkIndex: 0,
+        totalChunks: 1,
+        dataBase64: bytesToBase64(okPayload)
+      })
+      mock.emitMessage({
+        id: okReqId,
+        type: 'event',
+        event: 'exportEnd',
+        transferId: okReqId,
+        ok: true
+      })
+      mock.emitMessage({
+        id: okReqId,
+        type: 'response',
+        ok: true,
+        transferId: okReqId
+      })
+
+      const result = await exportOk
+      assert.equal(result.header.archiveName, 'ok.txt')
+      assert.deepEqual(result.bytes, okPayload)
+      assert.deepEqual(getBridgeExportCounts(bridge), { transfers: 0, activeExports: 0 })
+    })
+  })
+
+  it('clears active exports and chunk buffers on postMessage error and native port disconnect', async () => {
+    await withUnhandledRejectionGuard(async () => {
+      // Case 1: postMessage throws
+      const throwingPort: NativePortLike = {
+        postMessage: () => {
+          throw new Error('Attempting to use a disconnected port object')
+        },
+        onMessage: { addListener: () => {} },
+        onDisconnect: { addListener: () => {} }
+      }
+      const bridge1 = new NativeReaderBridge({}, { connectNative: () => throwingPort })
+      await assert.rejects(() => bridge1.exportItems(['item-throw']), /disconnected port/)
+      assert.deepEqual(getBridgeExportCounts(bridge1), { transfers: 0, activeExports: 0 })
+
+      // Case 2: native port disconnects mid-transfer
+      const mock = createMockPort()
+      const bridge2 = new NativeReaderBridge(
+        {},
+        {
+          connectNative: () => mock.port,
+          getLastRuntimeError: () => 'Native host has exited.'
+        }
+      )
+      const exportPromise = bridge2.exportItems(['item-dc'])
+      const reqId = mock.posted[0].id as string
+      mock.emitMessage({
+        id: reqId,
+        type: 'event',
+        event: 'exportStart',
+        header: {
+          transferId: reqId,
+          archiveName: 'dc.zip',
+          isPlainText: false,
+          totalBytes: 10,
+          totalChunks: 2,
+          sha256: '2'.repeat(64),
+          fileCount: 1,
+          mediaCount: 0
+        }
+      })
+      assert.deepEqual(getBridgeExportCounts(bridge2), { transfers: 1, activeExports: 1 })
+      mock.emitDisconnect()
+      await assert.rejects(() => exportPromise, /Native host has exited/)
+      assert.deepEqual(getBridgeExportCounts(bridge2), { transfers: 0, activeExports: 0 })
+    })
+  })
 })

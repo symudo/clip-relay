@@ -37,6 +37,15 @@ interface PendingRpc {
   timer: ReturnType<typeof setTimeout>
 }
 
+type SettledExportResult =
+  { ok: true; value: { header: NativeExportHeader; bytes: Uint8Array } } | { ok: false; error: Error }
+
+interface ActiveExportTransfer {
+  transferId: string | null
+  finishPromise: Promise<SettledExportResult> | null
+  settled: SettledExportResult | null
+}
+
 export interface NativeBridgeCallbacks {
   onDbChanged?: (dbPath: string, revision: number) => void
   onPushPayload?: (header: NativeExportHeader, bytes: Uint8Array) => Promise<{ ok: boolean; summary: string }>
@@ -121,7 +130,7 @@ export class NativeReaderBridge {
   private readonly pendingRpcs = new Map<string, PendingRpc>()
   private readonly exportAssembler = new NativeChunkAssembler()
   private readonly pushAssembler = new NativeChunkAssembler()
-  private readonly completedExports = new Map<string, Promise<{ header: NativeExportHeader; bytes: Uint8Array }>>()
+  private readonly activeExports = new Map<string, ActiveExportTransfer>()
   private readonly connectFn: (hostName: string) => NativePortLike
   private readonly getLastRuntimeError: () => string | undefined
   private readonly callbacks: NativeBridgeCallbacks
@@ -166,7 +175,7 @@ export class NativeReaderBridge {
       this.port = null
       this.exportAssembler.clear()
       this.pushAssembler.clear()
-      this.completedExports.clear()
+      this.activeExports.clear()
       for (const [, pending] of this.pendingRpcs) {
         clearTimeout(pending.timer)
         pending.reject(new Error(this.lastError))
@@ -175,6 +184,36 @@ export class NativeReaderBridge {
     })
 
     return port
+  }
+
+  private nextRequestId(): string {
+    return `nr_${Date.now()}_${++this.reqSeq}`
+  }
+
+  private findActiveExport(msgId: unknown, transferId: string | null): ActiveExportTransfer | null {
+    if (typeof msgId === 'string') {
+      const byMsgId = this.activeExports.get(msgId)
+      if (byMsgId) return byMsgId
+    }
+    if (transferId) {
+      const byTransferId = this.activeExports.get(transferId)
+      if (byTransferId) return byTransferId
+      for (const active of this.activeExports.values()) {
+        if (active.transferId === transferId) {
+          return active
+        }
+      }
+    }
+    return null
+  }
+
+  private cleanupActiveExport(requestId: string): void {
+    const active = this.activeExports.get(requestId)
+    this.activeExports.delete(requestId)
+    if (active?.transferId) {
+      this.exportAssembler.abort(active.transferId)
+    }
+    this.exportAssembler.abort(requestId)
   }
 
   private async handleMessage(msg: any): Promise<void> {
@@ -186,30 +225,60 @@ export class NativeReaderBridge {
           this.callbacks.onDbChanged?.(String(msg.dbPath || ''), Number(msg.revision || 0))
           return
 
-        case 'exportStart':
-          if (msg.header?.transferId) {
-            this.exportAssembler.start(msg.header as NativeExportHeader)
+        case 'exportStart': {
+          const header = msg.header as NativeExportHeader | undefined
+          const transferId = typeof header?.transferId === 'string' && header.transferId ? header.transferId : null
+          if (!header || !transferId) return
+          const active = this.findActiveExport(msg.id, transferId)
+          if (!active || active.settled || active.finishPromise) return
+          if (active.transferId && active.transferId !== transferId) {
+            this.exportAssembler.abort(active.transferId)
           }
+          active.transferId = transferId
+          this.exportAssembler.start(header)
           return
+        }
 
-        case 'exportChunk':
-          if (typeof msg.transferId === 'string') {
-            try {
-              this.exportAssembler.pushChunk(msg.transferId, Number(msg.chunkIndex), String(msg.dataBase64 || ''))
-            } catch (err) {
-              this.completedExports.set(
-                msg.transferId,
-                Promise.reject(err instanceof Error ? err : new Error(String(err)))
-              )
+        case 'exportChunk': {
+          const transferId = typeof msg.transferId === 'string' && msg.transferId ? msg.transferId : null
+          if (!transferId) return
+          const active = this.findActiveExport(msg.id, transferId)
+          if (!active || active.settled || active.finishPromise) return
+          if (active.transferId && active.transferId !== transferId) return
+          try {
+            this.exportAssembler.pushChunk(transferId, Number(msg.chunkIndex), String(msg.dataBase64 || ''))
+          } catch (err) {
+            this.exportAssembler.abort(transferId)
+            active.settled = {
+              ok: false,
+              error: err instanceof Error ? err : new Error(String(err))
             }
           }
           return
+        }
 
-        case 'exportEnd':
-          if (typeof msg.transferId === 'string' && !this.completedExports.has(msg.transferId)) {
-            this.completedExports.set(msg.transferId, this.exportAssembler.finish(msg.transferId))
-          }
+        case 'exportEnd': {
+          const transferId = typeof msg.transferId === 'string' && msg.transferId ? msg.transferId : null
+          if (!transferId) return
+          const active = this.findActiveExport(msg.id, transferId)
+          if (!active || active.settled || active.finishPromise) return
+          if (active.transferId && active.transferId !== transferId) return
+          active.transferId = transferId
+          active.finishPromise = this.exportAssembler.finish(transferId).then(
+            (value): SettledExportResult => {
+              const result: SettledExportResult = { ok: true, value }
+              active.settled = result
+              return result
+            },
+            (err): SettledExportResult => {
+              const error = err instanceof Error ? err : new Error(String(err))
+              const result: SettledExportResult = { ok: false, error }
+              active.settled = result
+              return result
+            }
+          )
           return
+        }
 
         case 'pushStart':
           if (msg.header?.transferId) {
@@ -262,23 +331,33 @@ export class NativeReaderBridge {
       if (msg.ok) {
         pending.resolve(msg)
       } else {
+        this.cleanupActiveExport(msg.id)
         pending.reject(new Error(String(msg.error || 'Native Host 返回错误')))
       }
     }
   }
 
-  private sendRequest(method: string, params: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<any> {
+  private sendRequest(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 30_000,
+    requestId?: string
+  ): Promise<any> {
     return new Promise((resolve, reject) => {
       let port: NativePortLike
       try {
         port = this.ensurePort()
       } catch (err) {
+        if (requestId) {
+          this.cleanupActiveExport(requestId)
+        }
         reject(err instanceof Error ? err : new Error(String(err)))
         return
       }
-      const id = `nr_${Date.now()}_${++this.reqSeq}`
+      const id = requestId ?? this.nextRequestId()
       const timer = setTimeout(() => {
         this.pendingRpcs.delete(id)
+        this.cleanupActiveExport(id)
         reject(new Error(`Desktop companion request timed out (${method})`))
       }, timeoutMs)
 
@@ -288,6 +367,7 @@ export class NativeReaderBridge {
       } catch (err) {
         clearTimeout(timer)
         this.pendingRpcs.delete(id)
+        this.cleanupActiveExport(id)
         this.port = null
         reject(err instanceof Error ? err : new Error(String(err)))
       }
@@ -352,14 +432,36 @@ export class NativeReaderBridge {
     itemIds: string[],
     restoreMode?: RestoreMode
   ): Promise<{ header: NativeExportHeader; bytes: Uint8Array }> {
-    const res = await this.sendRequest('exportItems', { itemIds, restoreMode }, 60_000)
-    const transferId = String(res.transferId || '')
-    const pending = this.completedExports.get(transferId)
-    this.completedExports.delete(transferId)
-    if (!pending) {
-      throw new Error('未收到完整的分片数据流')
+    const requestId = this.nextRequestId()
+    const active: ActiveExportTransfer = {
+      transferId: null,
+      finishPromise: null,
+      settled: null
     }
-    return await pending
+    this.activeExports.set(requestId, active)
+    try {
+      const res = await this.sendRequest('exportItems', { itemIds, restoreMode }, 60_000, requestId)
+      if (active.settled) {
+        if (!active.settled.ok) {
+          throw active.settled.error
+        }
+        return active.settled.value
+      }
+      if (active.finishPromise) {
+        const result = await active.finishPromise
+        if (!result.ok) {
+          throw result.error
+        }
+        return result.value
+      }
+      const transferId = typeof res.transferId === 'string' ? res.transferId : ''
+      if (transferId) {
+        this.exportAssembler.abort(transferId)
+      }
+      throw new Error('未收到完整的分片数据流')
+    } finally {
+      this.cleanupActiveExport(requestId)
+    }
   }
 
   disconnect(): void {
