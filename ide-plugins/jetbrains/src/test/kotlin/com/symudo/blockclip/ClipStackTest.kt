@@ -242,4 +242,57 @@ class ClipStackTest {
             MarkdownFormatter.processFiles(listOf(pceOnHeaderFile), null, maxLength = 1024)
         }
     }
+
+    @Test
+    fun testClipStackServiceRestoreSnapshotAfterClearAndRemove() {
+        val dummyProject = java.lang.reflect.Proxy.newProxyInstance(
+            com.intellij.openapi.project.Project::class.java.classLoader,
+            arrayOf(com.intellij.openapi.project.Project::class.java)
+        ) { _, method, _ ->
+            when (method.name) {
+                "isDisposed" -> false
+                "hashCode" -> 0
+                "equals" -> false
+                "toString" -> "DummyProject"
+                else -> null
+            }
+        } as com.intellij.openapi.project.Project
+
+        val service = ClipStackService(dummyProject)
+        val item1 = ClipItem(
+            id = "id-1",
+            file = DummyVirtualFile("One.kt", "fun one() {}"),
+            relativePath = "One.kt",
+            language = "kotlin",
+            isSnippet = false,
+            previewText = "One.kt"
+        )
+        val item2 = ClipItem(
+            id = "id-2",
+            file = DummyVirtualFile("Two.kt", "fun two() {}"),
+            relativePath = "Two.kt",
+            language = "kotlin",
+            isSnippet = true,
+            lineRange = "Lines 1-2",
+            snippetContent = "fun two() {}",
+            previewText = "fun two() {}"
+        )
+        service.addItems(listOf(item1, item2))
+        assertEquals(2, service.count())
+
+        val snapshot = service.getItems()
+        service.clear()
+        assertEquals(0, service.count())
+
+        service.restoreSnapshot(snapshot)
+        assertEquals(2, service.count())
+        assertEquals(listOf("id-1", "id-2"), service.getItems().map { it.id })
+
+        val beforeRemove = service.getItems()
+        assertTrue(service.removeById("id-1"))
+        assertEquals(1, service.count())
+
+        service.restoreSnapshot(beforeRemove)
+        assertEquals(listOf("id-1", "id-2"), service.getItems().map { it.id })
+    }
 }

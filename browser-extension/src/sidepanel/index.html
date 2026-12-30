@@ -53,9 +53,10 @@
                 <path d="m19.07 4.93-1.41 1.41" />
               </svg>
             </button>
+            <span class="header-divider" aria-hidden="true"></span>
             <button
               id="btn-clear-all"
-              class="circle-btn"
+              class="circle-btn circle-btn-danger"
               type="button"
               title="清空当前工作台列表"
               aria-label="清空当前工作台列表"
@@ -66,6 +67,13 @@
                 <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
               </svg>
             </button>
+          </div>
+        </div>
+        <div id="clear-confirm-bar" class="clear-confirm-bar hidden" role="alertdialog" aria-labelledby="clear-confirm-text">
+          <div id="clear-confirm-text" class="clear-confirm-text"></div>
+          <div class="clear-confirm-actions">
+            <button id="btn-clear-cancel" class="btn btn-secondary btn-xs" type="button">取消</button>
+            <button id="btn-clear-confirm" class="btn btn-danger btn-xs" type="button">确认清空</button>
           </div>
         </div>
       </header>
@@ -545,7 +553,10 @@
         </main>
       </div>
 
-      <footer id="status-bar" class="status-bar">就绪 · 支持 CR-ARCHIVE-V1 全媒体归档与 BlockClip 代码</footer>
+      <footer id="status-bar" class="status-bar">
+        <span id="status-bar-text" class="status-bar-text">就绪 · 支持 CR-ARCHIVE-V1 全媒体归档与 BlockClip 代码</span>
+        <button id="btn-status-undo" class="status-undo-btn hidden" type="button">撤销</button>
+      </footer>
     </div>
     <script type="module" src="./main.js"></script>
   </body>

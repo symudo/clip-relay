@@ -81,7 +81,8 @@
     imageActualSize: false,
     multipart: null,
     busyCount: 0,
-    toastTimer: null
+    toastTimer: null,
+    pendingUndo: null
   }
 
   const el = {
@@ -125,6 +126,7 @@
     toastIcOk: document.getElementById('toast-ic-ok'),
     toastIcErr: document.getElementById('toast-ic-err'),
     toastMsg: document.getElementById('toast-msg'),
+    toastUndoBtn: document.getElementById('toast-undo-btn'),
     dropOverlay: document.getElementById('drop-overlay'),
     settingsModal: document.getElementById('settings-modal'),
     btnCloseSettings: document.getElementById('btn-close-settings'),
@@ -134,7 +136,13 @@
     setChunkSize: document.getElementById('set-chunk-size'),
     setMaxItems: document.getElementById('set-max-items'),
     setMaxTotal: document.getElementById('set-max-total'),
-    setExcludeSensitive: document.getElementById('set-exclude-sensitive')
+    setExcludeSensitive: document.getElementById('set-exclude-sensitive'),
+    confirmClearModal: document.getElementById('confirm-clear-modal'),
+    confirmClearDesc: document.getElementById('confirm-clear-desc'),
+    confirmClearMultipartWarn: document.getElementById('confirm-clear-multipart-warn'),
+    btnCloseConfirmClear: document.getElementById('btn-close-confirm-clear'),
+    btnConfirmClearCancel: document.getElementById('btn-confirm-clear-cancel'),
+    btnConfirmClearOk: document.getElementById('btn-confirm-clear-ok')
   }
 
   function formatBytes(bytes) {
@@ -163,15 +171,66 @@
     el.statusText.classList.toggle('error', isError)
   }
 
-  function showToast(text, isError = false) {
+  const UNDO_WINDOW_MS = 8000
+
+  function clearPendingUndoTimerOnly() {
+    if (state.pendingUndo?.timer) {
+      clearTimeout(state.pendingUndo.timer)
+    }
+    state.pendingUndo = null
+  }
+
+  function showToast(text, isError = false, undoOpts = null) {
     if (state.toastTimer) clearTimeout(state.toastTimer)
     el.toastMsg.textContent = text
     el.toastIcOk.classList.toggle('hidden', isError)
     el.toastIcErr.classList.toggle('hidden', !isError)
+
+    const hasUndo = Boolean(undoOpts?.batchId && !isError)
+    el.toastUndoBtn.classList.toggle('hidden', !hasUndo)
     el.toast.classList.remove('hidden')
+
+    const duration = hasUndo ? UNDO_WINDOW_MS : 2800
     state.toastTimer = setTimeout(() => {
       el.toast.classList.add('hidden')
-    }, 2800)
+      el.toastUndoBtn.classList.add('hidden')
+    }, duration)
+  }
+
+  function scheduleUndoWindow(batchId, multipartSnapshot, toastMessage) {
+    clearPendingUndoTimerOnly()
+    if (!batchId) {
+      if (toastMessage) showToast(toastMessage, false)
+      return
+    }
+    const timer = setTimeout(() => {
+      if (state.pendingUndo && state.pendingUndo.batchId === batchId) {
+        state.pendingUndo = null
+        el.toastUndoBtn.classList.add('hidden')
+      }
+      invoke('purge_deleted_batch', { batchId }).catch(() => {})
+    }, UNDO_WINDOW_MS)
+    state.pendingUndo = { batchId, timer, multipartSnapshot }
+    showToast(toastMessage || '已删除', false, { batchId })
+  }
+
+  async function triggerUndoDelete() {
+    const pending = state.pendingUndo
+    if (!pending) return
+    clearPendingUndoTimerOnly()
+    if (state.toastTimer) clearTimeout(state.toastTimer)
+    el.toast.classList.add('hidden')
+    el.toastUndoBtn.classList.add('hidden')
+
+    const snap = await runBusy('正在恢复已删除条目…', () =>
+      invoke('restore_deleted_batch', { batchId: pending.batchId })
+    )
+    if (snap && snap !== BUSY_ERROR_SENTINEL) {
+      if (pending.multipartSnapshot) {
+        state.multipart = pending.multipartSnapshot
+      }
+      applySnapshot(snap, { toastOnSuccess: true })
+    }
   }
 
   function setBusy(delta) {
@@ -1007,6 +1066,53 @@
     el.settingsModal.classList.add('hidden')
   }
 
+  function isConfirmClearOpen() {
+    return !el.confirmClearModal.classList.contains('hidden')
+  }
+
+  function openConfirmClear() {
+    const unpinnedCount = state.items.filter((i) => !i.pinned).length
+    if (unpinnedCount === 0 && !state.multipart) {
+      const msg = '没有可清空的未置顶记录'
+      setStatus(msg, false)
+      showToast(msg, false)
+      return
+    }
+    el.confirmClearDesc.textContent =
+      unpinnedCount > 0
+        ? `将清空 ${unpinnedCount} 条未置顶记录，所有置顶项将被保留。`
+        : '当前没有未置顶记录，仅取消进行中的分片传输。'
+
+    if (state.multipart) {
+      const copied = state.multipart.copiedParts ? state.multipart.copiedParts.size : 0
+      const total = state.multipart.parts ? state.multipart.parts.length : 0
+      el.confirmClearMultipartWarn.textContent = `当前正在分片传输「${state.multipart.archiveName}」（已复制 ${copied}/${total} 片），清空将一并中止该传输。`
+      el.confirmClearMultipartWarn.classList.remove('hidden')
+    } else {
+      el.confirmClearMultipartWarn.classList.add('hidden')
+    }
+
+    el.confirmClearModal.classList.remove('hidden')
+    requestAnimationFrame(() => {
+      el.btnConfirmClearCancel.focus()
+    })
+  }
+
+  function closeConfirmClear() {
+    el.confirmClearModal.classList.add('hidden')
+  }
+
+  async function executeClearUnpinned() {
+    closeConfirmClear()
+    const multipartSnapshot = state.multipart
+    state.multipart = null
+    const snap = await runBusy('正在清空未置顶记录…', () => invoke('clear_unpinned'))
+    if (snap && snap !== BUSY_ERROR_SENTINEL) {
+      applySnapshot(snap, { toastOnSuccess: false })
+      scheduleUndoWindow(snap.undoBatchId, multipartSnapshot, snap.status || '已清空未置顶记录')
+    }
+  }
+
   function syncMaximizeState(isMax) {
     el.appShell.classList.toggle('maximized', isMax)
     el.winIcMax.classList.toggle('hidden', isMax)
@@ -1083,10 +1189,17 @@
       persistSettings(false)
     })
 
-    el.btnClear.addEventListener('click', async () => {
-      state.multipart = null
-      const snap = await runBusy('正在清空未置顶记录…', () => invoke('clear_unpinned'))
-      if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap, { toastOnSuccess: true })
+    el.btnClear.addEventListener('click', openConfirmClear)
+    el.btnCloseConfirmClear.addEventListener('click', closeConfirmClear)
+    el.btnConfirmClearCancel.addEventListener('click', closeConfirmClear)
+    el.btnConfirmClearOk.addEventListener('click', () => {
+      void executeClearUnpinned()
+    })
+    el.confirmClearModal.addEventListener('click', (ev) => {
+      if (ev.target === el.confirmClearModal) closeConfirmClear()
+    })
+    el.toastUndoBtn.addEventListener('click', () => {
+      void triggerUndoDelete()
     })
 
     // 顶栏深浅主题一键切换（风格 A：从按钮中心圆形光波丝滑扩散）
@@ -1191,9 +1304,13 @@
       }
       if (act === 'delete') {
         state.checkedIds.delete(id)
+        const multipartSnapshot = state.multipart
         state.multipart = null
         const snap = await runBusy('正在删除…', () => invoke('delete_item', { itemId: id }))
-        if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap)
+        if (snap && snap !== BUSY_ERROR_SENTINEL) {
+          applySnapshot(snap, { toastOnSuccess: false })
+          scheduleUndoWindow(snap.undoBatchId, multipartSnapshot, snap.status || '已删除条目')
+        }
         return
       }
 
@@ -1391,6 +1508,10 @@
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         closeAddMenu()
+        if (isConfirmClearOpen()) {
+          closeConfirmClear()
+          return
+        }
         if (!el.settingsModal.classList.contains('hidden')) {
           closeSettings()
           return
@@ -1408,9 +1529,10 @@
       if (inInput) return
 
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
+        if (isConfirmClearOpen()) return
         ev.preventDefault()
         triggerIngestClipboard()
-      } else if (ev.key === 'Enter' && el.settingsModal.classList.contains('hidden')) {
+      } else if (ev.key === 'Enter' && el.settingsModal.classList.contains('hidden') && !isConfirmClearOpen()) {
         const ids = activeExportIds()
         if (ids.length > 0) {
           ev.preventDefault()

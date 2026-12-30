@@ -159,6 +159,7 @@ struct SnapshotDto {
     select_id: Option<String>,
     status: Option<String>,
     is_error: bool,
+    undo_batch_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -191,6 +192,16 @@ fn build_snapshot(
     status: Option<String>,
     is_error: bool,
 ) -> Result<SnapshotDto, String> {
+    build_snapshot_with_undo(db, select_id, status, is_error, None)
+}
+
+fn build_snapshot_with_undo(
+    db: &RelayDb,
+    select_id: Option<String>,
+    status: Option<String>,
+    is_error: bool,
+    undo_batch_id: Option<String>,
+) -> Result<SnapshotDto, String> {
     let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
     let stats = StatsDto::from(db.stats()?);
     Ok(SnapshotDto {
@@ -199,6 +210,7 @@ fn build_snapshot(
         select_id,
         status,
         is_error,
+        undo_batch_id,
     })
 }
 
@@ -718,8 +730,8 @@ async fn delete_item(state: State<'_, AppState>, item_id: String) -> Result<Snap
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
         core.with_db(|db| {
-            db.delete_item(&item_id)?;
-            build_snapshot(db, None, Some("已删除条目".to_string()), false)
+            let batch_id = db.soft_delete_item(&item_id)?;
+            build_snapshot_with_undo(db, None, Some("已删除条目".to_string()), false, batch_id)
         })
     })
     .await
@@ -731,14 +743,50 @@ async fn clear_unpinned(state: State<'_, AppState>) -> Result<SnapshotDto, Strin
     let core = Arc::clone(&state.core);
     tauri::async_runtime::spawn_blocking(move || {
         core.with_db(|db| {
-            let n = db.clear_unpinned()?;
-            build_snapshot(
+            let (n, batch_id) = db.soft_clear_unpinned()?;
+            build_snapshot_with_undo(
                 db,
                 None,
                 Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
                 false,
+                batch_id,
             )
         })
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_deleted_batch(
+    state: State<'_, AppState>,
+    batch_id: String,
+) -> Result<SnapshotDto, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        core.with_db(|db| {
+            let restored = db.restore_deleted_batch(&batch_id)?;
+            let select_id = restored.first().cloned();
+            let msg = if restored.is_empty() {
+                "撤销窗口已过期，无可恢复记录".to_string()
+            } else {
+                format!("已撤销删除，恢复 {} 条记录", restored.len())
+            };
+            build_snapshot(db, select_id, Some(msg), false)
+        })
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
+}
+
+#[tauri::command]
+async fn purge_deleted_batch(
+    state: State<'_, AppState>,
+    batch_id: Option<String>,
+) -> Result<usize, String> {
+    let core = Arc::clone(&state.core);
+    tauri::async_runtime::spawn_blocking(move || {
+        core.with_db(|db| db.purge_deleted_batch(batch_id.as_deref()))
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -956,6 +1004,8 @@ fn main() {
             set_unchecked_paths,
             delete_item,
             clear_unpinned,
+            restore_deleted_batch,
+            purge_deleted_batch,
             update_settings,
         ])
         .run(tauri::generate_context!())

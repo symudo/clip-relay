@@ -118,6 +118,10 @@ export class ClipStackStore<T extends StackEntry = StackEntry> {
     this.items = []
   }
 
+  public restoreSnapshot(items: readonly T[]): void {
+    this.items = [...items]
+  }
+
   public getItems(): T[] {
     return [...this.items]
   }

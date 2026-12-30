@@ -148,6 +148,13 @@ class ClipStackService(private val project: Project) {
     }
 
     @Synchronized
+    fun restoreSnapshot(snapshot: List<ClipItem>) {
+        items.clear()
+        items.addAll(snapshot)
+        updateStatusBar()
+    }
+
+    @Synchronized
     fun getItems(): List<ClipItem> {
         return items.toList()
     }

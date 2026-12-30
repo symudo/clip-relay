@@ -91,6 +91,11 @@ export class ClipStackManager {
     this.updateStatusBar()
   }
 
+  public restoreSnapshot(items: readonly ClipItem[]): void {
+    this.store.restoreSnapshot(items)
+    this.updateStatusBar()
+  }
+
   public getItems(): ClipItem[] {
     return this.store.getItems()
   }

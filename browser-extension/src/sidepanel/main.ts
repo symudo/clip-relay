@@ -1,4 +1,9 @@
-import { ArchivePartReassembler, bytesToBase64, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
+import {
+  ArchivePartReassembler,
+  bytesToBase64,
+  probeArchiveEnvelope,
+  type ReassemblerSnapshot
+} from '../../../protocol/ts/archiveEnvelope'
 import {
   estimateBlockClipForChat,
   isSensitivePath,
@@ -105,8 +110,120 @@ let itemSeq = 0
 let lastArchiveSource: { bytes: Uint8Array; name: string; initialCount: number } | null = null
 const reassembler = new ArchivePartReassembler()
 
-function setStatus(text: string): void {
-  $('status-bar').textContent = text
+interface ClearUndoSnapshot {
+  items: WorkbenchItem[]
+  uncheckedIds: string[]
+  lastArchiveSource: { bytes: Uint8Array; name: string; initialCount: number } | null
+  reassemblerSnapshot: ReassemblerSnapshot
+  pasteInputValue: string
+  plainFallbackVisible: boolean
+}
+
+const CLEAR_UNDO_WINDOW_MS = 10_000
+let clearUndoSnapshot: ClearUndoSnapshot | null = null
+let clearUndoTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearUndoState(): void {
+  if (clearUndoTimer !== null) {
+    clearTimeout(clearUndoTimer)
+    clearUndoTimer = null
+  }
+  clearUndoSnapshot = null
+  $('btn-status-undo')?.classList.add('hidden')
+}
+
+function setStatus(text: string, opts?: { showUndo?: boolean }): void {
+  const textEl = document.getElementById('status-bar-text')
+  if (textEl) textEl.textContent = text
+  else $('status-bar').textContent = text
+
+  const undoBtn = document.getElementById('btn-status-undo')
+  if (undoBtn) {
+    const visible = Boolean(opts?.showUndo && clearUndoSnapshot)
+    undoBtn.classList.toggle('hidden', !visible)
+  }
+}
+
+function hideClearConfirmBar(): void {
+  $('clear-confirm-bar').classList.add('hidden')
+}
+
+function openClearConfirmBar(): void {
+  const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
+  const pendingTransfer = reassembler.getPending()
+  const hasPaste = pasteInput.value.trim().length > 0
+  if (items.length === 0 && !pendingTransfer && !hasPaste) {
+    setStatus('工作台已为空')
+    return
+  }
+
+  const parts: string[] = []
+  if (items.length > 0) parts.push(`${items.length} 个暂存文件`)
+  if (pendingTransfer) {
+    parts.push(
+      `进行中的分片接收「${pendingTransfer.name}」(${pendingTransfer.receivedParts.length}/${pendingTransfer.total})`
+    )
+  }
+  if (hasPaste) parts.push('输入框内容')
+
+  $('clear-confirm-text').textContent = `确认清空 ${parts.join('、')}？清空后 10 秒内可在底部状态栏撤销。`
+  $('clear-confirm-bar').classList.remove('hidden')
+  requestAnimationFrame(() => {
+    $('btn-clear-cancel').focus()
+  })
+}
+
+function executeClearAll(): void {
+  hideClearConfirmBar()
+  clearUndoState()
+
+  const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
+  const plainFallbackBar = $('plain-fallback-bar')
+  clearUndoSnapshot = {
+    items: items.map((item) => ({ ...item, bytes: new Uint8Array(item.bytes) })),
+    uncheckedIds: Array.from(uncheckedIds),
+    lastArchiveSource: lastArchiveSource
+      ? {
+          bytes: new Uint8Array(lastArchiveSource.bytes),
+          name: lastArchiveSource.name,
+          initialCount: lastArchiveSource.initialCount
+        }
+      : null,
+    reassemblerSnapshot: reassembler.snapshot(),
+    pasteInputValue: pasteInput.value,
+    plainFallbackVisible: !plainFallbackBar.classList.contains('hidden')
+  }
+
+  items = []
+  uncheckedIds.clear()
+  lastArchiveSource = null
+  reassembler.clear()
+  updateMultipartBanner()
+  pasteInput.value = ''
+  plainFallbackBar.classList.add('hidden')
+  renderFileList()
+
+  clearUndoTimer = setTimeout(() => {
+    clearUndoState()
+  }, CLEAR_UNDO_WINDOW_MS)
+  setStatus('已清空工作台（10 秒内可撤销）', { showUndo: true })
+}
+
+function restoreClearUndoSnapshot(): void {
+  const snap = clearUndoSnapshot
+  if (!snap) return
+  clearUndoState()
+
+  items = snap.items
+  uncheckedIds.clear()
+  for (const id of snap.uncheckedIds) uncheckedIds.add(id)
+  lastArchiveSource = snap.lastArchiveSource
+  reassembler.restore(snap.reassemblerSnapshot)
+  updateMultipartBanner()
+  $<HTMLTextAreaElement>('bc-paste-input').value = snap.pasteInputValue
+  $('plain-fallback-bar').classList.toggle('hidden', !snap.plainFallbackVisible)
+  renderFileList()
+  setStatus('已撤销清空，工作台状态已恢复')
 }
 
 function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
@@ -1103,15 +1220,26 @@ function bindEvents(): void {
   })
 
   $('btn-clear-all').addEventListener('click', () => {
-    items = []
-    uncheckedIds.clear()
-    lastArchiveSource = null
-    reassembler.clear()
-    updateMultipartBanner()
-    $<HTMLTextAreaElement>('bc-paste-input').value = ''
-    $('plain-fallback-bar').classList.add('hidden')
-    renderFileList()
-    setStatus('已清空工作台')
+    if (!$('clear-confirm-bar').classList.contains('hidden')) {
+      hideClearConfirmBar()
+      return
+    }
+    openClearConfirmBar()
+  })
+  $('btn-clear-cancel').addEventListener('click', () => {
+    hideClearConfirmBar()
+  })
+  $('btn-clear-confirm').addEventListener('click', () => {
+    executeClearAll()
+  })
+  $('btn-status-undo').addEventListener('click', () => {
+    restoreClearUndoSnapshot()
+  })
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !$('clear-confirm-bar').classList.contains('hidden')) {
+      ev.preventDefault()
+      hideClearConfirmBar()
+    }
   })
 
   $('btn-clip-quick-inject').addEventListener('click', () => void handleClipboardQuickInject())

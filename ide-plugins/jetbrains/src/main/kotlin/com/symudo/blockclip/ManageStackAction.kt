@@ -10,6 +10,7 @@ import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.popup.JBPopupFactory
+import com.intellij.openapi.ui.popup.ListSeparator
 import com.intellij.openapi.ui.popup.PopupStep
 import com.intellij.openapi.ui.popup.util.BaseListPopupStep
 
@@ -43,18 +44,28 @@ class ManageStackAction : AnAction(), DumbAware {
 
             val entries = mutableListOf<PopupEntry>()
             entries.add(PopupEntry(BlockClipBundle.message("action.CopyStack.text"), null, "copy"))
-            entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
 
             items.forEachIndexed { index, item ->
                 val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
                 entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
             }
 
+            entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
+
+            val firstItemId = items.firstOrNull()?.id
+
             val step = object : BaseListPopupStep<PopupEntry>(
                 BlockClipBundle.message("title.manage.stack", items.size),
                 entries
             ) {
                 override fun getTextFor(value: PopupEntry): String = value.title
+
+                override fun getSeparatorAbove(value: PopupEntry?): ListSeparator? {
+                    if (value == null) return null
+                    if (value.actionId == "clear") return ListSeparator()
+                    if (firstItemId != null && value.item?.id == firstItemId) return ListSeparator()
+                    return null
+                }
 
                 // 必须覆写 hasSubstep，否则 IntelliJ Popup 框架不会展开二级“跳转 / 删除”子菜单
                 override fun hasSubstep(selectedValue: PopupEntry?): Boolean = selectedValue?.item != null
@@ -84,12 +95,14 @@ class ManageStackAction : AnAction(), DumbAware {
                             return doFinalStep {
                                 if (project.isDisposed) return@doFinalStep
                                 if (actionTitle == removeLabel) {
-                                    stackService.removeById(item.id)
-                                    notify(
-                                        project,
-                                        BlockClipBundle.message("notification.stack.item.removed"),
-                                        NotificationType.INFORMATION
-                                    )
+                                    val snapshot = stackService.getItems()
+                                    if (stackService.removeById(item.id)) {
+                                        ClearStackAction.notifyWithUndo(
+                                            project,
+                                            BlockClipBundle.message("notification.stack.item.removed"),
+                                            snapshot
+                                        )
+                                    }
                                 } else if (actionTitle == jumpLabel) {
                                     if (!item.file.isValid) {
                                         notify(

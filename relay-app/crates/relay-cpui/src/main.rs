@@ -33,9 +33,9 @@ use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow,
 use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
     spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_preview, spawn_save_item,
-    spawn_save_settings, toggle_dir_unchecked, AppEvent, PreviewLoaded, SharedCore,
-    SnapshotPayload,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_preview, spawn_purge_deleted_batch,
+    spawn_restore_deleted_batch, spawn_save_item, spawn_save_settings, toggle_dir_unchecked,
+    AppEvent, PreviewLoaded, SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -146,6 +146,15 @@ impl ThemeChoice {
     }
 }
 
+cpui::actions! {
+    enum UndoAction {
+        UndoDelete = "undo-delete",
+    }
+}
+
+const UNDO_WINDOW: Duration = Duration::from_secs(8);
+
+#[derive(Clone)]
 struct MultipartState {
     archive_name: String,
     parts: Vec<String>,
@@ -156,6 +165,13 @@ struct MultipartState {
 struct PendingToast {
     text: String,
     is_error: bool,
+    undo_batch_id: Option<String>,
+}
+
+struct PendingUndo {
+    batch_id: String,
+    expires_at: std::time::Instant,
+    multipart_snapshot: Option<MultipartState>,
 }
 
 struct ClipRelayApp {
@@ -211,12 +227,15 @@ struct ClipRelayApp {
     status_is_error: bool,
     busy_count: usize,
     pending_toasts: Vec<PendingToast>,
+    pending_undo: Option<PendingUndo>,
+    pending_undo_multipart: Option<MultipartState>,
     pending_save_item_id: Option<String>,
     pending_appearance: Option<Appearance>,
     pending_font_scale: Option<FontScalePreset>,
     pending_always_on_top: Option<bool>,
     focus_search_requested: bool,
     open_settings_requested: bool,
+    open_confirm_clear_requested: bool,
     scroll_to_selected: bool,
 
     // Settings dialog editing fields (u32 for CPUI NumberInput)
@@ -291,12 +310,15 @@ impl ClipRelayApp {
             status_is_error: false,
             busy_count: 0,
             pending_toasts: Vec::new(),
+            pending_undo: None,
+            pending_undo_multipart: None,
             pending_save_item_id: None,
             pending_appearance: None,
             pending_font_scale: None,
             pending_always_on_top: None,
             focus_search_requested: false,
             open_settings_requested: false,
+            open_confirm_clear_requested: false,
             scroll_to_selected: true,
         }
     }
@@ -412,6 +434,7 @@ impl ClipRelayApp {
                     self.pending_toasts.push(PendingToast {
                         text: out.status,
                         is_error: false,
+                        undo_batch_id: None,
                     });
                     if out.parts.len() > 1 {
                         let mut copied = HashSet::new();
@@ -446,7 +469,11 @@ impl ClipRelayApp {
                     self.status_text = text.clone();
                     self.status_is_error = is_error;
                     if toast {
-                        self.pending_toasts.push(PendingToast { text, is_error });
+                        self.pending_toasts.push(PendingToast {
+                            text,
+                            is_error,
+                            undo_batch_id: None,
+                        });
                     }
                 }
             }
@@ -504,6 +531,22 @@ impl ClipRelayApp {
             }
         }
 
+        if let Some(batch_id) = snap.undo_batch_id.clone() {
+            let multipart_snapshot = self.pending_undo_multipart.take();
+            let expires_at = std::time::Instant::now() + UNDO_WINDOW;
+            self.pending_undo = Some(PendingUndo {
+                batch_id,
+                expires_at,
+                multipart_snapshot,
+            });
+            if let Some(waker) = self.waker.clone() {
+                std::thread::spawn(move || {
+                    std::thread::sleep(UNDO_WINDOW + Duration::from_millis(100));
+                    waker.wake();
+                });
+            }
+        }
+
         if let Some(status) = snap.status {
             self.status_text = status.clone();
             self.status_is_error = snap.is_error;
@@ -511,6 +554,7 @@ impl ClipRelayApp {
                 self.pending_toasts.push(PendingToast {
                     text: status,
                     is_error: snap.is_error,
+                    undo_batch_id: snap.undo_batch_id,
                 });
             }
         }
@@ -613,6 +657,7 @@ impl ClipRelayApp {
             self.pending_toasts.push(PendingToast {
                 text: self.status_text.clone(),
                 is_error: true,
+                undo_batch_id: None,
             });
             return;
         }
@@ -1286,7 +1331,7 @@ impl ClipRelayApp {
                         self.toggle_pin(&id);
                     } else if let Some(id) = action_delete {
                         self.checked_ids.remove(&id);
-                        self.multipart = None;
+                        self.pending_undo_multipart = self.multipart.take();
                         self.busy_count += 1;
                         spawn_delete_item(
                             Arc::clone(&self.core),
@@ -1371,16 +1416,22 @@ impl ClipRelayApp {
                             .icon(IconName::Trash)
                             .ghost()
                             .small()
-                            .tooltip("清空所有未置顶记录（保留置顶项并立即缩容数据库）")
+                            .tooltip("清空所有未置顶记录（保留置顶项）")
                             .clicked()
                         {
-                            self.multipart = None;
-                            self.busy_count += 1;
-                            spawn_clear_unpinned(
-                                Arc::clone(&self.core),
-                                self.tx.clone(),
-                                self.waker.clone(),
-                            );
+                            let unpinned_count = self.items.iter().filter(|i| !i.pinned).count();
+                            if unpinned_count == 0 && self.multipart.is_none() {
+                                let msg = "没有可清空的未置顶记录".to_string();
+                                self.status_text = msg.clone();
+                                self.status_is_error = false;
+                                self.pending_toasts.push(PendingToast {
+                                    text: msg,
+                                    is_error: false,
+                                    undo_batch_id: None,
+                                });
+                            } else {
+                                self.open_confirm_clear_requested = true;
+                            }
                         }
                     });
                 if toggle_auto {
@@ -2392,6 +2443,77 @@ impl ClipRelayApp {
             self.save_settings_async(false);
         }
     }
+
+    fn check_pending_undo_expiry(&mut self) {
+        let expired = self
+            .pending_undo
+            .as_ref()
+            .map(|p| std::time::Instant::now() >= p.expires_at)
+            .unwrap_or(false);
+        if expired {
+            if let Some(pending) = self.pending_undo.take() {
+                spawn_purge_deleted_batch(
+                    Arc::clone(&self.core),
+                    Some(pending.batch_id),
+                    self.tx.clone(),
+                    self.waker.clone(),
+                );
+            }
+        }
+    }
+
+    fn trigger_undo_delete(&mut self) {
+        let Some(pending) = self.pending_undo.take() else {
+            return;
+        };
+        if let Some(mp) = pending.multipart_snapshot {
+            self.multipart = Some(mp);
+        }
+        self.busy_count += 1;
+        self.status_text = "正在恢复已删除条目…".to_string();
+        self.status_is_error = false;
+        spawn_restore_deleted_batch(
+            Arc::clone(&self.core),
+            pending.batch_id,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn render_confirm_clear_dialog(&mut self, ui: &mut Ui<'_>) {
+        let unpinned_count = self.items.iter().filter(|i| !i.pinned).count();
+        let mut desc = if unpinned_count > 0 {
+            format!("将清空 {unpinned_count} 条未置顶记录，所有置顶项将被保留。")
+        } else {
+            "当前没有未置顶记录，仅取消进行中的分片传输。".to_string()
+        };
+        if let Some(mp) = &self.multipart {
+            desc.push_str(&format!(
+                "\n警告：当前正在分片传输「{}」（已复制 {}/{} 片），清空将一并中止该传输。",
+                mp.archive_name,
+                mp.copied_parts.len(),
+                mp.parts.len()
+            ));
+        }
+        desc.push_str("\n清空后仍可在 8 秒内点击提示条中的「撤销」恢复。");
+
+        if ui
+            .alert_dialog("confirm-clear-unpinned", "确认清空未置顶记录？")
+            .description(desc)
+            .cancel("取消")
+            .confirm("确认清空")
+            .danger()
+            .confirmed()
+        {
+            self.pending_undo_multipart = self.multipart.take();
+            self.busy_count += 1;
+            spawn_clear_unpinned(
+                Arc::clone(&self.core),
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+    }
 }
 
 impl App for ClipRelayApp {
@@ -2413,6 +2535,7 @@ impl App for ClipRelayApp {
             );
         }
         self.drain_events();
+        self.check_pending_undo_expiry();
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -2428,10 +2551,15 @@ impl App for ClipRelayApp {
             return;
         }
         self.drain_events();
+        self.check_pending_undo_expiry();
 
         if self.open_settings_requested {
             self.open_settings_requested = false;
             ui.open_dialog("settings");
+        }
+        if self.open_confirm_clear_requested {
+            self.open_confirm_clear_requested = false;
+            ui.open_dialog("confirm-clear-unpinned");
         }
 
         // Track normal (non-maximized) window geometry for persistence on exit
@@ -2457,9 +2585,19 @@ impl App for ClipRelayApp {
         for toast in self.pending_toasts.drain(..) {
             if toast.is_error {
                 ui.toast(&toast.text).danger();
+            } else if toast.undo_batch_id.is_some() {
+                ui.toast(&toast.text)
+                    .key("undo-delete")
+                    .success()
+                    .action("撤销", UndoAction::UndoDelete)
+                    .duration(UNDO_WINDOW);
             } else {
                 ui.toast(&toast.text).success();
             }
+        }
+
+        if ui.action(UndoAction::UndoDelete) {
+            self.trigger_undo_delete();
         }
 
         // Handle OS file drag-and-drop
@@ -2541,10 +2679,12 @@ impl App for ClipRelayApp {
         });
 
         self.render_settings_dialog(ui, &mut any_input_focused);
+        self.render_confirm_clear_dialog(ui);
 
-        // Global shortcuts (never hijack active text/number inputs or settings modal)
+        // Global shortcuts (never hijack active text/number inputs or modals)
         let settings_open = ui.is_dialog_open("settings");
-        if !settings_open {
+        let confirm_clear_open = ui.is_dialog_open("confirm-clear-unpinned");
+        if !settings_open && !confirm_clear_open {
             if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
@@ -2753,6 +2893,7 @@ mod tests {
             status: Some("已入库".to_string()),
             is_error: false,
             toast: true,
+            undo_batch_id: None,
         });
         assert_eq!(app.selected_id.as_deref(), Some(new_id.as_str()));
         assert!(app.checked_ids.is_empty());

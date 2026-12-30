@@ -49,5 +49,8 @@
   "Formatting and copying Clip Stack...": "正在格式化并复制暂存栈代码...",
   "Scanning files ({0} found)...": "正在扫描文件（已发现 {0} 个）...",
   "No file or folder selected.": "未选中任何文件或文件夹。",
-  "Clip stack is empty.": "暂存栈为空。"
+  "Clip stack is empty.": "暂存栈为空。",
+  "Clear all {0} item(s) from the clip stack?": "确认清空暂存栈中的全部 {0} 项内容？",
+  "Undo": "撤销",
+  "Restored clip stack ({0} item(s)).": "已恢复暂存栈（共 {0} 项）。"
 }

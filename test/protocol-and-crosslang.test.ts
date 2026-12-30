@@ -622,4 +622,40 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.ok(splitBigParts.length >= 2)
     assert.equal(splitBigParts.map(([, txt]) => txt).join(''), pseudoRandomText)
   })
+
+  it('snapshots and restores pending multipart reassembly state across clear()', async () => {
+    const raw = new Uint8Array(140 * 1024)
+    let state = 0x2468ace1
+    for (let i = 0; i < raw.length; i++) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+      raw[i] = state >>> 24
+    }
+    const { parts } = await encodeArchiveParts(raw, {
+      name: 'undo-multipart.zip',
+      partRawBytes: 64 * 1024
+    })
+    assert.ok(parts.length >= 2, 'expected multipart archive')
+
+    const reassembler = new ArchivePartReassembler()
+    const firstProgress = await reassembler.pushText(parts[0])
+    assert.equal(firstProgress.complete, false)
+    assert.deepEqual(firstProgress.receivedParts, [1])
+
+    const snap = reassembler.snapshot()
+    reassembler.clear()
+    assert.equal(reassembler.getPending(), null)
+
+    reassembler.restore(snap)
+    const restoredPending = reassembler.getPending()
+    assert.ok(restoredPending)
+    assert.equal(restoredPending.name, 'undo-multipart.zip')
+    assert.deepEqual(restoredPending.receivedParts, [1])
+
+    let finalProgress = restoredPending
+    for (let i = 1; i < parts.length; i++) {
+      finalProgress = await reassembler.pushText(parts[i])
+    }
+    assert.equal(finalProgress.complete, true)
+    assert.deepEqual(finalProgress.zipBytes, raw)
+  })
 })

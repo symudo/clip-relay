@@ -432,4 +432,51 @@ describe('ClipStackStore', () => {
     assert.strictEqual(exactTwoWithSep.stoppedEarly, false)
     assert.strictEqual(exactTwoWithSep.content.length, 55)
   })
+
+  it('restores a full stack snapshot after clear() or removeById()', () => {
+    const store = new ClipStackStore()
+    store.addItems([
+      {
+        id: '1',
+        fsPath: '/proj/a.ts',
+        relativePath: 'a.ts',
+        language: 'ts',
+        isSnippet: false,
+        previewText: 'a',
+        addedAt: 1
+      },
+      {
+        id: '2',
+        fsPath: '/proj/b.ts',
+        relativePath: 'b.ts',
+        language: 'ts',
+        isSnippet: true,
+        lineRange: 'Lines 1-3',
+        snippetContent: 'const b = 2',
+        previewText: 'b',
+        addedAt: 2
+      }
+    ])
+
+    const snapshot = store.getItems()
+    store.clear()
+    assert.strictEqual(store.count(), 0)
+
+    store.restoreSnapshot(snapshot)
+    assert.strictEqual(store.count(), 2)
+    assert.deepStrictEqual(
+      store.getItems().map((i) => i.id),
+      ['1', '2']
+    )
+
+    const beforeRemove = store.getItems()
+    assert.strictEqual(store.removeById('1'), true)
+    assert.strictEqual(store.count(), 1)
+
+    store.restoreSnapshot(beforeRemove)
+    assert.deepStrictEqual(
+      store.getItems().map((i) => i.id),
+      ['1', '2']
+    )
+  })
 })

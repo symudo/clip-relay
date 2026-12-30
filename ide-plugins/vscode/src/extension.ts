@@ -4,7 +4,7 @@ import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { formatBytes } from '../../../protocol/ts/fileNaming'
 import { exportStackItemsAsArchiveEnvelope, exportUrisAsArchiveEnvelope } from './archiveExporter'
-import { ClipStackManager } from './clipStack'
+import { type ClipItem, ClipStackManager } from './clipStack'
 import {
   BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
@@ -1018,10 +1018,22 @@ export function activate(context: vscode.ExtensionContext) {
             clearBtn
           )
 
+      const showUndoNotification = (message: string, snapshot: readonly ClipItem[]): void => {
+        const undoBtn = vscode.l10n.t('Undo')
+        void vscode.window.showInformationMessage(message, undoBtn).then((choice) => {
+          if (choice === undoBtn) {
+            stackManager.restoreSnapshot(snapshot)
+            vscode.window.showInformationMessage(vscode.l10n.t('Restored clip stack ({0} item(s)).', snapshot.length))
+          }
+        })
+      }
+
       promptPromise.then((choice) => {
         if (choice === clearBtn) {
+          const snapshot = stackManager.getItems()
+          if (snapshot.length === 0) return
           stackManager.clear()
-          vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
+          showUndoNotification(vscode.l10n.t('Cleared clip stack.'), snapshot)
         }
       })
     } catch (error) {
@@ -1031,14 +1043,35 @@ export function activate(context: vscode.ExtensionContext) {
     }
   })
 
-  // 7. 清空暂存栈
-  const clearStackCommand = vscode.commands.registerCommand('copy-code-with-path.clearStack', () => {
-    if (stackManager.count() === 0) {
+  const notifyWithUndo = (message: string, snapshot: readonly ClipItem[]): void => {
+    const undoBtn = vscode.l10n.t('Undo')
+    void vscode.window.showInformationMessage(message, undoBtn).then((choice) => {
+      if (choice === undoBtn) {
+        stackManager.restoreSnapshot(snapshot)
+        vscode.window.showInformationMessage(vscode.l10n.t('Restored clip stack ({0} item(s)).', snapshot.length))
+      }
+    })
+  }
+
+  // 7. 清空暂存栈（带模态确认与撤销通知）
+  const clearStackCommand = vscode.commands.registerCommand('copy-code-with-path.clearStack', async () => {
+    const count = stackManager.count()
+    if (count === 0) {
       vscode.window.showInformationMessage(vscode.l10n.t('Clip stack is already empty.'))
       return
     }
+    const clearConfirmBtn = vscode.l10n.t('Clear Stack')
+    const choice = await vscode.window.showWarningMessage(
+      vscode.l10n.t('Clear all {0} item(s) from the clip stack?', count),
+      { modal: true },
+      clearConfirmBtn
+    )
+    if (choice !== clearConfirmBtn) {
+      return
+    }
+    const snapshot = stackManager.getItems()
     stackManager.clear()
-    vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
+    notifyWithUndo(vscode.l10n.t('Cleared clip stack.'), snapshot)
   })
 
   // 8. 交互式查看与管理暂存栈 (QuickPick)
@@ -1061,10 +1094,6 @@ export function activate(context: vscode.ExtensionContext) {
         action: 'copy'
       },
       {
-        label: `$(trash) ${vscode.l10n.t('Clear Entire Clip Stack')}`,
-        action: 'clear'
-      },
-      {
         label: '',
         kind: vscode.QuickPickItemKind.Separator
       }
@@ -1085,6 +1114,17 @@ export function activate(context: vscode.ExtensionContext) {
       })
     })
 
+    qpItems.push(
+      {
+        label: '',
+        kind: vscode.QuickPickItemKind.Separator
+      },
+      {
+        label: `$(trash) ${vscode.l10n.t('Clear Entire Clip Stack')}`,
+        action: 'clear'
+      }
+    )
+
     const qp = vscode.window.createQuickPick<StackQuickPickItem>()
     qp.title = vscode.l10n.t('Clip Stack Manager ({0} items)', items.length)
     qp.placeholder = vscode.l10n.t('Select an item to view, or click the trash button to delete it')
@@ -1096,8 +1136,11 @@ export function activate(context: vscode.ExtensionContext) {
 
     qp.onDidTriggerItemButton((e) => {
       if (e.item.clipId) {
-        stackManager.removeById(e.item.clipId)
-        vscode.window.showInformationMessage(vscode.l10n.t('Removed selected item from clip stack.'))
+        const snapshot = stackManager.getItems()
+        const removed = stackManager.removeById(e.item.clipId)
+        if (removed) {
+          notifyWithUndo(vscode.l10n.t('Removed selected item from clip stack.'), snapshot)
+        }
         qp.hide()
         if (stackManager.count() > 0) {
           vscode.commands.executeCommand('copy-code-with-path.manageStack')

@@ -306,6 +306,14 @@ export async function decodeSinglePartArchive(text: string): Promise<{
   return { header: parsed.header, zipBytes: parsed.chunkBytes }
 }
 
+export interface ReassemblerSnapshotEntry {
+  header: ArchiveEnvelopeHeader
+  parts: Array<[number, Uint8Array]>
+  updatedAt: number
+}
+
+export type ReassemblerSnapshot = ReassemblerSnapshotEntry[]
+
 interface PendingTransfer {
   header: ArchiveEnvelopeHeader
   parts: Map<number, Uint8Array>
@@ -441,5 +449,32 @@ export class ArchivePartReassembler {
   public clear(id?: string): void {
     if (id) this.pending.delete(id)
     else this.pending.clear()
+  }
+
+  public snapshot(): ReassemblerSnapshot {
+    const entries: ReassemblerSnapshot = []
+    for (const entry of this.pending.values()) {
+      entries.push({
+        header: { ...entry.header },
+        parts: Array.from(entry.parts.entries()).map(([partNo, bytes]) => [partNo, new Uint8Array(bytes)]),
+        updatedAt: entry.updatedAt
+      })
+    }
+    return entries
+  }
+
+  public restore(snapshot: ReassemblerSnapshot): void {
+    this.pending.clear()
+    for (const entry of snapshot) {
+      const parts = new Map<number, Uint8Array>()
+      for (const [partNo, bytes] of entry.parts) {
+        parts.set(partNo, new Uint8Array(bytes))
+      }
+      this.pending.set(entry.header.id, {
+        header: { ...entry.header },
+        parts,
+        updatedAt: entry.updatedAt
+      })
+    }
   }
 }

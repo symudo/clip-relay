@@ -86,8 +86,7 @@ class CopyStackAction : AnAction(), DumbAware {
                         notification.addAction(
                             NotificationAction.createSimpleExpiring(BlockClipBundle.message("action.ClearStack.short.text")) {
                                 if (project.isDisposed) return@createSimpleExpiring
-                                stackService.clear()
-                                notify(project, BlockClipBundle.message("notification.stack.cleared"), NotificationType.INFORMATION)
+                                ClearStackAction.clearWithUndo(project)
                             }
                         )
                         notification.notify(project)

@@ -557,3 +557,155 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     assert!(progress.complete);
     assert_eq!(progress.zip_bytes.as_deref(), Some(big_bytes.as_slice()));
 }
+
+#[test]
+fn soft_delete_restore_purge_and_legacy_migration() {
+    use relay_core::storage::NewItemInput;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("legacy_relay.db");
+
+    // 1. Create a legacy SQLite WAL DB without deleted_at / delete_batch_id columns
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open legacy sqlite");
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE blobs (
+                sha256 TEXT PRIMARY KEY,
+                compression TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_count INTEGER NOT NULL DEFAULT 1,
+                media_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                thumb_png BLOB,
+                blob_sha256 TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '[]',
+                unchecked_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            INSERT INTO blobs(sha256, compression, raw_size, data)
+            VALUES ('legacy_sha', 'none', 11, X'68656C6C6F20776F726C64');
+            INSERT INTO items(
+                id, kind, title, mime, raw_size, file_count, media_count,
+                pinned, created_at, updated_at, preview_text, thumb_png,
+                blob_sha256, manifest_json, unchecked_json
+            ) VALUES (
+                'legacy-1', 'text', 'legacy.txt', 'text/plain', 11, 1, 0,
+                1, 1000, 1000, 'hello world', NULL, 'legacy_sha', '[]', '[]'
+            );
+            ",
+        )
+        .expect("seed legacy db");
+    }
+
+    // 2. Open with RelayDb: migration must preserve existing history
+    let mut db = RelayDb::open_path(&db_path).expect("migrate legacy db");
+    let initial = db.list_items().expect("list after migration");
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].id, "legacy-1");
+    assert!(initial[0].pinned);
+
+    // 3. Insert two unpinned items with distinct payloads
+    let item_a = db
+        .insert_item(NewItemInput {
+            kind: ItemKind::Text,
+            title: "alpha.txt".to_string(),
+            mime: "text/plain".to_string(),
+            raw_bytes: b"alpha payload content ".repeat(128),
+            file_count: 1,
+            media_count: 0,
+            preview_text: "alpha".to_string(),
+            thumb_png: None,
+            manifest: vec![],
+            unchecked_paths: vec![],
+        })
+        .expect("insert alpha");
+    let item_b = db
+        .insert_item(NewItemInput {
+            kind: ItemKind::Text,
+            title: "beta.txt".to_string(),
+            mime: "text/plain".to_string(),
+            raw_bytes: b"beta payload content ".repeat(128),
+            file_count: 1,
+            media_count: 0,
+            preview_text: "beta".to_string(),
+            thumb_png: None,
+            manifest: vec![],
+            unchecked_paths: vec![],
+        })
+        .expect("insert beta");
+
+    // 4. Single-item soft delete hides item from list/get/bytes/stats, then restore brings it back intact
+    let del_batch = db
+        .soft_delete_item(&item_a.id)
+        .expect("soft delete alpha")
+        .expect("batch id");
+    assert!(db.get_item_meta(&item_a.id).expect("meta").is_none());
+    assert!(db.get_item_bytes(&item_a.id).is_err());
+    assert_eq!(db.list_items().expect("list").len(), 2);
+    assert_eq!(db.stats().expect("stats").total_items, 2);
+
+    let restored = db.restore_deleted_batch(&del_batch).expect("restore alpha");
+    assert_eq!(restored, vec![item_a.id.clone()]);
+    assert_eq!(
+        db.get_item_bytes(&item_a.id).expect("restored bytes"),
+        b"alpha payload content ".repeat(128)
+    );
+    assert_eq!(db.list_items().expect("list").len(), 3);
+
+    // 5. Bulk soft clear unpinned preserves pinned item, and restore brings back all unpinned items
+    let (cleared_n, clear_batch) = db.soft_clear_unpinned().expect("soft clear unpinned");
+    assert_eq!(cleared_n, 2);
+    let clear_batch = clear_batch.expect("clear batch id");
+    assert_eq!(db.list_items().expect("list").len(), 1);
+    assert_eq!(db.list_items().expect("list")[0].id, "legacy-1");
+
+    let restored_bulk = db
+        .restore_deleted_batch(&clear_batch)
+        .expect("restore bulk clear");
+    assert_eq!(restored_bulk.len(), 2);
+    assert_eq!(db.list_items().expect("list").len(), 3);
+
+    // 6. Purging expired soft-deleted batch runs gc_orphan_blobs & reclaim_space
+    let stored_before = db.stats().expect("stats before purge").total_stored_bytes;
+    let (_, clear_batch_2) = db.soft_clear_unpinned().expect("soft clear 2");
+    let clear_batch_2 = clear_batch_2.expect("clear batch 2");
+    let purged = db
+        .purge_deleted_batch(Some(&clear_batch_2))
+        .expect("purge batch");
+    assert_eq!(purged, 2);
+    let stored_after = db.stats().expect("stats after purge").total_stored_bytes;
+    assert!(stored_after < stored_before);
+    assert!(db
+        .restore_deleted_batch(&clear_batch_2)
+        .expect("restore after purge")
+        .is_empty());
+
+    // 7. Soft-deleted items still pending at shutdown are purged by prepare_clean_close
+    let _ = db
+        .soft_delete_item("legacy-1")
+        .expect("soft delete legacy");
+    db.prepare_clean_close();
+    drop(db);
+
+    let db_reopened = RelayDb::open_path(&db_path).expect("reopen after clean close");
+    let stats_reopened = db_reopened.stats().expect("stats reopened");
+    assert_eq!(stats_reopened.total_items, 0);
+    assert_eq!(stats_reopened.total_stored_bytes, 0);
+    let _ = item_b;
+}

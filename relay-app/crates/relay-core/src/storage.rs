@@ -207,7 +207,9 @@ impl RelayDb {
                 thumb_png BLOB,
                 blob_sha256 TEXT NOT NULL,
                 manifest_json TEXT NOT NULL DEFAULT '[]',
-                unchecked_json TEXT NOT NULL DEFAULT '[]'
+                unchecked_json TEXT NOT NULL DEFAULT '[]',
+                deleted_at INTEGER DEFAULT NULL,
+                delete_batch_id TEXT DEFAULT NULL
             );
 
             CREATE INDEX IF NOT EXISTS idx_items_order ON items(pinned DESC, updated_at DESC);
@@ -221,10 +223,42 @@ impl RelayDb {
         )
         .map_err(|e| format!("Failed initializing SQLite schema: {e}"))?;
 
+        Self::migrate_soft_delete_columns(&conn)?;
+
         Ok(Self {
             conn,
             path: path_buf,
         })
+    }
+
+    fn migrate_soft_delete_columns(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(items)")
+            .map_err(|e| format!("Inspect items schema failed: {e}"))?;
+        let cols: HashSet<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|e| format!("Query items columns failed: {e}"))?
+            .collect::<Result<HashSet<_>, _>>()
+            .map_err(|e| format!("Read items columns failed: {e}"))?;
+        drop(stmt);
+
+        if !cols.contains("deleted_at") {
+            conn.execute("ALTER TABLE items ADD COLUMN deleted_at INTEGER DEFAULT NULL", [])
+                .map_err(|e| format!("Migrate items.deleted_at failed: {e}"))?;
+        }
+        if !cols.contains("delete_batch_id") {
+            conn.execute(
+                "ALTER TABLE items ADD COLUMN delete_batch_id TEXT DEFAULT NULL",
+                [],
+            )
+            .map_err(|e| format!("Migrate items.delete_batch_id failed: {e}"))?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_items_deleted_at ON items(deleted_at)",
+            [],
+        )
+        .map_err(|e| format!("Create idx_items_deleted_at failed: {e}"))?;
+        Ok(())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -302,10 +336,10 @@ impl RelayDb {
             .map_err(|e| format!("Insert blob failed: {e}"))?;
         }
 
-        // If the most recent item has identical kind + blob_sha256 + title, bump updated_at instead of cluttering duplicates
+        // If the most recent active item has identical kind + blob_sha256 + title, bump updated_at instead of cluttering duplicates
         let existing_id: Option<String> = tx
             .query_row(
-                "SELECT id FROM items WHERE blob_sha256 = ?1 AND kind = ?2 AND title = ?3 ORDER BY updated_at DESC LIMIT 1",
+                "SELECT id FROM items WHERE blob_sha256 = ?1 AND kind = ?2 AND title = ?3 AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1",
                 params![&sha256, input.kind.as_str(), &input.title],
                 |row| row.get(0),
             )
@@ -366,7 +400,7 @@ impl RelayDb {
                 "SELECT id, kind, title, mime, raw_size, file_count, media_count,
                         pinned, created_at, updated_at, preview_text, thumb_png,
                         blob_sha256, manifest_json, unchecked_json
-                 FROM items WHERE id = ?1",
+                 FROM items WHERE id = ?1 AND deleted_at IS NULL",
                 params![id],
                 Self::map_meta_row,
             )
@@ -383,6 +417,7 @@ impl RelayDb {
                         pinned, created_at, updated_at, preview_text, thumb_png,
                         blob_sha256, manifest_json, unchecked_json
                  FROM items
+                 WHERE deleted_at IS NULL
                  ORDER BY pinned DESC, updated_at DESC",
             )
             .map_err(|e| format!("Prepare list_items failed: {e}"))?;
@@ -448,7 +483,7 @@ impl RelayDb {
         let sha: String = self
             .conn
             .query_row(
-                "SELECT blob_sha256 FROM items WHERE id = ?1",
+                "SELECT blob_sha256 FROM items WHERE id = ?1 AND deleted_at IS NULL",
                 params![item_id],
                 |row| row.get(0),
             )
@@ -475,6 +510,119 @@ impl RelayDb {
             )
             .map_err(|e| format!("Update unchecked_paths failed: {e}"))?;
         Ok(())
+    }
+
+    pub fn soft_delete_item(&mut self, item_id: &str) -> Result<Option<String>, String> {
+        let now = Utc::now().timestamp_millis();
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin soft delete tx failed: {e}"))?;
+        let purged_prev = tx
+            .execute("DELETE FROM items WHERE deleted_at IS NOT NULL", [])
+            .map_err(|e| format!("Purge previous soft-deleted rows failed: {e}"))?;
+        let marked = tx
+            .execute(
+                "UPDATE items SET deleted_at = ?1, delete_batch_id = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                params![now, &batch_id, item_id],
+            )
+            .map_err(|e| format!("Soft delete item failed: {e}"))?;
+        if purged_prev > 0 {
+            Self::gc_orphan_blobs(&tx)?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit soft delete failed: {e}"))?;
+        if purged_prev > 0 {
+            self.reclaim_space();
+        }
+        Ok(if marked > 0 { Some(batch_id) } else { None })
+    }
+
+    pub fn soft_clear_unpinned(&mut self) -> Result<(usize, Option<String>), String> {
+        let now = Utc::now().timestamp_millis();
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin soft clear tx failed: {e}"))?;
+        let purged_prev = tx
+            .execute("DELETE FROM items WHERE deleted_at IS NOT NULL", [])
+            .map_err(|e| format!("Purge previous soft-deleted rows failed: {e}"))?;
+        let marked = tx
+            .execute(
+                "UPDATE items SET deleted_at = ?1, delete_batch_id = ?2 WHERE pinned = 0 AND deleted_at IS NULL",
+                params![now, &batch_id],
+            )
+            .map_err(|e| format!("Soft clear unpinned failed: {e}"))?;
+        if purged_prev > 0 {
+            Self::gc_orphan_blobs(&tx)?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit soft clear failed: {e}"))?;
+        if purged_prev > 0 {
+            self.reclaim_space();
+        }
+        Ok((marked, if marked > 0 { Some(batch_id) } else { None }))
+    }
+
+    pub fn restore_deleted_batch(&mut self, batch_id: &str) -> Result<Vec<String>, String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin restore tx failed: {e}"))?;
+        let mut restored_ids = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM items
+                     WHERE delete_batch_id = ?1 AND deleted_at IS NOT NULL
+                     ORDER BY pinned DESC, updated_at DESC",
+                )
+                .map_err(|e| format!("Prepare restore lookup failed: {e}"))?;
+            let rows = stmt
+                .query_map(params![batch_id], |row| row.get::<_, String>(0))
+                .map_err(|e| format!("Query restore lookup failed: {e}"))?;
+            for r in rows {
+                restored_ids.push(r.map_err(|e| format!("Read restore id failed: {e}"))?);
+            }
+        }
+        if !restored_ids.is_empty() {
+            tx.execute(
+                "UPDATE items SET deleted_at = NULL, delete_batch_id = NULL WHERE delete_batch_id = ?1 AND deleted_at IS NOT NULL",
+                params![batch_id],
+            )
+            .map_err(|e| format!("Restore deleted batch failed: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit restore failed: {e}"))?;
+        Ok(restored_ids)
+    }
+
+    pub fn purge_deleted_batch(&mut self, batch_id: Option<&str>) -> Result<usize, String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin purge tx failed: {e}"))?;
+        let purged = if let Some(bid) = batch_id {
+            tx.execute(
+                "DELETE FROM items WHERE delete_batch_id = ?1 AND deleted_at IS NOT NULL",
+                params![bid],
+            )
+            .map_err(|e| format!("Purge deleted batch failed: {e}"))?
+        } else {
+            tx.execute("DELETE FROM items WHERE deleted_at IS NOT NULL", [])
+                .map_err(|e| format!("Purge all deleted items failed: {e}"))?
+        };
+        if purged > 0 {
+            Self::gc_orphan_blobs(&tx)?;
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit purge failed: {e}"))?;
+        if purged > 0 {
+            self.reclaim_space();
+        }
+        Ok(purged)
     }
 
     pub fn delete_item(&mut self, item_id: &str) -> Result<(), String> {
@@ -522,6 +670,7 @@ impl RelayDb {
             .prepare(
                 "SELECT id, pinned, updated_at, raw_size
                  FROM items
+                 WHERE deleted_at IS NULL
                  ORDER BY pinned DESC, updated_at DESC",
             )
             .map_err(|e| format!("Prepare retention query failed: {e}"))?;
@@ -617,11 +766,21 @@ impl RelayDb {
     /// Dropping the final `RelayDb` right afterward triggers `sqlite3_close`, which removes
     /// the `-wal` and `-shm` sidecar files so only a compact `relay.db` remains on disk.
     pub fn prepare_clean_close(&self) {
+        let purged = self
+            .conn
+            .execute("DELETE FROM items WHERE deleted_at IS NOT NULL", [])
+            .unwrap_or(0);
+        if purged > 0 {
+            let _ = self.conn.execute(
+                "DELETE FROM blobs WHERE sha256 NOT IN (SELECT DISTINCT blob_sha256 FROM items)",
+                [],
+            );
+        }
         let freelist: i64 = self
             .conn
             .query_row("PRAGMA freelist_count;", [], |row| row.get(0))
             .unwrap_or(0);
-        if freelist > 0 {
+        if purged > 0 || freelist > 0 {
             self.reclaim_space();
         } else {
             let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -641,7 +800,7 @@ impl RelayDb {
         let (total_items, pinned_items, total_raw_bytes): (i64, i64, i64) = self
             .conn
             .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(pinned), 0), COALESCE(SUM(raw_size), 0) FROM items",
+                "SELECT COUNT(*), COALESCE(SUM(pinned), 0), COALESCE(SUM(raw_size), 0) FROM items WHERE deleted_at IS NULL",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )

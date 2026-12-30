@@ -49,5 +49,8 @@
   "Formatting and copying Clip Stack...": "Formatting and copying Clip Stack...",
   "Scanning files ({0} found)...": "Scanning files ({0} found)...",
   "No file or folder selected.": "No file or folder selected.",
-  "Clip stack is empty.": "Clip stack is empty."
+  "Clip stack is empty.": "Clip stack is empty.",
+  "Clear all {0} item(s) from the clip stack?": "Clear all {0} item(s) from the clip stack?",
+  "Undo": "Undo",
+  "Restored clip stack ({0} item(s)).": "Restored clip stack ({0} item(s))."
 }

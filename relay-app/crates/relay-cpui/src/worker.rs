@@ -75,6 +75,7 @@ pub struct SnapshotPayload {
     pub status: Option<String>,
     pub is_error: bool,
     pub toast: bool,
+    pub undo_batch_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +140,17 @@ fn build_snapshot(
     is_error: bool,
     toast: bool,
 ) -> Result<SnapshotPayload, String> {
+    build_snapshot_with_undo(db, select_id, status, is_error, toast, None)
+}
+
+fn build_snapshot_with_undo(
+    db: &RelayDb,
+    select_id: Option<String>,
+    status: Option<String>,
+    is_error: bool,
+    toast: bool,
+    undo_batch_id: Option<String>,
+) -> Result<SnapshotPayload, String> {
     Ok(SnapshotPayload {
         items: db.list_items()?,
         stats: db.stats()?,
@@ -146,6 +158,7 @@ fn build_snapshot(
         status,
         is_error,
         toast,
+        undo_batch_id,
     })
 }
 
@@ -734,8 +747,8 @@ pub fn spawn_delete_item(
 ) {
     std::thread::spawn(move || {
         let res = core.with_db(|db| {
-            db.delete_item(&item_id)?;
-            build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
+            let batch_id = db.soft_delete_item(&item_id)?;
+            build_snapshot_with_undo(db, None, Some("已删除条目".to_string()), false, true, batch_id)
         });
         match res {
             Ok(snap) => send_event(
@@ -763,13 +776,14 @@ pub fn spawn_delete_item(
 pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
     std::thread::spawn(move || {
         let res = core.with_db(|db| {
-            let n = db.clear_unpinned()?;
-            build_snapshot(
+            let (n, batch_id) = db.soft_clear_unpinned()?;
+            build_snapshot_with_undo(
                 db,
                 None,
                 Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
                 false,
                 true,
+                batch_id,
             )
         });
         match res {
@@ -791,6 +805,73 @@ pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: 
                     clears_busy: true,
                 },
             ),
+        }
+    });
+}
+
+pub fn spawn_restore_deleted_batch(
+    core: Arc<SharedCore>,
+    batch_id: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let restored = db.restore_deleted_batch(&batch_id)?;
+            let select_id = restored.first().cloned();
+            let msg = if restored.is_empty() {
+                "撤销窗口已过期，无可恢复记录".to_string()
+            } else {
+                format!("已撤销删除，恢复 {} 条记录", restored.len())
+            };
+            build_snapshot(db, select_id, Some(msg), false, true)
+        });
+        match res {
+            Ok(snap) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: true,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                    clears_busy: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_purge_deleted_batch(
+    core: Arc<SharedCore>,
+    batch_id: Option<String>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let purged = db.purge_deleted_batch(batch_id.as_deref())?;
+            if purged > 0 {
+                return build_snapshot(db, None, None, false, false).map(Some);
+            }
+            Ok(None)
+        });
+        if let Ok(Some(snap)) = res {
+            send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: false,
+                },
+            );
         }
     });
 }
