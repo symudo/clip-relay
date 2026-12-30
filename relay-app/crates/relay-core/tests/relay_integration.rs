@@ -826,3 +826,91 @@ fn concurrency_and_mutex_hold_time_benchmark_for_split_ingest_and_export() {
         "expected split export DB hold ({after_export_hold:?}) to be much smaller than single-phase ({before_export_hold:?})"
     );
 }
+
+#[test]
+fn list_item_summaries_and_search_item_ids_exclude_heavy_blobs_and_match_manifest_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("summary_search.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // 1. Code archive with nested path, CJK path, accented path, and underscore path
+    let bc = concat!(
+        "File: packages/alpha_core/src/deep_secret_handler.rs\n```rust\npub fn run() {}\n```\n\n",
+        "File: 中文目录/说明文档.md\n```md\n# 文档\n```\n\n",
+        "File: docs/Éclair_Guide.txt\n```txt\nhello\n```\n"
+    );
+    let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    // 2. Image item with thumbnail
+    let img_item = ingest_clipboard_image(&mut db, 4, 4, vec![120; 64], &settings).unwrap();
+    assert!(img_item.thumb_png.is_some());
+
+    // 3. Plain text item matching by preview_text (and pinned so it sorts first)
+    let text_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "Release checklist 100% ready for Q4".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    db.set_pinned(&text_item.id, true).unwrap();
+
+    // list_item_summaries preserves exact order and scalar fields while excluding heavy columns
+    let full = db.list_items().unwrap();
+    let summaries = db.list_item_summaries().unwrap();
+    assert_eq!(summaries.len(), full.len());
+    for (s, f) in summaries.iter().zip(full.iter()) {
+        assert_eq!(s.id, f.id);
+        assert_eq!(s.kind, f.kind);
+        assert_eq!(s.title, f.title);
+        assert_eq!(s.mime, f.mime);
+        assert_eq!(s.raw_size, f.raw_size);
+        assert_eq!(s.file_count, f.file_count);
+        assert_eq!(s.media_count, f.media_count);
+        assert_eq!(s.pinned, f.pinned);
+        assert_eq!(s.created_at, f.created_at);
+        assert_eq!(s.updated_at, f.updated_at);
+        assert_eq!(s.preview_text, f.preview_text);
+        assert_eq!(s.blob_sha256, f.blob_sha256);
+    }
+    let summaries_json = serde_json::to_string(&summaries).unwrap();
+    assert!(!summaries_json.contains("thumb_png"));
+    assert!(!summaries_json.contains("manifest"));
+    assert!(!summaries_json.contains("unchecked_paths"));
+
+    // Empty/whitespace search returns all IDs in queue order (pinned first)
+    let all_ids = db.search_item_ids("   ").unwrap();
+    assert_eq!(all_ids, vec![text_item.id.clone(), img_item.id.clone(), archive_item.id.clone()]);
+
+    // Case-insensitive match on archive manifest path only
+    let by_manifest = db.search_item_ids("DEEP_SECRET_HANDLER.RS").unwrap();
+    assert_eq!(by_manifest, vec![archive_item.id.clone()]);
+
+    // CJK manifest path match
+    let by_cjk = db.search_item_ids("说明文档").unwrap();
+    assert_eq!(by_cjk, vec![archive_item.id.clone()]);
+
+    // Non-ASCII cased Unicode manifest path match
+    let by_unicode = db.search_item_ids("éclair_guide").unwrap();
+    assert_eq!(by_unicode, vec![archive_item.id.clone()]);
+
+    // Literal `%` and `_` are NOT treated as SQL LIKE wildcards
+    let by_percent = db.search_item_ids("100%").unwrap();
+    assert_eq!(by_percent, vec![text_item.id.clone()]);
+    let by_underscore = db.search_item_ids("alpha_core").unwrap();
+    assert_eq!(by_underscore, vec![archive_item.id.clone()]);
+    assert!(db.search_item_ids("alphaXcore").unwrap().is_empty());
+
+    // JSON metadata keys/booleans in manifest_json must NOT cause false positive matches
+    assert!(db.search_item_ids("is_sensitive").unwrap().is_empty());
+    assert!(db.search_item_ids("is_binary").unwrap().is_empty());
+}

@@ -17,9 +17,9 @@ use relay_core::ipc::{
 };
 use relay_core::protocol::{format_bytes, is_image_path, sanitize_suggested_filename};
 use relay_core::storage::{
-    default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
+    default_db_path, ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -33,9 +33,9 @@ use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow,
 use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
     spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_preview, spawn_save_item,
-    spawn_save_settings, toggle_dir_unchecked, AppEvent, PreviewLoaded, SharedCore,
-    SnapshotPayload,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
+    spawn_save_item, spawn_save_settings, spawn_search_items, toggle_dir_unchecked, AppEvent,
+    ItemDetail, PreviewLoaded, SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -94,7 +94,7 @@ impl FilterKind {
         }
     }
 
-    fn matches(self, item: &RelayItemMeta) -> bool {
+    fn matches(self, item: &RelayItemSummary) -> bool {
         match self {
             Self::All => true,
             Self::Archive => matches!(item.kind, ItemKind::Archive | ItemKind::Code),
@@ -172,7 +172,7 @@ struct ClipRelayApp {
     initial_preview_requested: bool,
 
     // Persistent & mirrored state
-    items: Vec<RelayItemMeta>,
+    items: Vec<RelayItemSummary>,
     stats: StorageStats,
     settings: RelaySettings,
     theme_choice: ThemeChoice,
@@ -183,6 +183,10 @@ struct ClipRelayApp {
     selected_id: Option<String>,
     checked_ids: HashSet<String>,
     search_query: String,
+    last_dispatched_search: String,
+    search_seq: u64,
+    search_match_ids: Option<HashSet<String>>,
+    search_version: u64,
     tree_filter: String,
     collapsed_dirs: HashSet<String>,
     sidebar_width: f32,
@@ -192,9 +196,12 @@ struct ClipRelayApp {
     // Caches
     app_logo: Option<Bitmap>,
     items_version: u64,
-    filter_cache_sig: (FilterKind, String, u64),
+    filter_cache_sig: (FilterKind, String, u64, u64),
     cached_filtered_indices: Vec<usize>,
     cached_filter_counts: [usize; 6],
+    detail_cache: HashMap<String, ItemDetail>,
+    detail_seq: u64,
+    detail_loading_id: Option<String>,
     tree_cache_sig: (String, String, u64),
     tree_version: u64,
     cached_tree_rows: Vec<FlatTreeRow>,
@@ -230,7 +237,7 @@ impl ClipRelayApp {
     fn new(core: Arc<SharedCore>, initial_settings: RelaySettings) -> Self {
         let (tx, rx) = mpsc::channel();
         let (items, stats) = core
-            .with_db(|db| Ok((db.list_items()?, db.stats()?)))
+            .with_db(|db| Ok((db.list_item_summaries()?, db.stats()?)))
             .unwrap_or_else(|_| (Vec::new(), StorageStats::default()));
 
         let theme_choice = ThemeChoice::from_settings(&initial_settings);
@@ -269,6 +276,10 @@ impl ClipRelayApp {
             selected_id,
             checked_ids: HashSet::new(),
             search_query: String::new(),
+            last_dispatched_search: String::new(),
+            search_seq: 0,
+            search_match_ids: None,
+            search_version: 0,
             tree_filter: String::new(),
             collapsed_dirs: HashSet::new(),
             sidebar_width,
@@ -276,9 +287,12 @@ impl ClipRelayApp {
             latest_normal_size: None,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
             items_version: 0,
-            filter_cache_sig: (FilterKind::All, String::new(), u64::MAX),
+            filter_cache_sig: (FilterKind::All, String::new(), u64::MAX, u64::MAX),
             cached_filtered_indices: Vec::new(),
             cached_filter_counts: [0; 6],
+            detail_cache: HashMap::new(),
+            detail_seq: 0,
+            detail_loading_id: None,
             tree_cache_sig: (String::new(), String::new(), u64::MAX),
             tree_version: 0,
             cached_tree_rows: Vec::new(),
@@ -319,7 +333,7 @@ impl ClipRelayApp {
         }
     }
 
-    fn selected_item(&self) -> Option<&RelayItemMeta> {
+    fn selected_item(&self) -> Option<&RelayItemSummary> {
         let id = self.selected_id.as_deref()?;
         self.items.iter().find(|it| it.id == id)
     }
@@ -329,8 +343,38 @@ impl ClipRelayApp {
         self.items.iter().filter(|it| filter.matches(it)).count()
     }
 
+    fn dispatch_search_query(&mut self) {
+        self.last_dispatched_search = self.search_query.clone();
+        let trimmed = self.search_query.trim().to_string();
+        self.search_seq = self.search_seq.wrapping_add(1);
+        self.search_match_ids = None;
+        self.search_version = self.search_version.wrapping_add(1);
+        if !trimmed.is_empty() {
+            let seq = self.search_seq;
+            spawn_search_items(
+                Arc::clone(&self.core),
+                seq,
+                trimmed,
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+    }
+
+    fn sync_search_query(&mut self) {
+        if self.search_query != self.last_dispatched_search {
+            self.dispatch_search_query();
+        }
+    }
+
     fn ensure_filtered_cache(&mut self) {
-        let sig = (self.filter_kind, self.search_query.clone(), self.items_version);
+        self.sync_search_query();
+        let sig = (
+            self.filter_kind,
+            self.search_query.clone(),
+            self.items_version,
+            self.search_version,
+        );
         if self.filter_cache_sig == sig {
             return;
         }
@@ -361,14 +405,11 @@ impl ClipRelayApp {
                 if q.is_empty() {
                     return true;
                 }
-                if it.title.to_lowercase().contains(&q)
-                    || it.preview_text.to_lowercase().contains(&q)
-                {
-                    return true;
+                if let Some(matched) = &self.search_match_ids {
+                    return matched.contains(&it.id);
                 }
-                it.manifest
-                    .iter()
-                    .any(|m| m.path.to_lowercase().contains(&q))
+                it.title.to_lowercase().contains(&q)
+                    || it.preview_text.to_lowercase().contains(&q)
             })
             .map(|(i, _)| i)
             .collect();
@@ -376,17 +417,21 @@ impl ClipRelayApp {
     }
 
     fn ensure_tree_cache(&mut self) {
-        let Some(item) = self.selected_item() else {
+        let Some(item_id) = self.selected_id.clone() else {
             self.cached_tree_rows.clear();
             return;
         };
-        let sig = (item.id.clone(), self.tree_filter.clone(), self.tree_version);
+        let Some(detail) = self.detail_cache.get(&item_id) else {
+            self.cached_tree_rows.clear();
+            return;
+        };
+        let sig = (item_id, self.tree_filter.clone(), self.tree_version);
         if self.tree_cache_sig == sig {
             return;
         }
         self.cached_tree_rows = build_flat_tree_rows(
-            &item.manifest,
-            &item.unchecked_paths,
+            &detail.manifest,
+            &detail.unchecked_paths,
             &self.collapsed_dirs,
             &self.tree_filter,
         );
@@ -404,6 +449,34 @@ impl ClipRelayApp {
                         self.busy_count = self.busy_count.saturating_sub(1);
                     }
                     self.apply_snapshot(payload);
+                }
+                AppEvent::ItemDetail(loaded) => {
+                    if self.items.iter().any(|it| it.id == loaded.item_id) {
+                        self.detail_cache
+                            .insert(loaded.item_id.clone(), loaded.detail);
+                    }
+                    if loaded.seq == self.detail_seq
+                        && self.selected_id.as_deref() == Some(loaded.item_id.as_str())
+                    {
+                        self.detail_loading_id = None;
+                        self.tree_version = self.tree_version.wrapping_add(1);
+                        let first_path = self
+                            .detail_cache
+                            .get(&loaded.item_id)
+                            .and_then(|d| d.manifest.first())
+                            .map(|m| m.path.clone());
+                        if let Some(path) = first_path {
+                            self.request_preview(loaded.item_id, path);
+                        } else {
+                            self.active_preview = None;
+                        }
+                    }
+                }
+                AppEvent::SearchResults(res) => {
+                    if res.seq == self.search_seq && res.query == self.search_query.trim() {
+                        self.search_match_ids = Some(res.matched_ids.into_iter().collect());
+                        self.search_version = self.search_version.wrapping_add(1);
+                    }
                 }
                 AppEvent::ExportDone(out) => {
                     self.busy_count = self.busy_count.saturating_sub(1);
@@ -460,6 +533,8 @@ impl ClipRelayApp {
         self.tree_version = self.tree_version.wrapping_add(1);
 
         let valid_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
+        self.detail_cache
+            .retain(|id, _| valid_ids.contains(id.as_str()));
 
         let mut selection_changed = false;
         if let Some(sel) = snap.select_id {
@@ -472,6 +547,10 @@ impl ClipRelayApp {
                     }
                     if !self.search_query.trim().is_empty() {
                         self.search_query.clear();
+                        self.last_dispatched_search.clear();
+                        self.search_seq = self.search_seq.wrapping_add(1);
+                        self.search_match_ids = None;
+                        self.search_version = self.search_version.wrapping_add(1);
                     }
                 }
                 self.selected_id = Some(sel.clone());
@@ -515,6 +594,10 @@ impl ClipRelayApp {
             }
         }
 
+        if !self.search_query.trim().is_empty() {
+            self.dispatch_search_query();
+        }
+
         if selection_changed {
             self.request_default_preview_for_selected();
         }
@@ -547,22 +630,55 @@ impl ClipRelayApp {
         );
     }
 
+    fn request_item_detail(&mut self, item_id: String) {
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+        let seq = self.detail_seq;
+        self.detail_loading_id = Some(item_id.clone());
+        spawn_load_item_detail(
+            Arc::clone(&self.core),
+            seq,
+            item_id,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
     fn request_default_preview_for_selected(&mut self) {
         let Some(item) = self.selected_item().cloned() else {
+            self.detail_seq = self.detail_seq.wrapping_add(1);
+            self.detail_loading_id = None;
             self.active_preview = None;
             return;
         };
         match item.kind {
-            ItemKind::Image => self.request_preview(item.id, item.title),
-            ItemKind::Text => self.request_preview(item.id, "text".to_string()),
+            ItemKind::Image => {
+                self.detail_seq = self.detail_seq.wrapping_add(1);
+                self.detail_loading_id = None;
+                self.request_preview(item.id, item.title);
+            }
+            ItemKind::Text => {
+                self.detail_seq = self.detail_seq.wrapping_add(1);
+                self.detail_loading_id = None;
+                self.request_preview(item.id, "text".to_string());
+            }
             ItemKind::Archive | ItemKind::Code => {
-                if let Some(first) = item.manifest.first() {
-                    self.request_preview(item.id, first.path.clone());
+                if let Some(detail) = self.detail_cache.get(&item.id) {
+                    self.detail_seq = self.detail_seq.wrapping_add(1);
+                    self.detail_loading_id = None;
+                    if let Some(first) = detail.manifest.first() {
+                        let first_path = first.path.clone();
+                        self.request_preview(item.id, first_path);
+                    } else {
+                        self.active_preview = None;
+                    }
                 } else {
                     self.active_preview = None;
+                    self.request_item_detail(item.id);
                 }
             }
             ItemKind::File => {
+                self.detail_seq = self.detail_seq.wrapping_add(1);
+                self.detail_loading_id = None;
                 self.active_preview = None;
             }
         }
@@ -666,8 +782,8 @@ impl ClipRelayApp {
     }
 
     fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
-        if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
-            item.unchecked_paths = next.clone();
+        if let Some(detail) = self.detail_cache.get_mut(item_id) {
+            detail.unchecked_paths = next.clone();
             self.tree_version = self.tree_version.wrapping_add(1);
             persist_unchecked_async(Arc::clone(&self.core), item_id.to_string(), next);
         }
@@ -938,6 +1054,7 @@ impl ClipRelayApp {
                         self.focus_search_requested = false;
                         ui.focus(&search_resp);
                     }
+                    self.sync_search_query();
 
                     // 6-item quick filter bar with live counts (same-hue alpha prevents dark flash on hover!)
                     let mut picked_filter: Option<FilterKind> = None;
@@ -1496,7 +1613,7 @@ impl ClipRelayApp {
 
             // Multi-item combo mode
             if self.checked_ids.len() > 1 {
-                let targets: Vec<RelayItemMeta> = self
+                let targets: Vec<RelayItemSummary> = self
                     .items
                     .iter()
                     .filter(|it| self.checked_ids.contains(&it.id))
@@ -1685,20 +1802,39 @@ impl ClipRelayApp {
     fn render_archive_tree_card(
         &mut self,
         ui: &mut Ui<'_>,
-        item: &RelayItemMeta,
+        item: &RelayItemSummary,
         any_input_focused: &mut bool,
     ) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
-        let total_files = item.manifest.len();
+        let Some(detail) = self.detail_cache.get(&item.id).cloned() else {
+            let loading_msg = if self.detail_loading_id.as_deref() == Some(item.id.as_str()) {
+                "正在加载目录树…"
+            } else {
+                "暂无文件列表"
+            };
+            ui.column()
+                .fill()
+                .center()
+                .p(16)
+                .bg(sem.card_bg)
+                .border(1, t.border)
+                .rounded_lg()
+                .children(|ui| {
+                    ui.text(loading_msg).text_sm().muted();
+                });
+            return;
+        };
+
+        let total_files = detail.manifest.len();
         let unchecked_set: HashSet<&str> =
-            item.unchecked_paths.iter().map(String::as_str).collect();
-        let selected_files = item
+            detail.unchecked_paths.iter().map(String::as_str).collect();
+        let selected_files = detail
             .manifest
             .iter()
             .filter(|m| !unchecked_set.contains(m.path.as_str()))
             .count();
-        let sensitive_count = item.manifest.iter().filter(|m| m.is_sensitive).count();
+        let sensitive_count = detail.manifest.iter().filter(|m| m.is_sensitive).count();
         let has_collapsed = !self.collapsed_dirs.is_empty();
 
         let mut next_unchecked: Option<Vec<String>> = None;
@@ -1738,8 +1874,8 @@ impl ClipRelayApp {
                             }
                             if ui.button("反选").outline().small().clicked() {
                                 let cur: HashSet<&str> =
-                                    item.unchecked_paths.iter().map(String::as_str).collect();
-                                let inv: Vec<String> = item
+                                    detail.unchecked_paths.iter().map(String::as_str).collect();
+                                let inv: Vec<String> = detail
                                     .manifest
                                     .iter()
                                     .filter(|m| !cur.contains(m.path.as_str()))
@@ -1765,7 +1901,7 @@ impl ClipRelayApp {
                                 if has_collapsed {
                                     self.collapsed_dirs.clear();
                                 } else {
-                                    self.collapsed_dirs = collect_all_dir_paths(&item.manifest);
+                                    self.collapsed_dirs = collect_all_dir_paths(&detail.manifest);
                                 }
                                 self.tree_version = self.tree_version.wrapping_add(1);
                             }
@@ -1791,8 +1927,8 @@ impl ClipRelayApp {
                                     });
                                 if sens_resp.clicked() {
                                     let mut set: HashSet<String> =
-                                        item.unchecked_paths.iter().cloned().collect();
-                                    for m in &item.manifest {
+                                        detail.unchecked_paths.iter().cloned().collect();
+                                    for m in &detail.manifest {
                                         if m.is_sensitive {
                                             set.insert(m.path.clone());
                                         }
@@ -1866,8 +2002,8 @@ impl ClipRelayApp {
                                             {
                                                 box_changed = true;
                                                 next_unchecked = Some(toggle_dir_unchecked(
-                                                    &item.manifest,
-                                                    &item.unchecked_paths,
+                                                    &detail.manifest,
+                                                    &detail.unchecked_paths,
                                                     full_path,
                                                     chk,
                                                     &self.tree_filter,
@@ -1924,8 +2060,11 @@ impl ClipRelayApp {
                                             let mut chk = *checked;
                                             if ui.checkbox(&mut chk, "").changed() {
                                                 box_changed = true;
-                                                let mut set: HashSet<String> =
-                                                    item.unchecked_paths.iter().cloned().collect();
+                                                let mut set: HashSet<String> = detail
+                                                    .unchecked_paths
+                                                    .iter()
+                                                    .cloned()
+                                                    .collect();
                                                 if chk {
                                                     set.remove(full_path);
                                                 } else {
@@ -2811,5 +2950,120 @@ mod tests {
         assert!((app2.tree_pane_height - 310.0).abs() < 0.1);
         assert!(app2.preview_word_wrap);
         assert_eq!(app2.font_scale, FontScalePreset::Comfort);
+    }
+
+    #[test]
+    fn loads_detail_on_demand_searches_archive_paths_and_cancels_stale_responses() {
+        use worker::{ItemDetailLoaded, SearchResultsLoaded};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_lazy_detail.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let bc1 = "File: crates/billing/src/invoice_calc.rs\n```rust\npub fn total() -> u32 { 42 }\n```\n\nFile: crates/billing/.env\n```dotenv\nKEY=secret\n```\n";
+        let archive1 = match ingest_text(&mut db, &mut ra, bc1.to_string(), &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let bc2 = "File: frontend/widgets/chart_view.ts\n```ts\nexport const chart = true\n```\n";
+        let archive2 = match ingest_text(&mut db, &mut ra, bc2.to_string(), &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+
+        // Startup uses summaries only; detail_cache starts empty until requested
+        assert_eq!(app.items.len(), 2);
+        assert!(app.detail_cache.is_empty());
+
+        // Select archive1 and wait for on-demand detail + default preview from worker
+        app.select_item(archive1.id.clone());
+        assert_eq!(app.detail_loading_id.as_deref(), Some(archive1.id.as_str()));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            app.drain_events();
+            if app.detail_cache.contains_key(&archive1.id)
+                && app
+                    .active_preview
+                    .as_ref()
+                    .map(|p| p.item_id == archive1.id)
+                    .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let detail1 = app
+            .detail_cache
+            .get(&archive1.id)
+            .expect("archive1 detail loaded");
+        assert_eq!(detail1.manifest.len(), 2);
+        assert!(detail1.unchecked_paths.contains(&"crates/billing/.env".to_string()));
+        assert_eq!(
+            app.active_preview.as_ref().map(|p| p.entry_path.as_str()),
+            Some("crates/billing/src/invoice_calc.rs")
+        );
+
+        // Optimistic unchecked update stays in sync with detail_cache
+        app.update_unchecked(&archive1.id, vec![]);
+        assert!(app.detail_cache.get(&archive1.id).unwrap().unchecked_paths.is_empty());
+
+        // Backend search matches path that only exists inside archive1's manifest
+        app.search_query = "invoice_calc.rs".to_string();
+        app.ensure_filtered_cache();
+        let search_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < search_deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        app.ensure_filtered_cache();
+        assert_eq!(app.cached_filtered_indices.len(), 1);
+        assert_eq!(app.items[app.cached_filtered_indices[0]].id, archive1.id);
+
+        // Stale SearchResults with older seq must be ignored
+        let stale_search_seq = app.search_seq.wrapping_sub(1);
+        app.tx
+            .send(AppEvent::SearchResults(SearchResultsLoaded {
+                seq: stale_search_seq,
+                query: "invoice_calc.rs".to_string(),
+                matched_ids: vec![archive2.id.clone()],
+            }))
+            .unwrap();
+        app.drain_events();
+        app.ensure_filtered_cache();
+        assert_eq!(app.cached_filtered_indices.len(), 1);
+        assert_eq!(app.items[app.cached_filtered_indices[0]].id, archive1.id);
+
+        // Stale ItemDetail with older seq must NOT overwrite newer selection's loading state or preview
+        app.select_item(archive2.id.clone());
+        let newer_detail_seq = app.detail_seq;
+        let stale_detail_seq = newer_detail_seq.wrapping_sub(1);
+        app.tx
+            .send(AppEvent::ItemDetail(ItemDetailLoaded {
+                seq: stale_detail_seq,
+                item_id: archive1.id.clone(),
+                detail: ItemDetail {
+                    manifest: vec![],
+                    unchecked_paths: vec![],
+                },
+            }))
+            .unwrap();
+        app.drain_events();
+        assert_eq!(app.selected_id.as_deref(), Some(archive2.id.as_str()));
+        assert!(app
+            .active_preview
+            .as_ref()
+            .map(|p| p.item_id != archive1.id)
+            .unwrap_or(true));
     }
 }
