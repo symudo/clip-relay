@@ -1,79 +1,44 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::Engine;
-use relay_core::clipboard::{
-    clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
-    write_clipboard_text, ClipboardPayload,
-};
-use relay_core::ingest::{
-    build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
-    save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
-};
+use relay_core::ingest::{load_entry_preview, save_item_to_disk, MAX_TEXT_PREVIEW_BYTES};
 use relay_core::ipc::{
     parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
     QuitSignalGuard,
 };
 use relay_core::protocol::{
-    format_bytes, infer_mime, sanitize_suggested_filename, truncate_utf8_preview,
-    ArchiveEntryMeta, ArchiveReassembler,
+    format_bytes, infer_mime, sanitize_suggested_filename, truncate_utf8_preview, ArchiveEntryMeta,
 };
+use relay_core::session::{CoreSnapshot, ExportResult, RelaySession};
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
 };
 use serde::Serialize;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, DragDropEvent, Emitter, LogicalSize, Manager, Size, State, WindowEvent};
 
-struct SharedCore {
-    db_path: PathBuf,
-    db: Mutex<Option<RelayDb>>,
-    reassembler: Mutex<ArchiveReassembler>,
-    clip_io_lock: Mutex<()>,
-    last_clip_seq: AtomicU32,
-    auto_capture: AtomicBool,
-    shutting_down: AtomicBool,
-    pending_window_size: Mutex<Option<(f32, f32)>>,
+struct AppState {
+    session: Arc<RelaySession>,
+    pending_window_size: Arc<Mutex<Option<(f32, f32)>>>,
     // Kept alive until process teardown releases the OS named event handle.
     _quit_guard: Mutex<Option<QuitSignalGuard>>,
 }
 
-impl SharedCore {
-    fn with_db<F, R>(&self, f: F) -> Result<R, String>
-    where
-        F: FnOnce(&mut RelayDb) -> Result<R, String>,
-    {
-        let mut guard = self.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let db = guard.as_mut().ok_or_else(|| "数据库已关闭".to_string())?;
-        f(db)
-    }
-
-    fn clean_shutdown(&self) {
-        if self.shutting_down.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.auto_capture.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = self.db.lock() {
-            if let Some(db) = guard.take() {
-                if let Ok(mut pending) = self.pending_window_size.lock() {
-                    if let Some((w, h)) = pending.take() {
-                        let mut s = db.load_settings();
-                        s.window_width = w;
-                        s.window_height = h;
-                        let _ = db.save_settings(&s);
-                    }
-                }
-                db.prepare_clean_close();
-                drop(db);
+fn clean_shutdown(
+    session: &RelaySession,
+    pending_window_size: &Mutex<Option<(f32, f32)>>,
+) {
+    session.close_cleanly(|db| {
+        if let Ok(mut pending) = pending_window_size.lock() {
+            if let Some((w, h)) = pending.take() {
+                let mut s = db.load_settings();
+                s.window_width = w;
+                s.window_height = h;
+                let _ = db.save_settings(&s);
             }
         }
-    }
-}
-
-struct AppState {
-    core: Arc<SharedCore>,
+    });
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,6 +126,18 @@ struct SnapshotDto {
     is_error: bool,
 }
 
+impl From<CoreSnapshot> for SnapshotDto {
+    fn from(s: CoreSnapshot) -> Self {
+        Self {
+            items: s.items.into_iter().map(ItemDto::from).collect(),
+            stats: StatsDto::from(s.stats),
+            select_id: s.select_id,
+            status: s.status,
+            is_error: s.is_error,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportDto {
@@ -169,6 +146,18 @@ struct ExportDto {
     is_plain_text: bool,
     file_count: usize,
     status: String,
+}
+
+impl From<ExportResult> for ExportDto {
+    fn from(r: ExportResult) -> Self {
+        Self {
+            archive_name: r.archive_name,
+            parts: r.parts,
+            is_plain_text: r.is_plain_text,
+            file_count: r.file_count,
+            status: r.status,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -185,134 +174,11 @@ struct PreviewDto {
     truncated: bool,
 }
 
-fn build_snapshot(
-    db: &RelayDb,
-    select_id: Option<String>,
-    status: Option<String>,
-    is_error: bool,
-) -> Result<SnapshotDto, String> {
-    let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
-    let stats = StatsDto::from(db.stats()?);
-    Ok(SnapshotDto {
-        items,
-        stats,
-        select_id,
-        status,
-        is_error,
-    })
-}
-
-fn read_clipboard_locked(
-    core: &SharedCore,
-    only_if_changed: bool,
-) -> Result<Option<ClipboardPayload>, String> {
-    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = clipboard_sequence_number();
-    if only_if_changed {
-        let prev = core.last_clip_seq.load(Ordering::SeqCst);
-        if seq == 0 || seq == prev {
-            return Ok(None);
-        }
-    }
-    let payload = read_system_clipboard()?;
-    if seq != 0 {
-        core.last_clip_seq.store(seq, Ordering::SeqCst);
-    }
-    Ok(Some(payload))
-}
-
-fn ingest_clipboard_payload(
-    core: &SharedCore,
-    payload: ClipboardPayload,
-) -> Result<SnapshotDto, String> {
-    core.with_db(|db| {
-        let settings = db.load_settings();
-
-        match payload {
-            ClipboardPayload::Files(paths) => {
-                let (item, skipped) = ingest_paths(db, &paths, &settings)?;
-                let msg = format!(
-                    "已入库 {} ({} 文件 · {}){}",
-                    item.title,
-                    item.file_count,
-                    format_bytes(item.raw_size),
-                    if skipped > 0 {
-                        format!(" · 跳过 {skipped} 个不可读项")
-                    } else {
-                        String::new()
-                    }
-                );
-                build_snapshot(db, Some(item.id), Some(msg), false)
-            }
-            ClipboardPayload::Image {
-                width,
-                height,
-                rgba,
-            } => {
-                let item = ingest_clipboard_image(db, width, height, rgba, &settings)?;
-                let msg = format!(
-                    "已捕获截图 {} ({width}×{height} · {})",
-                    item.title,
-                    format_bytes(item.raw_size)
-                );
-                build_snapshot(db, Some(item.id), Some(msg), false)
-            }
-            ClipboardPayload::Text(text) => {
-                let mut reassembler = core
-                    .reassembler
-                    .lock()
-                    .map_err(|_| "分片拼装器锁异常".to_string())?;
-                match ingest_text(db, &mut reassembler, text, &settings)? {
-                    TextIngestOutcome::Stored(item) => {
-                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
-                        build_snapshot(db, Some(item.id), Some(msg), false)
-                    }
-                    TextIngestOutcome::PartialPart {
-                        name,
-                        received,
-                        total,
-                    } => build_snapshot(
-                        db,
-                        None,
-                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
-                        false,
-                    ),
-                }
-            }
-            ClipboardPayload::Empty => build_snapshot(db, None, Some("剪贴板为空".to_string()), false),
-        }
-    })
-}
-
-fn ingest_clipboard_sync(core: &SharedCore) -> Result<SnapshotDto, String> {
-    let payload = read_clipboard_locked(core, false)?.unwrap_or(ClipboardPayload::Empty);
-    ingest_clipboard_payload(core, payload)
-}
-
-fn ingest_paths_sync(core: &SharedCore, paths: &[PathBuf]) -> Result<SnapshotDto, String> {
-    core.with_db(|db| {
-        let settings = db.load_settings();
-        let (item, skipped) = ingest_paths(db, paths, &settings)?;
-        let msg = format!(
-            "已打包入库 {} ({} 文件 · {}){}",
-            item.title,
-            item.file_count,
-            format_bytes(item.raw_size),
-            if skipped > 0 {
-                format!(" · 跳过 {skipped} 个不可读项")
-            } else {
-                String::new()
-            }
-        );
-        build_snapshot(db, Some(item.id), Some(msg), false)
-    })
-}
-
 #[tauri::command]
 async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
-        core.with_db(|db| {
+        session.with_db(|db| {
             let settings = db.load_settings();
             let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
             let stats = StatsDto::from(db.stats()?);
@@ -320,7 +186,7 @@ async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String> {
                 items,
                 stats,
                 settings,
-                db_path: core.db_path.display().to_string(),
+                db_path: session.db_path.display().to_string(),
             })
         })
     })
@@ -384,20 +250,25 @@ fn window_close(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn ingest_clipboard(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
-    let core = Arc::clone(&state.core);
-    tauri::async_runtime::spawn_blocking(move || ingest_clipboard_sync(&core))
-        .await
-        .map_err(|e| format!("后台任务失败: {e}"))?
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.ingest_clipboard_sync().map(SnapshotDto::from)
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
 async fn pick_folder_and_ingest(state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
         let Some(folder) = rfd::FileDialog::new().pick_folder() else {
             return Ok(None);
         };
-        ingest_paths_sync(&core, &[folder]).map(Some)
+        session
+            .ingest_paths_sync(&[folder])
+            .map(SnapshotDto::from)
+            .map(Some)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -405,7 +276,7 @@ async fn pick_folder_and_ingest(state: State<'_, AppState>) -> Result<Option<Sna
 
 #[tauri::command]
 async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<SnapshotDto>, String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
         let Some(files) = rfd::FileDialog::new().pick_files() else {
             return Ok(None);
@@ -413,7 +284,10 @@ async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<Snap
         if files.is_empty() {
             return Ok(None);
         }
-        ingest_paths_sync(&core, &files).map(Some)
+        session
+            .ingest_paths_sync(&files)
+            .map(SnapshotDto::from)
+            .map(Some)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -421,77 +295,9 @@ async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<Snap
 
 #[tauri::command]
 async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<ExportDto, String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = core.with_db(|db| {
-            let settings = db.load_settings();
-            let mut targets = Vec::with_capacity(item_ids.len());
-            for id in &item_ids {
-                if let Some(meta) = db.get_item_meta(id)? {
-                    targets.push(meta);
-                }
-            }
-            if targets.is_empty() {
-                return Err("未找到要导出的条目".to_string());
-            }
-            let chunk_bytes = if settings.chunk_size_mb == 0 {
-                0
-            } else {
-                settings.chunk_size_mb.saturating_mul(1024 * 1024)
-            };
-            build_outbound_payload(db, &targets, chunk_bytes)
-        })?;
-
-        let total = payload.parts.len();
-        // When there is only 1 part (including large unchunked archives with chunk_size_mb == 0),
-        // the frontend never needs `parts[0]` back; returning an empty Vec avoids serializing
-        // hundreds of MB of Base64 over the WebView2 JSON IPC bridge.
-        let (first_len, first_chars, parts_for_ipc) = if total <= 1 {
-            let first = payload.parts.into_iter().next().unwrap_or_default();
-            {
-                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let seq = write_clipboard_text(&first)?;
-                core.last_clip_seq.store(seq, Ordering::SeqCst);
-            }
-            let len = first.len();
-            let chars = if payload.is_plain_text {
-                first.chars().count()
-            } else {
-                0
-            };
-            (len, chars, Vec::new())
-        } else {
-            let first = &payload.parts[0];
-            {
-                let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let seq = write_clipboard_text(first)?;
-                core.last_clip_seq.store(seq, Ordering::SeqCst);
-            }
-            (first.len(), 0, payload.parts)
-        };
-
-        let status = if payload.is_plain_text {
-            format!(
-                "已复制纯文本到剪贴板 ({first_chars} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注"
-            )
-        } else if total == 1 {
-            format!(
-                "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
-                payload.archive_name,
-                payload.file_count,
-                format_bytes(first_len)
-            )
-        } else {
-            format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
-        };
-
-        Ok(ExportDto {
-            archive_name: payload.archive_name,
-            parts: parts_for_ipc,
-            is_plain_text: payload.is_plain_text,
-            file_count: payload.file_count,
-            status,
-        })
+        session.export_ai(&item_ids).map(ExportDto::from)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -504,101 +310,25 @@ async fn copy_part(
     total: usize,
     text: String,
 ) -> Result<String, String> {
-    let core = Arc::clone(&state.core);
-    tauri::async_runtime::spawn_blocking(move || {
-        {
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let seq = write_clipboard_text(&text)?;
-            core.last_clip_seq.store(seq, Ordering::SeqCst);
-        }
-        Ok(format!(
-            "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
-            idx + 1,
-            total,
-            format_bytes(text.len())
-        ))
-    })
-    .await
-    .map_err(|e| format!("后台任务失败: {e}"))?
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || session.copy_part(idx, total, &text))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
 async fn copy_native(state: State<'_, AppState>, item_id: String) -> Result<String, String> {
-    let core = Arc::clone(&state.core);
-    tauri::async_runtime::spawn_blocking(move || {
-        enum NativeCopyData {
-            Image(Vec<u8>, String),
-            Text(String, String),
-        }
-        let data = core.with_db(|db| {
-            let item = db
-                .get_item_meta(&item_id)?
-                .ok_or_else(|| "条目不存在".to_string())?;
-            match item.kind {
-                ItemKind::Image => {
-                    let bytes = db.get_item_bytes(&item.id)?;
-                    Ok(NativeCopyData::Image(
-                        bytes,
-                        format!("已按原生位图复制 {}", item.title),
-                    ))
-                }
-                ItemKind::Text => {
-                    let bytes = db.get_item_bytes(&item.id)?;
-                    let s = String::from_utf8_lossy(&bytes).into_owned();
-                    Ok(NativeCopyData::Text(
-                        s,
-                        format!("已按纯文本复制 {}", item.title),
-                    ))
-                }
-                _ => {
-                    let settings = db.load_settings();
-                    let chunk = if settings.chunk_size_mb == 0 {
-                        0
-                    } else {
-                        settings.chunk_size_mb * 1024 * 1024
-                    };
-                    let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
-                    if payload.parts.len() > 1 {
-                        return Err(format!(
-                            "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
-                            item.title,
-                            payload.parts.len()
-                        ));
-                    }
-                    let first = payload.parts.first().cloned().unwrap_or_default();
-                    Ok(NativeCopyData::Text(
-                        first,
-                        format!("已复制 {} 的传输信封到剪贴板", item.title),
-                    ))
-                }
-            }
-        })?;
-        let status = {
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match data {
-                NativeCopyData::Image(bytes, status) => {
-                    let seq = write_clipboard_png_as_image(&bytes)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                    status
-                }
-                NativeCopyData::Text(text, status) => {
-                    let seq = write_clipboard_text(&text)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                    status
-                }
-            }
-        };
-        Ok(status)
-    })
-    .await
-    .map_err(|e| format!("后台任务失败: {e}"))?
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || session.copy_native(&item_id))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
 async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result<Option<String>, String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
-        let item = core.with_db(|db| {
+        let item = session.with_db(|db| {
             db.get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())
         })?;
@@ -609,7 +339,7 @@ async fn save_item_dialog(state: State<'_, AppState>, item_id: String) -> Result
         else {
             return Ok(None);
         };
-        let len = core.with_db(|db| save_item_to_disk(db, &item, &target))?;
+        let len = session.with_db(|db| save_item_to_disk(db, &item, &target))?;
         Ok(Some(format!(
             "已保存到 {} ({})",
             target.display(),
@@ -626,9 +356,9 @@ async fn load_preview(
     item_id: String,
     entry_path: String,
 ) -> Result<PreviewDto, String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
-        let (item, loaded) = core.with_db(|db| {
+        let (item, loaded) = session.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
@@ -693,10 +423,12 @@ async fn load_preview(
 
 #[tauri::command]
 async fn set_pinned(state: State<'_, AppState>, item_id: String, pinned: bool) -> Result<(), String> {
-    let core = Arc::clone(&state.core);
-    tauri::async_runtime::spawn_blocking(move || core.with_db(|db| db.set_pinned(&item_id, pinned)))
-        .await
-        .map_err(|e| format!("后台任务失败: {e}"))?
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.with_db(|db| db.set_pinned(&item_id, pinned))
+    })
+    .await
+    .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -705,9 +437,9 @@ async fn set_unchecked_paths(
     item_id: String,
     unchecked: Vec<String>,
 ) -> Result<(), String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
-        core.with_db(|db| db.set_unchecked_paths(&item_id, &unchecked))
+        session.with_db(|db| db.set_unchecked_paths(&item_id, &unchecked))
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -715,12 +447,9 @@ async fn set_unchecked_paths(
 
 #[tauri::command]
 async fn delete_item(state: State<'_, AppState>, item_id: String) -> Result<SnapshotDto, String> {
-    let core = Arc::clone(&state.core);
+    let session = Arc::clone(&state.session);
     tauri::async_runtime::spawn_blocking(move || {
-        core.with_db(|db| {
-            db.delete_item(&item_id)?;
-            build_snapshot(db, None, Some("已删除条目".to_string()), false)
-        })
+        session.delete_item(&item_id).map(SnapshotDto::from)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -728,20 +457,10 @@ async fn delete_item(state: State<'_, AppState>, item_id: String) -> Result<Snap
 
 #[tauri::command]
 async fn clear_unpinned(state: State<'_, AppState>) -> Result<SnapshotDto, String> {
-    let core = Arc::clone(&state.core);
-    tauri::async_runtime::spawn_blocking(move || {
-        core.with_db(|db| {
-            let n = db.clear_unpinned()?;
-            build_snapshot(
-                db,
-                None,
-                Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
-                false,
-            )
-        })
-    })
-    .await
-    .map_err(|e| format!("后台任务失败: {e}"))?
+    let session = Arc::clone(&state.session);
+    tauri::async_runtime::spawn_blocking(move || session.clear_unpinned().map(SnapshotDto::from))
+        .await
+        .map_err(|e| format!("后台任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -752,42 +471,28 @@ async fn update_settings(
     enforce_retention: bool,
 ) -> Result<Option<SnapshotDto>, String> {
     let always_on_top = settings.always_on_top;
-    let auto_capture = settings.auto_capture;
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(always_on_top);
     }
 
-    let core = Arc::clone(&state.core);
-    let turning_on_auto = auto_capture && !core.auto_capture.load(Ordering::SeqCst);
-    if !auto_capture {
-        core.auto_capture.store(false, Ordering::SeqCst);
+    let session = Arc::clone(&state.session);
+    let pending_window_size = Arc::clone(&state.pending_window_size);
+    if !settings.auto_capture {
+        session.disable_auto_capture();
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        if turning_on_auto {
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            core.last_clip_seq
-                .store(clipboard_sequence_number(), Ordering::SeqCst);
-            core.auto_capture.store(true, Ordering::SeqCst);
-        }
         let mut settings = settings;
-        if let Ok(pending) = core.pending_window_size.lock() {
+        if let Ok(pending) = pending_window_size.lock() {
             if let Some((w, h)) = *pending {
                 settings.window_width = w;
                 settings.window_height = h;
             }
         }
-        core.with_db(|db| {
-            db.save_settings(&settings)?;
-            if enforce_retention {
-                let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
-                if evicted > 0 {
-                    return build_snapshot(db, None, None, false).map(Some);
-                }
-            }
-            Ok(None)
-        })
+        session
+            .save_settings(&settings, enforce_retention)
+            .map(|opt| opt.map(SnapshotDto::from))
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -805,32 +510,31 @@ fn main() {
     let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
     let initial_settings = db.load_settings();
 
-    let core = Arc::new(SharedCore {
-        db_path,
-        db: Mutex::new(Some(db)),
-        reassembler: Mutex::new(ArchiveReassembler::default()),
-        clip_io_lock: Mutex::new(()),
-        last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
-        auto_capture: AtomicBool::new(initial_settings.auto_capture),
-        shutting_down: AtomicBool::new(false),
-        pending_window_size: Mutex::new(None),
-        _quit_guard: Mutex::new(None),
-    });
+    let session = RelaySession::new(db_path, db, initial_settings.auto_capture);
+    let pending_window_size = Arc::new(Mutex::new(None));
 
-    let setup_core = Arc::clone(&core);
-    let event_core = Arc::clone(&core);
+    let setup_session = Arc::clone(&session);
+    let setup_pending = Arc::clone(&pending_window_size);
+    let event_session = Arc::clone(&session);
+    let event_pending = Arc::clone(&pending_window_size);
 
     tauri::Builder::default()
-        .manage(AppState { core })
+        .manage(AppState {
+            session,
+            pending_window_size,
+            _quit_guard: Mutex::new(None),
+        })
         .setup(move |app| {
             // Listen for external CLI `--quit` / `--exit` / `--stop` graceful shutdown signals
-            let quit_core = Arc::clone(&setup_core);
+            let quit_session = Arc::clone(&setup_session);
+            let quit_pending = Arc::clone(&setup_pending);
             let quit_app = app.handle().clone();
             if let Some(guard) = spawn_quit_listener(move || {
-                quit_core.clean_shutdown();
+                clean_shutdown(&quit_session, &quit_pending);
                 quit_app.exit(0);
             }) {
-                if let Ok(mut slot) = setup_core._quit_guard.lock() {
+                let state = app.state::<AppState>();
+                if let Ok(mut slot) = state._quit_guard.lock() {
                     *slot = Some(guard);
                 }
             }
@@ -852,37 +556,17 @@ fn main() {
             }
 
             // Lightweight optional clipboard sequence watcher (idle when auto_capture is false)
-            let app_handle = app.handle().clone();
-            let poll_core = Arc::clone(&setup_core);
-            std::thread::Builder::new()
-                .name("clip-relay-auto-capture".to_string())
-                .spawn(move || loop {
-                    std::thread::sleep(Duration::from_millis(350));
-                    if poll_core.shutting_down.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    if !poll_core.auto_capture.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    match read_clipboard_locked(&poll_core, true) {
-                        Ok(Some(payload)) => {
-                            if !poll_core.shutting_down.load(Ordering::SeqCst) {
-                                match ingest_clipboard_payload(&poll_core, payload) {
-                                    Ok(snapshot) => {
-                                        let _ = app_handle.emit("state-updated", snapshot);
-                                    }
-                                    Err(err) => {
-                                        let _ = app_handle.emit("status-error", err);
-                                    }
-                                }
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            let _ = app_handle.emit("status-error", err);
-                        }
-                    }
-                })
+            let snap_app = app.handle().clone();
+            let err_app = app.handle().clone();
+            setup_session
+                .spawn_auto_capture(
+                    move |snapshot| {
+                        let _ = snap_app.emit("state-updated", SnapshotDto::from(snapshot));
+                    },
+                    move |err, _| {
+                        let _ = err_app.emit("status-error", err);
+                    },
+                )
                 .expect("spawn clipboard poll thread");
 
             Ok(())
@@ -895,7 +579,7 @@ fn main() {
                     let scale = window.scale_factor().unwrap_or(1.0);
                     let w = (size.width as f64 / scale) as f32;
                     let h = (size.height as f64 / scale) as f32;
-                    if let Ok(mut pending) = event_core.pending_window_size.lock() {
+                    if let Ok(mut pending) = event_pending.lock() {
                         *pending = Some((w, h));
                     }
                 }
@@ -903,7 +587,7 @@ fn main() {
             WindowEvent::CloseRequested { .. } => {
                 // Stop polling, persist latest window geometry, compact/truncate WAL, and
                 // explicitly drop the SQLite handle so `-wal`/`-shm` sidecars are removed on exit.
-                event_core.clean_shutdown();
+                clean_shutdown(&event_session, &event_pending);
             }
             WindowEvent::DragDrop(drop_event) => {
                 let app_handle = window.app_handle().clone();
@@ -918,9 +602,12 @@ fn main() {
                         let _ = app_handle.emit("drag-state", false);
                         if !paths.is_empty() {
                             let paths_owned = paths.clone();
-                            let drop_core = Arc::clone(&event_core);
+                            let drop_session = Arc::clone(&event_session);
                             tauri::async_runtime::spawn_blocking(move || {
-                                match ingest_paths_sync(&drop_core, &paths_owned) {
+                                match drop_session
+                                    .ingest_paths_sync(&paths_owned)
+                                    .map(SnapshotDto::from)
+                                {
                                     Ok(snapshot) => {
                                         let _ = app_handle.emit("state-updated", snapshot);
                                     }

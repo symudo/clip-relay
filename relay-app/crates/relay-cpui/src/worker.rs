@@ -1,71 +1,12 @@
 use cpui::{Bitmap, Waker};
-use relay_core::clipboard::{
-    clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
-    write_clipboard_text, ClipboardPayload,
-};
-use relay_core::ingest::{
-    build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
-    save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
-};
-use relay_core::protocol::{format_bytes, truncate_utf8_preview, ArchiveReassembler};
-use relay_core::storage::{
-    ItemKind, RelayDb, RelayItemMeta, RelaySettings, StorageStats,
-};
+use relay_core::ingest::{load_entry_preview, save_item_to_disk, MAX_TEXT_PREVIEW_BYTES};
+use relay_core::protocol::{format_bytes, truncate_utf8_preview};
+use relay_core::session::{CoreSnapshot, ExportResult, RelaySession};
+use relay_core::storage::{RelayItemMeta, RelaySettings, StorageStats};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-pub struct SharedCore {
-    pub db_path: PathBuf,
-    pub db: Mutex<Option<RelayDb>>,
-    pub reassembler: Mutex<ArchiveReassembler>,
-    pub clip_io_lock: Mutex<()>,
-    pub last_clip_seq: AtomicU32,
-    pub auto_capture: AtomicBool,
-    pub shutting_down: AtomicBool,
-}
-
-impl SharedCore {
-    pub fn new(db_path: PathBuf, db: RelayDb, initial_auto_capture: bool) -> Arc<Self> {
-        Arc::new(Self {
-            db_path,
-            db: Mutex::new(Some(db)),
-            reassembler: Mutex::new(ArchiveReassembler::default()),
-            clip_io_lock: Mutex::new(()),
-            last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
-            auto_capture: AtomicBool::new(initial_auto_capture),
-            shutting_down: AtomicBool::new(false),
-        })
-    }
-
-    pub fn with_db<F, R>(&self, f: F) -> Result<R, String>
-    where
-        F: FnOnce(&mut RelayDb) -> Result<R, String>,
-    {
-        let mut guard = self.db.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let db = guard.as_mut().ok_or_else(|| "数据库已关闭".to_string())?;
-        f(db)
-    }
-
-    pub fn mark_shutting_down(&self) {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        self.auto_capture.store(false, Ordering::SeqCst);
-    }
-
-    pub fn close_cleanly(&self, final_settings: RelaySettings) {
-        self.mark_shutting_down();
-        if let Ok(mut guard) = self.db.lock() {
-            if let Some(db) = guard.take() {
-                let _ = db.save_settings(&final_settings);
-                db.prepare_clean_close();
-                drop(db);
-            }
-        }
-    }
-}
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct SnapshotPayload {
@@ -77,11 +18,34 @@ pub struct SnapshotPayload {
     pub toast: bool,
 }
 
+impl SnapshotPayload {
+    pub fn from_core(snap: CoreSnapshot, toast: bool) -> Self {
+        Self {
+            items: snap.items,
+            stats: snap.stats,
+            select_id: snap.select_id,
+            status: snap.status,
+            is_error: snap.is_error,
+            toast,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportOutcome {
     pub archive_name: String,
     pub parts: Vec<String>,
     pub status: String,
+}
+
+impl From<ExportResult> for ExportOutcome {
+    fn from(res: ExportResult) -> Self {
+        Self {
+            archive_name: res.archive_name,
+            parts: res.parts,
+            status: res.status,
+        }
+    }
 }
 
 pub struct PreviewLoaded {
@@ -132,115 +96,6 @@ pub fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<(Bitmap, (u32, u32))> {
     Some((bmp, (w, h)))
 }
 
-fn build_snapshot(
-    db: &RelayDb,
-    select_id: Option<String>,
-    status: Option<String>,
-    is_error: bool,
-    toast: bool,
-) -> Result<SnapshotPayload, String> {
-    Ok(SnapshotPayload {
-        items: db.list_items()?,
-        stats: db.stats()?,
-        select_id,
-        status,
-        is_error,
-        toast,
-    })
-}
-
-/// Atomically read the system clipboard under `clip_io_lock` and update `last_clip_seq`.
-/// When `only_if_changed` is true (auto-capture thread), returns `Ok(None)` if sequence didn't advance.
-fn read_clipboard_locked(
-    core: &SharedCore,
-    only_if_changed: bool,
-) -> Result<Option<ClipboardPayload>, String> {
-    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = clipboard_sequence_number();
-    if only_if_changed {
-        let prev = core.last_clip_seq.load(Ordering::SeqCst);
-        if seq == 0 || seq == prev {
-            return Ok(None);
-        }
-    }
-    let payload = read_system_clipboard()?;
-    if seq != 0 {
-        core.last_clip_seq.store(seq, Ordering::SeqCst);
-    }
-    Ok(Some(payload))
-}
-
-pub fn ingest_clipboard_payload(
-    core: &SharedCore,
-    payload: ClipboardPayload,
-    toast: bool,
-) -> Result<SnapshotPayload, String> {
-    core.with_db(|db| {
-        let settings = db.load_settings();
-        match payload {
-            ClipboardPayload::Files(paths) => {
-                let (item, skipped) = ingest_paths(db, &paths, &settings)?;
-                let msg = format!(
-                    "已入库 {} ({} 文件 · {}){}",
-                    item.title,
-                    item.file_count,
-                    format_bytes(item.raw_size),
-                    if skipped > 0 {
-                        format!(" · 跳过 {skipped} 个不可读项")
-                    } else {
-                        String::new()
-                    }
-                );
-                build_snapshot(db, Some(item.id), Some(msg), false, toast)
-            }
-            ClipboardPayload::Image {
-                width,
-                height,
-                rgba,
-            } => {
-                let item = ingest_clipboard_image(db, width, height, rgba, &settings)?;
-                let msg = format!(
-                    "已捕获截图 {} ({width}×{height} · {})",
-                    item.title,
-                    format_bytes(item.raw_size)
-                );
-                build_snapshot(db, Some(item.id), Some(msg), false, toast)
-            }
-            ClipboardPayload::Text(text) => {
-                let mut reassembler = core
-                    .reassembler
-                    .lock()
-                    .map_err(|_| "分片拼装器锁异常".to_string())?;
-                match ingest_text(db, &mut reassembler, text, &settings)? {
-                    TextIngestOutcome::Stored(item) => {
-                        let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
-                        build_snapshot(db, Some(item.id), Some(msg), false, toast)
-                    }
-                    TextIngestOutcome::PartialPart {
-                        name,
-                        received,
-                        total,
-                    } => build_snapshot(
-                        db,
-                        None,
-                        Some(format!("已收到分片 {received}/{total} ({name})，请继续粘贴下一片")),
-                        false,
-                        toast,
-                    ),
-                }
-            }
-            ClipboardPayload::Empty => {
-                build_snapshot(db, None, Some("剪贴板为空".to_string()), false, toast)
-            }
-        }
-    })
-}
-
-pub fn ingest_clipboard_sync(core: &SharedCore, toast: bool) -> Result<SnapshotPayload, String> {
-    let payload = read_clipboard_locked(core, false)?.unwrap_or(ClipboardPayload::Empty);
-    ingest_clipboard_payload(core, payload, toast)
-}
-
 fn send_event(tx: &Sender<AppEvent>, waker: &Option<Waker>, ev: AppEvent) {
     let _ = tx.send(ev);
     if let Some(w) = waker {
@@ -248,71 +103,127 @@ fn send_event(tx: &Sender<AppEvent>, waker: &Option<Waker>, ev: AppEvent) {
     }
 }
 
+fn send_snapshot_result(
+    tx: &Sender<AppEvent>,
+    waker: &Option<Waker>,
+    res: Result<CoreSnapshot, String>,
+    toast: bool,
+    clears_busy: bool,
+) {
+    match res {
+        Ok(snap) => send_event(
+            tx,
+            waker,
+            AppEvent::Snapshot {
+                payload: SnapshotPayload::from_core(snap, toast),
+                clears_busy,
+            },
+        ),
+        Err(err) => send_event(
+            tx,
+            waker,
+            AppEvent::Message {
+                text: err,
+                is_error: true,
+                toast: true,
+                clears_busy,
+            },
+        ),
+    }
+}
+
+fn send_message_result(
+    tx: &Sender<AppEvent>,
+    waker: &Option<Waker>,
+    res: Result<String, String>,
+    clears_busy: bool,
+) {
+    match res {
+        Ok(msg) => send_event(
+            tx,
+            waker,
+            AppEvent::Message {
+                text: msg,
+                is_error: false,
+                toast: true,
+                clears_busy,
+            },
+        ),
+        Err(err) => send_event(
+            tx,
+            waker,
+            AppEvent::Message {
+                text: err,
+                is_error: true,
+                toast: true,
+                clears_busy,
+            },
+        ),
+    }
+}
+
 pub fn spawn_auto_capture_thread(
-    core: Arc<SharedCore>,
+    session: Arc<RelaySession>,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    let _ = std::thread::Builder::new()
-        .name("clip-relay-auto-capture".to_string())
-        .spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(350));
-            if core.shutting_down.load(Ordering::SeqCst) {
-                break;
-            }
-            if !core.auto_capture.load(Ordering::SeqCst) {
-                continue;
-            }
-            match read_clipboard_locked(&core, true) {
-                Ok(Some(payload)) => {
-                    if !core.shutting_down.load(Ordering::SeqCst) {
-                        match ingest_clipboard_payload(&core, payload, false) {
-                            Ok(snap) => send_event(
-                                &tx,
-                                &waker,
-                                AppEvent::Snapshot {
-                                    payload: snap,
-                                    clears_busy: false,
-                                },
-                            ),
-                            Err(err) => send_event(
-                                &tx,
-                                &waker,
-                                AppEvent::Message {
-                                    text: err,
-                                    is_error: true,
-                                    toast: true,
-                                    clears_busy: false,
-                                },
-                            ),
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => send_event(
-                    &tx,
-                    &waker,
-                    AppEvent::Message {
-                        text: err,
-                        is_error: true,
-                        toast: false,
-                        clears_busy: false,
-                    },
-                ),
-            }
-        });
+    let tx_err = tx.clone();
+    let waker_err = waker.clone();
+    let _ = session.spawn_auto_capture(
+        move |snap| {
+            send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: SnapshotPayload::from_core(snap, false),
+                    clears_busy: false,
+                },
+            );
+        },
+        move |err, is_ingest_error| {
+            send_event(
+                &tx_err,
+                &waker_err,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: is_ingest_error,
+                    clears_busy: false,
+                },
+            );
+        },
+    );
 }
 
-pub fn spawn_ingest_clipboard(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
-    std::thread::spawn(move || match ingest_clipboard_sync(&core, true) {
-        Ok(snap) => send_event(
-            &tx,
-            &waker,
-            AppEvent::Snapshot {
-                payload: snap,
-                clears_busy: true,
-            },
-        ),
+pub fn spawn_ingest_clipboard(
+    session: Arc<RelaySession>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        send_snapshot_result(&tx, &waker, session.ingest_clipboard_sync(), true, true);
+    });
+}
+
+pub fn spawn_ingest_paths(
+    session: Arc<RelaySession>,
+    paths: Vec<PathBuf>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        send_snapshot_result(&tx, &waker, session.ingest_paths_sync(&paths), true, true);
+    });
+}
+
+pub fn spawn_export_ai(
+    session: Arc<RelaySession>,
+    item_ids: Vec<String>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || match session.export_ai(&item_ids) {
+        Ok(out) => send_event(&tx, &waker, AppEvent::ExportDone(ExportOutcome::from(out))),
         Err(err) => send_event(
             &tx,
             &waker,
@@ -326,140 +237,8 @@ pub fn spawn_ingest_clipboard(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker
     });
 }
 
-pub fn spawn_ingest_paths(
-    core: Arc<SharedCore>,
-    paths: Vec<PathBuf>,
-    tx: Sender<AppEvent>,
-    waker: Option<Waker>,
-) {
-    std::thread::spawn(move || {
-        let res = core.with_db(|db| {
-            let settings = db.load_settings();
-            let (item, skipped) = ingest_paths(db, &paths, &settings)?;
-            let msg = format!(
-                "已打包入库 {} ({} 文件 · {}){}",
-                item.title,
-                item.file_count,
-                format_bytes(item.raw_size),
-                if skipped > 0 {
-                    format!(" · 跳过 {skipped} 个不可读项")
-                } else {
-                    String::new()
-                }
-            );
-            build_snapshot(db, Some(item.id), Some(msg), false, true)
-        });
-        match res {
-            Ok(snap) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
-    });
-}
-
-pub fn spawn_export_ai(
-    core: Arc<SharedCore>,
-    item_ids: Vec<String>,
-    tx: Sender<AppEvent>,
-    waker: Option<Waker>,
-) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<ExportOutcome, String> {
-            let payload = core.with_db(|db| {
-                let settings = db.load_settings();
-                let mut targets = Vec::with_capacity(item_ids.len());
-                for id in &item_ids {
-                    if let Some(meta) = db.get_item_meta(id)? {
-                        targets.push(meta);
-                    }
-                }
-                if targets.is_empty() {
-                    return Err("未找到要导出的条目".to_string());
-                }
-                let chunk_bytes = if settings.chunk_size_mb == 0 {
-                    0
-                } else {
-                    settings.chunk_size_mb.saturating_mul(1024 * 1024)
-                };
-                build_outbound_payload(db, &targets, chunk_bytes)
-            })?;
-            let total = payload.parts.len();
-            let (first_len, first_chars, parts_for_ui) = if total <= 1 {
-                let first = payload.parts.into_iter().next().unwrap_or_default();
-                {
-                    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let seq = write_clipboard_text(&first)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                }
-                let len = first.len();
-                let chars = if payload.is_plain_text {
-                    first.chars().count()
-                } else {
-                    0
-                };
-                (len, chars, Vec::new())
-            } else {
-                let first = &payload.parts[0];
-                {
-                    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let seq = write_clipboard_text(first)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                }
-                (first.len(), 0, payload.parts)
-            };
-            let status = if payload.is_plain_text {
-                format!(
-                    "已复制纯文本到剪贴板 ({first_chars} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注"
-                )
-            } else if total == 1 {
-                format!(
-                    "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
-                    payload.archive_name,
-                    payload.file_count,
-                    format_bytes(first_len)
-                )
-            } else {
-                format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
-            };
-            Ok(ExportOutcome {
-                archive_name: payload.archive_name,
-                parts: parts_for_ui,
-                status,
-            })
-        })();
-        match res {
-            Ok(out) => send_event(&tx, &waker, AppEvent::ExportDone(out)),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
-    });
-}
-
 pub fn spawn_copy_part(
-    core: Arc<SharedCore>,
+    session: Arc<RelaySession>,
     idx: usize,
     total: usize,
     text: String,
@@ -467,179 +246,42 @@ pub fn spawn_copy_part(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = {
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            write_clipboard_text(&text).map(|seq| {
-                core.last_clip_seq.store(seq, Ordering::SeqCst);
-                format!(
-                    "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
-                    idx + 1,
-                    total,
-                    format_bytes(text.len())
-                )
-            })
-        };
-        match res {
-            Ok(msg) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: msg,
-                    is_error: false,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+        send_message_result(&tx, &waker, session.copy_part(idx, total, &text), true);
     });
 }
 
 pub fn spawn_copy_native(
-    core: Arc<SharedCore>,
+    session: Arc<RelaySession>,
     item_id: String,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        enum NativeData {
-            Image(Vec<u8>, String),
-            Text(String, String),
-        }
-        let res = (|| -> Result<String, String> {
-            let data = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                match item.kind {
-                    ItemKind::Image => {
-                        let bytes = db.get_item_bytes(&item.id)?;
-                        Ok(NativeData::Image(
-                            bytes,
-                            format!("已按原生位图复制 {}", item.title),
-                        ))
-                    }
-                    ItemKind::Text => {
-                        let bytes = db.get_item_bytes(&item.id)?;
-                        let s = String::from_utf8_lossy(&bytes).into_owned();
-                        Ok(NativeData::Text(
-                            s,
-                            format!("已按纯文本复制 {}", item.title),
-                        ))
-                    }
-                    _ => {
-                        let settings = db.load_settings();
-                        let chunk = if settings.chunk_size_mb == 0 {
-                            0
-                        } else {
-                            settings.chunk_size_mb * 1024 * 1024
-                        };
-                        let payload = build_outbound_payload(db, &[item.clone()], chunk)?;
-                        if payload.parts.len() > 1 {
-                            return Err(format!(
-                                "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
-                                item.title,
-                                payload.parts.len()
-                            ));
-                        }
-                        let first = payload.parts.first().cloned().unwrap_or_default();
-                        Ok(NativeData::Text(
-                            first,
-                            format!("已复制 {} 的传输信封到剪贴板", item.title),
-                        ))
-                    }
-                }
-            })?;
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match data {
-                NativeData::Image(bytes, status) => {
-                    let seq = write_clipboard_png_as_image(&bytes)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                    Ok(status)
-                }
-                NativeData::Text(text, status) => {
-                    let seq = write_clipboard_text(&text)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                    Ok(status)
-                }
-            }
-        })();
-        match res {
-            Ok(msg) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: msg,
-                    is_error: false,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+        send_message_result(&tx, &waker, session.copy_native(&item_id), true);
     });
 }
 
 pub fn spawn_save_item(
-    core: Arc<SharedCore>,
+    session: Arc<RelaySession>,
     item_id: String,
     target: PathBuf,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
+        let res = session.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
             let len = save_item_to_disk(db, &item, &target)?;
             Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
         });
-        match res {
-            Ok(msg) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: msg,
-                    is_error: false,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+        send_message_result(&tx, &waker, res, true);
     });
 }
 
 pub fn spawn_load_preview(
-    core: Arc<SharedCore>,
+    session: Arc<RelaySession>,
     seq: u64,
     item_id: String,
     entry_path: String,
@@ -647,7 +289,7 @@ pub fn spawn_load_preview(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
+        let res = session.with_db(|db| {
             let item = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
@@ -727,138 +369,73 @@ pub fn spawn_load_preview(
 }
 
 pub fn spawn_delete_item(
-    core: Arc<SharedCore>,
+    session: Arc<RelaySession>,
     item_id: String,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
-            db.delete_item(&item_id)?;
-            build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
-        });
-        match res {
-            Ok(snap) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+        send_snapshot_result(&tx, &waker, session.delete_item(&item_id), false, true);
     });
 }
 
-pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
+pub fn spawn_clear_unpinned(
+    session: Arc<RelaySession>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
-            let n = db.clear_unpinned()?;
-            build_snapshot(
-                db,
-                None,
-                Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
-                false,
-                true,
-            )
-        });
-        match res {
-            Ok(snap) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+        send_snapshot_result(&tx, &waker, session.clear_unpinned(), true, true);
     });
 }
 
 pub fn spawn_save_settings(
-    core: Arc<SharedCore>,
+    session: Arc<RelaySession>,
     settings: RelaySettings,
     enforce_retention: bool,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    let want_auto = settings.auto_capture;
-    let turning_on_auto = want_auto && !core.auto_capture.load(Ordering::SeqCst);
-    if !want_auto {
-        core.auto_capture.store(false, Ordering::SeqCst);
+    if !settings.auto_capture {
+        session.disable_auto_capture();
     }
 
-    std::thread::spawn(move || {
-        if turning_on_auto {
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            core.last_clip_seq
-                .store(clipboard_sequence_number(), Ordering::SeqCst);
-            // Enable auto_capture ONLY after last_clip_seq is synchronized under clip_io_lock
-            core.auto_capture.store(true, Ordering::SeqCst);
-        }
-        let res = core.with_db(|db| {
-            db.save_settings(&settings)?;
-            if enforce_retention {
-                let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
-                if evicted > 0 {
-                    return build_snapshot(db, None, None, false, false).map(Some);
-                }
-            }
-            Ok(None)
-        });
-        match res {
-            Ok(Some(snap)) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: false,
-                },
-            ),
-            Ok(None) => {}
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: false,
-                },
-            ),
-        }
+    std::thread::spawn(move || match session.save_settings(&settings, enforce_retention) {
+        Ok(Some(snap)) => send_event(
+            &tx,
+            &waker,
+            AppEvent::Snapshot {
+                payload: SnapshotPayload::from_core(snap, false),
+                clears_busy: false,
+            },
+        ),
+        Ok(None) => {}
+        Err(err) => send_event(
+            &tx,
+            &waker,
+            AppEvent::Message {
+                text: err,
+                is_error: true,
+                toast: true,
+                clears_busy: false,
+            },
+        ),
     });
 }
 
-pub fn persist_pinned_async(core: Arc<SharedCore>, item_id: String, pinned: bool) {
+pub fn persist_pinned_async(session: Arc<RelaySession>, item_id: String, pinned: bool) {
     std::thread::spawn(move || {
-        let _ = core.with_db(|db| db.set_pinned(&item_id, pinned));
+        let _ = session.with_db(|db| db.set_pinned(&item_id, pinned));
     });
 }
 
-pub fn persist_unchecked_async(core: Arc<SharedCore>, item_id: String, unchecked: Vec<String>) {
+pub fn persist_unchecked_async(
+    session: Arc<RelaySession>,
+    item_id: String,
+    unchecked: Vec<String>,
+) {
     std::thread::spawn(move || {
-        let _ = core.with_db(|db| db.set_unchecked_paths(&item_id, &unchecked));
+        let _ = session.with_db(|db| db.set_unchecked_paths(&item_id, &unchecked));
     });
 }
 

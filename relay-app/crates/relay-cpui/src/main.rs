@@ -30,12 +30,12 @@ use theme::{
 #[cfg(test)]
 use theme::{zinc_dark, zinc_light};
 use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow, FlatTreeRowKind};
+use relay_core::session::RelaySession;
 use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
     spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
     spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_preview, spawn_save_item,
-    spawn_save_settings, toggle_dir_unchecked, AppEvent, PreviewLoaded, SharedCore,
-    SnapshotPayload,
+    spawn_save_settings, toggle_dir_unchecked, AppEvent, PreviewLoaded, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -159,7 +159,7 @@ struct PendingToast {
 }
 
 struct ClipRelayApp {
-    core: Arc<SharedCore>,
+    core: Arc<RelaySession>,
     tx: Sender<AppEvent>,
     rx: Receiver<AppEvent>,
     waker: Option<Waker>,
@@ -227,7 +227,7 @@ struct ClipRelayApp {
 }
 
 impl ClipRelayApp {
-    fn new(core: Arc<SharedCore>, initial_settings: RelaySettings) -> Self {
+    fn new(core: Arc<RelaySession>, initial_settings: RelaySettings) -> Self {
         let (tx, rx) = mpsc::channel();
         let (items, stats) = core
             .with_db(|db| Ok((db.list_items()?, db.stats()?)))
@@ -2399,7 +2399,10 @@ impl App for ClipRelayApp {
         // Handle external CLI `--quit` graceful shutdown OR normal window close.
         // Leave `_quit_guard` intact until process teardown releases the named event handle.
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
-            self.core.close_cleanly(self.current_persisted_settings());
+            let final_settings = self.current_persisted_settings();
+            self.core.close_cleanly(|db| {
+                let _ = db.save_settings(&final_settings);
+            });
             app.quit();
             return;
         }
@@ -2649,7 +2652,7 @@ fn main() -> Result<(), cpui::Error> {
     let db_path = default_db_path();
     let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
     let initial_settings = db.load_settings();
-    let core = SharedCore::new(db_path, db, initial_settings.auto_capture);
+    let core = RelaySession::new(db_path, db, initial_settings.auto_capture);
 
     let w = initial_settings.window_width.clamp(740.0, 2400.0);
     let h = initial_settings.window_height.clamp(460.0, 1600.0);
@@ -2713,7 +2716,7 @@ mod tests {
         };
         db.set_pinned(&text_item.id, true).expect("pin");
 
-        let core = SharedCore::new(db_path.clone(), db, false);
+        let core = RelaySession::new(db_path.clone(), db, false);
         let mut app = ClipRelayApp::new(core, settings);
 
         // Verify 6-category filter counts align with Tauri edition
@@ -2792,7 +2795,10 @@ mod tests {
         let mid_sem = SemanticPalette::for_theme(&mid_theme);
         assert!(mid_sem.red_bg.r < lt_sem.red_bg.r && mid_sem.red_bg.r > dk_sem.red_bg.r);
         assert_eq!(mid_sem.red_bg.a, 1.0);
-        app.core.close_cleanly(app.current_persisted_settings());
+        let final_settings = app.current_persisted_settings();
+        app.core.close_cleanly(|db| {
+            let _ = db.save_settings(&final_settings);
+        });
         assert!(!tmp.path().join("cpui_test.db-wal").exists());
         assert!(!tmp.path().join("cpui_test.db-shm").exists());
 
@@ -2804,7 +2810,7 @@ mod tests {
         assert!((s2.tree_pane_height - 310.0).abs() < 0.1);
         assert!(s2.preview_word_wrap);
         assert_eq!(s2.font_scale_preset, "comfort");
-        let core2 = SharedCore::new(db_path, db2, false);
+        let core2 = RelaySession::new(db_path, db2, false);
         let app2 = ClipRelayApp::new(core2, s2);
         assert_eq!(app2.selected_id.as_deref(), Some(new_id.as_str()));
         assert!((app2.sidebar_width - 360.0).abs() < 0.1);
