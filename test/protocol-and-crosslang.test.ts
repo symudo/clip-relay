@@ -41,7 +41,12 @@ import {
 } from '../protocol/ts/archiveEnvelope'
 import { parseBlockClipText } from '../protocol/ts/blockclipParser'
 import { inferArchiveFileName } from '../protocol/ts/fileNaming'
-import { buildZipArchive } from '../protocol/ts/zipBuilder'
+import {
+  assembleZipArchive,
+  buildZipArchive,
+  calculateZipArchiveSize,
+  prepareZipEntries
+} from '../protocol/ts/zipBuilder'
 import { readZipArchive, readZipManifest } from '../protocol/ts/zipReader'
 
 const nodeDeflate = (bytes: Uint8Array) => {
@@ -789,6 +794,132 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     })
     assert.equal(hybrid.attachments[0].mimeType, 'text/markdown')
     assert.equal(hybrid.attachments.length, 4)
+  })
+
+  it('matches buildZipArchive byte-for-byte with prepareZipEntries, calculateZipArchiveSize, and assembleZipArchive', async () => {
+    const fixedNow = new Date(2026, 5, 15, 14, 30, 22)
+    const inputs = [
+      { relativePath: 'pkg/src/alpha.ts', content: 'export const alpha = "hello world"\n'.repeat(40) },
+      { relativePath: 'pkg/src/alpha.ts', content: 'duplicate should be ignored\n' },
+      { relativePath: 'pkg/assets/icon.png', content: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4, 5, 6]) },
+      { relativePath: 'pkg/README.md', content: '# Tiny\n' },
+      { relativePath: 'pkg/中文/说明.txt', content: 'UTF-8 中文路径与内容校验\n'.repeat(25) }
+    ]
+
+    const prepared = await prepareZipEntries(inputs, { deflateRaw: nodeDeflate })
+    assert.equal(prepared.length, 4)
+    const expectedSize = calculateZipArchiveSize(prepared)
+    const assembled = assembleZipArchive(prepared, { now: fixedNow })
+    const built = await buildZipArchive(inputs, { deflateRaw: nodeDeflate, now: fixedNow })
+
+    assert.equal(assembled.bytes.byteLength, expectedSize)
+    assert.deepEqual(assembled.bytes, built.bytes)
+    assert.equal(assembled.fileCount, built.fileCount)
+    assert.equal(assembled.engine, built.engine)
+  })
+
+  it('deflates each compressible file at most once during multi-part ZIP splitting and single-archive fit', async () => {
+    let seed = 0x51a7c0de
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+      return seed
+    }
+
+    const compressibleFiles = Array.from({ length: 24 }, (_, idx) => {
+      const dir = `src/mod_${String(Math.floor(idx / 6)).padStart(2, '0')}`
+      const rel = `${dir}/file_${String(idx).padStart(2, '0')}.ts`
+      const lines = [`// module ${idx}`]
+      for (let line = 0; line < 110; line++) {
+        lines.push(`export const v_${idx}_${line} = "${nextRand().toString(36)}_${nextRand().toString(36)}"`)
+      }
+      const text = `${lines.join('\n')}\n`
+      return {
+        relativePath: rel,
+        bytes: new TextEncoder().encode(text),
+        isBinary: false,
+        isMedia: false,
+        isSensitive: false,
+        mimeType: 'text/plain',
+        language: 'ts',
+        textContent: text
+      }
+    })
+
+    // Add an already-compressed PNG and a <32B tiny file (neither should invoke deflateRaw)
+    const pngFile = {
+      relativePath: 'assets/logo.png',
+      bytes: new Uint8Array([0x89, 0x50, 0x4e, 0x47, ...Array.from({ length: 128 }, (_, i) => i & 0xff)]),
+      isBinary: true,
+      isMedia: true,
+      isSensitive: false,
+      mimeType: 'image/png',
+      language: 'plaintext'
+    }
+    const tinyFile = {
+      relativePath: 'src/mod_00/tiny.txt',
+      bytes: new TextEncoder().encode('ok\n'),
+      isBinary: false,
+      isMedia: false,
+      isSensitive: false,
+      mimeType: 'text/plain',
+      language: 'plaintext',
+      textContent: 'ok\n'
+    }
+
+    // Intentionally pass unsorted order to also verify sorted directory locality
+    const allFiles = [...compressibleFiles.slice().reverse(), pngFile, tinyFile]
+
+    let deflateCalls = 0
+    const countingDeflate = (bytes: Uint8Array) => {
+      deflateCalls++
+      return nodeDeflate(bytes)
+    }
+
+    const zipLimit = 18 * 1024
+    const splitRes = await buildRestoreAttachments(allFiles, 'zip', 'project.zip', undefined, undefined, {
+      maxAttachmentBytes: zipLimit,
+      zipBuildOptions: { deflateRaw: countingDeflate }
+    })
+
+    assert.ok(splitRes.attachments.length >= 3, `Expected >= 3 split ZIP parts, got ${splitRes.attachments.length}`)
+    assert.equal(
+      deflateCalls,
+      compressibleFiles.length,
+      `Expected each compressible file to be deflated at most once (${compressibleFiles.length}), got ${deflateCalls}`
+    )
+
+    const recoveredOrder: string[] = []
+    const recoveredByPath = new Map<string, Uint8Array>()
+    for (const att of splitRes.attachments) {
+      assert.ok(att.bytes.byteLength <= zipLimit, `${att.fileName} exceeded ${zipLimit}: ${att.bytes.byteLength}`)
+      const unpacked = await readZipArchive(att.bytes, { inflateRaw: nodeInflate })
+      for (const entry of unpacked) {
+        assert.equal(
+          recoveredByPath.has(entry.relativePath),
+          false,
+          `Duplicate path across parts: ${entry.relativePath}`
+        )
+        recoveredByPath.set(entry.relativePath, entry.bytes)
+        recoveredOrder.push(entry.relativePath)
+      }
+    }
+
+    assert.equal(recoveredByPath.size, allFiles.length)
+    const expectedOrder = allFiles.map((f) => f.relativePath).sort((a, b) => a.localeCompare(b))
+    assert.deepEqual(recoveredOrder, expectedOrder)
+    for (const original of allFiles) {
+      assert.deepEqual(recoveredByPath.get(original.relativePath), original.bytes)
+    }
+
+    // Single-archive fit under a generous limit (without prebuiltZipBytes) also deflates each file at most once
+    deflateCalls = 0
+    const singleRes = await buildRestoreAttachments(allFiles, 'zip', 'project.zip', undefined, undefined, {
+      maxAttachmentBytes: 2 * 1024 * 1024,
+      zipBuildOptions: { deflateRaw: countingDeflate }
+    })
+    assert.equal(singleRes.attachments.length, 1)
+    assert.equal(singleRes.splitPartCount, 1)
+    assert.equal(deflateCalls, compressibleFiles.length)
   })
 
   it('enforces identical structural ZIP validation errors in readZipManifest, readZipArchive, and restoreZipBytesToAttachments', async () => {

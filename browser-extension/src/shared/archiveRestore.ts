@@ -4,7 +4,16 @@ import {
   buildDirectoryTreeText,
   buildSingleMarkdownText
 } from '../../../protocol/ts/markdownPacker'
-import { buildZipArchive, type ZipBuildOptions } from '../../../protocol/ts/zipBuilder'
+import {
+  assembleZipArchive,
+  buildZipArchive,
+  calculateZipArchiveSize,
+  type PreparedZipEntry,
+  prepareZipEntry,
+  ZIP_EOCD_SIZE,
+  ZIP_MAX_ENTRIES,
+  type ZipBuildOptions
+} from '../../../protocol/ts/zipBuilder'
 import {
   type ExtractedZipFile,
   readZipArchive,
@@ -194,28 +203,12 @@ function splitPathWithUniquePartSuffix(relPath: string, part: number, total: num
   return baseCandidate
 }
 
-interface BuiltZipBucket {
-  entries: ExtractedZipFile[]
-  zipBytes: Uint8Array
-}
-
-async function buildSingleZipBucket(
-  entries: ExtractedZipFile[],
-  zipBuildOptions?: ZipBuildOptions
-): Promise<BuiltZipBucket> {
-  const built = await buildZipArchive(
-    entries.map((f) => ({ relativePath: f.relativePath, content: f.bytes })),
-    zipBuildOptions
-  )
-  return { entries, zipBytes: built.bytes }
-}
-
 async function expandOversizedSingleFileForZip(
   file: ExtractedZipFile,
   maxAttachmentBytes: number,
   existingPaths: Set<string>,
   zipBuildOptions?: ZipBuildOptions
-): Promise<BuiltZipBucket[]> {
+): Promise<PreparedZipEntry[]> {
   if (file.isBinary || file.isMedia || typeof file.textContent !== 'string') {
     throw new Error(
       `单个文件「${file.relativePath}」(${formatBytes(file.bytes.byteLength)}) 超过单附件上限 ${formatBytes(maxAttachmentBytes)} 且不可无损拆分；请调大上限、设为 0（不限），或在工作台取消勾选该文件`
@@ -231,29 +224,26 @@ async function expandOversizedSingleFileForZip(
       continue
     }
     const attemptPaths = new Set(existingPaths)
-    const buckets: BuiltZipBucket[] = []
+    const preparedParts: PreparedZipEntry[] = []
     let allFit = true
     for (let i = 0; i < textChunks.length; i++) {
       const partText = textChunks[i]
       const uniquePartPath = splitPathWithUniquePartSuffix(file.relativePath, i + 1, textChunks.length, attemptPaths)
-      const partEntry: ExtractedZipFile = {
-        ...file,
-        relativePath: uniquePartPath,
-        bytes: textEncoder.encode(partText),
-        textContent: partText
-      }
-      const built = await buildSingleZipBucket([partEntry], zipBuildOptions)
-      if (built.zipBytes.byteLength > maxAttachmentBytes) {
+      const prepared = await prepareZipEntry(
+        { relativePath: uniquePartPath, content: textEncoder.encode(partText) },
+        zipBuildOptions
+      )
+      if (!prepared || ZIP_EOCD_SIZE + prepared.archiveEntryBytes > maxAttachmentBytes) {
         allFit = false
         break
       }
-      buckets.push(built)
+      preparedParts.push(prepared)
     }
-    if (allFit && buckets.length > 0) {
-      for (const b of buckets) {
-        for (const e of b.entries) existingPaths.add(e.relativePath.toLowerCase())
+    if (allFit && preparedParts.length > 0) {
+      for (const p of preparedParts) {
+        existingPaths.add(p.path.toLowerCase())
       }
-      return buckets
+      return preparedParts
     }
     rawBudget = Math.max(256, Math.floor(rawBudget * 0.7))
   }
@@ -261,46 +251,6 @@ async function expandOversizedSingleFileForZip(
   throw new Error(
     `单个文本文件「${file.relativePath}」(${formatBytes(file.bytes.byteLength)}) 无法在当前上限 ${formatBytes(maxAttachmentBytes)} 内完成 ZIP 封装，请适当调大单附件上限`
   )
-}
-
-async function splitBucketToFitZipLimit(
-  entries: ExtractedZipFile[],
-  maxAttachmentBytes: number,
-  existingPaths: Set<string>,
-  zipBuildOptions?: ZipBuildOptions
-): Promise<BuiltZipBucket[]> {
-  const built = await buildSingleZipBucket(entries, zipBuildOptions)
-  if (built.zipBytes.byteLength <= maxAttachmentBytes) {
-    return [built]
-  }
-  if (entries.length === 1) {
-    return expandOversizedSingleFileForZip(entries[0], maxAttachmentBytes, existingPaths, zipBuildOptions)
-  }
-
-  // Split near the weighted midpoint to preserve directory locality and minimize rebuilds
-  const weights = entries.map((e) => Math.max(1, e.bytes.byteLength))
-  const totalWeight = weights.reduce((a, b) => a + b, 0)
-  let acc = 0
-  let splitIdx = 1
-  for (let i = 0; i < entries.length - 1; i++) {
-    acc += weights[i]
-    splitIdx = i + 1
-    if (acc >= totalWeight / 2) break
-  }
-
-  const left = await splitBucketToFitZipLimit(
-    entries.slice(0, splitIdx),
-    maxAttachmentBytes,
-    existingPaths,
-    zipBuildOptions
-  )
-  const right = await splitBucketToFitZipLimit(
-    entries.slice(splitIdx),
-    maxAttachmentBytes,
-    existingPaths,
-    zipBuildOptions
-  )
-  return [...left, ...right]
 }
 
 async function buildSplitZipAttachments(
@@ -313,57 +263,67 @@ async function buildSplitZipAttachments(
   const ordered = [...files].sort((a, b) => a.relativePath.localeCompare(b.relativePath))
   const existingPaths = new Set(ordered.map((f) => f.relativePath.toLowerCase()))
 
-  // Coarse grouping by estimated compressed size (binary ~1.0x, text ~0.45x)
-  const coarseGroups: ExtractedZipFile[][] = []
-  let curGroup: ExtractedZipFile[] = []
-  let curEst = 1024
+  // Pre-encode every unique entry once (CRC32 + DEFLATE/STORE) before deciding single vs split
+  const seenNormalized = new Set<string>()
+  const preparedItems: Array<{ file: ExtractedZipFile; prepared: PreparedZipEntry }> = []
+  for (const file of ordered) {
+    const prepared = await prepareZipEntry({ relativePath: file.relativePath, content: file.bytes }, zipBuildOptions)
+    if (!prepared || seenNormalized.has(prepared.path)) continue
+    seenNormalized.add(prepared.path)
+    preparedItems.push({ file, prepared })
+  }
 
-  for (const f of ordered) {
-    const est = (f.isBinary || f.isMedia ? f.bytes.byteLength : Math.ceil(f.bytes.byteLength * 0.45)) + 160
-    if (curGroup.length > 0 && curEst + est > maxAttachmentBytes) {
-      coarseGroups.push(curGroup)
-      curGroup = [f]
-      curEst = 1024 + est
+  const allPrepared = preparedItems.map((item) => item.prepared)
+  const assembleOptions = zipBuildOptions?.now ? { now: zipBuildOptions.now } : undefined
+
+  if (allPrepared.length <= ZIP_MAX_ENTRIES && calculateZipArchiveSize(allPrepared) <= maxAttachmentBytes) {
+    const single = assembleZipArchive(allPrepared, assembleOptions)
+    return [{ fileName: baseZipName, mimeType: 'application/zip', bytes: single.bytes }]
+  }
+
+  // Pack pre-encoded entries sequentially in sorted path order using exact ZIP32 byte accounting
+  const buckets: PreparedZipEntry[][] = []
+  let currentBucket: PreparedZipEntry[] = []
+  let currentBytes = ZIP_EOCD_SIZE
+
+  const pushPreparedEntry = (entry: PreparedZipEntry) => {
+    if (
+      currentBucket.length > 0 &&
+      (currentBytes + entry.archiveEntryBytes > maxAttachmentBytes || currentBucket.length >= ZIP_MAX_ENTRIES)
+    ) {
+      buckets.push(currentBucket)
+      currentBucket = [entry]
+      currentBytes = ZIP_EOCD_SIZE + entry.archiveEntryBytes
     } else {
-      curGroup.push(f)
-      curEst += est
+      currentBucket.push(entry)
+      currentBytes += entry.archiveEntryBytes
     }
   }
-  if (curGroup.length > 0) coarseGroups.push(curGroup)
 
-  // Verify every group against real compressed ZIP size and recursively split any overflowing bucket
-  let buckets: BuiltZipBucket[] = []
-  for (const group of coarseGroups) {
-    const fitted = await splitBucketToFitZipLimit(group, maxAttachmentBytes, existingPaths, zipBuildOptions)
-    buckets.push(...fitted)
-  }
-
-  // Merge adjacent under-filled buckets when their combined ZIP still fits cleanly within budget
-  if (buckets.length > 1) {
-    const merged: BuiltZipBucket[] = [buckets[0]]
-    for (let i = 1; i < buckets.length; i++) {
-      const prev = merged[merged.length - 1]
-      const next = buckets[i]
-      if (prev.zipBytes.byteLength + next.zipBytes.byteLength <= Math.floor(maxAttachmentBytes * 0.92)) {
-        const candidate = await buildSingleZipBucket([...prev.entries, ...next.entries], zipBuildOptions)
-        if (candidate.zipBytes.byteLength <= maxAttachmentBytes) {
-          merged[merged.length - 1] = candidate
-          continue
-        }
+  for (const { file, prepared } of preparedItems) {
+    if (ZIP_EOCD_SIZE + prepared.archiveEntryBytes > maxAttachmentBytes) {
+      const splitParts = await expandOversizedSingleFileForZip(file, maxAttachmentBytes, existingPaths, zipBuildOptions)
+      for (const part of splitParts) {
+        pushPreparedEntry(part)
       }
-      merged.push(next)
+      continue
     }
-    buckets = merged
+    pushPreparedEntry(prepared)
+  }
+
+  if (currentBucket.length > 0) {
+    buckets.push(currentBucket)
   }
 
   if (buckets.length === 1) {
-    return [{ fileName: baseZipName, mimeType: 'application/zip', bytes: buckets[0].zipBytes }]
+    const single = assembleZipArchive(buckets[0], assembleOptions)
+    return [{ fileName: baseZipName, mimeType: 'application/zip', bytes: single.bytes }]
   }
 
-  return buckets.map((b, idx) => ({
+  return buckets.map((bucket, idx) => ({
     fileName: appendPartSuffix(baseZipName, idx + 1, buckets.length),
     mimeType: 'application/zip',
-    bytes: b.zipBytes
+    bytes: assembleZipArchive(bucket, assembleOptions).bytes
   }))
 }
 
@@ -566,25 +526,6 @@ export async function buildRestoreAttachments(
         textFileCount: textFiles.length,
         mediaFileCount: mediaFiles.length,
         splitPartCount: 1
-      }
-    }
-
-    // Fast path: if not reusing prebuilt bytes, try single ZIP first only when incompressible
-    // binary/media bytes alone do not already exceed the limit.
-    const binaryRawTotal = files.reduce((sum, f) => sum + (f.isBinary || f.isMedia ? f.bytes.byteLength : 0), 0)
-    if (!prebuiltZipBytes && binaryRawTotal <= maxAttachmentBytes) {
-      const whole = await buildZipArchive(
-        files.map((f) => ({ relativePath: f.relativePath, content: f.bytes })),
-        options.zipBuildOptions
-      )
-      if (whole.bytes.byteLength <= maxAttachmentBytes) {
-        return {
-          attachments: [{ fileName: baseZipName, mimeType: 'application/zip', bytes: whole.bytes }],
-          summary: `完整目录树 ZIP (${whole.fileCount} 文件${mediaFiles.length > 0 ? `，含 ${mediaFiles.length} 媒体/非文本` : ''})`,
-          textFileCount: textFiles.length,
-          mediaFileCount: mediaFiles.length,
-          splitPartCount: 1
-        }
       }
     }
 
