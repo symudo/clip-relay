@@ -1,11 +1,9 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
-import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.ide.CopyPasteManager
@@ -25,7 +23,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
     override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
 
     override fun update(e: AnActionEvent) {
-        val targets = resolveTargets(e)
+        val targets = BlockClipActionSupport.getTargetEntries(e, requireValid = false, includeEditorFallback = false)
         e.presentation.isEnabledAndVisible = targets.isNotEmpty()
         e.presentation.text = BlockClipBundle.message("action.CopyAsArchive.text")
         e.presentation.description = BlockClipBundle.message("action.CopyAsArchive.description")
@@ -33,9 +31,9 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project
-        val targets = resolveTargets(e)
+        val targets = BlockClipActionSupport.getTargetEntries(e, requireValid = false, includeEditorFallback = false)
         if (targets.isEmpty()) {
-            notify(project, BlockClipBundle.message("notification.error.no.path"), NotificationType.WARNING)
+            BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.error.no.path"), NotificationType.WARNING)
             return
         }
 
@@ -66,7 +64,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                     )
 
                     if (collected.isEmpty()) {
-                        notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
+                        BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
                         return
                     }
 
@@ -88,7 +86,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                         val remaining = if (enforceLimit) (rawScanLimit - runningBytes).coerceAtLeast(0L) else Long.MAX_VALUE
                         val bytes = readBytesDirtyFirst(vf, remaining)
                         if (bytes === SIZE_LIMIT_EXCEEDED) {
-                            notify(
+                            BlockClipActionSupport.notify(
                                 project,
                                 BlockClipBundle.message("notification.error.too.large", maxSizeMB),
                                 NotificationType.WARNING
@@ -98,7 +96,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                         if (bytes == null) continue
                         runningBytes += bytes.size
                         if (enforceLimit && runningBytes > rawScanLimit) {
-                            notify(
+                            BlockClipActionSupport.notify(
                                 project,
                                 BlockClipBundle.message("notification.error.too.large", maxSizeMB),
                                 NotificationType.WARNING
@@ -109,7 +107,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                     }
 
                     if (entries.isEmpty()) {
-                        notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
+                        BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
                         return
                     }
 
@@ -117,7 +115,7 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                         indicator.checkCanceled()
                     }
                     if (enforceLimit && output.zipBytes.size.toLong() > maxArchiveBytes) {
-                        notify(
+                        BlockClipActionSupport.notify(
                             project,
                             BlockClipBundle.message("notification.error.too.large", maxSizeMB),
                             NotificationType.WARNING
@@ -128,25 +126,17 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
 
                     val mediaSuffix = if (output.mediaCount > 0) " (含 ${output.mediaCount} 媒体/非文本)" else ""
-                    notify(
+                    BlockClipActionSupport.notify(
                         project,
                         "✅ 已复制完整归档 ${output.archiveName}：${output.fileCount} 文件$mediaSuffix · ZIP ${ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())}",
                         NotificationType.INFORMATION
                     )
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) throw ex
-                    notify(project, "ClipRelay 打包失败: ${ex.message ?: "Unknown error"}", NotificationType.ERROR)
+                    BlockClipActionSupport.notify(project, "ClipRelay 打包失败: ${ex.message ?: "Unknown error"}", NotificationType.ERROR)
                 }
             }
         })
-    }
-
-    private fun resolveTargets(e: AnActionEvent): List<VirtualFile> {
-        val multi = e.getData(CommonDataKeys.VIRTUAL_FILE_ARRAY)
-        if (!multi.isNullOrEmpty()) return multi.toList()
-        val single = e.getData(CommonDataKeys.VIRTUAL_FILE)
-        if (single != null) return listOf(single)
-        return emptyList()
     }
 
     companion object {
@@ -226,14 +216,6 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
             } catch (_: Exception) {
                 null
             }
-        }
-
-        fun notify(project: Project?, message: String, type: NotificationType) {
-            if (project != null && project.isDisposed) return
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("BlockClip Notification")
-                .createNotification(message, type)
-                .notify(project)
         }
     }
 }

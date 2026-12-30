@@ -173,7 +173,11 @@ pub fn build_flat_tree_rows(
                     total_tokens: 0,
                 });
         }
-        let file_name = parts.last().copied().unwrap_or(entry.path.as_str()).to_string();
+        let file_name = parts
+            .last()
+            .copied()
+            .unwrap_or(entry.path.as_str())
+            .to_string();
         cur.files.push((file_name, entry));
     }
 
@@ -192,6 +196,30 @@ pub fn collect_all_dir_paths(manifest: &[ArchiveEntryMeta]) -> HashSet<String> {
         }
     }
     dirs
+}
+
+pub fn toggle_dir_unchecked(
+    manifest: &[ArchiveEntryMeta],
+    current: &[String],
+    dir_path: &str,
+    check_all: bool,
+    filter: &str,
+) -> Vec<String> {
+    let prefix = format!("{dir_path}/");
+    let tf = filter.trim().to_lowercase();
+    let mut set: HashSet<String> = current.iter().cloned().collect();
+    for m in manifest {
+        if m.path.starts_with(&prefix) && (tf.is_empty() || m.path.to_lowercase().contains(&tf)) {
+            if check_all {
+                set.remove(&m.path);
+            } else {
+                set.insert(m.path.clone());
+            }
+        }
+    }
+    let mut out: Vec<String> = set.into_iter().collect();
+    out.sort();
+    out
 }
 
 #[cfg(test)]
@@ -274,5 +302,67 @@ mod tests {
             } => assert_eq!(*estimated_tokens, 150),
             _ => panic!("expected file row"),
         }
+    }
+
+    #[test]
+    fn sorts_files_case_insensitively() {
+        let manifest = vec![
+            meta("src/zebra.ts", false, 100),
+            meta("src/Alpha.ts", false, 100),
+            meta("src/beta.ts", false, 100),
+            meta("README.md", false, 100),
+            meta("apple.txt", false, 100),
+        ];
+        let rows = build_flat_tree_rows(&manifest, &[], &HashSet::new(), "");
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["src", "Alpha.ts", "beta.ts", "zebra.ts", "apple.txt", "README.md"]
+        );
+    }
+
+    #[test]
+    fn toggles_dir_unchecked_with_and_without_filter() {
+        let manifest = vec![
+            meta("src/a.ts", false, 100),
+            meta("src/b.rs", false, 100),
+            meta("src/nested/c.ts", false, 100),
+            meta("docs/guide.md", false, 100),
+        ];
+
+        // Uncheck all files under src/
+        let unchecked = toggle_dir_unchecked(&manifest, &[], "src", false, "");
+        assert_eq!(
+            unchecked,
+            vec![
+                "src/a.ts".to_string(),
+                "src/b.rs".to_string(),
+                "src/nested/c.ts".to_string(),
+            ]
+        );
+
+        // Re-check only `.ts` files under src/ using filter
+        let remaining = toggle_dir_unchecked(&manifest, &unchecked, "src", true, ".ts");
+        assert_eq!(remaining, vec!["src/b.rs".to_string()]);
+
+        // Uncheck docs/ preserves existing unchecked paths and stays sorted
+        let with_docs = toggle_dir_unchecked(&manifest, &remaining, "docs", false, "");
+        assert_eq!(
+            with_docs,
+            vec!["docs/guide.md".to_string(), "src/b.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn collects_all_nested_dir_paths() {
+        let manifest = vec![
+            meta("a/b/c.ts", false, 100),
+            meta("a/d.ts", false, 100),
+            meta("root.txt", false, 100),
+        ];
+        let dirs = collect_all_dir_paths(&manifest);
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.contains("a"));
+        assert!(dirs.contains("a/b"));
     }
 }

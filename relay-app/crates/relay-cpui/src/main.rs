@@ -3,13 +3,11 @@
 #[cfg(test)]
 mod highlight;
 mod theme;
-mod tree;
 mod worker;
 
-use chrono::{Local, TimeZone};
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Locale, Options,
-    Shortcut, Style, Ui, Waker, Window,
+    App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Shortcut,
+    Style, Ui, Waker, Window,
 };
 use relay_core::ipc::{
     parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
@@ -31,13 +29,17 @@ use theme::{
 };
 #[cfg(test)]
 use theme::{zinc_dark, zinc_light};
-use tree::{build_flat_tree_rows, collect_all_dir_paths, CheckState, FlatTreeRow, FlatTreeRowKind};
+use relay_ui_common::tree::{
+    build_flat_tree_rows, collect_all_dir_paths, toggle_dir_unchecked, CheckState, FlatTreeRow,
+    FlatTreeRowKind,
+};
+use relay_ui_common::{app_locale, format_short_time};
 use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
     spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
     spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
-    spawn_save_item, spawn_save_settings, spawn_search_items, toggle_dir_unchecked, AppEvent,
-    ItemDetail, PreviewLoaded, SharedCore, SnapshotPayload,
+    spawn_save_item, spawn_save_settings, spawn_search_items, AppEvent, ItemDetail, PreviewLoaded,
+    SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -3197,19 +3199,6 @@ fn kind_icon(kind: ItemKind) -> IconName {
         ItemKind::Text => IconName::FileText,
         ItemKind::File => IconName::File,
     }
-}
-
-fn format_short_time(ms: i64) -> String {
-    match Local.timestamp_millis_opt(ms).single() {
-        Some(dt) => dt.format("%m-%d %H:%M").to_string(),
-        None => "--:--".to_string(),
-    }
-}
-
-fn app_locale() -> Locale {
-    let mut locale = Locale::zh_cn();
-    locale.copy = "复制";
-    locale
 }
 
 fn main() -> Result<(), cpui::Error> {

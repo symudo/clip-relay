@@ -16,6 +16,7 @@ cpui = { version = "0.4.3", features = ["jpeg", "webp"] }
 directories = "6.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 relay-core = { path = "../relay-core" }
+relay-ui-common = { path = "../relay-ui-common" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

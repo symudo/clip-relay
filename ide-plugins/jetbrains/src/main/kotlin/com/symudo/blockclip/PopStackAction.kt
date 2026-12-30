@@ -1,6 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -29,21 +28,13 @@ class PopStackAction : AnAction(), DumbAware {
             } else {
                 popped.relativePath
             }
-            notify(
+            BlockClipActionSupport.notify(
                 project,
                 BlockClipBundle.message("notification.stack.popped", desc, stackService.count()),
                 NotificationType.INFORMATION
             )
         } else {
-            notify(project, BlockClipBundle.message("notification.stack.already.empty"), NotificationType.WARNING)
+            BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.already.empty"), NotificationType.WARNING)
         }
-    }
-
-    private fun notify(project: com.intellij.openapi.project.Project?, content: String, type: NotificationType) {
-        if (project != null && project.isDisposed) return
-        NotificationGroupManager.getInstance()
-            .getNotificationGroup("BlockClip Notification")
-            .createNotification(content, type)
-            .notify(project)
     }
 }

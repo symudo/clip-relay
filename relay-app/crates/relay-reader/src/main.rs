@@ -5,14 +5,13 @@ mod native_host;
 mod pipe;
 mod register;
 mod theme;
-mod tree;
 mod watcher;
 
-use chrono::{Local, TimeZone};
+use chrono::Local;
 use config::{parse_chrome_extension_ids, ReaderConfig};
 use cpui::{
-    App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Locale, Options, Shortcut,
-    Style, Ui, Waker, Window,
+    App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Options, Shortcut, Style, Ui,
+    Waker, Window,
 };
 use pipe::{pipe_name, GuiToHostMessage, PipeServer, PipeServerEvent};
 use register::{
@@ -39,7 +38,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use theme::{appearance_from_mode, macos_dark_for, macos_light_for, FontScalePreset, MacPalette};
-use tree::{build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind};
+use relay_ui_common::tree::{
+    build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
+};
+use relay_ui_common::{app_locale, decode_bitmap_from_bytes, format_short_time};
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -248,22 +250,6 @@ fn wake_ui(waker: &Option<Waker>) {
 fn send_ev(tx: &Sender<ReaderEvent>, waker: &Option<Waker>, ev: ReaderEvent) {
     let _ = tx.send(ev);
     wake_ui(waker);
-}
-
-fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<Bitmap> {
-    if let Ok(bmp) = Bitmap::from_png(bytes) {
-        return Some(bmp);
-    }
-    if let Ok(bmp) = Bitmap::from_jpeg(bytes) {
-        return Some(bmp);
-    }
-    if let Ok(bmp) = Bitmap::from_webp(bytes) {
-        return Some(bmp);
-    }
-    let dyn_img = image::load_from_memory(bytes).ok()?;
-    let rgba = dyn_img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    Bitmap::from_rgba(w, h, rgba.into_raw())
 }
 
 struct ClipRelayReaderApp {
@@ -656,7 +642,7 @@ impl ClipRelayReaderApp {
                     Ok(data) => {
                         let byte_len = data.bytes.len();
                         let bitmap = if data.is_image {
-                            decode_bitmap_from_bytes(&data.bytes)
+                            decode_bitmap_from_bytes(&data.bytes).map(|(bmp, _)| bmp)
                         } else {
                             None
                         };
@@ -2241,6 +2227,7 @@ impl ClipRelayReaderApp {
                                                 checked_count,
                                                 total_count,
                                                 check_state,
+                                                ..
                                             } => {
                                                 let mut chk = *check_state == CheckState::All;
                                                 let (_, resp) = ui
@@ -2297,6 +2284,7 @@ impl ClipRelayReaderApp {
                                                 is_binary,
                                                 is_media,
                                                 is_sensitive,
+                                                ..
                                             } => {
                                                 let mut chk = *checked;
                                                 let active_file = self
@@ -3247,19 +3235,6 @@ fn kind_icon(kind: ItemKind) -> IconName {
         ItemKind::File => IconName::File,
         ItemKind::Text => IconName::FileText,
     }
-}
-
-fn format_short_time(ms: i64) -> String {
-    match Local.timestamp_millis_opt(ms).single() {
-        Some(dt) => dt.format("%m-%d %H:%M").to_string(),
-        None => "--:--".to_string(),
-    }
-}
-
-fn app_locale() -> Locale {
-    let mut locale = Locale::zh_cn();
-    locale.copy = "复制";
-    locale
 }
 
 fn main() -> Result<(), cpui::Error> {

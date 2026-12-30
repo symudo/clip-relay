@@ -1,6 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
@@ -36,7 +35,7 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
         val folder = getTargetFolder(e)
 
         if (folder == null || !folder.isDirectory) {
-            notify(
+            BlockClipActionSupport.notify(
                 project,
                 BlockClipBundle.message("notification.error.no.path"),
                 NotificationType.ERROR
@@ -57,7 +56,7 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     val files = GitIgnoreFilter.collectAllFiles(folder, projectBaseDir, indicator, project)
 
                     if (files.isEmpty()) {
-                        notify(
+                        BlockClipActionSupport.notify(
                             project,
                             BlockClipBundle.message("notification.empty.folder"),
                             NotificationType.WARNING
@@ -76,7 +75,7 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                         } else {
                             BlockClipBundle.message("notification.empty.folder")
                         }
-                        notify(project, warnMsg, NotificationType.WARNING)
+                        BlockClipActionSupport.notify(project, warnMsg, NotificationType.WARNING)
                         return
                     }
 
@@ -102,12 +101,12 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
                     }
 
                     val type = if (result.stoppedEarly) NotificationType.WARNING else NotificationType.INFORMATION
-                    notify(project, message, type)
+                    BlockClipActionSupport.notify(project, message, type)
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) {
                         throw ex
                     }
-                    notify(
+                    BlockClipActionSupport.notify(
                         project,
                         BlockClipBundle.message("notification.error.folder", ex.message ?: "Unknown error"),
                         NotificationType.ERROR
@@ -133,13 +132,5 @@ class CopyFolderCodeAction : AnAction(), DumbAware {
             return LocalFileSystem.getInstance().findFileByPath(basePath)?.takeIf { it.isValid && it.isDirectory }
         }
         return null
-    }
-
-    private fun notify(project: com.intellij.openapi.project.Project?, content: String, type: NotificationType) {
-        if (project != null && project.isDisposed) return
-        NotificationGroupManager.getInstance()
-            .getNotificationGroup("BlockClip Notification")
-            .createNotification(content, type)
-            .notify(project)
     }
 }

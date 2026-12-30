@@ -14,6 +14,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 cpui = { version = "0.4.3", features = ["jpeg", "webp"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 relay-core = { path = "../relay-core" }
+relay-ui-common = { path = "../relay-ui-common" }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

@@ -1,6 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -35,7 +34,7 @@ class ManageStackAction : AnAction(), DumbAware {
             val items = stackService.getItems()
 
             if (items.isEmpty()) {
-                notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
+                BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
                 return
             }
 
@@ -85,14 +84,14 @@ class ManageStackAction : AnAction(), DumbAware {
                                 if (project.isDisposed) return@doFinalStep
                                 if (actionTitle == removeLabel) {
                                     stackService.removeById(item.id)
-                                    notify(
+                                    BlockClipActionSupport.notify(
                                         project,
                                         BlockClipBundle.message("notification.stack.item.removed"),
                                         NotificationType.INFORMATION
                                     )
                                 } else if (actionTitle == jumpLabel) {
                                     if (!item.file.isValid) {
-                                        notify(
+                                        BlockClipActionSupport.notify(
                                             project,
                                             BlockClipBundle.message("notification.file.not.found", item.relativePath),
                                             NotificationType.WARNING
@@ -114,14 +113,6 @@ class ManageStackAction : AnAction(), DumbAware {
 
             val popup = JBPopupFactory.getInstance().createListPopup(step, 15)
             popup.showCenteredInCurrentWindow(project)
-        }
-
-        private fun notify(project: Project?, content: String, type: NotificationType) {
-            if (project != null && project.isDisposed) return
-            NotificationGroupManager.getInstance()
-                .getNotificationGroup("BlockClip Notification")
-                .createNotification(content, type)
-                .notify(project)
         }
     }
 }
