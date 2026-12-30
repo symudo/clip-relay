@@ -7,29 +7,12 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.wm.WindowManager
 
-import java.util.concurrent.CopyOnWriteArraySet
-
 @Service(Service.Level.PROJECT)
 class ClipStackService(private val project: Project) {
 
     private val items = mutableListOf<ClipItem>()
-    private val changeListeners = CopyOnWriteArraySet<() -> Unit>()
-
-    fun addChangeListener(listener: () -> Unit) {
-        changeListeners.add(listener)
-    }
-
-    fun removeChangeListener(listener: () -> Unit) {
-        changeListeners.remove(listener)
-    }
 
     private fun updateStatusBar() {
-        for (listener in changeListeners) {
-            try {
-                listener()
-            } catch (_: Exception) {
-            }
-        }
         val app = ApplicationManager.getApplication() ?: return
         if (project.isDisposed) return
         app.invokeLater {
