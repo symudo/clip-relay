@@ -1486,8 +1486,11 @@ body.is-resizing-x * {
 }
 
 .modal-card {
-  width: 460px;
+  width: 500px;
   max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  display: flex;
+  flex-direction: column;
   border-radius: calc(var(--radius) + 2px);
   border: 1px solid hsl(var(--border));
   background: hsl(var(--card));
@@ -1504,6 +1507,7 @@ body.is-resizing-x * {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
+  flex-shrink: 0;
 }
 
 .modal-title {
@@ -1523,6 +1527,7 @@ body.is-resizing-x * {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  overflow-y: auto;
 }
 
 .setting-db-path {
@@ -1617,6 +1622,63 @@ body.is-resizing-x * {
 
 .setting-check .check-box {
   accent-color: hsl(var(--primary));
+}
+
+.setting-divider {
+  height: 1px;
+  background: hsl(var(--border));
+  margin: 2px 0;
+}
+
+.setting-hotkey-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hotkey-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.hotkey-input {
+  width: 112px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: calc(var(--radius) - 2px);
+  border: 1px solid hsl(var(--input));
+  background: hsl(var(--background));
+  color: hsl(var(--foreground));
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  outline: none;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.hotkey-input:focus {
+  border-color: hsl(var(--ring));
+  box-shadow: 0 0 0 3px hsl(var(--ring) / 0.18);
+}
+
+.hotkey-presets {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.setting-error {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--red-fg);
+  background: var(--red-bg);
+  border: 1px solid var(--red-border);
+  border-radius: calc(var(--radius) - 2px);
+  padding: 6px 9px;
 }
 
 /* shadcn 通透圆角滚动条 */

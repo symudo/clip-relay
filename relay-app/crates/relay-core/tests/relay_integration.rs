@@ -557,3 +557,47 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     assert!(progress.complete);
     assert_eq!(progress.zip_bytes.as_deref(), Some(big_bytes.as_slice()));
 }
+
+#[test]
+fn settings_v1_backward_compat_defaults_tray_hotkey_and_auto_paste() {
+    let legacy_json = r#"{
+        "dark_mode": true,
+        "auto_capture": false,
+        "always_on_top": false,
+        "max_items": 200,
+        "max_total_mb": 500,
+        "max_archive_mb": 50,
+        "chunk_size_mb": 6,
+        "exclude_sensitive_by_default": true,
+        "window_width": 960.0,
+        "window_height": 660.0,
+        "filter_kind": "all",
+        "selected_item_id": null
+    }"#;
+    let parsed: RelaySettings = serde_json::from_str(legacy_json).expect("deserialize legacy settings_v1");
+    assert!(!parsed.minimize_to_tray, "existing installs must default minimize_to_tray to false");
+    assert_eq!(parsed.global_hotkey, "Ctrl+`");
+    assert!(parsed.auto_paste_on_enter);
+
+    // Roundtrip custom tray/hotkey/auto-paste settings through SQLite settings_v1
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("settings_compat.db");
+    {
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let mut custom = parsed;
+        custom.minimize_to_tray = true;
+        custom.global_hotkey = "Ctrl+Shift+V".to_string();
+        custom.auto_paste_on_enter = false;
+        db.save_settings(&custom).expect("save custom settings");
+        db.prepare_clean_close();
+    }
+    assert!(!tmp.path().join("settings_compat.db-wal").exists());
+    assert!(!tmp.path().join("settings_compat.db-shm").exists());
+
+    let db2 = RelayDb::open_path(&db_path).expect("reopen db");
+    let loaded = db2.load_settings();
+    assert!(loaded.minimize_to_tray);
+    assert_eq!(loaded.global_hotkey, "Ctrl+Shift+V");
+    assert!(!loaded.auto_paste_on_enter);
+}
+

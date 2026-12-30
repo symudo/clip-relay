@@ -11,6 +11,9 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Locale, Options,
     Shortcut, Style, Ui, Waker, Window,
 };
+use relay_core::desktop::{
+    parse_global_hotkey, restore_and_paste, DesktopEvent, DesktopHost, HOTKEY_PRESETS,
+};
 use relay_core::ipc::{
     parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
     QuitSignalGuard,
@@ -168,6 +171,10 @@ struct ClipRelayApp {
     // Kept alive until ClipRelayApp drops on process exit so `--quit` callers wait until
     // SQLite WAL and the EXE file lock are cleanly released.
     _quit_guard: Option<QuitSignalGuard>,
+    desktop_host: Option<Arc<DesktopHost>>,
+    pending_desktop_events: Vec<DesktopEvent>,
+    hide_requested: bool,
+    pending_auto_paste_hwnd: Option<isize>,
     watcher_started: bool,
     initial_preview_requested: bool,
 
@@ -224,6 +231,8 @@ struct ClipRelayApp {
     set_chunk_size_mb: u32,
     set_max_items: u32,
     set_max_total_mb: u32,
+    set_global_hotkey: String,
+    hotkey_error: Option<String>,
 }
 
 impl ClipRelayApp {
@@ -254,6 +263,10 @@ impl ClipRelayApp {
             shared_waker: Arc::new(Mutex::new(None)),
             quit_requested: Arc::new(AtomicBool::new(false)),
             _quit_guard: None,
+            desktop_host: None,
+            pending_desktop_events: Vec::new(),
+            hide_requested: false,
+            pending_auto_paste_hwnd: None,
             watcher_started: false,
             initial_preview_requested: false,
             items,
@@ -262,6 +275,8 @@ impl ClipRelayApp {
             set_chunk_size_mb: initial_settings.chunk_size_mb.min(5000) as u32,
             set_max_items: initial_settings.max_items.clamp(10, 5000) as u32,
             set_max_total_mb: initial_settings.max_total_mb.clamp(50, 20_000) as u32,
+            set_global_hotkey: initial_settings.global_hotkey.clone(),
+            hotkey_error: None,
             settings: initial_settings,
             theme_choice,
             font_scale,
@@ -424,6 +439,15 @@ impl ClipRelayApp {
                         });
                     } else {
                         self.multipart = None;
+                        if out.auto_paste_requested && self.settings.auto_paste_on_enter {
+                            if let Some(prev_hwnd) = self
+                                .desktop_host
+                                .as_ref()
+                                .and_then(|h| h.take_previous_window())
+                            {
+                                self.pending_auto_paste_hwnd = Some(prev_hwnd);
+                            }
+                        }
                     }
                 }
                 AppEvent::Preview(preview) => {
@@ -449,6 +473,59 @@ impl ClipRelayApp {
                         self.pending_toasts.push(PendingToast { text, is_error });
                     }
                 }
+                AppEvent::Desktop(dev) => match dev {
+                    DesktopEvent::TrayToggleAutoCapture => {
+                        self.toggle_auto_capture();
+                    }
+                    DesktopEvent::TrayExit => {
+                        self.quit_requested.store(true, Ordering::SeqCst);
+                    }
+                    other => {
+                        self.pending_desktop_events.push(other);
+                    }
+                },
+            }
+        }
+    }
+
+    fn toggle_auto_capture(&mut self) {
+        self.settings.auto_capture = !self.settings.auto_capture;
+        if let Some(host) = &self.desktop_host {
+            host.set_auto_capture_checked(self.settings.auto_capture);
+        }
+        let msg = if self.settings.auto_capture {
+            "已开启剪贴板自动捕获"
+        } else {
+            "已关闭剪贴板自动捕获"
+        };
+        self.status_text = msg.to_string();
+        self.status_is_error = false;
+        self.save_settings_async(false);
+    }
+
+    fn apply_global_hotkey(&mut self, raw_spec: String) {
+        let res = if let Some(host) = &self.desktop_host {
+            host.set_hotkey(&raw_spec)
+        } else {
+            parse_global_hotkey(&raw_spec).map(|opt| opt.map(|p| p.display).unwrap_or_default())
+        };
+        match res {
+            Ok(canonical) => {
+                self.settings.global_hotkey = canonical.clone();
+                self.set_global_hotkey = canonical.clone();
+                self.hotkey_error = None;
+                self.status_text = if canonical.is_empty() {
+                    "已禁用全局呼出快捷键".to_string()
+                } else {
+                    format!("全局呼出快捷键已更新为 {canonical}")
+                };
+                self.status_is_error = false;
+                self.save_settings_async(false);
+            }
+            Err(err) => {
+                self.hotkey_error = Some(err.clone());
+                self.status_text = err;
+                self.status_is_error = true;
             }
         }
     }
@@ -590,7 +667,7 @@ impl ClipRelayApp {
         );
     }
 
-    fn trigger_export_ai(&mut self, explicit_ids: Option<Vec<String>>) {
+    fn trigger_export_ai(&mut self, explicit_ids: Option<Vec<String>>, auto_paste_requested: bool) {
         let ids = if let Some(list) = explicit_ids {
             list
         } else if !self.checked_ids.is_empty() {
@@ -627,6 +704,7 @@ impl ClipRelayApp {
         spawn_export_ai(
             Arc::clone(&self.core),
             ids,
+            auto_paste_requested,
             self.tx.clone(),
             self.waker.clone(),
         );
@@ -748,7 +826,7 @@ impl ClipRelayApp {
                     .tooltip("将当前选中项（或勾选的多项组合）无损打包复制到剪贴板送入 AI (Enter)")
                     .clicked()
                 {
-                    self.trigger_export_ai(None);
+                    self.trigger_export_ai(None, false);
                 }
 
                 ui.spacer();
@@ -892,7 +970,14 @@ impl ClipRelayApp {
                                 .size(14)
                                 .text_color(sem.red_fg);
                         });
-                    ui.tooltip(&close_resp, "关闭（彻底退出）");
+                    ui.tooltip(
+                        &close_resp,
+                        if self.settings.minimize_to_tray {
+                            "关闭（最小化到系统托盘）"
+                        } else {
+                            "关闭（彻底退出）"
+                        },
+                    );
                     if close_resp.clicked() {
                         do_close = true;
                     }
@@ -1296,7 +1381,7 @@ impl ClipRelayApp {
                         );
                     } else if let Some(id) = action_export {
                         self.select_item(id.clone());
-                        self.trigger_export_ai(Some(vec![id]));
+                        self.trigger_export_ai(Some(vec![id]), false);
                     } else if let Some(id) = action_select {
                         self.select_item(id);
                     }
@@ -1384,8 +1469,7 @@ impl ClipRelayApp {
                         }
                     });
                 if toggle_auto {
-                    self.settings.auto_capture = !self.settings.auto_capture;
-                    self.save_settings_async(false);
+                    self.toggle_auto_capture();
                 }
             });
     }
@@ -1612,7 +1696,7 @@ impl ClipRelayApp {
                                         self.waker.clone(),
                                     );
                                 } else {
-                                    self.trigger_export_ai(Some(vec![item.id.clone()]));
+                                    self.trigger_export_ai(Some(vec![item.id.clone()]), false);
                                 }
                             }
                             if ui
@@ -2371,6 +2455,87 @@ impl ClipRelayApp {
 
                 ui.separator();
 
+                // Tray residency, auto-paste on Enter, and global invoke hotkey
+                if ui
+                    .switch(
+                        &mut self.settings.minimize_to_tray,
+                        "关闭窗口时最小化到系统托盘（不退出进程；托盘菜单可彻底退出）",
+                    )
+                    .changed()
+                {
+                    save_regular = true;
+                }
+
+                if ui
+                    .switch(
+                        &mut self.settings.auto_paste_on_enter,
+                        "按 Enter 复制单项后自动隐藏并粘贴到原窗口",
+                    )
+                    .changed()
+                {
+                    save_regular = true;
+                }
+
+                let mut apply_hotkey_spec: Option<String> = None;
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .items_center()
+                        .justify_between()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.column().gap(2).children(|ui| {
+                                ui.text("全局呼出快捷键").font_medium();
+                                ui.text("留空或点禁用可关闭；冲突时自动保留原有效快捷键")
+                                    .text_sm()
+                                    .muted();
+                            });
+                            ui.row().gap(6).items_center().children(|ui| {
+                                let hk_resp = ui
+                                    .text_input(&mut self.set_global_hotkey)
+                                    .placeholder("Ctrl+`")
+                                    .small()
+                                    .w(128)
+                                    .response();
+                                if hk_resp.focused() {
+                                    *any_input_focused = true;
+                                }
+                                if ui.button("应用").small().outline().clicked() {
+                                    apply_hotkey_spec = Some(self.set_global_hotkey.clone());
+                                }
+                                if ui.button("禁用").small().ghost().clicked() {
+                                    apply_hotkey_spec = Some(String::new());
+                                }
+                            });
+                        });
+
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text("常用组合:").text_sm().muted();
+                        for &preset in HOTKEY_PRESETS.iter().take(4) {
+                            let is_cur = self.settings.global_hotkey == preset;
+                            let btn = ui.button(preset).small();
+                            let clicked = if is_cur {
+                                btn.primary().clicked()
+                            } else {
+                                btn.outline().clicked()
+                            };
+                            if clicked {
+                                apply_hotkey_spec = Some(preset.to_string());
+                            }
+                        }
+                    });
+
+                    if let Some(err) = &self.hotkey_error {
+                        let sem = SemanticPalette::for_theme(&t);
+                        ui.text(err).text_sm().text_color(sem.red_fg).w_fill();
+                    }
+                });
+                if let Some(spec) = apply_hotkey_spec {
+                    self.apply_global_hotkey(spec);
+                }
+
+                ui.separator();
+
                 ui.row()
                     .w_fill()
                     .justify_end()
@@ -2396,14 +2561,20 @@ impl ClipRelayApp {
 
 impl App for ClipRelayApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
-        // Handle external CLI `--quit` graceful shutdown OR normal window close.
+        self.register_waker(app.waker());
+        self.drain_events();
+
+        // Handle external CLI `--quit`, tray Exit, or normal window close when tray mode is off.
         // Leave `_quit_guard` intact until process teardown releases the named event handle.
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
+            if let Some(host) = self.desktop_host.take() {
+                host.shutdown();
+            }
             self.core.close_cleanly(self.current_persisted_settings());
             app.quit();
             return;
         }
-        self.register_waker(app.waker());
+
         if !self.watcher_started {
             self.watcher_started = true;
             spawn_auto_capture_thread(
@@ -2412,10 +2583,60 @@ impl App for ClipRelayApp {
                 self.waker.clone(),
             );
         }
-        self.drain_events();
+
+        for dev in self.pending_desktop_events.drain(..) {
+            match dev {
+                DesktopEvent::HotkeyPressed { captured_other }
+                | DesktopEvent::TrayToggleShow { captured_other } => {
+                    if !app.is_window_visible(Window::MAIN)
+                        || app.is_window_minimized(Window::MAIN)
+                        || captured_other
+                    {
+                        app.focus_window(Window::MAIN);
+                    } else {
+                        app.hide_window(Window::MAIN);
+                    }
+                }
+                DesktopEvent::TrayShow => {
+                    app.focus_window(Window::MAIN);
+                }
+                DesktopEvent::TrayToggleAutoCapture | DesktopEvent::TrayExit => {}
+            }
+        }
+
+        if std::mem::take(&mut self.hide_requested) {
+            app.hide_window(Window::MAIN);
+        }
+
+        if let Some(prev_hwnd) = self.pending_auto_paste_hwnd.take() {
+            app.hide_window(Window::MAIN);
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                let res = restore_and_paste(prev_hwnd);
+                if let Some(hint) = res.hint_message() {
+                    let _ = tx.send(AppEvent::Message {
+                        text: hint.to_string(),
+                        is_error: false,
+                        toast: true,
+                        clears_busy: false,
+                    });
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                }
+            });
+        }
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        if self.settings.minimize_to_tray && !self.quit_requested.load(Ordering::SeqCst) {
+            self.hide_requested = true;
+            if let Some(w) = &self.waker {
+                w.wake();
+            }
+            return false;
+        }
         // Only signal background workers here so the OS window hides/destroys immediately;
         // actual SQLite flush + WAL truncate runs right after in `update()` once no window is open.
         self.core.mark_shutting_down();
@@ -2428,6 +2649,10 @@ impl App for ClipRelayApp {
             return;
         }
         self.drain_events();
+        if std::mem::take(&mut self.hide_requested) {
+            ui.hide_window();
+            return;
+        }
 
         if self.open_settings_requested {
             self.open_settings_requested = false;
@@ -2550,7 +2775,7 @@ impl App for ClipRelayApp {
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
             } else if !any_input_focused && ui.take_key(Key::Enter) {
-                self.trigger_export_ai(None);
+                self.trigger_export_ai(None, true);
             } else if ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
                 self.checked_ids.clear();
             }
@@ -2684,6 +2909,31 @@ fn main() -> Result<(), cpui::Error> {
             }
         }
     });
+
+    let desktop_tx = app.tx.clone();
+    let desktop_waker = Arc::clone(&app.shared_waker);
+    let desktop_host = Arc::new(DesktopHost::start(app.settings.auto_capture, move |ev| {
+        let _ = desktop_tx.send(AppEvent::Desktop(ev));
+        if let Ok(slot) = desktop_waker.lock() {
+            if let Some(w) = slot.as_ref() {
+                w.wake();
+            }
+        }
+    }));
+    if !app.settings.global_hotkey.trim().is_empty() {
+        match desktop_host.set_hotkey(&app.settings.global_hotkey) {
+            Ok(canonical) => {
+                app.settings.global_hotkey = canonical.clone();
+                app.set_global_hotkey = canonical;
+            }
+            Err(err) => {
+                app.hotkey_error = Some(err.clone());
+                app.status_text = err;
+                app.status_is_error = true;
+            }
+        }
+    }
+    app.desktop_host = Some(desktop_host);
     cpui::run(opts, app)
 }
 
@@ -2811,5 +3061,79 @@ mod tests {
         assert!((app2.tree_pane_height - 310.0).abs() < 0.1);
         assert!(app2.preview_word_wrap);
         assert_eq!(app2.font_scale, FontScalePreset::Comfort);
+    }
+
+    #[test]
+    fn tray_mode_close_hotkey_rollback_and_single_vs_multipart_auto_paste() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("tray_behavior.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        assert!(!settings.minimize_to_tray);
+        assert_eq!(settings.global_hotkey, "Ctrl+`");
+        assert!(settings.auto_paste_on_enter);
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        let host = Arc::new(DesktopHost::start(false, |_| {}));
+        let _ = host.set_hotkey("Ctrl+`");
+        app.desktop_host = Some(Arc::clone(&host));
+
+        // 1. With minimize_to_tray = true, close_requested hides instead of exiting
+        app.settings.minimize_to_tray = true;
+        assert!(!app.close_requested(Window::MAIN));
+        assert!(app.hide_requested);
+        assert!(!app.core.shutting_down.load(Ordering::SeqCst));
+        app.hide_requested = false;
+
+        // 2. Invalid hotkey surfaces inline error and preserves previous valid hotkey
+        app.apply_global_hotkey("NoModifier".to_string());
+        assert!(app.hotkey_error.is_some());
+        assert_eq!(app.settings.global_hotkey, "Ctrl+`");
+
+        // 3. Valid hotkey updates settings and clears inline error
+        app.apply_global_hotkey("Ctrl+Shift+V".to_string());
+        assert!(app.hotkey_error.is_none());
+        assert_eq!(app.settings.global_hotkey, "Ctrl+Shift+V");
+
+        // 4. Multi-part Enter export must NOT schedule auto-paste
+        host.set_previous_window_for_test(999);
+        app.tx
+            .send(AppEvent::ExportDone(worker::ExportOutcome {
+                archive_name: "big.zip".to_string(),
+                parts: vec!["p1".to_string(), "p2".to_string()],
+                status: "split".to_string(),
+                auto_paste_requested: true,
+            }))
+            .unwrap();
+        app.drain_events();
+        assert!(app.multipart.is_some());
+        assert_eq!(app.pending_auto_paste_hwnd, None);
+
+        // 5. Single-part Enter export schedules auto-paste when a prior window exists
+        app.tx
+            .send(AppEvent::ExportDone(worker::ExportOutcome {
+                archive_name: "small.txt".to_string(),
+                parts: Vec::new(),
+                status: "ok".to_string(),
+                auto_paste_requested: true,
+            }))
+            .unwrap();
+        app.drain_events();
+        assert!(app.multipart.is_none());
+        assert_eq!(app.pending_auto_paste_hwnd, Some(999));
+
+        // 6. Disabling minimize_to_tray restores immediate close-to-exit
+        app.settings.minimize_to_tray = false;
+        assert!(app.close_requested(Window::MAIN));
+        assert!(app.core.shutting_down.load(Ordering::SeqCst));
+
+        // 7. TrayExit sets quit_requested and clean close removes WAL/SHM
+        app.tx.send(AppEvent::Desktop(DesktopEvent::TrayExit)).unwrap();
+        app.drain_events();
+        assert!(app.quit_requested.load(Ordering::SeqCst));
+        app.core.close_cleanly(app.current_persisted_settings());
+        assert!(!tmp.path().join("tray_behavior.db-wal").exists());
+        assert!(!tmp.path().join("tray_behavior.db-shm").exists());
     }
 }

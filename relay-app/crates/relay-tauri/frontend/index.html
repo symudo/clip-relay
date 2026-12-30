@@ -340,6 +340,43 @@
             <input id="set-exclude-sensitive" class="check-box" type="checkbox" />
             <span>入库归档时默认取消勾选敏感文件（.env / 私钥 / 凭证）</span>
           </label>
+          <div class="setting-divider"></div>
+          <label class="setting-check">
+            <input id="set-minimize-to-tray" class="check-box" type="checkbox" />
+            <span>关闭窗口时最小化到系统托盘（不退出进程；托盘菜单可彻底退出）</span>
+          </label>
+          <label class="setting-check">
+            <input id="set-auto-paste" class="check-box" type="checkbox" />
+            <span>按 Enter 复制单项后自动隐藏并粘贴到原窗口</span>
+          </label>
+          <div class="setting-hotkey-block">
+            <div class="setting-row">
+              <span class="setting-row-label">
+                <span>全局呼出快捷键</span>
+                <small class="setting-row-hint">留空或点禁用可关闭；冲突时自动保留原有效快捷键</small>
+              </span>
+              <div class="hotkey-controls">
+                <input
+                  id="set-global-hotkey"
+                  class="hotkey-input"
+                  type="text"
+                  placeholder="Ctrl+`"
+                  autocomplete="off"
+                  spellcheck="false"
+                />
+                <button id="btn-apply-hotkey" class="btn btn-outline btn-xs" type="button">应用</button>
+                <button id="btn-disable-hotkey" class="btn btn-ghost btn-xs" type="button">禁用</button>
+              </div>
+            </div>
+            <div class="hotkey-presets" id="hotkey-presets">
+              <span class="setting-row-hint">常用组合:</span>
+              <button class="btn btn-outline btn-xs" type="button" data-hotkey-preset="Ctrl+`">Ctrl+`</button>
+              <button class="btn btn-outline btn-xs" type="button" data-hotkey-preset="Alt+`">Alt+`</button>
+              <button class="btn btn-outline btn-xs" type="button" data-hotkey-preset="Ctrl+Shift+V">Ctrl+Shift+V</button>
+              <button class="btn btn-outline btn-xs" type="button" data-hotkey-preset="Alt+V">Alt+V</button>
+            </div>
+            <div id="set-hotkey-error" class="setting-error hidden" role="alert"></div>
+          </div>
         </div>
       </div>
     </div>

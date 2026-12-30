@@ -5,6 +5,7 @@ use relay_core::clipboard::{
     clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
     write_clipboard_text, ClipboardPayload,
 };
+use relay_core::desktop::{restore_and_paste, DesktopEvent, DesktopHost, PasteResult};
 use relay_core::ingest::{
     build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
     save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
@@ -34,13 +35,26 @@ struct SharedCore {
     clip_io_lock: Mutex<()>,
     last_clip_seq: AtomicU32,
     auto_capture: AtomicBool,
+    minimize_to_tray: AtomicBool,
+    auto_paste_on_enter: AtomicBool,
+    exiting: AtomicBool,
     shutting_down: AtomicBool,
     pending_window_size: Mutex<Option<(f32, f32)>>,
+    hotkey_error: Mutex<Option<String>>,
+    desktop: Mutex<Option<Arc<DesktopHost>>>,
     // Kept alive until process teardown releases the OS named event handle.
     _quit_guard: Mutex<Option<QuitSignalGuard>>,
 }
 
 impl SharedCore {
+    fn desktop_host(&self) -> Option<Arc<DesktopHost>> {
+        self.desktop.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn take_previous_window(&self) -> Option<isize> {
+        self.desktop_host().and_then(|h| h.take_previous_window())
+    }
+
     fn with_db<F, R>(&self, f: F) -> Result<R, String>
     where
         F: FnOnce(&mut RelayDb) -> Result<R, String>,
@@ -54,7 +68,13 @@ impl SharedCore {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.exiting.store(true, Ordering::SeqCst);
         self.auto_capture.store(false, Ordering::SeqCst);
+        if let Ok(mut host_slot) = self.desktop.lock() {
+            if let Some(host) = host_slot.take() {
+                host.shutdown();
+            }
+        }
         if let Ok(mut guard) = self.db.lock() {
             if let Some(db) = guard.take() {
                 if let Ok(mut pending) = self.pending_window_size.lock() {
@@ -149,6 +169,7 @@ struct BootstrapDto {
     stats: StatsDto,
     settings: RelaySettings,
     db_path: String,
+    hotkey_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,11 +337,13 @@ async fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, String> {
             let settings = db.load_settings();
             let items: Vec<ItemDto> = db.list_items()?.into_iter().map(ItemDto::from).collect();
             let stats = StatsDto::from(db.stats()?);
+            let hotkey_error = core.hotkey_error.lock().ok().and_then(|g| g.clone());
             Ok(BootstrapDto {
                 items,
                 stats,
                 settings,
                 db_path: core.db_path.display().to_string(),
+                hotkey_error,
             })
         })
     })
@@ -420,10 +443,16 @@ async fn pick_files_and_ingest(state: State<'_, AppState>) -> Result<Option<Snap
 }
 
 #[tauri::command]
-async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<ExportDto, String> {
+async fn export_ai(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    item_ids: Vec<String>,
+    auto_paste: Option<bool>,
+) -> Result<ExportDto, String> {
     let core = Arc::clone(&state.core);
+    let auto_paste_requested = auto_paste.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        let payload = core.with_db(|db| {
+        let (payload, auto_paste_enabled) = core.with_db(|db| {
             let settings = db.load_settings();
             let mut targets = Vec::with_capacity(item_ids.len());
             for id in &item_ids {
@@ -439,7 +468,10 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
             } else {
                 settings.chunk_size_mb.saturating_mul(1024 * 1024)
             };
-            build_outbound_payload(db, &targets, chunk_bytes)
+            Ok((
+                build_outbound_payload(db, &targets, chunk_bytes)?,
+                settings.auto_paste_on_enter,
+            ))
         })?;
 
         let total = payload.parts.len();
@@ -470,7 +502,7 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
             (first.len(), 0, payload.parts)
         };
 
-        let status = if payload.is_plain_text {
+        let mut status = if payload.is_plain_text {
             format!(
                 "已复制纯文本到剪贴板 ({first_chars} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注"
             )
@@ -484,6 +516,20 @@ async fn export_ai(state: State<'_, AppState>, item_ids: Vec<String>) -> Result<
         } else {
             format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
         };
+
+        if total == 1 && auto_paste_requested && auto_paste_enabled {
+            if let Some(prev_hwnd) = core.take_previous_window() {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+                let paste_res = restore_and_paste(prev_hwnd);
+                if let Some(hint) = paste_res.hint_message() {
+                    status = hint.to_string();
+                } else if paste_res == PasteResult::Pasted {
+                    status = "已复制到剪贴板并自动粘贴到原窗口".to_string();
+                }
+            }
+        }
 
         Ok(ExportDto {
             archive_name: payload.archive_name,
@@ -753,6 +799,8 @@ async fn update_settings(
 ) -> Result<Option<SnapshotDto>, String> {
     let always_on_top = settings.always_on_top;
     let auto_capture = settings.auto_capture;
+    let minimize_to_tray = settings.minimize_to_tray;
+    let auto_paste_on_enter = settings.auto_paste_on_enter;
 
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_always_on_top(always_on_top);
@@ -763,22 +811,52 @@ async fn update_settings(
     if !auto_capture {
         core.auto_capture.store(false, Ordering::SeqCst);
     }
+    core.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
+    core.auto_paste_on_enter
+        .store(auto_paste_on_enter, Ordering::SeqCst);
+    if let Some(host) = core.desktop_host() {
+        host.set_auto_capture_checked(auto_capture);
+    }
 
+    let app_for_emit = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let mut settings = settings;
+        let prev_hotkey = core
+            .with_db(|db| Ok(db.load_settings().global_hotkey))
+            .unwrap_or_default();
+        let mut hotkey_changed = false;
+        if settings.global_hotkey.trim() != prev_hotkey.trim() {
+            if let Some(host) = core.desktop_host() {
+                match host.set_hotkey(&settings.global_hotkey) {
+                    Ok(canonical) => {
+                        settings.global_hotkey = canonical;
+                        hotkey_changed = true;
+                        if let Ok(mut err_slot) = core.hotkey_error.lock() {
+                            *err_slot = None;
+                        }
+                    }
+                    Err(err) => {
+                        if let Ok(mut err_slot) = core.hotkey_error.lock() {
+                            *err_slot = Some(err.clone());
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        }
         if turning_on_auto {
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             core.last_clip_seq
                 .store(clipboard_sequence_number(), Ordering::SeqCst);
             core.auto_capture.store(true, Ordering::SeqCst);
         }
-        let mut settings = settings;
         if let Ok(pending) = core.pending_window_size.lock() {
             if let Some((w, h)) = *pending {
                 settings.window_width = w;
                 settings.window_height = h;
             }
         }
-        core.with_db(|db| {
+        let snap = core.with_db(|db| {
             db.save_settings(&settings)?;
             if enforce_retention {
                 let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
@@ -787,7 +865,11 @@ async fn update_settings(
                 }
             }
             Ok(None)
-        })
+        })?;
+        if hotkey_changed {
+            let _ = app_for_emit.emit("settings-updated", &settings);
+        }
+        Ok(snap)
     })
     .await
     .map_err(|e| format!("后台任务失败: {e}"))?
@@ -812,8 +894,13 @@ fn main() {
         clip_io_lock: Mutex::new(()),
         last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
         auto_capture: AtomicBool::new(initial_settings.auto_capture),
+        minimize_to_tray: AtomicBool::new(initial_settings.minimize_to_tray),
+        auto_paste_on_enter: AtomicBool::new(initial_settings.auto_paste_on_enter),
+        exiting: AtomicBool::new(false),
         shutting_down: AtomicBool::new(false),
         pending_window_size: Mutex::new(None),
+        hotkey_error: Mutex::new(None),
+        desktop: Mutex::new(None),
         _quit_guard: Mutex::new(None),
     });
 
@@ -833,6 +920,74 @@ fn main() {
                 if let Ok(mut slot) = setup_core._quit_guard.lock() {
                     *slot = Some(guard);
                 }
+            }
+
+            // Initialize shared Windows system tray icon + global invoke hotkey host
+            let tray_core = Arc::clone(&setup_core);
+            let tray_app = app.handle().clone();
+            let desktop_host = Arc::new(DesktopHost::start(
+                initial_settings.auto_capture,
+                move |ev| match ev {
+                    DesktopEvent::HotkeyPressed { captured_other }
+                    | DesktopEvent::TrayToggleShow { captured_other } => {
+                        if let Some(win) = tray_app.get_webview_window("main") {
+                            let visible = win.is_visible().unwrap_or(false);
+                            let minimized = win.is_minimized().unwrap_or(false);
+                            if !visible || minimized || captured_other {
+                                let _ = win.unminimize();
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            } else {
+                                let _ = win.hide();
+                            }
+                        }
+                    }
+                    DesktopEvent::TrayShow => {
+                        if let Some(win) = tray_app.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    DesktopEvent::TrayToggleAutoCapture => {
+                        let next = !tray_core.auto_capture.load(Ordering::SeqCst);
+                        if next {
+                            let _clip_guard = tray_core
+                                .clip_io_lock
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            tray_core
+                                .last_clip_seq
+                                .store(clipboard_sequence_number(), Ordering::SeqCst);
+                        }
+                        tray_core.auto_capture.store(next, Ordering::SeqCst);
+                        if let Some(host) = tray_core.desktop_host() {
+                            host.set_auto_capture_checked(next);
+                        }
+                        if let Ok(updated) = tray_core.with_db(|db| {
+                            let mut s = db.load_settings();
+                            s.auto_capture = next;
+                            db.save_settings(&s)?;
+                            Ok(s)
+                        }) {
+                            let _ = tray_app.emit("settings-updated", updated);
+                        }
+                    }
+                    DesktopEvent::TrayExit => {
+                        tray_core.clean_shutdown();
+                        tray_app.exit(0);
+                    }
+                },
+            ));
+            if !initial_settings.global_hotkey.trim().is_empty() {
+                if let Err(err) = desktop_host.set_hotkey(&initial_settings.global_hotkey) {
+                    if let Ok(mut err_slot) = setup_core.hotkey_error.lock() {
+                        *err_slot = Some(err);
+                    }
+                }
+            }
+            if let Ok(mut slot) = setup_core.desktop.lock() {
+                *slot = Some(desktop_host);
             }
 
             if let Some(win) = app.get_webview_window("main") {
@@ -900,7 +1055,14 @@ fn main() {
                     }
                 }
             }
-            WindowEvent::CloseRequested { .. } => {
+            WindowEvent::CloseRequested { api, .. } => {
+                if !event_core.exiting.load(Ordering::SeqCst)
+                    && event_core.minimize_to_tray.load(Ordering::SeqCst)
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    return;
+                }
                 // Stop polling, persist latest window geometry, compact/truncate WAL, and
                 // explicitly drop the SQLite handle so `-wal`/`-shm` sidecars are removed on exit.
                 event_core.clean_shutdown();

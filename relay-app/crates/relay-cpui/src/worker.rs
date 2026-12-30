@@ -3,6 +3,7 @@ use relay_core::clipboard::{
     clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
     write_clipboard_text, ClipboardPayload,
 };
+use relay_core::desktop::DesktopEvent;
 use relay_core::ingest::{
     build_outbound_payload, ingest_clipboard_image, ingest_paths, ingest_text, load_entry_preview,
     save_item_to_disk, TextIngestOutcome, MAX_TEXT_PREVIEW_BYTES,
@@ -82,6 +83,7 @@ pub struct ExportOutcome {
     pub archive_name: String,
     pub parts: Vec<String>,
     pub status: String,
+    pub auto_paste_requested: bool,
 }
 
 pub struct PreviewLoaded {
@@ -110,6 +112,7 @@ pub enum AppEvent {
         toast: bool,
         clears_busy: bool,
     },
+    Desktop(DesktopEvent),
 }
 
 pub fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<(Bitmap, (u32, u32))> {
@@ -375,6 +378,7 @@ pub fn spawn_ingest_paths(
 pub fn spawn_export_ai(
     core: Arc<SharedCore>,
     item_ids: Vec<String>,
+    auto_paste_requested: bool,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
@@ -440,6 +444,7 @@ pub fn spawn_export_ai(
                 archive_name: payload.archive_name,
                 parts: parts_for_ui,
                 status,
+                auto_paste_requested,
             })
         })();
         match res {

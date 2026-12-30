@@ -10,6 +10,7 @@ pub const DEFAULT_MAX_ITEMS: usize = 200;
 pub const DEFAULT_MAX_TOTAL_MB: usize = 500;
 pub const DEFAULT_MAX_ARCHIVE_MB: usize = 50;
 pub const DEFAULT_CHUNK_SIZE_MB: usize = 6;
+pub const DEFAULT_GLOBAL_HOTKEY: &str = "Ctrl+`";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +75,14 @@ fn default_font_scale_preset() -> String {
     "standard".to_string()
 }
 
+fn default_global_hotkey() -> String {
+    DEFAULT_GLOBAL_HOTKEY.to_string()
+}
+
+fn default_auto_paste_on_enter() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
@@ -96,6 +105,12 @@ pub struct RelaySettings {
     pub preview_word_wrap: bool,
     #[serde(default = "default_font_scale_preset")]
     pub font_scale_preset: String,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: String,
+    #[serde(default = "default_auto_paste_on_enter")]
+    pub auto_paste_on_enter: bool,
     pub filter_kind: String,
     pub selected_item_id: Option<String>,
 }
@@ -118,6 +133,9 @@ impl Default for RelaySettings {
             tree_pane_height: default_tree_pane_height(),
             preview_word_wrap: false,
             font_scale_preset: default_font_scale_preset(),
+            minimize_to_tray: false,
+            global_hotkey: default_global_hotkey(),
+            auto_paste_on_enter: default_auto_paste_on_enter(),
             filter_kind: "all".to_string(),
             selected_item_id: None,
         }

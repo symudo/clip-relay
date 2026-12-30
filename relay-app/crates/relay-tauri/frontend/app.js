@@ -67,9 +67,13 @@
       exclude_sensitive_by_default: true,
       window_width: 1060,
       window_height: 680,
+      minimize_to_tray: false,
+      global_hotkey: 'Ctrl+`',
+      auto_paste_on_enter: true,
       filter_kind: 'all',
       selected_item_id: null
     },
+    hotkeyError: null,
     dbPath: '',
     searchQuery: '',
     treeFilter: '',
@@ -134,7 +138,14 @@
     setChunkSize: document.getElementById('set-chunk-size'),
     setMaxItems: document.getElementById('set-max-items'),
     setMaxTotal: document.getElementById('set-max-total'),
-    setExcludeSensitive: document.getElementById('set-exclude-sensitive')
+    setExcludeSensitive: document.getElementById('set-exclude-sensitive'),
+    setMinimizeToTray: document.getElementById('set-minimize-to-tray'),
+    setAutoPaste: document.getElementById('set-auto-paste'),
+    setGlobalHotkey: document.getElementById('set-global-hotkey'),
+    btnApplyHotkey: document.getElementById('btn-apply-hotkey'),
+    btnDisableHotkey: document.getElementById('btn-disable-hotkey'),
+    hotkeyPresets: document.getElementById('hotkey-presets'),
+    setHotkeyError: document.getElementById('set-hotkey-error')
   }
 
   function formatBytes(bytes) {
@@ -285,6 +296,7 @@
     el.autoLabel.textContent = state.settings.auto_capture ? '自动捕获: 开' : '自动捕获: 关'
     el.btnPinWin.classList.toggle('active', state.settings.always_on_top)
     el.btnPinWin.title = state.settings.always_on_top ? '取消窗口置顶' : '窗口总在最前'
+    el.btnWinClose.title = state.settings.minimize_to_tray ? '关闭（最小化到系统托盘）' : '关闭（彻底退出）'
   }
 
   function syncStatsBar() {
@@ -949,9 +961,9 @@
     if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap, { clearCheckedOnNew: true, toastOnSuccess: true })
   }
 
-  async function triggerExport(itemIds) {
+  async function triggerExport(itemIds, autoPaste = false) {
     if (!itemIds || itemIds.length === 0) return
-    const res = await runBusy('正在封装并写入剪贴板…', () => invoke('export_ai', { itemIds }))
+    const res = await runBusy('正在封装并写入剪贴板…', () => invoke('export_ai', { itemIds, autoPaste }))
     if (!res || res === BUSY_ERROR_SENTINEL) return
     setStatus(res.status, false)
     showToast(res.status, false)
@@ -991,6 +1003,51 @@
     el.addMenu.classList.add('hidden')
   }
 
+  function renderHotkeyUi() {
+    if (el.setGlobalHotkey) {
+      el.setGlobalHotkey.value = state.settings.global_hotkey || ''
+    }
+    if (el.setHotkeyError) {
+      if (state.hotkeyError) {
+        el.setHotkeyError.textContent = state.hotkeyError
+        el.setHotkeyError.classList.remove('hidden')
+      } else {
+        el.setHotkeyError.textContent = ''
+        el.setHotkeyError.classList.add('hidden')
+      }
+    }
+    if (el.hotkeyPresets) {
+      el.hotkeyPresets.querySelectorAll('[data-hotkey-preset]').forEach((btn) => {
+        const active = (state.settings.global_hotkey || '') === btn.dataset.hotkeyPreset
+        btn.classList.toggle('btn-primary', active)
+        btn.classList.toggle('btn-outline', !active)
+      })
+    }
+  }
+
+  async function applyGlobalHotkey(rawSpec) {
+    const prevHotkey = state.settings.global_hotkey || ''
+    const nextSettings = { ...state.settings, global_hotkey: rawSpec.trim() }
+    try {
+      const snap = await invoke('update_settings', { settings: nextSettings, enforceRetention: false })
+      if (snap) applySnapshot(snap)
+      state.settings.global_hotkey = nextSettings.global_hotkey
+      state.hotkeyError = null
+      renderHotkeyUi()
+      const msg = nextSettings.global_hotkey
+        ? `全局呼出快捷键已更新为 ${nextSettings.global_hotkey}`
+        : '已禁用全局呼出快捷键'
+      setStatus(msg, false)
+      showToast(msg, false)
+    } catch (err) {
+      const msg = String(err)
+      state.settings.global_hotkey = prevHotkey
+      state.hotkeyError = msg
+      renderHotkeyUi()
+      setStatus(msg, true)
+    }
+  }
+
   function openSettings() {
     el.settingsDbPath.textContent = state.dbPath
     const mode = state.settings.theme_mode
@@ -1000,6 +1057,9 @@
     el.setMaxItems.value = String(state.settings.max_items)
     el.setMaxTotal.value = String(state.settings.max_total_mb)
     el.setExcludeSensitive.checked = Boolean(state.settings.exclude_sensitive_by_default)
+    el.setMinimizeToTray.checked = Boolean(state.settings.minimize_to_tray)
+    el.setAutoPaste.checked = state.settings.auto_paste_on_enter !== false
+    renderHotkeyUi()
     el.settingsModal.classList.remove('hidden')
   }
 
@@ -1133,6 +1193,9 @@
       el.setMaxItems.value = String(state.settings.max_items)
       el.setMaxTotal.value = String(state.settings.max_total_mb)
       state.settings.exclude_sensitive_by_default = el.setExcludeSensitive.checked
+      state.settings.minimize_to_tray = el.setMinimizeToTray.checked
+      state.settings.auto_paste_on_enter = el.setAutoPaste.checked
+      syncControls()
       persistSettings(enforceRetention)
     }
     el.setMaxArchive.addEventListener('change', () => onSettingChange(false))
@@ -1140,6 +1203,21 @@
     el.setMaxItems.addEventListener('change', () => onSettingChange(true))
     el.setMaxTotal.addEventListener('change', () => onSettingChange(true))
     el.setExcludeSensitive.addEventListener('change', () => onSettingChange(false))
+    el.setMinimizeToTray.addEventListener('change', () => onSettingChange(false))
+    el.setAutoPaste.addEventListener('change', () => onSettingChange(false))
+    el.btnApplyHotkey.addEventListener('click', () => applyGlobalHotkey(el.setGlobalHotkey.value))
+    el.btnDisableHotkey.addEventListener('click', () => applyGlobalHotkey(''))
+    el.setGlobalHotkey.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        applyGlobalHotkey(el.setGlobalHotkey.value)
+      }
+    })
+    el.hotkeyPresets.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-hotkey-preset]')
+      if (!btn) return
+      applyGlobalHotkey(btn.dataset.hotkeyPreset)
+    })
 
     // 搜索与分段过滤
     el.searchInput.addEventListener('input', () => {
@@ -1414,7 +1492,7 @@
         const ids = activeExportIds()
         if (ids.length > 0) {
           ev.preventDefault()
-          triggerExport(ids)
+          triggerExport(ids, true)
         }
       }
     })
@@ -1437,6 +1515,13 @@
       setStatus(msg, true)
       showToast(msg, true)
     })
+    await listen('settings-updated', (event) => {
+      if (event.payload && typeof event.payload === 'object') {
+        state.settings = { ...state.settings, ...event.payload }
+        syncControls()
+        renderHotkeyUi()
+      }
+    })
 
     try {
       const data = await invoke('bootstrap')
@@ -1444,6 +1529,7 @@
       state.stats = data.stats
       state.settings = data.settings
       state.dbPath = data.dbPath
+      state.hotkeyError = data.hotkeyError || null
 
       if (typeof state.settings.sidebar_width === 'number' && Number.isFinite(state.settings.sidebar_width)) {
         const sw = Math.min(480, Math.max(250, Math.round(state.settings.sidebar_width)))
