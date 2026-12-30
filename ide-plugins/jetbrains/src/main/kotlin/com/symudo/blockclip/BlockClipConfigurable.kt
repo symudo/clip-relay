@@ -3,6 +3,7 @@ package com.symudo.blockclip
 import com.intellij.openapi.options.Configurable
 import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.FormBuilder
+import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import javax.swing.JComponent
 import javax.swing.JPanel
@@ -23,7 +24,7 @@ class BlockClipConfigurable : Configurable {
         maxSizeSpinner = spinner
 
         val hintLabel = JBLabel(BlockClipBundle.message("settings.maxSizeMB.hint")).apply {
-            foreground = UIUtil.getContextHelpForeground()
+            foreground = JBUI.CurrentTheme.ContextHelp.FOREGROUND
             font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
         }
 
