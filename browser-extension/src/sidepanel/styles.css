@@ -783,6 +783,34 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   flex: none;
 }
 
+.btn-icon-sm {
+  width: 30px;
+  padding: 6px 0;
+  flex: none;
+}
+
+.manual-paste-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding-top: 2px;
+}
+
+.manual-paste-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.manual-paste-toggle .chevron {
+  transition: transform 0.16s ease;
+}
+
+.manual-paste-toggle[aria-expanded="true"] .chevron {
+  transform: rotate(90deg);
+}
+
 .link {
   border: none;
   background: transparent;

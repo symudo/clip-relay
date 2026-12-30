@@ -1,6 +1,10 @@
 import { bytesToBase64 } from '../../../protocol/ts/archiveEnvelope'
 import { makeTextFileName } from '../../../protocol/ts/fileNaming'
-import { splitPlainTextAttachment } from '../shared/archiveRestore'
+import {
+  type RestoredAttachment,
+  restoreZipBytesToAttachments,
+  splitPlainTextAttachment
+} from '../shared/archiveRestore'
 import {
   extApi,
   getTabById,
@@ -9,8 +13,52 @@ import {
   queryAllHttpTabs,
   sendTabMessage
 } from '../shared/browserApi'
-import type { BgRequest, ContentInjectResponse, SerializedInjectFile } from '../shared/messages'
+import {
+  type BgArchiveInjectResult,
+  type BgPendingArchiveResponse,
+  type BgPushArchivePartResponse,
+  type BgReadCompletedArchiveChunkResponse,
+  type BgRequest,
+  type ContentInjectResponse,
+  DIRECT_IPC_MAX_RAW_BYTES,
+  IPC_CHUNK_RAW_BYTES,
+  type PendingArchiveSummary,
+  type SerializedInjectFile,
+  type SidepanelEvent
+} from '../shared/messages'
 import { type ExtensionSettings, loadSettings, saveSettings } from '../shared/settings'
+import { ArchiveReassemblyStore } from './archiveReassemblyStore'
+
+const archiveStore = new ArchiveReassemblyStore()
+
+interface CompletedArchiveBuffer {
+  bytes: Uint8Array
+  createdAt: number
+}
+
+const COMPLETED_BUFFER_TTL_MS = 60_000
+const completedWorkbenchBuffers = new Map<string, CompletedArchiveBuffer>()
+
+function pruneCompletedWorkbenchBuffers(now = Date.now()): void {
+  for (const [token, entry] of completedWorkbenchBuffers) {
+    if (now - entry.createdAt >= COMPLETED_BUFFER_TTL_MS) {
+      completedWorkbenchBuffers.delete(token)
+    }
+  }
+}
+
+function broadcastPendingArchive(pending: PendingArchiveSummary | null): void {
+  const event: SidepanelEvent = { type: 'sp:pendingArchiveUpdated', pending }
+  try {
+    if (isFirefoxRuntime()) {
+      Promise.resolve(extApi.runtime?.sendMessage?.(event)).catch(() => {})
+      return
+    }
+    extApi.runtime?.sendMessage?.(event, () => {
+      void extApi?.runtime?.lastError
+    })
+  } catch {}
+}
 
 function describeRestrictedPage(url?: string): string | null {
   if (!url) return null
@@ -111,7 +159,75 @@ async function injectFilesIntoTab(
   })
 }
 
-async function handleBgRequest(msg: BgRequest): Promise<any> {
+async function deliverAttachmentsToTab(
+  tabId: number,
+  attachments: RestoredAttachment[],
+  sourceLabel = 'ClipRelay',
+  tabUrl?: string
+): Promise<ContentInjectResponse> {
+  const totalBytes = attachments.reduce((sum, att) => sum + att.bytes.byteLength, 0)
+  if (totalBytes <= DIRECT_IPC_MAX_RAW_BYTES) {
+    return injectFilesIntoTab(
+      tabId,
+      attachments.map((att) => ({
+        fileName: att.fileName,
+        mimeType: att.mimeType,
+        dataBase64: bytesToBase64(att.bytes)
+      })),
+      sourceLabel,
+      tabUrl
+    )
+  }
+
+  await ensureContentScriptOnTab(tabId, tabUrl)
+  const transferId = `bg_tx_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  let lastRes: ContentInjectResponse = { ok: false, error: '分片注入未完成' }
+  for (let fileIndex = 0; fileIndex < attachments.length; fileIndex++) {
+    const att = attachments[fileIndex]
+    const totalChunks = Math.max(1, Math.ceil(att.bytes.byteLength / IPC_CHUNK_RAW_BYTES))
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+      const start = chunkIndex * IPC_CHUNK_RAW_BYTES
+      const slice = att.bytes.subarray(start, Math.min(att.bytes.byteLength, start + IPC_CHUNK_RAW_BYTES))
+      lastRes = await sendTabMessage<ContentInjectResponse>(tabId, {
+        type: 'cs:injectFileChunk',
+        transferId,
+        fileIndex,
+        fileCount: attachments.length,
+        chunkIndex,
+        totalChunks,
+        fileName: att.fileName,
+        mimeType: att.mimeType,
+        dataBase64: bytesToBase64(slice),
+        sourceLabel
+      })
+      if (!lastRes?.ok) return lastRes
+    }
+  }
+  return lastRes
+}
+
+async function resolveQuickInjectTargetTab(
+  explicitTabId?: number,
+  fallbackTabId?: number
+): Promise<{ id: number; url?: string }> {
+  if (typeof explicitTabId === 'number' && explicitTabId >= 0) {
+    const tab = await getTabById(explicitTabId)
+    return { id: explicitTabId, url: tab?.url }
+  }
+  const active = await queryActiveTab()
+  if (active && typeof active.id === 'number') {
+    return { id: active.id, url: active.url }
+  }
+  if (typeof fallbackTabId === 'number' && fallbackTabId >= 0) {
+    const tab = await getTabById(fallbackTabId)
+    if (tab && typeof tab.id === 'number') {
+      return { id: tab.id, url: tab.url }
+    }
+  }
+  throw new Error('未找到当前活动标签页，请先点击选中 AI 对话标签页')
+}
+
+async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
   switch (msg.type) {
     case 'bg:injectFiles': {
       try {
@@ -157,13 +273,9 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
         const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
         const attachments = splitPlainTextAttachment(msg.text, fileName, maxAttachmentBytes)
         const totalBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
-        const res = await injectFilesIntoTab(
+        const res = await deliverAttachmentsToTab(
           target.id,
-          attachments.map((att) => ({
-            fileName: att.fileName,
-            mimeType: att.mimeType,
-            dataBase64: bytesToBase64(att.bytes)
-          })),
+          attachments,
           attachments.length > 1 ? `Text (${attachments.length} parts)` : 'Text',
           target.url
         )
@@ -179,6 +291,195 @@ async function handleBgRequest(msg: BgRequest): Promise<any> {
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) }
       }
+    }
+
+    case 'bg:pushArchivePart': {
+      const senderTabId = typeof sender?.tab?.id === 'number' ? sender.tab.id : undefined
+      try {
+        const result = await archiveStore.pushText(msg.rawText, {
+          intent: msg.intent,
+          restoreMode: msg.restoreMode,
+          customName: msg.customName,
+          tabId: msg.tabId ?? senderTabId
+        })
+
+        if (!result.complete || !result.zipBytes) {
+          broadcastPendingArchive(result.summary)
+          const partialRes: BgPushArchivePartResponse = {
+            ok: true,
+            complete: false,
+            intent: result.summary.intent,
+            progress: result.summary,
+            pending: result.summary
+          }
+          return partialRes
+        }
+
+        const nextPending = await archiveStore.getPending()
+        broadcastPendingArchive(nextPending)
+
+        if (result.summary.intent === 'quick_inject') {
+          try {
+            const settings = await loadSettings()
+            const mode = result.summary.restoreMode ?? settings.restoreMode
+            const customName = result.summary.customName ?? ''
+            const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+            const restored = await restoreZipBytesToAttachments(
+              result.zipBytes,
+              result.summary.name,
+              mode,
+              settings.excludeSensitiveByDefault,
+              customName,
+              { maxAttachmentBytes }
+            )
+            const totalBytes = restored.attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
+            const target = await resolveQuickInjectTargetTab(msg.tabId ?? senderTabId, result.summary.tabId)
+            const delivered = await deliverAttachmentsToTab(
+              target.id,
+              restored.attachments,
+              restored.summary,
+              target.url
+            )
+            const injectResult: BgArchiveInjectResult = {
+              ok: delivered.ok,
+              siteId: delivered.siteId,
+              strategy: delivered.strategy,
+              injectedCount: delivered.injectedCount ?? restored.attachments.length,
+              failedCount: delivered.failedCount,
+              summary: restored.summary,
+              totalBytes,
+              attachmentCount: restored.attachments.length,
+              error: delivered.error
+            }
+            const quickRes: BgPushArchivePartResponse = {
+              ok: true,
+              complete: true,
+              intent: 'quick_inject',
+              progress: result.summary,
+              pending: nextPending,
+              injectResult
+            }
+            return quickRes
+          } catch (err) {
+            const injectResult: BgArchiveInjectResult = {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err)
+            }
+            const quickErrRes: BgPushArchivePartResponse = {
+              ok: true,
+              complete: true,
+              intent: 'quick_inject',
+              progress: result.summary,
+              pending: nextPending,
+              injectResult
+            }
+            return quickErrRes
+          }
+        }
+
+        // workbench_load intent: return direct base64 for <=16 MB, or chunked download token for >16 MB
+        const totalBytes = result.zipBytes.byteLength
+        if (totalBytes <= DIRECT_IPC_MAX_RAW_BYTES) {
+          const wbRes: BgPushArchivePartResponse = {
+            ok: true,
+            complete: true,
+            intent: 'workbench_load',
+            progress: result.summary,
+            pending: nextPending,
+            zipBase64: bytesToBase64(result.zipBytes),
+            totalBytes
+          }
+          return wbRes
+        }
+
+        pruneCompletedWorkbenchBuffers()
+        const downloadToken = `wb_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+        completedWorkbenchBuffers.set(downloadToken, { bytes: result.zipBytes, createdAt: Date.now() })
+        const totalChunks = Math.max(1, Math.ceil(totalBytes / IPC_CHUNK_RAW_BYTES))
+        const chunkedWbRes: BgPushArchivePartResponse = {
+          ok: true,
+          complete: true,
+          intent: 'workbench_load',
+          progress: result.summary,
+          pending: nextPending,
+          downloadToken,
+          totalChunks,
+          totalBytes
+        }
+        return chunkedWbRes
+      } catch (err) {
+        const pending = await archiveStore.getPending().catch(() => null)
+        broadcastPendingArchive(pending)
+        const errRes: BgPushArchivePartResponse = {
+          ok: false,
+          pending,
+          error: err instanceof Error ? err.message : String(err)
+        }
+        return errRes
+      }
+    }
+
+    case 'bg:getPendingArchive': {
+      try {
+        const pending = await archiveStore.getPending(msg.id)
+        const res: BgPendingArchiveResponse = { ok: true, pending }
+        return res
+      } catch (err) {
+        const res: BgPendingArchiveResponse = {
+          ok: false,
+          pending: null,
+          error: err instanceof Error ? err.message : String(err)
+        }
+        return res
+      }
+    }
+
+    case 'bg:clearPendingArchive': {
+      try {
+        await archiveStore.clear(msg.id)
+        const pending = await archiveStore.getPending()
+        broadcastPendingArchive(pending)
+        const res: BgPendingArchiveResponse = { ok: true, pending }
+        return res
+      } catch (err) {
+        const res: BgPendingArchiveResponse = {
+          ok: false,
+          pending: null,
+          error: err instanceof Error ? err.message : String(err)
+        }
+        return res
+      }
+    }
+
+    case 'bg:readCompletedArchiveChunk': {
+      pruneCompletedWorkbenchBuffers()
+      const entry = completedWorkbenchBuffers.get(msg.token)
+      if (!entry) {
+        const res: BgReadCompletedArchiveChunkResponse = {
+          ok: false,
+          error: '归档缓存已过期，请重新读取剪贴板'
+        }
+        return res
+      }
+      const totalChunks = Math.max(1, Math.ceil(entry.bytes.byteLength / IPC_CHUNK_RAW_BYTES))
+      if (msg.chunkIndex < 0 || msg.chunkIndex >= totalChunks) {
+        completedWorkbenchBuffers.delete(msg.token)
+        const res: BgReadCompletedArchiveChunkResponse = { ok: false, error: '无效的归档分片索引' }
+        return res
+      }
+      const start = msg.chunkIndex * IPC_CHUNK_RAW_BYTES
+      const end = Math.min(entry.bytes.byteLength, start + IPC_CHUNK_RAW_BYTES)
+      const slice = entry.bytes.subarray(start, end)
+      if (msg.chunkIndex === totalChunks - 1) {
+        completedWorkbenchBuffers.delete(msg.token)
+      }
+      const res: BgReadCompletedArchiveChunkResponse = {
+        ok: true,
+        dataBase64: bytesToBase64(slice),
+        chunkIndex: msg.chunkIndex,
+        totalChunks
+      }
+      return res
     }
 
     case 'bg:getSettings':
@@ -314,9 +615,9 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
   }
 })
 
-extApi.runtime?.onMessage?.addListener((msg: BgRequest, _sender: any, sendResponse: (res: any) => void) => {
+extApi.runtime?.onMessage?.addListener((msg: BgRequest, sender: any, sendResponse: (res: any) => void) => {
   if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('bg:')) return false
-  const promise = handleBgRequest(msg)
+  const promise = handleBgRequest(msg, sender)
   if (isFirefoxRuntime()) {
     return promise
   }

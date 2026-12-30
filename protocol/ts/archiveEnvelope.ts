@@ -312,8 +312,8 @@ interface PendingTransfer {
   updatedAt: number
 }
 
-const MAX_PENDING_TRANSFERS = 4
-const PENDING_TRANSFER_TTL_MS = 10 * 60 * 1000
+export const MAX_PENDING_TRANSFERS = 4
+export const PENDING_TRANSFER_TTL_MS = 10 * 60 * 1000
 
 export class ArchivePartReassembler {
   private readonly pending = new Map<string, PendingTransfer>()

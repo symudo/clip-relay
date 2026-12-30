@@ -1,4 +1,9 @@
-import { ArchivePartReassembler, bytesToBase64, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
+import {
+  base64ToBytes,
+  bytesToBase64,
+  decodeSinglePartArchive,
+  probeArchiveEnvelope
+} from '../../../protocol/ts/archiveEnvelope'
 import {
   estimateBlockClipForChat,
   isSensitivePath,
@@ -14,12 +19,18 @@ import {
   inferMimeFromPath,
   readZipArchive
 } from '../../../protocol/ts/zipReader'
-import {
-  buildRestoreAttachments,
-  restoreZipBytesToAttachments,
-  splitPlainTextAttachment
-} from '../shared/archiveRestore'
+import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
+import {
+  type ArchiveTransferIntent,
+  type BgPendingArchiveResponse,
+  type BgPushArchivePartResponse,
+  type BgReadCompletedArchiveChunkResponse,
+  DIRECT_IPC_MAX_RAW_BYTES,
+  IPC_CHUNK_RAW_BYTES,
+  type PendingArchiveSummary,
+  type SidepanelEvent
+} from '../shared/messages'
 import {
   DEFAULT_SETTINGS,
   type ExtensionSettings,
@@ -103,10 +114,34 @@ let items: WorkbenchItem[] = []
 const uncheckedIds = new Set<string>()
 let itemSeq = 0
 let lastArchiveSource: { bytes: Uint8Array; name: string; initialCount: number } | null = null
-const reassembler = new ArchivePartReassembler()
+let currentPendingArchive: PendingArchiveSummary | null = null
 
 function setStatus(text: string): void {
   $('status-bar').textContent = text
+}
+
+function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
+  const wrap = $('bc-paste-wrap')
+  const toggleBtn = $('btn-toggle-manual-paste')
+  wrap.classList.toggle('hidden', !expanded)
+  toggleBtn.setAttribute('aria-expanded', expanded ? 'true' : 'false')
+  if (expanded && focusInput) {
+    $<HTMLTextAreaElement>('bc-paste-input').focus()
+  }
+}
+
+function updatePlainTextControls(): void {
+  const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
+  const text = pasteInput.value
+  const controls = $('plain-text-controls')
+  if (!text.trim() || probeArchiveEnvelope(text).match || estimateBlockClipForChat(text, 1).match) {
+    controls.classList.add('hidden')
+    return
+  }
+  const bytes = utf8ByteLength(text)
+  const lines = text.split('\n').length
+  $('text-stats').textContent = `${text.length.toLocaleString()} 字符 · ${lines} 行 · ${formatBytes(bytes)}`
+  controls.classList.remove('hidden')
 }
 
 function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
@@ -120,8 +155,8 @@ function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string):
   setTimeout(() => URL.revokeObjectURL(url), 30_000)
 }
 
-function updateMultipartBanner(activeId?: string): void {
-  const pending = reassembler.getPending(activeId) || reassembler.getPending()
+function updateMultipartBanner(pending: PendingArchiveSummary | null = currentPendingArchive): void {
+  currentPendingArchive = pending
   const banner = $('multipart-banner')
   if (!pending) {
     banner.classList.add('hidden')
@@ -132,9 +167,155 @@ function updateMultipartBanner(activeId?: string): void {
   for (let i = 1; i <= pending.total; i++) {
     if (!pending.receivedParts.includes(i)) missing.push(i)
   }
+  const modeHint = pending.intent === 'quick_inject' ? '完成后自动注入对话' : '完成后载入工作台'
   $('multipart-title').textContent = `正在接收分片：${pending.name}`
   $('multipart-progress-text').textContent =
-    `已接收 ${pending.receivedParts.length} / ${pending.total} 片（总计 ${formatBytes(pending.rawSize)} · 还差第 ${missing.join(', ')} 片）`
+    `已接收 ${pending.receivedParts.length} / ${pending.total} 片（总计 ${formatBytes(pending.rawSize)} · 还差第 ${missing.join(', ')} 片 · ${modeHint}）`
+  $('multipart-next-label').textContent =
+    pending.intent === 'quick_inject' ? '读取剪贴板下一片并继续注入' : '读取剪贴板下一片'
+}
+
+async function syncPendingArchiveFromBackground(): Promise<void> {
+  if (isDemoMode) {
+    updateMultipartBanner(null)
+    return
+  }
+  try {
+    const res = await sendRuntimeMessage<BgPendingArchiveResponse>({ type: 'bg:getPendingArchive' })
+    updateMultipartBanner(res?.ok ? (res.pending ?? null) : null)
+  } catch {
+    updateMultipartBanner(null)
+  }
+}
+
+async function clearPendingArchiveInBackground(id?: string): Promise<void> {
+  if (isDemoMode) {
+    updateMultipartBanner(null)
+    return
+  }
+  try {
+    const res = await sendRuntimeMessage<BgPendingArchiveResponse>({ type: 'bg:clearPendingArchive', id })
+    updateMultipartBanner(res?.ok ? (res.pending ?? null) : null)
+  } catch {
+    updateMultipartBanner(null)
+  }
+}
+
+async function readWorkbenchZipFromBgResponse(res: BgPushArchivePartResponse): Promise<Uint8Array> {
+  if (res.zipBase64) {
+    return base64ToBytes(res.zipBase64)
+  }
+  if (!res.downloadToken || !res.totalChunks) {
+    throw new Error('后台未返回归档数据')
+  }
+  const chunks: Uint8Array[] = []
+  let totalLen = 0
+  for (let chunkIndex = 0; chunkIndex < res.totalChunks; chunkIndex++) {
+    const chunkRes = await sendRuntimeMessage<BgReadCompletedArchiveChunkResponse>({
+      type: 'bg:readCompletedArchiveChunk',
+      token: res.downloadToken,
+      chunkIndex
+    })
+    if (!chunkRes?.ok || !chunkRes.dataBase64) {
+      throw new Error(chunkRes?.error || `读取归档分片 ${chunkIndex + 1}/${res.totalChunks} 失败`)
+    }
+    const bytes = base64ToBytes(chunkRes.dataBase64)
+    chunks.push(bytes)
+    totalLen += bytes.byteLength
+  }
+  const merged = new Uint8Array(totalLen)
+  let offset = 0
+  for (const part of chunks) {
+    merged.set(part, offset)
+    offset += part.byteLength
+  }
+  return merged
+}
+
+async function loadZipBytesIntoWorkbench(zipBytes: Uint8Array, name: string): Promise<void> {
+  const extracted = await readZipArchive(zipBytes)
+  const incoming: WorkbenchItem[] = extracted.map((f) => ({
+    id: `arc_${++itemSeq}`,
+    relativePath: f.relativePath,
+    bytes: f.bytes,
+    isBinary: f.isBinary,
+    isMedia: f.isMedia,
+    isSensitive: f.isSensitive,
+    mimeType: f.mimeType,
+    language: f.language,
+    textContent: f.textContent,
+    snippetCount: 1
+  }))
+
+  const wasEmpty = items.length === 0
+  mergeIntoWorkbench(incoming)
+  lastArchiveSource = wasEmpty ? { bytes: zipBytes, name, initialCount: incoming.length } : null
+
+  $('plain-text-controls').classList.add('hidden')
+  const mediaCount = incoming.filter((i) => i.isMedia).length
+  setStatus(
+    `✅ 已无损还原 ${name}：${incoming.length} 个文件${mediaCount > 0 ? `（含 ${mediaCount} 个图片/非文本）` : ''}`
+  )
+}
+
+function reportQuickInjectResult(res: BgPushArchivePartResponse): boolean {
+  const injectRes = res.injectResult
+  if (injectRes?.ok) {
+    const totalCount = injectRes.attachmentCount ?? injectRes.injectedCount ?? 1
+    const okCount = injectRes.injectedCount ?? totalCount
+    const partialNote = injectRes.failedCount && injectRes.failedCount > 0 ? `（失败 ${injectRes.failedCount} 个）` : ''
+    const totalBytesText = typeof injectRes.totalBytes === 'number' ? ` · ${formatBytes(injectRes.totalBytes)}` : ''
+    setStatus(
+      `✅ 已注入 ${injectRes.summary || res.progress?.name || '归档'}（${okCount}/${totalCount} 个附件${partialNote}${totalBytesText} · ${injectRes.strategy || 'auto'}）`
+    )
+    return true
+  }
+  setStatus(`⚠️ 页面未接受注入：${injectRes?.error || '请刷新 AI 网页后重试'}`)
+  return false
+}
+
+async function pushArchivePartToBackground(
+  rawText: string,
+  options: { intent?: ArchiveTransferIntent; restoreMode?: RestoreMode; customName?: string } = {}
+): Promise<'stored' | 'injected' | 'partial' | 'error'> {
+  if (isDemoMode) {
+    const decoded = await decodeSinglePartArchive(rawText)
+    await loadZipBytesIntoWorkbench(decoded.zipBytes, decoded.header.name)
+    return 'stored'
+  }
+
+  const res = await sendRuntimeMessage<BgPushArchivePartResponse>({
+    type: 'bg:pushArchivePart',
+    rawText,
+    intent: options.intent,
+    restoreMode: options.restoreMode,
+    customName: options.customName
+  })
+
+  updateMultipartBanner(res?.pending ?? null)
+
+  if (!res?.ok) {
+    setStatus(`❌ 归档解析失败：${res?.error || '未知错误'}`)
+    return 'error'
+  }
+
+  if (!res.complete) {
+    const p = res.progress
+    if (p) {
+      const nextHint = p.intent === 'quick_inject' ? '请复制下一片后点「继续注入」或直接 Ctrl+V' : '请继续复制下一片'
+      setStatus(`📦 已接收分片 ${p.receivedParts.length}/${p.total} (${p.name})，${nextHint}`)
+    }
+    return 'partial'
+  }
+
+  if (res.intent === 'quick_inject') {
+    reportQuickInjectResult(res)
+    return 'injected'
+  }
+
+  const zipBytes = await readWorkbenchZipFromBgResponse(res)
+  await loadZipBytesIntoWorkbench(zipBytes, res.progress?.name || 'archive.zip')
+  return 'stored'
 }
 
 function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
@@ -167,42 +348,15 @@ function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
   return added
 }
 
-async function importArchiveEnvelope(rawText: string, switchToPackTab = false): Promise<'stored' | 'partial'> {
-  const progress = await reassembler.pushText(rawText)
-  updateMultipartBanner()
-  if (!progress.complete || !progress.zipBytes) {
-    setStatus(`📦 已接收分片 ${progress.receivedParts.length}/${progress.total} (${progress.name})，请继续复制下一片`)
-    return 'partial'
-  }
-
-  const extracted = await readZipArchive(progress.zipBytes)
-  const incoming: WorkbenchItem[] = extracted.map((f) => ({
-    id: `arc_${++itemSeq}`,
-    relativePath: f.relativePath,
-    bytes: f.bytes,
-    isBinary: f.isBinary,
-    isMedia: f.isMedia,
-    isSensitive: f.isSensitive,
-    mimeType: f.mimeType,
-    language: f.language,
-    textContent: f.textContent,
-    snippetCount: 1
-  }))
-
-  const wasEmpty = items.length === 0
-  mergeIntoWorkbench(incoming)
-  lastArchiveSource = wasEmpty ? { bytes: progress.zipBytes, name: progress.name, initialCount: incoming.length } : null
-
-  $('plain-fallback-bar').classList.add('hidden')
-  if (switchToPackTab) activateTab('pack')
-  const mediaCount = incoming.filter((i) => i.isMedia).length
-  setStatus(
-    `✅ 已无损还原 ${progress.name}：${incoming.length} 个文件${mediaCount > 0 ? `（含 ${mediaCount} 个图片/非文本）` : ''}`
-  )
-  return 'stored'
+async function importArchiveEnvelope(rawText: string): Promise<'stored' | 'injected' | 'partial' | 'error'> {
+  return pushArchivePartToBackground(rawText, {
+    intent: 'workbench_load',
+    restoreMode: settings.restoreMode,
+    customName: $<HTMLInputElement>('pack-custom-name').value.trim()
+  })
 }
 
-function importBlockClipText(rawText: string, switchToPackTab = false): number {
+function importBlockClipText(rawText: string): number {
   const parsed = parseBlockClipText(rawText)
   const merged = mergeParsedFiles(parsed)
   if (merged.length === 0) return 0
@@ -222,15 +376,16 @@ function importBlockClipText(rawText: string, switchToPackTab = false): number {
   }))
   lastArchiveSource = null
   mergeIntoWorkbench(incoming)
-  $('plain-fallback-bar').classList.add('hidden')
-  if (switchToPackTab) activateTab('pack')
+  $('plain-text-controls').classList.add('hidden')
   setStatus(`✅ 已解析 ${merged.length} 个代码文件（当前共 ${items.length} 个，可继续粘贴叠加）`)
   return merged.length
 }
 
 function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
   if (!rawText.trim()) return
-  const { fileName } = makeTextFileName(rawText, '', settings.defaultTextExt, settings.smartFileName)
+  const customName = $<HTMLInputElement>('text-custom-name').value.trim()
+  const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
+  const { fileName } = makeTextFileName(rawText, customName, ext, settings.smartFileName)
   const bytes = new TextEncoder().encode(rawText)
   lastArchiveSource = null
   mergeIntoWorkbench([
@@ -248,7 +403,7 @@ function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
     }
   ])
   $<HTMLTextAreaElement>('bc-paste-input').value = ''
-  $('plain-fallback-bar').classList.add('hidden')
+  $('plain-text-controls').classList.add('hidden')
   setStatus(`✅ 已作为单文件 ${fileName} 加入列表（当前共 ${items.length} 个）`)
 }
 
@@ -427,7 +582,6 @@ function syncModeUi(animateTheme = false, themeOrigin: HTMLElement | null = null
     btn.classList.toggle('active', active)
     btn.setAttribute('aria-pressed', active ? 'true' : 'false')
   })
-  $<HTMLSelectElement>('set-restore-mode').value = settings.restoreMode
   syncAttachmentLimitUi()
   if (animateTheme) {
     applyThemeWithTransition(settings.themeMode, themeOrigin)
@@ -590,9 +744,6 @@ function renderFileList(): void {
   }
 }
 
-const DIRECT_IPC_MAX_RAW_BYTES = 16 * 1024 * 1024
-const IPC_CHUNK_RAW_BYTES = 12 * 1024 * 1024
-
 async function injectAttachmentsIntoActiveTab(
   attachments: Array<{ fileName: string; mimeType: string; bytes: Uint8Array }>,
   summary: string,
@@ -736,8 +887,8 @@ async function handleClipboardQuickInject(): Promise<void> {
       try {
         txt = await navigator.clipboard.readText()
       } catch {
-        $<HTMLTextAreaElement>('bc-paste-input').focus()
-        setStatus('无法自动读取剪贴板，请直接点击下方粘贴框按 Ctrl+V')
+        setManualPasteExpanded(true, true)
+        setStatus('无法自动读取剪贴板，已展开手动粘贴框，请直接 Ctrl+V')
         return
       }
     }
@@ -747,26 +898,14 @@ async function handleClipboardQuickInject(): Promise<void> {
       return
     }
 
-    // 1. CR-ARCHIVE-V1 envelope (single-part or multi-part)
+    // 1. CR-ARCHIVE-V1 envelope (single-part or multi-part) -> coordinated by background
     if (probeArchiveEnvelope(txt).match) {
-      const progress = await reassembler.pushText(txt)
-      updateMultipartBanner(progress.id)
-      if (!progress.complete || !progress.zipBytes) {
-        setStatus(
-          `📦 已接收分片 ${progress.receivedParts.length}/${progress.total} (${progress.name})，请复制下一片后再点此按钮`
-        )
-        return
-      }
       const customName = $<HTMLInputElement>('pack-custom-name').value.trim()
-      const restored = await restoreZipBytesToAttachments(
-        progress.zipBytes,
-        progress.name,
-        settings.restoreMode,
-        settings.excludeSensitiveByDefault,
-        customName,
-        { maxAttachmentBytes: getMaxAttachmentBytes() }
-      )
-      await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Archive')
+      await pushArchivePartToBackground(txt, {
+        intent: 'quick_inject',
+        restoreMode: settings.restoreMode,
+        customName
+      })
       return
     }
 
@@ -817,8 +956,38 @@ async function handleClipboardQuickInject(): Promise<void> {
         : fileName
     await injectAttachmentsIntoActiveTab(attachments, summary, 'Text')
   } catch (err) {
-    updateMultipartBanner()
+    await syncPendingArchiveFromBackground()
     setStatus(`❌ 剪贴板解析失败：${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    btn.disabled = false
+  }
+}
+
+async function handleMultipartNext(): Promise<void> {
+  const btn = $<HTMLButtonElement>('btn-multipart-next')
+  btn.disabled = true
+  try {
+    let txt: string
+    try {
+      txt = await navigator.clipboard.readText()
+    } catch {
+      setManualPasteExpanded(true, true)
+      setStatus('无法自动读取剪贴板，已展开手动粘贴框，请直接 Ctrl+V 下一片')
+      return
+    }
+    if (!txt?.trim()) {
+      setStatus('剪贴板为空，请先复制归档下一片')
+      return
+    }
+    if (!probeArchiveEnvelope(txt).match) {
+      setStatus('剪贴板当前内容不是 CR-ARCHIVE-V1 归档分片，请先复制下一片')
+      return
+    }
+    // Omit intent so background preserves the pending transfer's recorded intent, restoreMode, and customName
+    await pushArchivePartToBackground(txt)
+  } catch (err) {
+    await syncPendingArchiveFromBackground()
+    setStatus(`❌ 分片解析失败：${err instanceof Error ? err.message : String(err)}`)
   } finally {
     btn.disabled = false
   }
@@ -829,8 +998,8 @@ async function handleReadClipboardIntoWorkbench(): Promise<void> {
   try {
     txt = await navigator.clipboard.readText()
   } catch {
-    $<HTMLTextAreaElement>('bc-paste-input').focus()
-    setStatus('自动读剪贴板受限，请直接点击粘贴框按 Ctrl+V')
+    setManualPasteExpanded(true, true)
+    setStatus('自动读剪贴板受限，已展开手动粘贴框，请直接 Ctrl+V')
     return
   }
 
@@ -840,17 +1009,18 @@ async function handleReadClipboardIntoWorkbench(): Promise<void> {
   }
   try {
     if (probeArchiveEnvelope(txt).match) {
-      await importArchiveEnvelope(txt, true)
+      await importArchiveEnvelope(txt)
       return
     }
-    const count = importBlockClipText(txt, true)
+    const count = importBlockClipText(txt)
     if (count === 0) {
+      setManualPasteExpanded(true, false)
       $<HTMLTextAreaElement>('bc-paste-input').value = txt
-      $('plain-fallback-bar').classList.remove('hidden')
-      setStatus('未识别为归档或 BlockClip 多文件格式，可点「作为单文件加入列表」或转到「长文本转文件」')
+      updatePlainTextControls()
+      setStatus('已读取纯文本，可在下方设置文件名与后缀后直接注入或导出')
     }
   } catch (err) {
-    updateMultipartBanner()
+    await syncPendingArchiveFromBackground()
     setStatus(`❌ 解析失败：${err instanceof Error ? err.message : String(err)}`)
   }
 }
@@ -874,10 +1044,10 @@ async function handleCopyMergedMarkdown(): Promise<void> {
     await navigator.clipboard.writeText(md)
     setStatus(`✅ 已复制单文件 Markdown (${chosen.length} 文件 · ${formatBytes(utf8ByteLength(md))})`)
   } catch {
-    $<HTMLTextAreaElement>('text-input').value = md
-    updateTextStats()
-    activateTab('text')
-    setStatus('自动写剪贴板受限，已放入「长文本转文件」文本框供手动复制')
+    setManualPasteExpanded(true, true)
+    $<HTMLTextAreaElement>('bc-paste-input').value = md
+    updatePlainTextControls()
+    setStatus('自动写剪贴板受限，已放入下方文本框供手动复制或直接注入')
   }
 }
 
@@ -885,111 +1055,39 @@ async function tryParsePasteBox(): Promise<void> {
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
   const raw = pasteInput.value
   if (!raw.trim()) {
-    $('plain-fallback-bar').classList.add('hidden')
+    $('plain-text-controls').classList.add('hidden')
     return
   }
   try {
     if (probeArchiveEnvelope(raw).match) {
-      await importArchiveEnvelope(raw, false)
-      pasteInput.value = ''
-      $('plain-fallback-bar').classList.add('hidden')
+      const outcome = await importArchiveEnvelope(raw)
+      if (outcome !== 'error') {
+        pasteInput.value = ''
+        $('plain-text-controls').classList.add('hidden')
+      }
       return
     }
-    const count = importBlockClipText(raw, false)
+    const count = importBlockClipText(raw)
     if (count > 0) {
       pasteInput.value = ''
-      $('plain-fallback-bar').classList.add('hidden')
+      $('plain-text-controls').classList.add('hidden')
     } else {
-      $('plain-fallback-bar').classList.remove('hidden')
-      setStatus('未识别到归档信封或 File: 路径头，可点「作为单文件加入列表」或转到「长文本转文件」')
+      updatePlainTextControls()
+      setStatus('已识别为纯文本，可设置文件名与后缀后直接注入、导出或加入列表')
     }
   } catch (err) {
     setStatus(`❌ 解析失败：${err instanceof Error ? err.message : String(err)}`)
   }
 }
 
-function updateTextStats(): void {
-  const text = $<HTMLTextAreaElement>('text-input').value
-  const bytes = utf8ByteLength(text)
-  const lines = text ? text.split('\n').length : 0
-  $('text-stats').textContent = `${text.length.toLocaleString()} 字符 · ${lines} 行 · ${formatBytes(bytes)}`
-
-  const arcProbe = probeArchiveEnvelope(text)
-  const bcProbe = estimateBlockClipForChat(text, 200)
-  const hint = $('text-bc-hint')
-  if (arcProbe.match && arcProbe.header) {
-    hint.classList.remove('hidden')
-    $('text-bc-summary').textContent =
-      `检测到 CR-ARCHIVE-V1 归档（${arcProbe.header.name} · 片 ${arcProbe.header.part}/${arcProbe.header.total}），建议转到工作台还原：`
-  } else if (bcProbe.match) {
-    hint.classList.remove('hidden')
-    $('text-bc-summary').textContent =
-      `检测到 BlockClip 代码格式（约 ${bcProbe.estimatedFiles} 个文件），可直接还原目录树：`
-  } else {
-    hint.classList.add('hidden')
-  }
-}
-
-async function handleTextQuick(mode: RestoreMode): Promise<void> {
-  const raw = $<HTMLTextAreaElement>('text-input').value
-  try {
-    if (probeArchiveEnvelope(raw).match) {
-      const progress = await reassembler.pushText(raw)
-      updateMultipartBanner()
-      if (!progress.complete || !progress.zipBytes) {
-        activateTab('pack')
-        return
-      }
-      const customName = $<HTMLInputElement>('text-custom-name').value.trim()
-      const restored = await restoreZipBytesToAttachments(
-        progress.zipBytes,
-        progress.name,
-        mode,
-        settings.excludeSensitiveByDefault,
-        customName,
-        { maxAttachmentBytes: getMaxAttachmentBytes() }
-      )
-      await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Archive')
-      return
-    }
-
-    const parsed = parseBlockClipText(raw)
-    let merged = mergeParsedFiles(parsed)
-    if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
-    if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
-    if (merged.length === 0) {
-      setStatus('未解析到有效代码块')
-      return
-    }
-    const enc = new TextEncoder()
-    const extracted: ExtractedZipFile[] = merged.map((m) => ({
-      relativePath: m.relativePath,
-      bytes: enc.encode(m.content),
-      isBinary: m.isBinary,
-      isMedia: m.isBinary,
-      isSensitive: m.isSensitive,
-      mimeType: 'text/plain',
-      language: m.language,
-      textContent: m.content
-    }))
-    const customName = $<HTMLInputElement>('text-custom-name').value.trim()
-    const restored = await buildRestoreAttachments(extracted, mode, customName, undefined, undefined, {
-      maxAttachmentBytes: getMaxAttachmentBytes()
-    })
-    await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'Text')
-  } catch (err) {
-    setStatus(`❌ 处理失败：${err instanceof Error ? err.message : String(err)}`)
-  }
-}
-
 async function handlePlainTextAction(downloadOnly: boolean): Promise<void> {
-  const text = $<HTMLTextAreaElement>('text-input').value
+  const text = $<HTMLTextAreaElement>('bc-paste-input').value
   if (!text.trim()) {
     setStatus('请先粘贴文本内容')
     return
   }
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
-  const ext = $<HTMLSelectElement>('text-ext-select').value
+  const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
   const { fileName } = makeTextFileName(text, customName, ext, settings.smartFileName)
   const attachments = splitPlainTextAttachment(text, fileName, getMaxAttachmentBytes())
   const totalBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
@@ -1106,21 +1204,24 @@ function bindEvents(): void {
     items = []
     uncheckedIds.clear()
     lastArchiveSource = null
-    reassembler.clear()
-    updateMultipartBanner()
+    void clearPendingArchiveInBackground()
     $<HTMLTextAreaElement>('bc-paste-input').value = ''
-    $('plain-fallback-bar').classList.add('hidden')
+    $('plain-text-controls').classList.add('hidden')
     renderFileList()
     setStatus('已清空工作台')
   })
 
   $('btn-clip-quick-inject').addEventListener('click', () => void handleClipboardQuickInject())
   $('btn-paste-bc').addEventListener('click', () => void handleReadClipboardIntoWorkbench())
-  $('btn-multipart-next').addEventListener('click', () => void handleReadClipboardIntoWorkbench())
+  $('btn-toggle-manual-paste').addEventListener('click', () => {
+    const isHidden = $('bc-paste-wrap').classList.contains('hidden')
+    setManualPasteExpanded(isHidden, isHidden)
+  })
+  $('btn-multipart-next').addEventListener('click', () => void handleMultipartNext())
   $('btn-multipart-cancel').addEventListener('click', () => {
-    reassembler.clear()
-    updateMultipartBanner()
-    setStatus('已取消分片接收')
+    void clearPendingArchiveInBackground(currentPendingArchive?.id).then(() => {
+      setStatus('已取消分片接收')
+    })
   })
 
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
@@ -1128,26 +1229,23 @@ function bindEvents(): void {
     setTimeout(() => void tryParsePasteBox(), 30)
   })
   pasteInput.addEventListener('input', () => {
-    if (!pasteInput.value.trim()) $('plain-fallback-bar').classList.add('hidden')
+    updatePlainTextControls()
   })
   $('btn-parse-bc').addEventListener('click', () => {
     if (!pasteInput.value.trim()) {
       pasteInput.focus()
-      setStatus('请先粘贴归档信封或 BlockClip 代码')
+      setStatus('请先粘贴归档信封、BlockClip 代码或纯文本')
       return
     }
     void tryParsePasteBox()
   })
-  $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
-  $('btn-move-raw-to-text').addEventListener('click', () => {
-    const raw = pasteInput.value
+  $('btn-clear-paste').addEventListener('click', () => {
     pasteInput.value = ''
-    $('plain-fallback-bar').classList.add('hidden')
-    $<HTMLTextAreaElement>('text-input').value = raw
-    updateTextStats()
-    activateTab('text')
-    setStatus('已转入「长文本转文件」')
+    $('plain-text-controls').classList.add('hidden')
   })
+  $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
+  $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(false))
+  $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(true))
 
   $('btn-select-all').addEventListener('click', () => {
     for (const it of items) uncheckedIds.delete(it.id)
@@ -1173,10 +1271,14 @@ function bindEvents(): void {
       void persistSettings({ restoreMode: mode })
     })
   })
-  $('set-restore-mode').addEventListener('change', (e) => {
-    const mode: RestoreMode = (e.target as HTMLSelectElement).value === 'hybrid_md' ? 'hybrid_md' : 'zip'
-    void persistSettings({ restoreMode: mode })
-  })
+
+  if (!isDemoMode) {
+    extApi?.runtime?.onMessage?.addListener?.((msg: SidepanelEvent) => {
+      if (msg?.type === 'sp:pendingArchiveUpdated') {
+        updateMultipartBanner(msg.pending ?? null)
+      }
+    })
+  }
 
   // macOS Light / Dark / Auto theme controls with View Transitions (Style A circular reveal + crossfade)
   const themeToggleBtn = $('btn-theme-toggle')
@@ -1241,39 +1343,7 @@ function bindEvents(): void {
   $('btn-copy-md').addEventListener('click', () => void handleCopyMergedMarkdown())
   $('btn-download-pack').addEventListener('click', () => void handleWorkbenchExport(true))
 
-  // Tab 2: Long Text
-  $('text-input').addEventListener('input', updateTextStats)
-  $('btn-clear-text').addEventListener('click', () => {
-    $<HTMLTextAreaElement>('text-input').value = ''
-    updateTextStats()
-  })
-  $('btn-read-clipboard').addEventListener('click', async () => {
-    try {
-      const txt = await navigator.clipboard.readText()
-      $<HTMLTextAreaElement>('text-input').value = txt
-      updateTextStats()
-      setStatus(`已读取剪贴板 (${txt.length.toLocaleString()} 字)`)
-    } catch {
-      $<HTMLTextAreaElement>('text-input').focus()
-      setStatus('请直接点击下方文本框按 Ctrl+V 粘贴')
-    }
-  })
-  $('btn-text-to-tree').addEventListener('click', async () => {
-    const raw = $<HTMLTextAreaElement>('text-input').value
-    try {
-      if (probeArchiveEnvelope(raw).match) await importArchiveEnvelope(raw, true)
-      else importBlockClipText(raw, true)
-    } catch (err) {
-      updateMultipartBanner()
-      setStatus(`❌ 解析失败：${err instanceof Error ? err.message : String(err)}`)
-    }
-  })
-  $('btn-text-bc-zip').addEventListener('click', () => void handleTextQuick('zip'))
-  $('btn-text-bc-md').addEventListener('click', () => void handleTextQuick('hybrid_md'))
-  $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(false))
-  $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(true))
-
-  // Tab 3: Settings
+  // Tab 2: Settings
   $('set-upload-mode').addEventListener('change', (e) => {
     void persistSettings({ uploadMode: (e.target as HTMLSelectElement).value as UploadMode })
   })
@@ -1321,8 +1391,9 @@ async function boot(): Promise<void> {
     setStatus('演示模式：全媒体工作台就绪（含代码 + PNG + PDF + 敏感文件）')
   } else {
     renderFileList()
+    await syncPendingArchiveFromBackground()
   }
-  updateTextStats()
+  updatePlainTextControls()
 }
 
 void boot()

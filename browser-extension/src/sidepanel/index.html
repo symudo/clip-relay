@@ -85,16 +85,6 @@
               </svg>
               <span>全媒体工作台</span>
             </button>
-            <button class="nav-item tab" data-tab="text" type="button">
-              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
-                <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
-                <path d="M14 2v4a2 2 0 0 0 2 2h4" />
-                <path d="M10 9H8" />
-                <path d="M16 13H8" />
-                <path d="M16 17H8" />
-              </svg>
-              <span>长文本转文件</span>
-            </button>
           </div>
           <div class="nav-group">
             <div class="nav-group-label">偏好设置</div>
@@ -115,7 +105,7 @@
           <section id="panel-pack" class="tab-panel active">
             <!-- Quick Action Group -->
             <div class="section-block">
-              <div class="card card-padded">
+              <div class="card card-padded stack-col">
                 <div class="row gap-sm">
                   <button id="btn-clip-quick-inject" class="btn btn-primary flex-1" type="button">
                     <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
@@ -129,13 +119,27 @@
                     id="btn-paste-bc"
                     class="btn btn-secondary"
                     type="button"
-                    title="读取剪贴板解析到下方工作台，可预览勾选与分批拼接"
+                    title="读取剪贴板解析到下方工作台，可预览勾选、转长文本或分批拼接"
                   >
                     <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
                       <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
                       <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
                     </svg>
                     <span>读入列表</span>
+                  </button>
+                </div>
+                <div class="manual-paste-toggle-row">
+                  <button
+                    id="btn-toggle-manual-paste"
+                    class="link manual-paste-toggle"
+                    type="button"
+                    aria-expanded="false"
+                    aria-controls="bc-paste-wrap"
+                  >
+                    <svg class="ic-xs chevron" aria-hidden="true" viewBox="0 0 24 24">
+                      <path d="m9 18 6-6-6-6" />
+                    </svg>
+                    <span>手动粘贴 / 长文本转文件</span>
                   </button>
                 </div>
               </div>
@@ -162,31 +166,70 @@
                   <rect width="8" height="4" x="8" y="2" rx="1" ry="1" />
                   <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
                 </svg>
-                <span>读取剪贴板下一片</span>
+                <span id="multipart-next-label">读取剪贴板下一片</span>
               </button>
             </div>
 
-            <!-- Manual Paste Card -->
-            <div id="bc-paste-wrap" class="section-block">
+            <!-- Collapsible Manual Paste & Inline Plain-Text Card -->
+            <div id="bc-paste-wrap" class="section-block hidden">
               <div class="group-header">
-                <span class="group-label">手动粘贴载荷</span>
-                <button id="btn-parse-bc" class="link" type="button">解析加入</button>
+                <span class="group-label">手动粘贴载荷 / 长文本</span>
+                <div class="row gap-xs">
+                  <button id="btn-parse-bc" class="link" type="button">解析加入</button>
+                  <button id="btn-clear-paste" class="link" type="button">清空</button>
+                </div>
               </div>
               <div class="card card-padded stack-col">
                 <textarea
                   id="bc-paste-input"
                   class="textarea compact-textarea"
-                  rows="3"
-                  placeholder="在此 Ctrl+V 粘贴来自 ClipRelay 中转站或 IDE 插件的归档信封 / BlockClip 代码…"
+                  rows="4"
+                  placeholder="在此 Ctrl+V 粘贴归档信封、BlockClip 代码，或任意长文本/日志…"
                 ></textarea>
-                <div id="plain-fallback-bar" class="sub-banner hidden">
-                  <div class="muted mb-xs">未识别到归档信封或 BlockClip 多文件头，可选择：</div>
+                <div id="plain-text-controls" class="sub-banner stack-col hidden">
+                  <div class="row between center gap-xs">
+                    <span class="muted">纯文本模式：设置文件名后直接注入或导出</span>
+                    <span id="text-stats" class="muted tabular">0 字符 · 0 B</span>
+                  </div>
+                  <div class="row gap-sm">
+                    <input
+                      id="text-custom-name"
+                      class="input flex-1"
+                      type="text"
+                      placeholder="文件名（支持仅填 .md 改后缀）"
+                    />
+                    <select id="text-ext-select" class="select ext-select" aria-label="默认文本后缀">
+                      <option value=".txt">.txt</option>
+                      <option value=".md">.md</option>
+                      <option value=".json">.json</option>
+                      <option value=".csv">.csv</option>
+                      <option value=".py">.py</option>
+                      <option value=".log">.log</option>
+                    </select>
+                  </div>
                   <div class="row gap-xs wrap">
-                    <button id="btn-add-raw-as-file" class="btn btn-secondary btn-sm" type="button">
-                      作为单文件加入列表
+                    <button id="btn-inject-text" class="btn btn-primary btn-sm flex-1" type="button">
+                      <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="m22 2-7 20-4-9-9-4Z" />
+                        <path d="M22 2 11 13" />
+                      </svg>
+                      <span>转为文件并注入对话</span>
                     </button>
-                    <button id="btn-move-raw-to-text" class="btn btn-secondary btn-sm" type="button">
-                      转到长文本转文件
+                    <button
+                      id="btn-download-text"
+                      class="btn btn-secondary btn-sm btn-icon-sm"
+                      type="button"
+                      title="导出到本地下载"
+                      aria-label="导出到本地下载"
+                    >
+                      <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="7 10 12 15 17 10" />
+                        <line x1="12" x2="12" y1="15" y2="3" />
+                      </svg>
+                    </button>
+                    <button id="btn-add-raw-as-file" class="btn btn-secondary btn-sm" type="button">
+                      加入列表
                     </button>
                   </div>
                 </div>
@@ -295,83 +338,7 @@
             </div>
           </section>
 
-          <!-- Tab 2: Long Text to File -->
-          <section id="panel-text" class="tab-panel">
-            <div class="section-block">
-              <div class="group-header">
-                <span class="group-label">长文本、日志或代码片段</span>
-                <div class="row gap-xs">
-                  <button id="btn-read-clipboard" class="link" type="button">读剪贴板</button>
-                  <button id="btn-clear-text" class="link" type="button">清空</button>
-                </div>
-              </div>
-              <div class="card card-padded stack-col">
-                <textarea
-                  id="text-input"
-                  class="textarea"
-                  rows="10"
-                  placeholder="在此直接 Ctrl+V 粘贴长文本，内存转为文件附件并直注 AI 对话…"
-                ></textarea>
-                <div id="text-stats" class="muted tabular">0 字符 · 0 B</div>
-                <div id="text-bc-hint" class="sub-banner hidden">
-                  <div id="text-bc-summary" class="muted mb-xs"></div>
-                  <div class="row gap-xs wrap">
-                    <button id="btn-text-to-tree" class="btn btn-secondary btn-sm" type="button">转到工作台预览</button>
-                    <button id="btn-text-bc-zip" class="btn btn-primary btn-sm" type="button">ZIP 注入</button>
-                    <button id="btn-text-bc-md" class="btn btn-secondary btn-sm" type="button">单文件 MD 注入</button>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="section-block">
-              <div class="group-header">
-                <span class="group-label">输出文件</span>
-              </div>
-              <div class="card card-padded stack-col">
-                <div class="row gap-sm">
-                  <input
-                    id="text-custom-name"
-                    class="input flex-1"
-                    type="text"
-                    placeholder="文件名（支持仅填 .md 改后缀）"
-                  />
-                  <select id="text-ext-select" class="select ext-select" aria-label="默认文本后缀">
-                    <option value=".txt">.txt</option>
-                    <option value=".md">.md</option>
-                    <option value=".json">.json</option>
-                    <option value=".csv">.csv</option>
-                    <option value=".py">.py</option>
-                    <option value=".log">.log</option>
-                  </select>
-                </div>
-                <div class="row gap-sm">
-                  <button id="btn-inject-text" class="btn btn-primary flex-1" type="button">
-                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
-                      <path d="m22 2-7 20-4-9-9-4Z" />
-                      <path d="M22 2 11 13" />
-                    </svg>
-                    <span>转为文件并注入对话</span>
-                  </button>
-                  <button
-                    id="btn-download-text"
-                    class="btn btn-secondary btn-icon"
-                    type="button"
-                    title="导出到本地下载"
-                    aria-label="导出到本地下载"
-                  >
-                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
-                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                      <polyline points="7 10 12 15 17 10" />
-                      <line x1="12" x2="12" y1="15" y2="3" />
-                    </svg>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <!-- Tab 3: macOS System Settings Grouped Preferences -->
+          <!-- Tab 2: macOS System Settings Grouped Preferences -->
           <section id="panel-settings" class="tab-panel">
             <div class="section-block">
               <div class="group-header">
@@ -403,13 +370,6 @@
                 <span class="group-label">还原与投递通道</span>
               </div>
               <div class="card group-list">
-                <div class="group-row group-row-stack">
-                  <label class="row-title" for="set-restore-mode">默认还原注入模式</label>
-                  <select id="set-restore-mode" class="select">
-                    <option value="zip">完整目录树 .zip（100% 保留原始层级与全部文件）</option>
-                    <option value="hybrid_md">代码 .md + 图片/PDF 独立附件（多模态看图推荐）</option>
-                  </select>
-                </div>
                 <div class="group-row group-row-stack">
                   <label class="row-title" for="set-upload-mode">内存文件注入通道</label>
                   <select id="set-upload-mode" class="select">
