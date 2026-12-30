@@ -34,11 +34,86 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
 
     private val patterns = mutableListOf<GitIgnoreRule>()
 
-    data class GitIgnoreRule(
-        val regex: Regex,
+    private data class GitIgnoreRule(
+        val matcher: GlobMatcher,
         val isDirectoryOnly: Boolean,
         val isNegation: Boolean
     )
+
+    private class GlobMatcher(
+        private val ops: ByteArray,
+        private val chars: CharArray,
+        private val anchored: Boolean
+    ) {
+        fun matches(path: String, requireTrailingSlash: Boolean): Boolean {
+            val acceptState = ops.size
+            var current = BooleanArray(acceptState + 1)
+            var next = BooleanArray(acceptState + 1)
+
+            current[0] = true
+            applyEpsilonClosure(current)
+
+            val len = path.length
+            for (i in 0 until len) {
+                val c = path[i]
+                if (c == '/' && current[acceptState]) {
+                    return true
+                }
+
+                next.fill(false)
+                for (s in 0 until acceptState) {
+                    if (!current[s]) continue
+                    when (ops[s]) {
+                        OP_LITERAL -> if (c == chars[s]) next[s + 1] = true
+                        OP_QUESTION -> if (c != '/') next[s + 1] = true
+                        OP_SINGLE_STAR -> if (c != '/') next[s] = true
+                        OP_DOUBLE_STAR -> next[s] = true
+                        OP_ANY_UNTIL_SLASH -> {
+                            next[s] = true
+                            if (c == '/') next[s + 1] = true
+                        }
+                    }
+                }
+
+                if (!anchored && c == '/') {
+                    next[0] = true
+                }
+
+                applyEpsilonClosure(next)
+
+                if (anchored) {
+                    var anyActive = false
+                    for (s in 0..acceptState) {
+                        if (next[s]) {
+                            anyActive = true
+                            break
+                        }
+                    }
+                    if (!anyActive) return false
+                }
+
+                val tmp = current
+                current = next
+                next = tmp
+            }
+
+            return !requireTrailingSlash && current[acceptState]
+        }
+
+        private fun applyEpsilonClosure(states: BooleanArray) {
+            val acceptState = ops.size
+            for (s in 0 until acceptState) {
+                if (!states[s]) continue
+                when (ops[s]) {
+                    OP_SINGLE_STAR, OP_DOUBLE_STAR -> states[s + 1] = true
+                    OP_SKIP_OR_ENTER -> {
+                        states[s + 1] = true
+                        states[s + 2] = true
+                    }
+                }
+            }
+        }
+    }
 
     init {
         if (includeDefaults) {
@@ -51,12 +126,21 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     fun loadGitIgnore(file: File): Boolean {
         if (!file.exists() || !file.isFile) return false
         var loadedAny = false
+        var linesRead = 0
+        var rulesLoaded = 0
         try {
-            file.forEachLine { rawLine ->
-                val line = rawLine.trimStart('\uFEFF').trim()
-                if (line.isNotEmpty() && !line.startsWith("#")) {
-                    addRule(line)
-                    loadedAny = true
+            file.bufferedReader().use { reader ->
+                while (linesRead < MAX_LINES_PER_FILE && rulesLoaded < MAX_RULES_PER_FILE) {
+                    val rawLine = reader.readLine() ?: break
+                    linesRead++
+                    if (rawLine.length > MAX_LINE_LENGTH) continue
+                    val line = rawLine.trimStart('\uFEFF').trim()
+                    if (line.isNotEmpty() && !line.startsWith("#")) {
+                        if (addRule(line)) {
+                            rulesLoaded++
+                            loadedAny = true
+                        }
+                    }
                 }
             }
         } catch (_: IOException) {
@@ -65,7 +149,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         return loadedAny
     }
 
-    private fun addRule(rawRule: String) {
+    private fun addRule(rawRule: String): Boolean {
+        if (rawRule.length > MAX_LINE_LENGTH) return false
         var pattern = rawRule.replace('\\', '/')
         val isNegation = pattern.startsWith("!")
         if (isNegation) {
@@ -75,27 +160,23 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         if (isDirectoryOnly) {
             pattern = pattern.removeSuffix("/")
         }
-        if (pattern.isEmpty()) return
+        if (pattern.isEmpty() || pattern.length > MAX_PATTERN_LENGTH) return false
 
-        val regexStr = wildcardToRegex(pattern)
-        try {
-            patterns.add(GitIgnoreRule(Regex(regexStr), isDirectoryOnly, isNegation))
-        } catch (_: Exception) {
-        }
+        val matcher = compileGlob(pattern) ?: return false
+        patterns.add(GitIgnoreRule(matcher, isDirectoryOnly, isNegation))
+        return true
     }
 
-    private fun wildcardToRegex(pattern: String): String {
-        val sb = StringBuilder()
+    private fun compileGlob(pattern: String): GlobMatcher? {
         val startsWithSlash = pattern.startsWith("/")
         val cleanPattern = if (startsWithSlash) pattern.substring(1) else pattern
+        if (cleanPattern.isEmpty()) return null
         val hasInternalSlash = cleanPattern.contains('/')
-
         // gitignore 规范：含斜杠（除尾部斜杠外）的模式锚定在当前 .gitignore 所在目录根
-        if (startsWithSlash || hasInternalSlash) {
-            sb.append("^")
-        } else {
-            sb.append("(^|/)")
-        }
+        val anchored = startsWithSlash || hasInternalSlash
+
+        val tokenOps = ArrayList<Byte>(cleanPattern.length)
+        val tokenChars = ArrayList<Char>(cleanPattern.length)
 
         var i = 0
         while (i < cleanPattern.length) {
@@ -104,27 +185,84 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
                 '*' -> {
                     if (i + 1 < cleanPattern.length && cleanPattern[i + 1] == '*') {
                         if (i + 2 < cleanPattern.length && cleanPattern[i + 2] == '/') {
-                            // **/ 同时匹配根目录（零层目录）与任意深层目录
-                            sb.append("(?:.*/)?")
+                            // **/ 同时匹配根目录（零层目录）与任意深层目录；折叠连续 **/ 或 ** 后的 **/
+                            val prev = tokenOps.lastOrNull()
+                            if (prev != TOKEN_DOUBLE_STAR_SLASH && prev != OP_DOUBLE_STAR) {
+                                tokenOps.add(TOKEN_DOUBLE_STAR_SLASH)
+                                tokenChars.add('\u0000')
+                            }
                             i += 2
                         } else {
-                            sb.append(".*")
+                            val prev = tokenOps.lastOrNull()
+                            when (prev) {
+                                OP_DOUBLE_STAR -> {}
+                                OP_SINGLE_STAR, TOKEN_DOUBLE_STAR_SLASH -> {
+                                    tokenOps[tokenOps.lastIndex] = OP_DOUBLE_STAR
+                                    tokenChars[tokenChars.lastIndex] = '\u0000'
+                                }
+                                else -> {
+                                    tokenOps.add(OP_DOUBLE_STAR)
+                                    tokenChars.add('\u0000')
+                                }
+                            }
                             i++
                         }
                     } else {
-                        sb.append("[^/]*")
+                        val prev = tokenOps.lastOrNull()
+                        if (prev != OP_SINGLE_STAR && prev != OP_DOUBLE_STAR) {
+                            tokenOps.add(OP_SINGLE_STAR)
+                            tokenChars.add('\u0000')
+                        }
                     }
                 }
-                '?' -> sb.append("[^/]")
-                '.', '(', ')', '+', '|', '^', '$', '@', '%', '{', '}', '[', ']', '\\' -> {
-                    sb.append('\\').append(c)
+                '?' -> {
+                    tokenOps.add(OP_QUESTION)
+                    tokenChars.add('\u0000')
                 }
-                else -> sb.append(c)
+                else -> {
+                    tokenOps.add(OP_LITERAL)
+                    tokenChars.add(c)
+                }
             }
             i++
         }
-        sb.append("($|/)")
-        return sb.toString()
+
+        var wildcardCount = 0
+        var stateCount = 0
+        for (op in tokenOps) {
+            when (op) {
+                TOKEN_DOUBLE_STAR_SLASH -> {
+                    wildcardCount++
+                    stateCount += 2
+                }
+                OP_SINGLE_STAR, OP_DOUBLE_STAR, OP_QUESTION -> {
+                    wildcardCount++
+                    stateCount++
+                }
+                else -> stateCount++
+            }
+        }
+        if (wildcardCount > MAX_WILDCARDS_PER_PATTERN) return null
+
+        val ops = ByteArray(stateCount)
+        val chars = CharArray(stateCount)
+        var s = 0
+        for (idx in tokenOps.indices) {
+            val op = tokenOps[idx]
+            if (op == TOKEN_DOUBLE_STAR_SLASH) {
+                ops[s] = OP_SKIP_OR_ENTER
+                chars[s] = '\u0000'
+                ops[s + 1] = OP_ANY_UNTIL_SLASH
+                chars[s + 1] = '\u0000'
+                s += 2
+            } else {
+                ops[s] = op
+                chars[s] = tokenChars[idx]
+                s++
+            }
+        }
+
+        return GlobMatcher(ops, chars, anchored)
     }
 
     fun evaluatePath(relativePath: String, isDirectory: Boolean, initialIgnored: Boolean = false): Boolean {
@@ -135,15 +273,8 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
         }
         var ignored = initialIgnored
         for (rule in patterns) {
-            if (rule.isDirectoryOnly && !isDirectory) {
-                // 目录规则（如 build/）同样忽略其内部文件（如 build/a.js），但不忽略同名普通文件（如 build）
-                val match = rule.regex.find(normalized)
-                if (match != null && match.value.endsWith("/")) {
-                    ignored = !rule.isNegation
-                }
-                continue
-            }
-            if (rule.regex.containsMatchIn(normalized)) {
+            // 目录规则（如 build/）同样忽略其内部文件（如 build/a.js），但不忽略同名普通文件（如 build）
+            if (rule.matcher.matches(normalized, requireTrailingSlash = rule.isDirectoryOnly && !isDirectory)) {
                 ignored = !rule.isNegation
             }
         }
@@ -172,6 +303,20 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
     }
 
     companion object {
+        private const val OP_LITERAL: Byte = 0
+        private const val OP_QUESTION: Byte = 1
+        private const val OP_SINGLE_STAR: Byte = 2
+        private const val OP_DOUBLE_STAR: Byte = 3
+        private const val OP_SKIP_OR_ENTER: Byte = 4
+        private const val OP_ANY_UNTIL_SLASH: Byte = 5
+        private const val TOKEN_DOUBLE_STAR_SLASH: Byte = 6
+
+        internal const val MAX_LINE_LENGTH = 4096
+        internal const val MAX_PATTERN_LENGTH = 1024
+        internal const val MAX_WILDCARDS_PER_PATTERN = 128
+        internal const val MAX_RULES_PER_FILE = 2000
+        internal const val MAX_LINES_PER_FILE = 10_000
+
         private fun isProjectExcluded(file: VirtualFile, project: Project?): Boolean {
             if (ApplicationManager.getApplication() == null || project == null || project.isDisposed) {
                 return false
