@@ -512,6 +512,7 @@ where
                             "rawSize": meta.raw_size,
                             "fileCount": meta.file_count,
                             "mediaCount": meta.media_count,
+                            "estimatedTokens": meta.estimated_tokens,
                             "pinned": meta.pinned,
                             "createdAt": meta.created_at,
                             "updatedAt": meta.updated_at,
@@ -1097,6 +1098,7 @@ mod tests {
             thumb_png: None,
             manifest: Vec::new(),
             unchecked_paths: Vec::new(),
+            estimated_tokens: 0,
         };
         LoadedRelayItem { meta, raw_bytes }
     }

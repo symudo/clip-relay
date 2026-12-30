@@ -15,11 +15,14 @@ pub enum FlatTreeRowKind {
         collapsed: bool,
         checked_count: usize,
         total_count: usize,
+        checked_tokens: usize,
+        total_tokens: usize,
         check_state: CheckState,
     },
     File {
         full_path: String,
         size: usize,
+        estimated_tokens: usize,
         checked: bool,
         is_binary: bool,
         is_media: bool,
@@ -41,27 +44,37 @@ struct DirNode<'a> {
     files: Vec<(String, &'a ArchiveEntryMeta)>,
     checked_count: usize,
     total_count: usize,
+    checked_tokens: usize,
+    total_tokens: usize,
 }
 
 impl<'a> DirNode<'a> {
-    /// Single bottom-up O(N) pass to compute checked/total counts for every directory.
-    fn compute_counts(&mut self, unchecked: &HashSet<&str>) -> (usize, usize) {
+    /// Single bottom-up O(N) pass to compute checked/total counts and token totals for every directory.
+    fn compute_counts(&mut self, unchecked: &HashSet<&str>) -> (usize, usize, usize, usize) {
         let mut checked = 0usize;
         let mut total = 0usize;
+        let mut checked_tokens = 0usize;
+        let mut total_tokens = 0usize;
         for (_, meta) in &self.files {
             total += 1;
+            total_tokens = total_tokens.saturating_add(meta.estimated_tokens);
             if !unchecked.contains(meta.path.as_str()) {
                 checked += 1;
+                checked_tokens = checked_tokens.saturating_add(meta.estimated_tokens);
             }
         }
         for sub in self.dirs.values_mut() {
-            let (sc, st) = sub.compute_counts(unchecked);
+            let (sc, st, sct, stt) = sub.compute_counts(unchecked);
             checked += sc;
             total += st;
+            checked_tokens = checked_tokens.saturating_add(sct);
+            total_tokens = total_tokens.saturating_add(stt);
         }
         self.checked_count = checked;
         self.total_count = total;
-        (checked, total)
+        self.checked_tokens = checked_tokens;
+        self.total_tokens = total_tokens;
+        (checked, total, checked_tokens, total_tokens)
     }
 
     fn flatten(
@@ -90,6 +103,8 @@ impl<'a> DirNode<'a> {
                     collapsed,
                     checked_count,
                     total_count,
+                    checked_tokens: dir_node.checked_tokens,
+                    total_tokens: dir_node.total_tokens,
                     check_state,
                 },
             });
@@ -107,6 +122,7 @@ impl<'a> DirNode<'a> {
                 kind: FlatTreeRowKind::File {
                     full_path: meta.path.clone(),
                     size: meta.size,
+                    estimated_tokens: meta.estimated_tokens,
                     checked: !unchecked.contains(meta.path.as_str()),
                     is_binary: meta.is_binary,
                     is_media: meta.is_media,
@@ -153,6 +169,8 @@ pub fn build_flat_tree_rows(
                     files: Vec::new(),
                     checked_count: 0,
                     total_count: 0,
+                    checked_tokens: 0,
+                    total_tokens: 0,
                 });
         }
         let file_name = parts.last().copied().unwrap_or(entry.path.as_str()).to_string();
@@ -180,7 +198,7 @@ pub fn collect_all_dir_paths(manifest: &[ArchiveEntryMeta]) -> HashSet<String> {
 mod tests {
     use super::*;
 
-    fn meta(path: &str, sensitive: bool) -> ArchiveEntryMeta {
+    fn meta(path: &str, sensitive: bool, tokens: usize) -> ArchiveEntryMeta {
         ArchiveEntryMeta {
             path: path.to_string(),
             size: 120,
@@ -189,16 +207,17 @@ mod tests {
             is_sensitive: sensitive,
             mime: "text/plain".to_string(),
             language: "ts".to_string(),
+            estimated_tokens: tokens,
         }
     }
 
     #[test]
     fn computes_tri_state_dir_checks_collapse_and_filter() {
         let manifest = vec![
-            meta("src/a.ts", false),
-            meta("src/b.ts", false),
-            meta("src/.env", true),
-            meta("README.md", false),
+            meta("src/a.ts", false, 150),
+            meta("src/b.ts", false, 250),
+            meta("src/.env", true, 40),
+            meta("README.md", false, 80),
         ];
         let unchecked = vec!["src/.env".to_string()];
         let mut collapsed = HashSet::new();
@@ -210,12 +229,31 @@ mod tests {
                 full_path,
                 checked_count,
                 total_count,
+                checked_tokens,
+                total_tokens,
                 check_state,
                 ..
             } => {
                 assert_eq!(full_path, "src");
                 assert_eq!((*checked_count, *total_count), (2, 3));
+                assert_eq!((*checked_tokens, *total_tokens), (400, 440));
                 assert_eq!(*check_state, CheckState::Mixed);
+            }
+            _ => panic!("expected dir first"),
+        }
+
+        // Unchecking src/b.ts updates directory checked_tokens immediately
+        let unchecked2 = vec!["src/.env".to_string(), "src/b.ts".to_string()];
+        let rows2 = build_flat_tree_rows(&manifest, &unchecked2, &collapsed, "");
+        match &rows2[0].kind {
+            FlatTreeRowKind::Dir {
+                checked_count,
+                checked_tokens,
+                total_tokens,
+                ..
+            } => {
+                assert_eq!(*checked_count, 1);
+                assert_eq!((*checked_tokens, *total_tokens), (150, 440));
             }
             _ => panic!("expected dir first"),
         }
@@ -230,5 +268,11 @@ mod tests {
         let rows_filtered = build_flat_tree_rows(&manifest, &unchecked, &collapsed, "a.ts");
         assert_eq!(rows_filtered.len(), 2);
         assert_eq!(rows_filtered[1].name, "a.ts");
+        match &rows_filtered[1].kind {
+            FlatTreeRowKind::File {
+                estimated_tokens, ..
+            } => assert_eq!(*estimated_tokens, 150),
+            _ => panic!("expected file row"),
+        }
     }
 }

@@ -53,6 +53,8 @@ pub struct RelayItemMeta {
     pub raw_size: usize,
     pub file_count: usize,
     pub media_count: usize,
+    #[serde(default)]
+    pub estimated_tokens: usize,
     pub pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -72,6 +74,8 @@ pub struct RelayItemSummary {
     pub raw_size: usize,
     pub file_count: usize,
     pub media_count: usize,
+    #[serde(default)]
+    pub estimated_tokens: usize,
     pub pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -89,6 +93,7 @@ impl From<RelayItemMeta> for RelayItemSummary {
             raw_size: m.raw_size,
             file_count: m.file_count,
             media_count: m.media_count,
+            estimated_tokens: m.estimated_tokens,
             pinned: m.pinned,
             created_at: m.created_at,
             updated_at: m.updated_at,
@@ -108,6 +113,7 @@ impl From<&RelayItemMeta> for RelayItemSummary {
             raw_size: m.raw_size,
             file_count: m.file_count,
             media_count: m.media_count,
+            estimated_tokens: m.estimated_tokens,
             pinned: m.pinned,
             created_at: m.created_at,
             updated_at: m.updated_at,
@@ -241,6 +247,7 @@ pub struct NewItemInput {
     pub raw_bytes: Vec<u8>,
     pub file_count: usize,
     pub media_count: usize,
+    pub estimated_tokens: usize,
     pub preview_text: String,
     pub thumb_png: Option<Vec<u8>>,
     pub manifest: Vec<ArchiveEntryMeta>,
@@ -266,6 +273,23 @@ pub fn default_db_path() -> PathBuf {
 pub struct RelayDb {
     conn: Connection,
     path: PathBuf,
+    has_estimated_tokens_col: bool,
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| format!("Inspect table_info({table}) failed: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("Query table_info({table}) failed: {e}"))?;
+    for r in rows {
+        if r.map_err(|e| format!("Read table_info({table}) row failed: {e}"))? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl RelayDb {
@@ -312,7 +336,8 @@ impl RelayDb {
                 thumb_png BLOB,
                 blob_sha256 TEXT NOT NULL,
                 manifest_json TEXT NOT NULL DEFAULT '[]',
-                unchecked_json TEXT NOT NULL DEFAULT '[]'
+                unchecked_json TEXT NOT NULL DEFAULT '[]',
+                estimated_tokens INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS idx_items_order ON items(pinned DESC, updated_at DESC);
@@ -332,9 +357,18 @@ impl RelayDb {
         )
         .map_err(|e| format!("Failed initializing SQLite schema: {e}"))?;
 
+        if !table_has_column(&conn, "items", "estimated_tokens")? {
+            conn.execute(
+                "ALTER TABLE items ADD COLUMN estimated_tokens INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating items.estimated_tokens column: {e}"))?;
+        }
+
         let mut db = Self {
             conn,
             path: path_buf,
+            has_estimated_tokens_col: true,
         };
         db.backfill_fts_text_items()?;
         Ok(db)
@@ -455,9 +489,12 @@ impl RelayDb {
             ));
         }
 
+        let has_estimated_tokens_col = table_has_column(&conn, "items", "estimated_tokens")?;
+
         Ok(Self {
             conn,
             path: path_buf,
+            has_estimated_tokens_col,
         })
     }
 
@@ -580,8 +617,11 @@ impl RelayDb {
 
         let item_id = if let Some(eid) = existing_id {
             tx.execute(
-                "UPDATE items SET updated_at = ?1 WHERE id = ?2",
-                params![now, &eid],
+                "UPDATE items
+                 SET updated_at = ?1,
+                     estimated_tokens = CASE WHEN estimated_tokens = 0 THEN ?2 ELSE estimated_tokens END
+                 WHERE id = ?3",
+                params![now, input.estimated_tokens as i64, &eid],
             )
             .map_err(|e| format!("Bump existing item failed: {e}"))?;
             if input.kind == ItemKind::Text {
@@ -617,8 +657,8 @@ impl RelayDb {
                 "INSERT INTO items(
                     id, kind, title, mime, raw_size, file_count, media_count,
                     pinned, created_at, updated_at, preview_text, thumb_png,
-                    blob_sha256, manifest_json, unchecked_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    blob_sha256, manifest_json, unchecked_json, estimated_tokens
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     &id,
                     input.kind.as_str(),
@@ -634,6 +674,7 @@ impl RelayDb {
                     &sha256,
                     &manifest_json,
                     &unchecked_json,
+                    input.estimated_tokens as i64,
                 ],
             )
             .map_err(|e| format!("Insert item failed: {e}"))?;
@@ -657,30 +698,42 @@ impl RelayDb {
     }
 
     pub fn get_item_meta(&self, id: &str) -> Result<Option<RelayItemMeta>, String> {
+        let sql = if self.has_estimated_tokens_col {
+            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
+                    pinned, created_at, updated_at, preview_text, thumb_png,
+                    blob_sha256, manifest_json, unchecked_json, estimated_tokens
+             FROM items WHERE id = ?1"
+        } else {
+            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
+                    pinned, created_at, updated_at, preview_text, thumb_png,
+                    blob_sha256, manifest_json, unchecked_json, 0 AS estimated_tokens
+             FROM items WHERE id = ?1"
+        };
         let row = self
             .conn
-            .query_row(
-                "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                        pinned, created_at, updated_at, preview_text, thumb_png,
-                        blob_sha256, manifest_json, unchecked_json
-                 FROM items WHERE id = ?1",
-                params![id],
-                Self::map_meta_row,
-            )
+            .query_row(sql, params![id], Self::map_meta_row)
             .optional()
             .map_err(|e| format!("Query item meta failed: {e}"))?;
         Ok(row)
     }
 
     pub fn list_item_summaries(&self) -> Result<Vec<RelayItemSummary>, String> {
+        let sql = if self.has_estimated_tokens_col {
+            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
+                    pinned, created_at, updated_at, preview_text, blob_sha256,
+                    estimated_tokens
+             FROM items
+             ORDER BY pinned DESC, updated_at DESC"
+        } else {
+            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
+                    pinned, created_at, updated_at, preview_text, blob_sha256,
+                    0 AS estimated_tokens
+             FROM items
+             ORDER BY pinned DESC, updated_at DESC"
+        };
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                        pinned, created_at, updated_at, preview_text, blob_sha256
-                 FROM items
-                 ORDER BY pinned DESC, updated_at DESC",
-            )
+            .prepare(sql)
             .map_err(|e| format!("Prepare list_item_summaries failed: {e}"))?;
 
         let rows = stmt
@@ -906,6 +959,7 @@ impl RelayDb {
             raw_size: row.get::<_, i64>(4)?.max(0) as usize,
             file_count: row.get::<_, i64>(5)?.max(0) as usize,
             media_count: row.get::<_, i64>(6)?.max(0) as usize,
+            estimated_tokens: row.get::<_, i64>(12)?.max(0) as usize,
             pinned: row.get::<_, i64>(7)? != 0,
             created_at: row.get(8)?,
             updated_at: row.get(9)?,
@@ -915,15 +969,22 @@ impl RelayDb {
     }
 
     pub fn list_items(&self) -> Result<Vec<RelayItemMeta>, String> {
+        let sql = if self.has_estimated_tokens_col {
+            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
+                    pinned, created_at, updated_at, preview_text, thumb_png,
+                    blob_sha256, manifest_json, unchecked_json, estimated_tokens
+             FROM items
+             ORDER BY pinned DESC, updated_at DESC"
+        } else {
+            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
+                    pinned, created_at, updated_at, preview_text, thumb_png,
+                    blob_sha256, manifest_json, unchecked_json, 0 AS estimated_tokens
+             FROM items
+             ORDER BY pinned DESC, updated_at DESC"
+        };
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                        pinned, created_at, updated_at, preview_text, thumb_png,
-                        blob_sha256, manifest_json, unchecked_json
-                 FROM items
-                 ORDER BY pinned DESC, updated_at DESC",
-            )
+            .prepare(sql)
             .map_err(|e| format!("Prepare list_items failed: {e}"))?;
 
         let rows = stmt
@@ -949,6 +1010,7 @@ impl RelayDb {
             raw_size: row.get::<_, i64>(4)?.max(0) as usize,
             file_count: row.get::<_, i64>(5)?.max(0) as usize,
             media_count: row.get::<_, i64>(6)?.max(0) as usize,
+            estimated_tokens: row.get::<_, i64>(15)?.max(0) as usize,
             pinned: row.get::<_, i64>(7)? != 0,
             created_at: row.get(8)?,
             updated_at: row.get(9)?,

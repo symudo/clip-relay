@@ -13,6 +13,7 @@ import {
 } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
 import { buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
+import { estimateEntryTokens, estimateTokens, formatTokens } from '../../../protocol/ts/tokenEstimator'
 import {
   type ExtractedZipFile,
   inferLanguageFromPath,
@@ -68,6 +69,7 @@ interface WorkbenchItem {
   language: string
   textContent?: string
   snippetCount: number
+  estimatedTokens: number
 }
 
 const DEMO_ITEMS: WorkbenchItem[] = [
@@ -81,7 +83,8 @@ const DEMO_ITEMS: WorkbenchItem[] = [
     mimeType: 'text/typescript',
     language: 'typescript',
     textContent: 'export function boot() {\n  console.log("ClipRelay ready")\n}\n',
-    snippetCount: 1
+    snippetCount: 1,
+    estimatedTokens: estimateTokens('export function boot() {\n  console.log("ClipRelay ready")\n}\n')
   },
   {
     id: 'demo-2',
@@ -92,7 +95,8 @@ const DEMO_ITEMS: WorkbenchItem[] = [
     isSensitive: false,
     mimeType: 'image/png',
     language: 'png',
-    snippetCount: 1
+    snippetCount: 1,
+    estimatedTokens: 0
   },
   {
     id: 'demo-3',
@@ -103,7 +107,8 @@ const DEMO_ITEMS: WorkbenchItem[] = [
     isSensitive: false,
     mimeType: 'application/pdf',
     language: 'pdf',
-    snippetCount: 1
+    snippetCount: 1,
+    estimatedTokens: 0
   },
   {
     id: 'demo-4',
@@ -115,7 +120,8 @@ const DEMO_ITEMS: WorkbenchItem[] = [
     mimeType: 'text/plain',
     language: 'dotenv',
     textContent: 'SECRET_KEY=demo\n',
-    snippetCount: 1
+    snippetCount: 1,
+    estimatedTokens: estimateTokens('SECRET_KEY=demo\n')
   }
 ]
 
@@ -278,7 +284,8 @@ async function loadZipBytesIntoWorkbench(zipBytes: Uint8Array, name: string): Pr
     mimeType: f.mimeType,
     language: f.language,
     textContent: f.textContent,
-    snippetCount: 1
+    snippetCount: 1,
+    estimatedTokens: estimateEntryTokens(f.textContent, f.isBinary, f.isMedia)
   }))
 
   const wasEmpty = items.length === 0
@@ -417,7 +424,8 @@ function importBlockClipText(rawText: string): number {
     mimeType: 'text/plain',
     language: m.language,
     textContent: m.content,
-    snippetCount: m.snippetCount
+    snippetCount: m.snippetCount,
+    estimatedTokens: estimateEntryTokens(m.content, m.isBinary, m.isBinary)
   }))
   lastArchiveSource = null
   mergeIntoWorkbench(incoming)
@@ -444,7 +452,8 @@ function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
       mimeType: inferMimeFromPath(fileName),
       language: inferLanguageFromPath(fileName),
       textContent: rawText,
-      snippetCount: 1
+      snippetCount: 1,
+      estimatedTokens: estimateTokens(rawText)
     }
   ])
   $<HTMLTextAreaElement>('bc-paste-input').value = ''
@@ -670,10 +679,12 @@ function createLucideTile(item: WorkbenchItem): HTMLSpanElement {
 function syncWorkbenchSummary(): void {
   const checked = items.filter((i) => !uncheckedIds.has(i.id))
   const totalBytes = checked.reduce((sum, i) => sum + i.bytes.byteLength, 0)
+  const totalTokens = checked.reduce((sum, i) => sum + i.estimatedTokens, 0)
+  const hasAnyTokens = totalTokens > 0 || items.some((i) => i.estimatedTokens > 0)
   const mediaCount = checked.filter((i) => i.isMedia).length
 
   $('pack-count-label').textContent =
-    `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` · 含 ${mediaCount} 媒体` : ''} · ${formatBytes(totalBytes)}`
+    `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` · 含 ${mediaCount} 媒体` : ''} · ${formatBytes(totalBytes)}${hasAnyTokens ? ` · ${formatTokens(totalTokens)}` : ''}`
 
   const sensitiveChecked = checked.filter((it) => it.isSensitive)
   const banner = $('sensitive-banner')
@@ -766,6 +777,7 @@ function renderFileList(): void {
     addTag(item.isBinary ? item.mimeType : item.language)
     if (item.snippetCount > 1) addTag(`${item.snippetCount} 切片`)
     addTag(formatBytes(item.bytes.byteLength))
+    if (item.estimatedTokens > 0) addTag(formatTokens(item.estimatedTokens))
     if (item.isSensitive) addTag('敏感', 'sensitive-tag')
 
     meta.append(pathEl, sub)
@@ -1275,7 +1287,11 @@ function renderLocalLibraryList(emptyHint?: string): void {
 
     const meta = document.createElement('div')
     meta.className = 'lib-item-meta tabular'
-    meta.textContent = `${libKindLabel(item.kind)} · ${formatBytes(item.raw_size)} · ${item.file_count} 文件`
+    const tokenPart =
+      typeof item.estimated_tokens === 'number' && item.estimated_tokens > 0
+        ? ` · ${formatTokens(item.estimated_tokens)}`
+        : ''
+    meta.textContent = `${libKindLabel(item.kind)} · ${formatBytes(item.raw_size)} · ${item.file_count} 文件${tokenPart}`
 
     textBox.appendChild(title)
     textBox.appendChild(meta)
