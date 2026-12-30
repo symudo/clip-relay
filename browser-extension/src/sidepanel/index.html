@@ -200,6 +200,7 @@
                     <span id="text-stats" class="muted tabular">0 字符 · 0 B</span>
                   </div>
                   <div class="row gap-sm">
+                    <label class="sr-only" for="text-custom-name">文件名（支持仅填 .md 改后缀）</label>
                     <input
                       id="text-custom-name"
                       class="input flex-1"
@@ -382,6 +383,7 @@
                   <div id="lib-tech-details-body" class="tech-details-body">暂无连接诊断信息</div>
                 </details>
                 <div class="row gap-sm">
+                  <label class="sr-only" for="lib-search-input">搜索本地资料库标题、正文或文件名</label>
                   <input
                     id="lib-search-input"
                     class="input flex-1"
@@ -576,7 +578,14 @@
         </main>
       </div>
 
-      <section id="status-recovery-bar" class="status-recovery-bar hidden" aria-label="注入失败恢复操作">
+      <section
+        id="status-recovery-bar"
+        class="status-recovery-bar hidden"
+        role="alert"
+        aria-live="assertive"
+        aria-atomic="true"
+        aria-label="注入失败恢复操作"
+      >
         <span id="status-recovery-label" class="status-recovery-label">注入失败，可重试或下载本地手动上传</span>
         <div class="status-recovery-actions">
           <button id="btn-recovery-retry" type="button" class="btn btn-primary btn-sm">重试</button>

@@ -81,12 +81,18 @@ export const OVERLAY_CSS = `
   border-color: #0052ad;
 }
 .bc-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   background: transparent;
   border: none;
   border-radius: 6px;
   color: rgba(245, 245, 247, 0.8);
   cursor: pointer;
   font-size: 14px;
+  line-height: 1;
   padding: 2px 6px;
 }
 .bc-close:hover { color: #ffffff; }
@@ -94,6 +100,14 @@ export const OVERLAY_CSS = `
 .bc-close:focus-visible {
   outline: 2px solid #ffffff;
   outline-offset: 2px;
+}
+@media (forced-colors: active) {
+  .bc-toast,
+  .bc-pill,
+  .bc-btn,
+  .bc-close {
+    border: 1px solid CanvasText;
+  }
 }
 `
 
@@ -273,11 +287,25 @@ export class LazyOverlay {
       prevDismiss()
     }
 
+    const isError = kind === 'error'
+    const role = isError ? 'alert' : 'status'
+    const ariaLive = isError ? 'assertive' : 'polite'
+
+    if (this.toastEl && (this.toastEl.getAttribute('data-kind') === 'error') !== isError) {
+      this.toastEl.remove()
+      this.toastEl = null
+      this.toastTextEl = null
+      this.toastActionBtns = []
+      this.toastCloseBtn = null
+      this.toastTimer.hovered = false
+      this.toastTimer.focused = false
+    }
+
     if (!this.toastEl || !this.toastTextEl) {
       const box = el('div', {
         class: 'bc-toast',
-        role: 'status',
-        'aria-live': 'polite',
+        role,
+        'aria-live': ariaLive,
         'aria-atomic': 'true',
         'data-kind': kind
       })
@@ -290,6 +318,8 @@ export class LazyOverlay {
       textSpan.textContent = message
     } else {
       this.toastEl.setAttribute('data-kind', kind)
+      this.toastEl.setAttribute('role', role)
+      this.toastEl.setAttribute('aria-live', ariaLive)
       this.toastTextEl.textContent = message
       let removedControl = false
       for (const btn of this.toastActionBtns) {

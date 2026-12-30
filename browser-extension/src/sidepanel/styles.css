@@ -1167,6 +1167,11 @@ button:focus-visible {
 }
 
 .recovery-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   border: none;
   background: transparent;
   color: var(--muted);
