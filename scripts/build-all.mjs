@@ -100,6 +100,7 @@ async function buildTests() {
     path.join(rootDir, 'test', 'protocol-and-crosslang.test.ts'),
     path.join(rootDir, 'test', 'site-adapters.test.ts'),
     path.join(rootDir, 'test', 'browserApi.test.ts'),
+    path.join(rootDir, 'test', 'overlay.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'formatter.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'clipStackStore.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'ignoreUtils.test.ts'),
