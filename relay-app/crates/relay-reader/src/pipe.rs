@@ -100,6 +100,7 @@ pub enum PipeServerEvent {
 }
 
 struct ClientSlot {
+    #[cfg_attr(not(windows), allow(dead_code))]
     id: u64,
     tx: Sender<String>,
 }
@@ -108,10 +109,21 @@ pub struct PipeServer {
     clients: Arc<Mutex<Vec<ClientSlot>>>,
     connected_count: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shutdown_event: Option<Arc<win_overlapped::WinEvent>>,
+    #[cfg(windows)]
+    server_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PipeServer {
     pub fn start<F>(on_event: F) -> Self
+    where
+        F: Fn(PipeServerEvent) + Send + Sync + 'static,
+    {
+        Self::start_with_pipe_name(None, on_event)
+    }
+
+    fn start_with_pipe_name<F>(pipe_name_override: Option<String>, on_event: F) -> Self
     where
         F: Fn(PipeServerEvent) + Send + Sync + 'static,
     {
@@ -121,27 +133,46 @@ impl PipeServer {
         let callback = Arc::new(on_event);
 
         #[cfg(windows)]
-        {
-            let clients_bg = Arc::clone(&clients);
-            let count_bg = Arc::clone(&connected_count);
-            let stop_bg = Arc::clone(&shutdown);
-            let cb_bg = Arc::clone(&callback);
-            let _ = std::thread::Builder::new()
-                .name("clip-relay-reader-pipe-server".to_string())
-                .spawn(move || {
-                    win_server::run_server_loop(clients_bg, count_bg, stop_bg, cb_bg);
-                });
-        }
+        let (shutdown_event, server_thread) = {
+            if let Ok(ev) = win_overlapped::WinEvent::new_manual_reset() {
+                let shutdown_ev = Arc::new(ev);
+                let clients_bg = Arc::clone(&clients);
+                let count_bg = Arc::clone(&connected_count);
+                let stop_bg = Arc::clone(&shutdown);
+                let stop_ev_bg = Arc::clone(&shutdown_ev);
+                let cb_bg = Arc::clone(&callback);
+                let handle = std::thread::Builder::new()
+                    .name("clip-relay-reader-pipe-server".to_string())
+                    .spawn(move || {
+                        win_server::run_server_loop(
+                            pipe_name_override,
+                            clients_bg,
+                            count_bg,
+                            stop_bg,
+                            stop_ev_bg,
+                            cb_bg,
+                        );
+                    })
+                    .ok();
+                (Some(shutdown_ev), handle)
+            } else {
+                (None, None)
+            }
+        };
 
         #[cfg(not(windows))]
         {
-            let _ = &callback;
+            let _ = (&pipe_name_override, &callback);
         }
 
         Self {
             clients,
             connected_count,
             shutdown,
+            #[cfg(windows)]
+            shutdown_event,
+            #[cfg(windows)]
+            server_thread,
         }
     }
 
@@ -172,11 +203,16 @@ impl PipeServer {
 impl Drop for PipeServer {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        // Unblock waiting ConnectNamedPipe call cleanly on Windows
         #[cfg(windows)]
         {
-            if let Ok(name) = win_security::current_user_pipe_name() {
-                let _ = std::fs::OpenOptions::new().read(true).write(true).open(&name);
+            if let Some(ev) = &self.shutdown_event {
+                ev.signal();
+            }
+            if let Ok(mut guard) = self.clients.lock() {
+                guard.clear();
+            }
+            if let Some(handle) = self.server_thread.take() {
+                let _ = handle.join();
             }
         }
     }
@@ -186,8 +222,10 @@ impl Drop for PipeServer {
 mod win_security {
     use super::{build_pipe_sddl, format_pipe_name_for_sid};
     use std::ffi::{c_void, OsStr};
+    #[cfg(test)]
     use std::fs::File;
     use std::os::windows::ffi::OsStrExt;
+    #[cfg(test)]
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{
@@ -357,11 +395,12 @@ mod win_security {
         Ok(OwnedSecurityDescriptor { ptr: sd })
     }
 
-    pub fn verify_pipe_server_owner(file: &File, expected_sid: &str) -> Result<(), String> {
+    pub fn verify_pipe_server_owner_handle(
+        handle: HANDLE,
+        expected_sid: &str,
+    ) -> Result<(), String> {
         let mut server_pid: u32 = 0;
-        let ok = unsafe {
-            GetNamedPipeServerProcessId(file.as_raw_handle() as HANDLE, &mut server_pid)
-        };
+        let ok = unsafe { GetNamedPipeServerProcessId(handle, &mut server_pid) };
         if ok == 0 || server_pid == 0 {
             return Err(format!(
                 "获取命名管道服务端 PID 失败 (code={})",
@@ -397,29 +436,450 @@ mod win_security {
         }
         Ok(())
     }
+
+    #[cfg(test)]
+    pub fn verify_pipe_server_owner(file: &File, expected_sid: &str) -> Result<(), String> {
+        verify_pipe_server_owner_handle(file.as_raw_handle() as HANDLE, expected_sid)
+    }
+}
+
+#[cfg(windows)]
+mod win_overlapped {
+    use super::win_security;
+    use std::io;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
+        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    };
+
+    const READ_CHUNK_SIZE: usize = 4096;
+    const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Manual-reset Win32 event wrapper safe to share across threads.
+    pub struct WinEvent(HANDLE);
+
+    unsafe impl Send for WinEvent {}
+    unsafe impl Sync for WinEvent {}
+
+    impl WinEvent {
+        pub fn new_manual_reset() -> io::Result<Self> {
+            let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(handle))
+        }
+
+        pub fn handle(&self) -> HANDLE {
+            self.0
+        }
+
+        pub fn signal(&self) {
+            unsafe {
+                let _ = SetEvent(self.0);
+            }
+        }
+
+        pub fn reset(&self) {
+            unsafe {
+                let _ = ResetEvent(self.0);
+            }
+        }
+
+        /// Wait up to `timeout_ms` for this event to be signaled. Returns `true` if signaled.
+        pub fn wait_timeout(&self, timeout_ms: u32) -> bool {
+            unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for WinEvent {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    /// Overlapped Win32 named pipe handle safe to share across concurrent reader and writer
+    /// threads via `Arc<OwnedPipeHandle>`.
+    pub struct OwnedPipeHandle {
+        handle: HANDLE,
+        is_server: bool,
+        connected: AtomicBool,
+    }
+
+    unsafe impl Send for OwnedPipeHandle {}
+    unsafe impl Sync for OwnedPipeHandle {}
+
+    impl OwnedPipeHandle {
+        pub fn new_server(handle: HANDLE) -> Self {
+            Self {
+                handle,
+                is_server: true,
+                connected: AtomicBool::new(false),
+            }
+        }
+
+        pub fn new_client(handle: HANDLE) -> Self {
+            Self {
+                handle,
+                is_server: false,
+                connected: AtomicBool::new(true),
+            }
+        }
+
+        pub fn mark_connected(&self) {
+            self.connected.store(true, Ordering::SeqCst);
+        }
+
+        pub fn handle(&self) -> HANDLE {
+            self.handle
+        }
+    }
+
+    impl Drop for OwnedPipeHandle {
+        fn drop(&mut self) {
+            if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+                unsafe {
+                    if self.is_server && self.connected.load(Ordering::SeqCst) {
+                        let _ = DisconnectNamedPipe(self.handle);
+                    }
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    pub fn open_client_pipe_overlapped(pipe_name: &str) -> Result<OwnedPipeHandle, u32> {
+        let name_w = win_security::wide_null(pipe_name);
+        let handle = unsafe {
+            CreateFileW(
+                name_w.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(OwnedPipeHandle::new_client(handle))
+    }
+
+    /// Cancels a specific pending overlapped operation and waits for the kernel to complete
+    /// cancellation before the caller releases `overlapped` or any associated I/O buffer.
+    unsafe fn cancel_and_drain(handle: HANDLE, overlapped: &OVERLAPPED) {
+        let _ = CancelIoEx(handle, overlapped);
+        let mut transferred: u32 = 0;
+        let _ = GetOverlappedResult(handle, overlapped, &mut transferred, 1);
+    }
+
+    /// Overlapped `ConnectNamedPipe` that can be interrupted cleanly by `shutdown_event`.
+    /// Returns `Ok(true)` if a client connected, `Ok(false)` if shutdown was signaled.
+    pub fn connect_named_pipe_overlapped(
+        handle: HANDLE,
+        connect_event: &WinEvent,
+        shutdown_event: &WinEvent,
+    ) -> Result<bool, u32> {
+        connect_event.reset();
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = connect_event.handle();
+
+        let ok = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
+        if ok != 0 {
+            return Ok(true);
+        }
+
+        let err = unsafe { GetLastError() };
+        if err == ERROR_PIPE_CONNECTED {
+            return Ok(true);
+        }
+        if err != ERROR_IO_PENDING {
+            return Err(err);
+        }
+
+        let wait_handles = [shutdown_event.handle(), connect_event.handle()];
+        let wait = unsafe {
+            WaitForMultipleObjects(wait_handles.len() as u32, wait_handles.as_ptr(), 0, INFINITE)
+        };
+        if wait == WAIT_OBJECT_0 {
+            unsafe {
+                cancel_and_drain(handle, &overlapped);
+            }
+            return Ok(false);
+        }
+        if wait == WAIT_OBJECT_0 + 1 {
+            let mut transferred: u32 = 0;
+            let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
+            if res != 0 {
+                return Ok(true);
+            }
+            return Err(unsafe { GetLastError() });
+        }
+
+        unsafe {
+            cancel_and_drain(handle, &overlapped);
+        }
+        Err(unsafe { GetLastError() })
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ReadOutcome {
+        Bytes(usize),
+        Eof,
+        Cancelled,
+    }
+
+    fn is_pipe_eof_error(err: u32) -> bool {
+        err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA
+    }
+
+    pub fn read_overlapped(
+        handle: HANDLE,
+        buf: &mut [u8],
+        read_event: &WinEvent,
+        stop_events: &[HANDLE],
+    ) -> io::Result<ReadOutcome> {
+        debug_assert!(stop_events.len() <= 2);
+        read_event.reset();
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = read_event.handle();
+
+        let len = buf.len().min(u32::MAX as usize) as u32;
+        let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), len, null_mut(), &mut overlapped) };
+        if ok != 0 {
+            let mut transferred: u32 = 0;
+            let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
+            if res != 0 {
+                return if transferred == 0 {
+                    Ok(ReadOutcome::Eof)
+                } else {
+                    Ok(ReadOutcome::Bytes(transferred as usize))
+                };
+            }
+            let gerr = unsafe { GetLastError() };
+            if is_pipe_eof_error(gerr) {
+                return Ok(ReadOutcome::Eof);
+            }
+            return Err(io::Error::from_raw_os_error(gerr as i32));
+        }
+
+        let err = unsafe { GetLastError() };
+        if is_pipe_eof_error(err) {
+            return Ok(ReadOutcome::Eof);
+        }
+        if err != ERROR_IO_PENDING {
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+
+        let mut wait_handles = [null_mut(); 3];
+        let stop_count = stop_events.len();
+        for (idx, &ev) in stop_events.iter().enumerate() {
+            wait_handles[idx] = ev;
+        }
+        wait_handles[stop_count] = read_event.handle();
+        let total = (stop_count + 1) as u32;
+
+        let wait = unsafe { WaitForMultipleObjects(total, wait_handles.as_ptr(), 0, INFINITE) };
+        if wait == WAIT_OBJECT_0 + (stop_count as u32) {
+            let mut transferred: u32 = 0;
+            let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
+            if res != 0 {
+                return if transferred == 0 {
+                    Ok(ReadOutcome::Eof)
+                } else {
+                    Ok(ReadOutcome::Bytes(transferred as usize))
+                };
+            }
+            let gerr = unsafe { GetLastError() };
+            if is_pipe_eof_error(gerr) {
+                return Ok(ReadOutcome::Eof);
+            }
+            return Err(io::Error::from_raw_os_error(gerr as i32));
+        }
+
+        unsafe {
+            cancel_and_drain(handle, &overlapped);
+        }
+        Ok(ReadOutcome::Cancelled)
+    }
+
+    pub fn write_all_overlapped(
+        handle: HANDLE,
+        mut data: &[u8],
+        write_event: &WinEvent,
+        stop_events: &[HANDLE],
+    ) -> io::Result<()> {
+        debug_assert!(stop_events.len() <= 2);
+        let mut wait_handles = [null_mut(); 3];
+        let stop_count = stop_events.len();
+        for (idx, &ev) in stop_events.iter().enumerate() {
+            wait_handles[idx] = ev;
+        }
+        wait_handles[stop_count] = write_event.handle();
+        let total = (stop_count + 1) as u32;
+
+        while !data.is_empty() {
+            write_event.reset();
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = write_event.handle();
+
+            let chunk_len = data.len().min(u32::MAX as usize) as u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    data.as_ptr(),
+                    chunk_len,
+                    null_mut(),
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                let mut transferred: u32 = 0;
+                let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
+                if res == 0 {
+                    return Err(io::Error::from_raw_os_error(
+                        unsafe { GetLastError() } as i32,
+                    ));
+                }
+                if transferred == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "overlapped pipe write returned 0 bytes",
+                    ));
+                }
+                data = &data[transferred as usize..];
+                continue;
+            }
+
+            let err = unsafe { GetLastError() };
+            if err != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(err as i32));
+            }
+
+            let wait = unsafe { WaitForMultipleObjects(total, wait_handles.as_ptr(), 0, INFINITE) };
+            if wait == WAIT_OBJECT_0 + (stop_count as u32) {
+                let mut transferred: u32 = 0;
+                let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
+                if res == 0 {
+                    return Err(io::Error::from_raw_os_error(
+                        unsafe { GetLastError() } as i32,
+                    ));
+                }
+                if transferred == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "overlapped pipe write transferred 0 bytes",
+                    ));
+                }
+                data = &data[transferred as usize..];
+            } else {
+                unsafe {
+                    cancel_and_drain(handle, &overlapped);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "overlapped pipe write cancelled",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub struct OverlappedLineReader {
+        buf: Vec<u8>,
+        chunk: Vec<u8>,
+        read_event: WinEvent,
+    }
+
+    impl OverlappedLineReader {
+        pub fn new() -> io::Result<Self> {
+            Ok(Self {
+                buf: Vec::with_capacity(READ_CHUNK_SIZE),
+                chunk: vec![0u8; READ_CHUNK_SIZE],
+                read_event: WinEvent::new_manual_reset()?,
+            })
+        }
+
+        pub fn read_line(
+            &mut self,
+            handle: HANDLE,
+            stop_events: &[HANDLE],
+        ) -> io::Result<Option<String>> {
+            loop {
+                if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
+                    let line = String::from_utf8(line_bytes)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                    return Ok(Some(line));
+                }
+
+                match read_overlapped(handle, &mut self.chunk, &self.read_event, stop_events)? {
+                    ReadOutcome::Bytes(n) => {
+                        if self.buf.len().saturating_add(n) > MAX_LINE_BYTES {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "pipe NDJSON line exceeds maximum size",
+                            ));
+                        }
+                        self.buf.extend_from_slice(&self.chunk[..n]);
+                    }
+                    ReadOutcome::Eof => {
+                        if self.buf.is_empty() {
+                            return Ok(None);
+                        }
+                        let line_bytes = std::mem::take(&mut self.buf);
+                        let line = String::from_utf8(line_bytes)
+                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                        return Ok(Some(line));
+                    }
+                    ReadOutcome::Cancelled => {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
 mod win_server {
     use super::*;
-    use std::fs::File;
-    use std::io::{BufRead, BufReader, Write};
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, INVALID_HANDLE_VALUE,
+    use crate::pipe::win_overlapped::{
+        connect_named_pipe_overlapped, write_all_overlapped, OverlappedLineReader, OwnedPipeHandle,
+        WinEvent,
     };
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+        FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+        PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
 
     pub fn run_server_loop<F>(
+        pipe_name_override: Option<String>,
         clients: Arc<Mutex<Vec<ClientSlot>>>,
         connected_count: Arc<AtomicUsize>,
         shutdown: Arc<AtomicBool>,
+        shutdown_event: Arc<WinEvent>,
         on_event: Arc<F>,
     ) where
         F: Fn(PipeServerEvent) + Send + Sync + 'static,
@@ -427,19 +887,29 @@ mod win_server {
         let Ok(user_sid) = win_security::current_process_user_sid() else {
             return;
         };
-        let Ok(scoped_name) = format_pipe_name_for_sid(&user_sid) else {
-            return;
+        let scoped_name = match pipe_name_override {
+            Some(custom) => custom,
+            None => match format_pipe_name_for_sid(&user_sid) {
+                Ok(name) => name,
+                Err(_) => return,
+            },
         };
         let Ok(sd) = win_security::create_pipe_security_descriptor(&user_sid) else {
+            return;
+        };
+        let Ok(connect_event) = WinEvent::new_manual_reset() else {
             return;
         };
         let name_w = win_security::wide_null(&scoped_name);
         let sa = sd.security_attributes();
         let mut next_id = 1u64;
         let mut is_first_instance = true;
+        let mut client_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
         while !shutdown.load(Ordering::SeqCst) {
-            let mut open_mode = PIPE_ACCESS_DUPLEX;
+            client_threads.retain(|h| !h.is_finished());
+
+            let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
             if is_first_instance {
                 open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
             }
@@ -463,33 +933,38 @@ mod win_server {
                     // Fail closed if another process already squatted the pipe name or ACL setup failed
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(500));
+                if shutdown_event.wait_timeout(500) {
+                    break;
+                }
                 continue;
             }
             is_first_instance = false;
 
-            let connected = unsafe { ConnectNamedPipe(handle, null_mut_overlapped()) };
-            if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-                unsafe {
-                    CloseHandle(handle);
+            let pipe = Arc::new(OwnedPipeHandle::new_server(handle));
+            match connect_named_pipe_overlapped(pipe.handle(), &connect_event, &shutdown_event) {
+                Ok(true) => {
+                    pipe.mark_connected();
                 }
-                continue;
+                Ok(false) => {
+                    // Shutdown signaled while waiting for a client
+                    break;
+                }
+                Err(_) => {
+                    continue;
+                }
             }
 
             if shutdown.load(Ordering::SeqCst) {
-                unsafe {
-                    DisconnectNamedPipe(handle);
-                    CloseHandle(handle);
-                }
                 break;
             }
 
-            let client_id = next_id;
-            next_id = next_id.wrapping_add(1);
-            let file = unsafe { File::from_raw_handle(handle as _) };
-            let Ok(writer_file) = file.try_clone() else {
+            let Ok(conn_stop_event) = WinEvent::new_manual_reset() else {
                 continue;
             };
+            let conn_stop_event = Arc::new(conn_stop_event);
+
+            let client_id = next_id;
+            next_id = next_id.wrapping_add(1);
 
             let (tx, rx) = mpsc::channel::<String>();
             if let Ok(mut guard) = clients.lock() {
@@ -503,86 +978,135 @@ mod win_server {
             }
 
             // Writer thread for this client
-            let _ = std::thread::Builder::new()
+            let pipe_w = Arc::clone(&pipe);
+            let shutdown_w = Arc::clone(&shutdown);
+            let shutdown_ev_w = Arc::clone(&shutdown_event);
+            let conn_stop_w = Arc::clone(&conn_stop_event);
+            if let Ok(writer_handle) = std::thread::Builder::new()
                 .name(format!("pipe-writer-{client_id}"))
                 .spawn(move || {
-                    let mut w = writer_file;
+                    let Ok(write_event) = WinEvent::new_manual_reset() else {
+                        conn_stop_w.signal();
+                        return;
+                    };
+                    let stop_handles = [shutdown_ev_w.handle(), conn_stop_w.handle()];
                     while let Ok(line) = rx.recv() {
-                        if w.write_all(line.as_bytes()).is_err() || w.flush().is_err() {
+                        if shutdown_w.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        if write_all_overlapped(
+                            pipe_w.handle(),
+                            line.as_bytes(),
+                            &write_event,
+                            &stop_handles,
+                        )
+                        .is_err()
+                        {
                             break;
                         }
                     }
-                });
+                    conn_stop_w.signal();
+                })
+            {
+                client_threads.push(writer_handle);
+            }
 
             // Reader thread for this client
+            let pipe_r = pipe;
             let clients_c = Arc::clone(&clients);
             let count_c = Arc::clone(&connected_count);
             let cb_c = Arc::clone(&on_event);
+            let shutdown_r = Arc::clone(&shutdown);
+            let shutdown_ev_r = Arc::clone(&shutdown_event);
+            let conn_stop_r = conn_stop_event;
             let tx_c = tx;
-            let _ = std::thread::Builder::new()
+            if let Ok(reader_handle) = std::thread::Builder::new()
                 .name(format!("pipe-reader-{client_id}"))
                 .spawn(move || {
-                    let mut reader = BufReader::new(file);
-                    let mut line = String::new();
-                    loop {
-                        line.clear();
-                        match reader.read_line(&mut line) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) => {
-                                let trimmed = line.trim();
-                                if trimmed.is_empty() {
-                                    continue;
-                                }
-                                if let Ok(msg) = serde_json::from_str::<HostToGuiMessage>(trimmed) {
-                                    match msg {
-                                        HostToGuiMessage::Hello { .. } => {}
-                                        HostToGuiMessage::Ping => {
-                                            if let Ok(mut pong) =
-                                                serde_json::to_string(&GuiToHostMessage::Pong)
-                                            {
-                                                pong.push('\n');
-                                                let _ = tx_c.send(pong);
+                    if let Ok(mut reader) = OverlappedLineReader::new() {
+                        let stop_handles = [shutdown_ev_r.handle(), conn_stop_r.handle()];
+                        while !shutdown_r.load(Ordering::SeqCst) {
+                            match reader.read_line(pipe_r.handle(), &stop_handles) {
+                                Ok(Some(line)) => {
+                                    let trimmed = line.trim();
+                                    if trimmed.is_empty() {
+                                        continue;
+                                    }
+                                    if let Ok(msg) =
+                                        serde_json::from_str::<HostToGuiMessage>(trimmed)
+                                    {
+                                        match msg {
+                                            HostToGuiMessage::Hello { .. } => {}
+                                            HostToGuiMessage::Ping => {
+                                                if let Ok(mut pong) =
+                                                    serde_json::to_string(&GuiToHostMessage::Pong)
+                                                {
+                                                    pong.push('\n');
+                                                    let _ = tx_c.send(pong);
+                                                }
                                             }
-                                        }
-                                        HostToGuiMessage::PushAck {
-                                            transfer_id,
-                                            ok,
-                                            summary,
-                                        } => {
-                                            cb_c(PipeServerEvent::PushAck {
+                                            HostToGuiMessage::PushAck {
                                                 transfer_id,
                                                 ok,
                                                 summary,
-                                            });
+                                            } => {
+                                                cb_c(PipeServerEvent::PushAck {
+                                                    transfer_id,
+                                                    ok,
+                                                    summary,
+                                                });
+                                            }
                                         }
                                     }
                                 }
+                                Ok(None) | Err(_) => break,
                             }
                         }
                     }
+                    conn_stop_r.signal();
+                    drop(tx_c);
                     if let Ok(mut guard) = clients_c.lock() {
                         guard.retain(|s| s.id != client_id);
                         let cnt = guard.len();
                         count_c.store(cnt, Ordering::Relaxed);
-                        cb_c(PipeServerEvent::ClientsChanged(cnt));
+                        if !shutdown_r.load(Ordering::SeqCst) {
+                            cb_c(PipeServerEvent::ClientsChanged(cnt));
+                        }
                     }
-                });
+                })
+            {
+                client_threads.push(reader_handle);
+            }
         }
-    }
 
-    fn null_mut_overlapped() -> *mut windows_sys::Win32::System::IO::OVERLAPPED {
-        std::ptr::null_mut()
+        if let Ok(mut guard) = clients.lock() {
+            guard.clear();
+        }
+        connected_count.store(0, Ordering::Relaxed);
+        for handle in client_threads {
+            let _ = handle.join();
+        }
     }
 }
 
 /// Native Host 侧使用的命名管道客户端（断线自动静默重连，不影响无头直读 relay.db）
 pub struct PipeClientHandle {
-    out_tx: Sender<String>,
+    out_tx: Option<Sender<String>>,
     shutdown: Arc<AtomicBool>,
+    #[cfg(windows)]
+    shutdown_event: Option<Arc<win_overlapped::WinEvent>>,
+    worker_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PipeClientHandle {
     pub fn spawn<F>(on_message: F) -> Self
+    where
+        F: Fn(GuiToHostMessage) + Send + Sync + 'static,
+    {
+        Self::spawn_with_pipe_name(None, on_message)
+    }
+
+    fn spawn_with_pipe_name<F>(pipe_name_override: Option<String>, on_message: F) -> Self
     where
         F: Fn(GuiToHostMessage) + Send + Sync + 'static,
     {
@@ -591,19 +1115,46 @@ impl PipeClientHandle {
         let stop_bg = Arc::clone(&shutdown);
         let cb = Arc::new(on_message);
 
-        let _ = std::thread::Builder::new()
+        #[cfg(windows)]
+        let (shutdown_event, worker_thread) = {
+            if let Ok(ev) = win_overlapped::WinEvent::new_manual_reset() {
+                let shutdown_ev = Arc::new(ev);
+                let stop_ev_bg = Arc::clone(&shutdown_ev);
+                let handle = std::thread::Builder::new()
+                    .name("clip-relay-reader-pipe-client".to_string())
+                    .spawn(move || {
+                        run_client_loop(pipe_name_override, out_rx, stop_bg, stop_ev_bg, cb);
+                    })
+                    .ok();
+                (Some(shutdown_ev), handle)
+            } else {
+                (None, None)
+            }
+        };
+
+        #[cfg(not(windows))]
+        let worker_thread = std::thread::Builder::new()
             .name("clip-relay-reader-pipe-client".to_string())
             .spawn(move || {
-                run_client_loop(out_rx, stop_bg, cb);
-            });
+                run_client_loop(pipe_name_override, out_rx, stop_bg, cb);
+            })
+            .ok();
 
-        Self { out_tx, shutdown }
+        Self {
+            out_tx: Some(out_tx),
+            shutdown,
+            #[cfg(windows)]
+            shutdown_event,
+            worker_thread,
+        }
     }
 
     pub fn send(&self, msg: &HostToGuiMessage) {
-        if let Ok(mut line) = serde_json::to_string(msg) {
-            line.push('\n');
-            let _ = self.out_tx.send(line);
+        if let Some(tx) = &self.out_tx {
+            if let Ok(mut line) = serde_json::to_string(msg) {
+                line.push('\n');
+                let _ = tx.send(line);
+            }
         }
     }
 }
@@ -611,86 +1162,140 @@ impl PipeClientHandle {
 impl Drop for PipeClientHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(ev) = &self.shutdown_event {
+            ev.signal();
+        }
+        // Drop sender first so out_rx wakes up immediately if waiting in the client worker loop.
+        self.out_tx.take();
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 #[cfg(windows)]
 fn run_client_loop<F>(
+    pipe_name_override: Option<String>,
     out_rx: mpsc::Receiver<String>,
     shutdown: Arc<AtomicBool>,
+    shutdown_event: Arc<win_overlapped::WinEvent>,
     on_message: Arc<F>,
 ) where
     F: Fn(GuiToHostMessage) + Send + Sync + 'static,
 {
-    use std::io::{BufRead, BufReader, Write};
+    use crate::pipe::win_overlapped::{
+        open_client_pipe_overlapped, write_all_overlapped, OverlappedLineReader, WinEvent,
+    };
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
     let Ok(expected_sid) = win_security::current_process_user_sid() else {
         return;
     };
-    let Ok(target_pipe) = format_pipe_name_for_sid(&expected_sid) else {
-        return;
+    let target_pipe = match pipe_name_override {
+        Some(custom) => custom,
+        None => match format_pipe_name_for_sid(&expected_sid) {
+            Ok(name) => name,
+            Err(_) => return,
+        },
     };
 
     while !shutdown.load(Ordering::SeqCst) {
-        let Ok(file) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&target_pipe)
-        else {
-            // Drain any stale outbound messages while disconnected
-            while out_rx.try_recv().is_ok() {}
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            continue;
+        let pipe = match open_client_pipe_overlapped(&target_pipe) {
+            Ok(pipe) => Arc::new(pipe),
+            Err(err) => {
+                // Drain any stale outbound messages while disconnected
+                while out_rx.try_recv().is_ok() {}
+                let delay_ms = if err == ERROR_PIPE_BUSY { 50 } else { 1500 };
+                if shutdown_event.wait_timeout(delay_ms) {
+                    break;
+                }
+                continue;
+            }
         };
 
-        if win_security::verify_pipe_server_owner(&file, &expected_sid).is_err() {
-            drop(file);
+        if win_security::verify_pipe_server_owner_handle(pipe.handle(), &expected_sid).is_err() {
+            drop(pipe);
             while out_rx.try_recv().is_ok() {}
-            std::thread::sleep(std::time::Duration::from_millis(1500));
+            if shutdown_event.wait_timeout(1500) {
+                break;
+            }
             continue;
         }
 
-        let Ok(mut writer) = file.try_clone() else {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
+        let Ok(conn_stop_event) = WinEvent::new_manual_reset() else {
+            drop(pipe);
+            if shutdown_event.wait_timeout(1500) {
+                break;
+            }
+            continue;
+        };
+        let conn_stop_event = Arc::new(conn_stop_event);
+
+        let Ok(write_event) = WinEvent::new_manual_reset() else {
+            drop(pipe);
+            if shutdown_event.wait_timeout(1500) {
+                break;
+            }
             continue;
         };
 
+        let stop_handles = [shutdown_event.handle(), conn_stop_event.handle()];
         if let Ok(mut hello) = serde_json::to_string(&HostToGuiMessage::Hello {
             client: format!("native-host-{}", std::process::id()),
         }) {
             hello.push('\n');
-            let _ = writer.write_all(hello.as_bytes());
-            let _ = writer.flush();
+            if write_all_overlapped(pipe.handle(), hello.as_bytes(), &write_event, &stop_handles)
+                .is_err()
+            {
+                drop(pipe);
+                if shutdown.load(Ordering::SeqCst) || shutdown_event.wait_timeout(1500) {
+                    break;
+                }
+                continue;
+            }
         }
 
         let disconnected = Arc::new(AtomicBool::new(false));
         let disc_r = Arc::clone(&disconnected);
         let cb_r = Arc::clone(&on_message);
+        let pipe_r = Arc::clone(&pipe);
+        let shutdown_r = Arc::clone(&shutdown);
+        let shutdown_ev_r = Arc::clone(&shutdown_event);
+        let conn_stop_r = Arc::clone(&conn_stop_event);
         let reader_thread = std::thread::spawn(move || {
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() {
-                            continue;
+            if let Ok(mut reader) = OverlappedLineReader::new() {
+                let stop_handles = [shutdown_ev_r.handle(), conn_stop_r.handle()];
+                while !shutdown_r.load(Ordering::SeqCst) {
+                    match reader.read_line(pipe_r.handle(), &stop_handles) {
+                        Ok(Some(line)) => {
+                            let trimmed = line.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            if let Ok(msg) = serde_json::from_str::<GuiToHostMessage>(trimmed) {
+                                cb_r(msg);
+                            }
                         }
-                        if let Ok(msg) = serde_json::from_str::<GuiToHostMessage>(trimmed) {
-                            cb_r(msg);
-                        }
+                        Ok(None) | Err(_) => break,
                     }
                 }
             }
             disc_r.store(true, Ordering::SeqCst);
+            conn_stop_r.signal();
         });
 
         while !shutdown.load(Ordering::SeqCst) && !disconnected.load(Ordering::SeqCst) {
-            match out_rx.recv_timeout(std::time::Duration::from_millis(250)) {
+            match out_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                 Ok(line) => {
-                    if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
+                    if write_all_overlapped(
+                        pipe.handle(),
+                        line.as_bytes(),
+                        &write_event,
+                        &stop_handles,
+                    )
+                    .is_err()
+                    {
                         break;
                     }
                 }
@@ -701,13 +1306,16 @@ fn run_client_loop<F>(
                 }
             }
         }
-        drop(writer);
+
+        conn_stop_event.signal();
         let _ = reader_thread.join();
+        drop(pipe);
     }
 }
 
 #[cfg(not(windows))]
 fn run_client_loop<F>(
+    _pipe_name_override: Option<String>,
     _out_rx: mpsc::Receiver<String>,
     _shutdown: Arc<AtomicBool>,
     _on_message: Arc<F>,
@@ -839,5 +1447,209 @@ mod tests {
         unsafe {
             CloseHandle(handle1);
         }
+    }
+
+    #[cfg(windows)]
+    fn unique_test_pipe_name(label: &str) -> String {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sid = win_security::current_process_user_sid().expect("current user SID");
+        format!(
+            r"\\.\pipe\ClipRelay_Reader_OverlappedTest_{}_{}_{}_{}",
+            label,
+            std::process::id(),
+            seq,
+            sid
+        )
+    }
+
+    #[cfg(windows)]
+    fn wait_for_client_count(server: &PipeServer, expected: usize, timeout: std::time::Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if server.connected_count() == expected {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for server.connected_count() == {expected} (actual={})",
+            server.connected_count()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_full_duplex_concurrent_messaging() {
+        use std::time::{Duration, Instant};
+
+        let test_pipe = unique_test_pipe_name("duplex");
+        let (server_ev_tx, server_ev_rx) = mpsc::channel::<PipeServerEvent>();
+        let server = PipeServer::start_with_pipe_name(Some(test_pipe.clone()), move |ev| {
+            let _ = server_ev_tx.send(ev);
+        });
+        // Give the server thread a brief moment to create the first pipe instance.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let (client_msg_tx, client_msg_rx) = mpsc::channel::<GuiToHostMessage>();
+        let client = PipeClientHandle::spawn_with_pipe_name(Some(test_pipe), move |msg| {
+            let _ = client_msg_tx.send(msg);
+        });
+
+        wait_for_client_count(&server, 1, Duration::from_secs(2));
+
+        let start = Instant::now();
+        // Send messages concurrently in both directions while both sides hold active readers.
+        let mut overrides = HashMap::new();
+        overrides.insert("item-1".to_string(), vec!["secret.env".to_string()]);
+        assert_eq!(
+            server.broadcast(&GuiToHostMessage::DbChanged {
+                db_path: r"C:\relay\relay.db".to_string(),
+                revision: 42,
+            }),
+            1
+        );
+        client.send(&HostToGuiMessage::Ping);
+        assert_eq!(
+            server.broadcast(&GuiToHostMessage::PushToBrowser {
+                transfer_id: "tx-duplex-1".to_string(),
+                db_path: r"C:\relay\relay.db".to_string(),
+                item_ids: vec!["item-1".to_string(), "item-2".to_string()],
+                unchecked_overrides: overrides,
+                restore_mode: Some("bundle".to_string()),
+            }),
+            1
+        );
+        client.send(&HostToGuiMessage::PushAck {
+            transfer_id: "tx-duplex-1".to_string(),
+            ok: true,
+            summary: "delivered".to_string(),
+        });
+
+        let deadline = start + Duration::from_secs(2);
+        let mut got_db_changed = false;
+        let mut got_push_to_browser = false;
+        let mut got_pong = false;
+        while !(got_db_changed && got_push_to_browser && got_pong) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for GuiToHostMessage: db_changed={got_db_changed}, push={got_push_to_browser}, pong={got_pong}"
+            );
+            match client_msg_rx.recv_timeout(remaining) {
+                Ok(GuiToHostMessage::DbChanged { db_path, revision }) => {
+                    assert_eq!(db_path, r"C:\relay\relay.db");
+                    assert_eq!(revision, 42);
+                    got_db_changed = true;
+                }
+                Ok(GuiToHostMessage::PushToBrowser {
+                    transfer_id,
+                    item_ids,
+                    restore_mode,
+                    ..
+                }) => {
+                    assert_eq!(transfer_id, "tx-duplex-1");
+                    assert_eq!(item_ids, vec!["item-1", "item-2"]);
+                    assert_eq!(restore_mode.as_deref(), Some("bundle"));
+                    got_push_to_browser = true;
+                }
+                Ok(GuiToHostMessage::Pong) => {
+                    got_pong = true;
+                }
+                Err(err) => panic!("error receiving GuiToHostMessage: {err}"),
+            }
+        }
+
+        let mut got_push_ack = false;
+        while !got_push_ack {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for PushAck on PipeServer"
+            );
+            match server_ev_rx.recv_timeout(remaining) {
+                Ok(PipeServerEvent::PushAck {
+                    transfer_id,
+                    ok,
+                    summary,
+                }) => {
+                    assert_eq!(transfer_id, "tx-duplex-1");
+                    assert!(ok);
+                    assert_eq!(summary, "delivered");
+                    got_push_ack = true;
+                }
+                Ok(PipeServerEvent::ClientsChanged(_)) => {}
+                Err(err) => panic!("error receiving PipeServerEvent: {err}"),
+            }
+        }
+
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "full-duplex exchange exceeded 2s budget: {:?}",
+            start.elapsed()
+        );
+
+        drop(client);
+        drop(server);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_client_shutdown_while_server_idle() {
+        use std::time::{Duration, Instant};
+
+        let test_pipe = unique_test_pipe_name("client_shutdown");
+        let server = PipeServer::start_with_pipe_name(Some(test_pipe.clone()), |_| {});
+        std::thread::sleep(Duration::from_millis(30));
+
+        let client = PipeClientHandle::spawn_with_pipe_name(Some(test_pipe), |_| {});
+        wait_for_client_count(&server, 1, Duration::from_secs(2));
+        // Allow client reader_thread to enter overlapped ReadFile while server remains idle.
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Server stays open and idle; dropping PipeClientHandle must cancel the pending
+        // overlapped ReadFile and join both reader and worker threads within 250 ms.
+        let t0 = Instant::now();
+        drop(client);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "PipeClientHandle::drop took too long while server idle: {elapsed:?}"
+        );
+
+        wait_for_client_count(&server, 0, Duration::from_secs(1));
+        drop(server);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_server_shutdown_with_connected_client_and_pending_accept() {
+        use std::time::{Duration, Instant};
+
+        let test_pipe = unique_test_pipe_name("server_shutdown");
+        let server = PipeServer::start_with_pipe_name(Some(test_pipe.clone()), |_| {});
+        std::thread::sleep(Duration::from_millis(30));
+
+        let client = PipeClientHandle::spawn_with_pipe_name(Some(test_pipe), |_| {});
+        wait_for_client_count(&server, 1, Duration::from_secs(2));
+        // Allow server accept loop to enter overlapped ConnectNamedPipe for the next instance.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let t0 = Instant::now();
+        drop(server);
+        let server_elapsed = t0.elapsed();
+        assert!(
+            server_elapsed < Duration::from_millis(250),
+            "PipeServer::drop took too long with connected client + pending accept: {server_elapsed:?}"
+        );
+
+        let t1 = Instant::now();
+        drop(client);
+        let client_elapsed = t1.elapsed();
+        assert!(
+            client_elapsed < Duration::from_millis(250),
+            "PipeClientHandle::drop took too long after server shutdown: {client_elapsed:?}"
+        );
     }
 }
