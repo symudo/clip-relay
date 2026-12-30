@@ -81,7 +81,9 @@
     imageActualSize: false,
     multipart: null,
     busyCount: 0,
-    toastTimer: null
+    toastTimer: null,
+    toastUndoHandler: null,
+    pendingDelete: null
   }
 
   const el = {
@@ -125,9 +127,15 @@
     toastIcOk: document.getElementById('toast-ic-ok'),
     toastIcErr: document.getElementById('toast-ic-err'),
     toastMsg: document.getElementById('toast-msg'),
+    toastUndo: document.getElementById('toast-undo'),
     dropOverlay: document.getElementById('drop-overlay'),
     settingsModal: document.getElementById('settings-modal'),
     btnCloseSettings: document.getElementById('btn-close-settings'),
+    confirmClearModal: document.getElementById('confirm-clear-modal'),
+    confirmClearDesc: document.getElementById('confirm-clear-desc'),
+    btnCloseConfirmClear: document.getElementById('btn-close-confirm-clear'),
+    btnCancelClear: document.getElementById('btn-cancel-clear'),
+    btnConfirmClear: document.getElementById('btn-confirm-clear'),
     settingsDbPath: document.getElementById('settings-db-path'),
     setThemeMode: document.getElementById('set-theme-mode'),
     setMaxArchive: document.getElementById('set-max-archive'),
@@ -163,15 +171,20 @@
     el.statusText.classList.toggle('error', isError)
   }
 
-  function showToast(text, isError = false) {
+  function showToast(text, isError = false, options = {}) {
     if (state.toastTimer) clearTimeout(state.toastTimer)
+    const { undoAction = null, durationMs = undoAction ? 5000 : 2800 } = options
+    state.toastUndoHandler = typeof undoAction === 'function' ? undoAction : null
     el.toastMsg.textContent = text
     el.toastIcOk.classList.toggle('hidden', isError)
     el.toastIcErr.classList.toggle('hidden', !isError)
+    el.toastUndo.classList.toggle('hidden', !state.toastUndoHandler)
     el.toast.classList.remove('hidden')
     state.toastTimer = setTimeout(() => {
+      state.toastUndoHandler = null
+      el.toastUndo.classList.add('hidden')
       el.toast.classList.add('hidden')
-    }, 2800)
+    }, durationMs)
   }
 
   function setBusy(delta) {
@@ -287,18 +300,31 @@
     el.btnPinWin.title = state.settings.always_on_top ? '取消窗口置顶' : '窗口总在最前'
   }
 
+  function visibleItems() {
+    const pendingId = state.pendingDelete ? state.pendingDelete.item.id : null
+    if (!pendingId) return state.items
+    return state.items.filter((it) => it.id !== pendingId)
+  }
+
+  function unpinnedVisibleCount() {
+    return visibleItems().filter((it) => !it.pinned).length
+  }
+
   function syncStatsBar() {
     const s = state.stats
-    el.statusStats.textContent = `${s.totalItems} 条 (置顶 ${s.pinnedItems}) · 占用 ${formatBytes(s.totalStoredBytes)} · SQLite WAL`
+    const hiddenCount = state.pendingDelete ? 1 : 0
+    const total = Math.max(0, s.totalItems - hiddenCount)
+    el.statusStats.textContent = `${total} 条 (置顶 ${s.pinnedItems}) · 占用 ${formatBytes(s.totalStoredBytes)} · SQLite WAL`
   }
 
   function selectedItem() {
-    return state.items.find((it) => it.id === state.selectedId) || null
+    return visibleItems().find((it) => it.id === state.selectedId) || null
   }
 
   function activeExportIds() {
+    const vis = visibleItems()
     if (state.checkedIds.size > 0) {
-      return state.items.filter((it) => state.checkedIds.has(it.id)).map((it) => it.id)
+      return vis.filter((it) => state.checkedIds.has(it.id)).map((it) => it.id)
     }
     const sel = selectedItem()
     return sel ? [sel.id] : []
@@ -307,7 +333,7 @@
   function getFilteredItems() {
     const q = state.searchQuery.trim().toLowerCase()
     const fk = state.settings.filter_kind
-    return state.items.filter((it) => {
+    return visibleItems().filter((it) => {
       if (fk === 'archive' && it.kind !== 'archive' && it.kind !== 'code') return false
       if (fk === 'image' && it.kind !== 'image') return false
       if (fk === 'file' && it.kind !== 'file') return false
@@ -323,10 +349,11 @@
   }
 
   function countForFilter(key) {
-    if (key === 'all') return state.items.length
-    if (key === 'archive') return state.items.filter((i) => i.kind === 'archive' || i.kind === 'code').length
-    if (key === 'pinned') return state.items.filter((i) => i.pinned).length
-    return state.items.filter((i) => i.kind === key).length
+    const vis = visibleItems()
+    if (key === 'all') return vis.length
+    if (key === 'archive') return vis.filter((i) => i.kind === 'archive' || i.kind === 'code').length
+    if (key === 'pinned') return vis.filter((i) => i.pinned).length
+    return vis.filter((i) => i.kind === key).length
   }
 
   function renderFilterPills() {
@@ -406,8 +433,8 @@
             </div>
             <div class="queue-actions">
               <button class="card-act" type="button" data-act="export" title="一键复制送入 AI">${ICONS.zap}</button>
-              <button class="card-act${item.pinned ? ' pinned' : ''}" type="button" data-act="pin" title="置顶（永不自动淘汰）">${item.pinned ? ICONS.starFilled : ICONS.star}</button>
-              <button class="card-act danger" type="button" data-act="delete" title="删除">${ICONS.x}</button>
+              <button class="card-act${item.pinned ? ' pinned' : ''}" type="button" data-act="pin" title="${item.pinned ? '取消置顶' : '置顶（永不自动淘汰）'}">${item.pinned ? ICONS.starFilled : ICONS.star}</button>
+              <button class="card-act danger" type="button" data-act="delete" ${item.pinned ? 'disabled title="已置顶，请先取消置顶后再删除"' : 'title="删除"'}>${ICONS.x}</button>
             </div>
           </div>
         `
@@ -867,7 +894,8 @@
     const { clearCheckedOnNew = false, toastOnSuccess = false } = options
     state.items = snap.items
     state.stats = snap.stats
-    const validIds = new Set(state.items.map((i) => i.id))
+    const vis = visibleItems()
+    const validIds = new Set(vis.map((i) => i.id))
 
     if (clearCheckedOnNew && snap.selectId) {
       // 快进快出联动：新内容入库时清空旧多选，避免误导出旧组合
@@ -880,7 +908,7 @@
 
     let selectionChanged = false
     if (snap.selectId && validIds.has(snap.selectId)) {
-      const target = state.items.find((i) => i.id === snap.selectId)
+      const target = vis.find((i) => i.id === snap.selectId)
       if (target) {
         const curFilter = state.settings.filter_kind
         const matchesFilter =
@@ -904,7 +932,7 @@
       selectionChanged = true
       persistSettings(false)
     } else if (!state.selectedId || !validIds.has(state.selectedId)) {
-      state.selectedId = state.items[0] ? state.items[0].id : null
+      state.selectedId = vis[0] ? vis[0].id : null
       state.settings.selected_item_id = state.selectedId
       state.collapsedDirs.clear()
       state.treeFilter = ''
@@ -991,6 +1019,88 @@
     el.addMenu.classList.add('hidden')
   }
 
+  async function flushPendingDelete() {
+    const pending = state.pendingDelete
+    if (!pending) return
+    state.pendingDelete = null
+    clearTimeout(pending.timer)
+    if (state.toastUndoHandler) {
+      state.toastUndoHandler = null
+      el.toastUndo.classList.add('hidden')
+      el.toast.classList.add('hidden')
+    }
+    const snap = await runBusy('正在删除…', () => invoke('delete_item', { itemId: pending.item.id }))
+    if (snap && snap !== BUSY_ERROR_SENTINEL) {
+      applySnapshot(snap)
+    } else {
+      renderAll()
+    }
+  }
+
+  function undoPendingDelete() {
+    const pending = state.pendingDelete
+    if (!pending) return
+    state.pendingDelete = null
+    clearTimeout(pending.timer)
+    if (pending.wasChecked) {
+      state.checkedIds.add(pending.item.id)
+    }
+    if (pending.wasSelected || !state.selectedId) {
+      state.selectedId = pending.item.id
+      state.settings.selected_item_id = pending.item.id
+    }
+    renderAll()
+    requestDefaultPreviewForSelected()
+    setStatus('已撤销删除', false)
+    showToast('已撤销删除', false)
+  }
+
+  async function schedulePendingDelete(item) {
+    if (state.pendingDelete) {
+      await flushPendingDelete()
+    }
+    const wasSelected = state.selectedId === item.id
+    const wasChecked = state.checkedIds.has(item.id)
+    state.checkedIds.delete(item.id)
+    state.multipart = null
+
+    const timer = setTimeout(() => {
+      flushPendingDelete()
+    }, 5000)
+
+    state.pendingDelete = { item, wasSelected, wasChecked, timer }
+
+    if (wasSelected) {
+      const next = visibleItems()[0] || null
+      state.selectedId = next ? next.id : null
+      state.settings.selected_item_id = state.selectedId
+      state.collapsedDirs.clear()
+      state.treeFilter = ''
+      state.activePreview = null
+    }
+
+    renderAll()
+    if (wasSelected) {
+      requestDefaultPreviewForSelected()
+    }
+
+    const msg = `已删除「${item.title}」（5 秒内可撤销）`
+    setStatus(msg, false)
+    showToast(msg, false, {
+      undoAction: undoPendingDelete,
+      durationMs: 5000
+    })
+  }
+
+  function openConfirmClearModal(count) {
+    el.confirmClearDesc.textContent = `将永久删除 ${count} 条未置顶记录并清理磁盘空间，所有置顶项将继续保留。此操作无法撤销。`
+    el.confirmClearModal.classList.remove('hidden')
+  }
+
+  function closeConfirmClearModal() {
+    el.confirmClearModal.classList.add('hidden')
+  }
+
   function openSettings() {
     el.settingsDbPath.textContent = state.dbPath
     const mode = state.settings.theme_mode
@@ -1036,8 +1146,21 @@
         .then((isMax) => syncMaximizeState(Boolean(isMax)))
         .catch(() => {})
     })
-    el.btnWinClose.addEventListener('click', () => {
+    el.btnWinClose.addEventListener('click', async () => {
+      await flushPendingDelete()
       invoke('window_close').catch(() => {})
+    })
+    window.addEventListener('beforeunload', () => {
+      if (state.pendingDelete) {
+        flushPendingDelete()
+      }
+    })
+    el.toastUndo.addEventListener('click', () => {
+      if (typeof state.toastUndoHandler === 'function') {
+        const handler = state.toastUndoHandler
+        state.toastUndoHandler = null
+        handler()
+      }
     })
 
     el.btnPaste.addEventListener('click', triggerIngestClipboard)
@@ -1083,7 +1206,25 @@
       persistSettings(false)
     })
 
-    el.btnClear.addEventListener('click', async () => {
+    el.btnClear.addEventListener('click', () => {
+      const count = unpinnedVisibleCount()
+      if (count === 0) {
+        const msg = '没有可清空的未置顶记录'
+        setStatus(msg, false)
+        showToast(msg, false)
+        return
+      }
+      openConfirmClearModal(count)
+    })
+
+    el.btnCloseConfirmClear.addEventListener('click', closeConfirmClearModal)
+    el.btnCancelClear.addEventListener('click', closeConfirmClearModal)
+    el.confirmClearModal.addEventListener('click', (ev) => {
+      if (ev.target === el.confirmClearModal) closeConfirmClearModal()
+    })
+    el.btnConfirmClear.addEventListener('click', async () => {
+      closeConfirmClearModal()
+      await flushPendingDelete()
       state.multipart = null
       const snap = await runBusy('正在清空未置顶记录…', () => invoke('clear_unpinned'))
       if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap, { toastOnSuccess: true })
@@ -1190,10 +1331,15 @@
         return
       }
       if (act === 'delete') {
-        state.checkedIds.delete(id)
-        state.multipart = null
-        const snap = await runBusy('正在删除…', () => invoke('delete_item', { itemId: id }))
-        if (snap && snap !== BUSY_ERROR_SENTINEL) applySnapshot(snap)
+        const target = state.items.find((i) => i.id === id)
+        if (!target) return
+        if (target.pinned) {
+          const msg = '已置顶条目受保护，请先取消置顶后再删除'
+          setStatus(msg, true)
+          showToast(msg, true)
+          return
+        }
+        await schedulePendingDelete(target)
         return
       }
 
@@ -1391,6 +1537,10 @@
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         closeAddMenu()
+        if (!el.confirmClearModal.classList.contains('hidden')) {
+          closeConfirmClearModal()
+          return
+        }
         if (!el.settingsModal.classList.contains('hidden')) {
           closeSettings()
           return
@@ -1410,7 +1560,11 @@
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
         ev.preventDefault()
         triggerIngestClipboard()
-      } else if (ev.key === 'Enter' && el.settingsModal.classList.contains('hidden')) {
+      } else if (
+        ev.key === 'Enter' &&
+        el.settingsModal.classList.contains('hidden') &&
+        el.confirmClearModal.classList.contains('hidden')
+      ) {
         const ids = activeExportIds()
         if (ids.length > 0) {
           ev.preventDefault()

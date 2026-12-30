@@ -366,6 +366,16 @@ body {
   opacity: 0.88;
 }
 
+.btn-destructive {
+  background: hsl(var(--destructive));
+  color: hsl(var(--destructive-foreground));
+  box-shadow: var(--shadow-xs);
+}
+
+.btn-destructive:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
 /* 添加下拉菜单 (shadcn Popover) */
 .dropdown-wrap {
   position: relative;
@@ -784,7 +794,15 @@ body.is-resizing-x * {
   height: 14px;
 }
 
-.card-act:hover {
+.card-act:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  background: hsl(var(--muted));
+  border-color: hsl(var(--border));
+  color: hsl(var(--muted-foreground));
+}
+
+.card-act:hover:not(:disabled) {
   background: hsl(var(--accent));
   border-color: hsl(var(--ring));
   color: hsl(var(--foreground));
@@ -800,7 +818,7 @@ body.is-resizing-x * {
   color: hsl(var(--muted-foreground));
 }
 
-.card-act.danger:hover {
+.card-act.danger:hover:not(:disabled) {
   background: var(--red-bg);
   border-color: var(--red-border);
   color: var(--red-fg);
@@ -1426,6 +1444,29 @@ body.is-resizing-x * {
   color: var(--red-fg);
 }
 
+.toast-undo-btn {
+  margin-left: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: calc(var(--radius) - 4px);
+  border: 1px solid hsl(var(--border));
+  background: hsl(var(--secondary));
+  color: hsl(var(--secondary-foreground));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.toast-undo-btn:hover {
+  background: hsl(var(--accent));
+  border-color: hsl(var(--ring));
+}
+
 /* 拖放蒙层 */
 .drop-overlay {
   position: fixed;
@@ -1523,6 +1564,26 @@ body.is-resizing-x * {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.modal-card-sm {
+  width: 410px;
+}
+
+.confirm-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: hsl(var(--foreground));
+}
+
+.modal-footer {
+  padding: 12px 18px 14px;
+  border-top: 1px solid hsl(var(--border));
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .setting-db-path {

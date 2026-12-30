@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use theme::{
     appearance_from_mode, zinc_dark_for, zinc_light_for, FontScalePreset, SemanticPalette,
 };
@@ -39,6 +39,7 @@ use worker::{
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
 
 /// 与 Tauri WebView 版完全一致的 6 项快捷筛选
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +218,8 @@ struct ClipRelayApp {
     pending_always_on_top: Option<bool>,
     focus_search_requested: bool,
     open_settings_requested: bool,
+    open_confirm_clear_requested: bool,
+    pending_delete: Option<(String, Instant)>,
     scroll_to_selected: bool,
 
     // Settings dialog editing fields (u32 for CPUI NumberInput)
@@ -297,6 +300,8 @@ impl ClipRelayApp {
             pending_always_on_top: None,
             focus_search_requested: false,
             open_settings_requested: false,
+            open_confirm_clear_requested: false,
+            pending_delete: None,
             scroll_to_selected: true,
         }
     }
@@ -319,14 +324,34 @@ impl ClipRelayApp {
         }
     }
 
+    fn is_pending_delete(&self, id: &str) -> bool {
+        self.pending_delete
+            .as_ref()
+            .map(|(pid, _)| pid == id)
+            .unwrap_or(false)
+    }
+
+    fn visible_unpinned_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|it| !it.pinned && !self.is_pending_delete(&it.id))
+            .count()
+    }
+
     fn selected_item(&self) -> Option<&RelayItemMeta> {
         let id = self.selected_id.as_deref()?;
+        if self.is_pending_delete(id) {
+            return None;
+        }
         self.items.iter().find(|it| it.id == id)
     }
 
     #[cfg(test)]
     fn count_for_filter(&self, filter: FilterKind) -> usize {
-        self.items.iter().filter(|it| filter.matches(it)).count()
+        self.items
+            .iter()
+            .filter(|it| !self.is_pending_delete(&it.id) && filter.matches(it))
+            .count()
     }
 
     fn ensure_filtered_cache(&mut self) {
@@ -336,6 +361,9 @@ impl ClipRelayApp {
         }
         let mut counts = [0usize; 6];
         for it in &self.items {
+            if self.is_pending_delete(&it.id) {
+                continue;
+            }
             counts[0] += 1;
             match it.kind {
                 ItemKind::Archive | ItemKind::Code => counts[1] += 1,
@@ -355,6 +383,9 @@ impl ClipRelayApp {
             .iter()
             .enumerate()
             .filter(|(_, it)| {
+                if self.is_pending_delete(&it.id) {
+                    return false;
+                }
                 if !self.filter_kind.matches(it) {
                     return false;
                 }
@@ -459,7 +490,12 @@ impl ClipRelayApp {
         self.items_version = self.items_version.wrapping_add(1);
         self.tree_version = self.tree_version.wrapping_add(1);
 
-        let valid_ids: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
+        let valid_ids: HashSet<&str> = self
+            .items
+            .iter()
+            .filter(|i| !self.is_pending_delete(&i.id))
+            .map(|i| i.id.as_str())
+            .collect();
 
         let mut selection_changed = false;
         if let Some(sel) = snap.select_id {
@@ -493,7 +529,11 @@ impl ClipRelayApp {
                 .map(|id| !valid_ids.contains(id))
                 .unwrap_or(true)
             {
-                self.selected_id = self.items.first().map(|i| i.id.clone());
+                self.selected_id = self
+                    .items
+                    .iter()
+                    .find(|i| !self.is_pending_delete(&i.id))
+                    .map(|i| i.id.clone());
                 self.settings.selected_item_id = self.selected_id.clone();
                 self.collapsed_dirs.clear();
                 self.tree_filter.clear();
@@ -689,6 +729,102 @@ impl ClipRelayApp {
             });
             self.items_version = self.items_version.wrapping_add(1);
             persist_pinned_async(Arc::clone(&self.core), item_id.to_string(), next);
+        }
+    }
+
+    fn schedule_delete(&mut self, id: String) {
+        let Some(target) = self.items.iter().find(|it| it.id == id) else {
+            return;
+        };
+        if target.pinned {
+            let msg = "已置顶条目受保护，请先取消置顶后再删除".to_string();
+            self.status_text = msg.clone();
+            self.status_is_error = true;
+            self.pending_toasts.push(PendingToast {
+                text: msg,
+                is_error: true,
+            });
+            return;
+        }
+        let title = target.title.clone();
+        self.flush_pending_delete();
+        self.checked_ids.remove(&id);
+        self.multipart = None;
+        self.pending_delete = Some((id.clone(), Instant::now()));
+        self.items_version = self.items_version.wrapping_add(1);
+
+        if self.selected_id.as_deref() == Some(id.as_str()) {
+            self.selected_id = self
+                .items
+                .iter()
+                .find(|it| it.id != id)
+                .map(|it| it.id.clone());
+            self.settings.selected_item_id = self.selected_id.clone();
+            self.collapsed_dirs.clear();
+            self.tree_filter.clear();
+            self.tree_version = self.tree_version.wrapping_add(1);
+            self.active_preview = None;
+            self.request_default_preview_for_selected();
+        }
+
+        self.status_text = format!("已删除「{title}」（5 秒内可撤销）");
+        self.status_is_error = false;
+
+        if let Some(waker) = self.waker.clone() {
+            std::thread::spawn(move || {
+                for _ in 0..6 {
+                    std::thread::sleep(Duration::from_secs(1));
+                    waker.wake();
+                }
+            });
+        }
+    }
+
+    fn undo_pending_delete(&mut self) {
+        let Some((id, _)) = self.pending_delete.take() else {
+            return;
+        };
+        self.items_version = self.items_version.wrapping_add(1);
+        if self.selected_id.is_none() && self.items.iter().any(|it| it.id == id) {
+            self.selected_id = Some(id.clone());
+            self.settings.selected_item_id = Some(id);
+            self.request_default_preview_for_selected();
+        }
+        self.status_text = "已撤销删除".to_string();
+        self.status_is_error = false;
+        self.pending_toasts.push(PendingToast {
+            text: "已撤销删除".to_string(),
+            is_error: false,
+        });
+    }
+
+    fn flush_pending_delete(&mut self) {
+        let Some((id, _)) = self.pending_delete.take() else {
+            return;
+        };
+        self.items_version = self.items_version.wrapping_add(1);
+        self.busy_count += 1;
+        spawn_delete_item(
+            Arc::clone(&self.core),
+            id,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn flush_pending_delete_sync(&mut self) {
+        let Some((id, _)) = self.pending_delete.take() else {
+            return;
+        };
+        self.items_version = self.items_version.wrapping_add(1);
+        let _ = self.core.with_db(|db| db.delete_item(&id));
+    }
+
+    fn check_pending_delete_expiry(&mut self) {
+        if let Some((_, started)) = &self.pending_delete {
+            if started.elapsed() >= PENDING_DELETE_UNDO_WINDOW {
+                self.flush_pending_delete();
+            }
         }
     }
 
@@ -1233,25 +1369,46 @@ impl ClipRelayApp {
                                                     action_pin = Some(item.id.clone());
                                                 }
 
-                                                let (_, del_resp) = ui
-                                                    .row()
-                                                    .size(28, 28)
-                                                    .center()
-                                                    .bg(t.background)
-                                                    .border(1, t.border)
-                                                    .rounded_sm()
-                                                    .hover(|s| {
-                                                        s.bg(sem.red_bg)
-                                                            .border(1, sem.red_border)
-                                                    })
-                                                    .children_with_response(|ui| {
-                                                        ui.icon(IconName::Trash)
-                                                            .size(14)
-                                                            .text_color(t.muted_foreground);
-                                                    });
-                                                ui.tooltip(&del_resp, "删除此项");
-                                                if del_resp.clicked() {
-                                                    action_delete = Some(item.id.clone());
+                                                if item.pinned {
+                                                    let (_, del_resp) = ui
+                                                        .row()
+                                                        .size(28, 28)
+                                                        .center()
+                                                        .bg(t.muted)
+                                                        .border(1, t.border.alpha(0.5))
+                                                        .rounded_sm()
+                                                        .children_with_response(|ui| {
+                                                            ui.icon(IconName::Trash)
+                                                                .size(14)
+                                                                .text_color(
+                                                                    t.muted_foreground.alpha(0.45),
+                                                                );
+                                                        });
+                                                    ui.tooltip(
+                                                        &del_resp,
+                                                        "已置顶，请先取消置顶后再删除",
+                                                    );
+                                                } else {
+                                                    let (_, del_resp) = ui
+                                                        .row()
+                                                        .size(28, 28)
+                                                        .center()
+                                                        .bg(t.background)
+                                                        .border(1, t.border)
+                                                        .rounded_sm()
+                                                        .hover(|s| {
+                                                            s.bg(sem.red_bg)
+                                                                .border(1, sem.red_border)
+                                                        })
+                                                        .children_with_response(|ui| {
+                                                            ui.icon(IconName::Trash)
+                                                                .size(14)
+                                                                .text_color(t.muted_foreground);
+                                                        });
+                                                    ui.tooltip(&del_resp, "删除此项");
+                                                    if del_resp.clicked() {
+                                                        action_delete = Some(item.id.clone());
+                                                    }
                                                 }
                                             });
                                         });
@@ -1285,15 +1442,7 @@ impl ClipRelayApp {
                     } else if let Some(id) = action_pin {
                         self.toggle_pin(&id);
                     } else if let Some(id) = action_delete {
-                        self.checked_ids.remove(&id);
-                        self.multipart = None;
-                        self.busy_count += 1;
-                        spawn_delete_item(
-                            Arc::clone(&self.core),
-                            id,
-                            self.tx.clone(),
-                            self.waker.clone(),
-                        );
+                        self.schedule_delete(id);
                     } else if let Some(id) = action_export {
                         self.select_item(id.clone());
                         self.trigger_export_ai(Some(vec![id]));
@@ -1374,13 +1523,17 @@ impl ClipRelayApp {
                             .tooltip("清空所有未置顶记录（保留置顶项并立即缩容数据库）")
                             .clicked()
                         {
-                            self.multipart = None;
-                            self.busy_count += 1;
-                            spawn_clear_unpinned(
-                                Arc::clone(&self.core),
-                                self.tx.clone(),
-                                self.waker.clone(),
-                            );
+                            if self.visible_unpinned_count() == 0 {
+                                let msg = "没有可清空的未置顶记录".to_string();
+                                self.status_text = msg.clone();
+                                self.status_is_error = false;
+                                self.pending_toasts.push(PendingToast {
+                                    text: msg,
+                                    is_error: false,
+                                });
+                            } else {
+                                self.open_confirm_clear_requested = true;
+                            }
                         }
                     });
                 if toggle_auto {
@@ -2185,9 +2338,13 @@ impl ClipRelayApp {
                     .text_color(status_color)
                     .truncate()
                     .w_fill();
+                let visible_total = self
+                    .stats
+                    .total_items
+                    .saturating_sub(usize::from(self.pending_delete.is_some()));
                 ui.text(format!(
                     "{} 条 ({} 置顶) · 占用 {} / 原始 {} · CPUI",
-                    self.stats.total_items,
+                    visible_total,
                     self.stats.pinned_items,
                     format_bytes(self.stats.total_stored_bytes),
                     format_bytes(self.stats.total_raw_bytes),
@@ -2392,6 +2549,156 @@ impl ClipRelayApp {
             self.save_settings_async(false);
         }
     }
+
+    /// 5 秒内可撤销单条删除的内联提示条
+    fn render_pending_delete_bar(&mut self, ui: &mut Ui<'_>) {
+        let Some((pending_id, started)) = &self.pending_delete else {
+            return;
+        };
+        let remaining = PENDING_DELETE_UNDO_WINDOW
+            .saturating_sub(started.elapsed())
+            .as_secs()
+            .max(1);
+        let title = self
+            .items
+            .iter()
+            .find(|it| it.id == *pending_id)
+            .map(|it| it.title.clone())
+            .unwrap_or_else(|| "条目".to_string());
+        let t = ui.theme();
+        let sem = SemanticPalette::for_theme(&t);
+        let mut do_undo = false;
+        let mut do_flush = false;
+
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .px(14)
+            .py(7)
+            .gap(10)
+            .items_center()
+            .justify_between()
+            .bg(sem.amber_bg)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Trash)
+                        .size(14)
+                        .text_color(sem.amber_fg);
+                    ui.text(format!("已删除「{title}」· {remaining} 秒后永久移除"))
+                        .text_sm()
+                        .font_medium()
+                        .text_color(t.foreground)
+                        .truncate()
+                        .w_fill();
+                });
+                ui.row().gap(6).items_center().children(|ui| {
+                    if ui.button("撤销").primary().small().clicked() {
+                        do_undo = true;
+                    }
+                    if ui.button("立即删除").ghost().small().clicked() {
+                        do_flush = true;
+                    }
+                });
+            });
+
+        if do_undo {
+            self.undo_pending_delete();
+        } else if do_flush {
+            self.flush_pending_delete();
+        }
+    }
+
+    /// 清空未置顶记录确认弹窗
+    fn render_confirm_clear_dialog(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let sem = SemanticPalette::for_theme(&t);
+        let unpinned_count = self.visible_unpinned_count();
+        let mut close_now = false;
+        let mut confirm_now = false;
+
+        ui.dialog("confirm-clear").children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .items_center()
+                    .justify_between()
+                    .gap(12)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            ui.heading("确认清空未置顶记录");
+                            ui.text("所有已置顶条目将继续保留").text_sm().muted();
+                        });
+                        let (_, x_resp) = ui
+                            .row()
+                            .size(30, 30)
+                            .center()
+                            .bg(t.muted.alpha(0.0))
+                            .border(1, t.border)
+                            .rounded_sm()
+                            .hover(|s| s.bg(t.muted))
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Close)
+                                    .size(14)
+                                    .text_color(t.foreground);
+                            });
+                        ui.tooltip(&x_resp, "取消 (Esc)");
+                        if x_resp.clicked() {
+                            close_now = true;
+                        }
+                    });
+
+                ui.separator();
+
+                ui.text(format!(
+                    "将永久删除 {unpinned_count} 条未置顶记录并立即清理数据库空间，此操作无法撤销。"
+                ))
+                .w_fill();
+
+                ui.separator();
+
+                ui.row()
+                    .w_fill()
+                    .justify_end()
+                    .gap(8)
+                    .children(|ui| {
+                        if ui.button("取消").outline().w(88).clicked() {
+                            close_now = true;
+                        }
+                        let (_, confirm_resp) = ui
+                            .row()
+                            .h(34)
+                            .px(16)
+                            .center()
+                            .bg(sem.red_bg)
+                            .border(1, sem.red_border)
+                            .rounded_md()
+                            .hover(|s| s.bg(t.danger))
+                            .children_with_response(|ui| {
+                                ui.text("确认清空")
+                                    .font_semibold()
+                                    .text_color(sem.red_fg);
+                            });
+                        if confirm_resp.clicked() {
+                            confirm_now = true;
+                        }
+                    });
+            });
+        });
+
+        if confirm_now {
+            ui.close_dialog("confirm-clear");
+            self.flush_pending_delete();
+            self.multipart = None;
+            self.busy_count += 1;
+            spawn_clear_unpinned(
+                Arc::clone(&self.core),
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        } else if close_now {
+            ui.close_dialog("confirm-clear");
+        }
+    }
 }
 
 impl App for ClipRelayApp {
@@ -2399,6 +2706,7 @@ impl App for ClipRelayApp {
         // Handle external CLI `--quit` graceful shutdown OR normal window close.
         // Leave `_quit_guard` intact until process teardown releases the named event handle.
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
+            self.flush_pending_delete_sync();
             self.core.close_cleanly(self.current_persisted_settings());
             app.quit();
             return;
@@ -2412,6 +2720,7 @@ impl App for ClipRelayApp {
                 self.waker.clone(),
             );
         }
+        self.check_pending_delete_expiry();
         self.drain_events();
     }
 
@@ -2427,11 +2736,16 @@ impl App for ClipRelayApp {
         if self.quit_requested.load(Ordering::SeqCst) {
             return;
         }
+        self.check_pending_delete_expiry();
         self.drain_events();
 
         if self.open_settings_requested {
             self.open_settings_requested = false;
             ui.open_dialog("settings");
+        }
+        if self.open_confirm_clear_requested {
+            self.open_confirm_clear_requested = false;
+            ui.open_dialog("confirm-clear");
         }
 
         // Track normal (non-maximized) window geometry for persistence on exit
@@ -2537,14 +2851,16 @@ impl App for ClipRelayApp {
             });
             self.sidebar_width = sidebar_w;
 
+            self.render_pending_delete_bar(ui);
             self.render_status_bar(ui);
         });
 
         self.render_settings_dialog(ui, &mut any_input_focused);
+        self.render_confirm_clear_dialog(ui);
 
-        // Global shortcuts (never hijack active text/number inputs or settings modal)
-        let settings_open = ui.is_dialog_open("settings");
-        if !settings_open {
+        // Global shortcuts (never hijack active text/number inputs or open modals)
+        let dialog_open = ui.is_dialog_open("settings") || ui.is_dialog_open("confirm-clear");
+        if !dialog_open {
             if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
@@ -2811,5 +3127,75 @@ mod tests {
         assert!((app2.tree_pane_height - 310.0).abs() < 0.1);
         assert!(app2.preview_word_wrap);
         assert_eq!(app2.font_scale, FontScalePreset::Comfort);
+    }
+
+    #[test]
+    fn guards_pinned_delete_supports_undo_and_renders_confirm_clear_dialog() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_delete_guard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let pinned_item = match ingest_text(&mut db, &mut ra, "置顶保护内容".to_string(), &settings)
+            .expect("ingest pinned")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.set_pinned(&pinned_item.id, true).expect("pin");
+
+        let unpinned_item =
+            match ingest_text(&mut db, &mut ra, "待删除普通内容".to_string(), &settings)
+                .expect("ingest unpinned")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored"),
+            };
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        assert_eq!(app.count_for_filter(FilterKind::All), 2);
+        assert_eq!(app.visible_unpinned_count(), 1);
+
+        // 1. Pinned item cannot be scheduled for delete
+        app.schedule_delete(pinned_item.id.clone());
+        assert!(app.pending_delete.is_none());
+        assert!(app.status_is_error);
+        assert_eq!(app.count_for_filter(FilterKind::All), 2);
+
+        // 2. Unpinned item enters 5-second undo window and is hidden from visible list
+        app.schedule_delete(unpinned_item.id.clone());
+        assert!(app.pending_delete.is_some());
+        assert!(!app.status_is_error);
+        assert_eq!(app.count_for_filter(FilterKind::All), 1);
+        assert_eq!(app.visible_unpinned_count(), 0);
+
+        // Render offscreen with inline undo bar visible
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx_light = Context::new(zinc_light());
+        ctx_light.frame(&mut target, &mut app);
+
+        // 3. Undo restores the item locally without touching DB
+        app.undo_pending_delete();
+        assert!(app.pending_delete.is_none());
+        assert_eq!(app.count_for_filter(FilterKind::All), 2);
+        assert_eq!(app.visible_unpinned_count(), 1);
+
+        // 4. Open confirm-clear dialog and render offscreen
+        app.open_confirm_clear_requested = true;
+        ctx_light.frame(&mut target, &mut app);
+        ctx_light.frame(&mut target, &mut app);
+
+        // 5. Pending delete is flushed synchronously on clean shutdown
+        app.schedule_delete(unpinned_item.id.clone());
+        assert!(app.pending_delete.is_some());
+        app.flush_pending_delete_sync();
+        assert!(app.pending_delete.is_none());
+        app.core.close_cleanly(app.current_persisted_settings());
+
+        let db2 = RelayDb::open_path(&db_path).expect("reopen db");
+        assert!(db2.get_item_meta(&pinned_item.id).expect("meta").is_some());
+        assert!(db2.get_item_meta(&unpinned_item.id).expect("meta").is_none());
     }
 }

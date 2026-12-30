@@ -482,8 +482,26 @@ impl RelayDb {
             .conn
             .transaction()
             .map_err(|e| format!("Begin delete tx failed: {e}"))?;
-        tx.execute("DELETE FROM items WHERE id = ?1", params![item_id])
-            .map_err(|e| format!("Delete item failed: {e}"))?;
+        let pinned_opt: Option<i64> = tx
+            .query_row(
+                "SELECT pinned FROM items WHERE id = ?1",
+                params![item_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Query item pinned status failed: {e}"))?;
+        match pinned_opt {
+            None => return Ok(()),
+            Some(pinned) if pinned != 0 => {
+                return Err("已置顶条目受保护，请先取消置顶后再删除".to_string());
+            }
+            Some(_) => {}
+        }
+        tx.execute(
+            "DELETE FROM items WHERE id = ?1 AND pinned = 0",
+            params![item_id],
+        )
+        .map_err(|e| format!("Delete item failed: {e}"))?;
         Self::gc_orphan_blobs(&tx)?;
         tx.commit().map_err(|e| format!("Commit delete failed: {e}"))?;
         self.reclaim_space();
