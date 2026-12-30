@@ -9,10 +9,15 @@ on:
       - main
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  ts-and-ide:
-    name: Protocol, Extension & IDE Plugins (Linux)
+  ts-and-extension:
+    name: Protocol & Browser Extension (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -33,17 +38,73 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Lint, Typecheck, Protocol/Extension/VS Code Tests & Production Build
+      - name: Lint, Typecheck, TypeScript Tests & Extension Production Build
         run: |
           pnpm run lint
           pnpm run typecheck
           pnpm run test:ts
-          pnpm run build:all -- --production
+          pnpm run build:ext -- --production
 
-      - name: Package VS Code VSIX
+      - name: Upload Chrome Extension
+        uses: actions/upload-artifact@v7
+        with:
+          name: clip-relay-chrome-extension
+          path: browser-extension/dist/chrome
+          retention-days: 30
+
+      - name: Upload Firefox Extension
+        uses: actions/upload-artifact@v7
+        with:
+          name: clip-relay-firefox-extension
+          path: browser-extension/dist/firefox
+          retention-days: 30
+
+  vscode-plugin:
+    name: VS Code Plugin (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.14.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Build & Package VS Code VSIX
         run: |
+          pnpm run build:vscode -- --production
           cd ide-plugins/vscode
           ../../node_modules/.bin/vsce package --no-dependencies
+
+      - name: Upload VS Code VSIX
+        uses: actions/upload-artifact@v7
+        with:
+          name: clip-relay-vscode-vsix
+          path: ide-plugins/vscode/*.vsix
+          retention-days: 30
+
+  jetbrains-plugin:
+    name: JetBrains Plugin (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
 
       - name: Setup Java 21
         uses: actions/setup-java@v6
@@ -62,27 +123,6 @@ jobs:
           chmod +x ./gradlew
           ./gradlew test buildPlugin
 
-      - name: Upload Chrome Extension
-        uses: actions/upload-artifact@v7
-        with:
-          name: clip-relay-chrome-extension
-          path: browser-extension/dist/chrome
-          retention-days: 30
-
-      - name: Upload Firefox Extension
-        uses: actions/upload-artifact@v7
-        with:
-          name: clip-relay-firefox-extension
-          path: browser-extension/dist/firefox
-          retention-days: 30
-
-      - name: Upload VS Code VSIX
-        uses: actions/upload-artifact@v7
-        with:
-          name: clip-relay-vscode-vsix
-          path: ide-plugins/vscode/*.vsix
-          retention-days: 30
-
       - name: Upload JetBrains Plugin ZIP
         uses: actions/upload-artifact@v7
         with:
@@ -93,6 +133,7 @@ jobs:
   rust-windows:
     name: Rust Single-EXE Relay App (Windows)
     runs-on: windows-latest
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -129,8 +170,9 @@ jobs:
 
   bundle:
     name: Assemble All-in-One Windows Suite
-    needs: [ts-and-ide, rust-windows]
+    needs: [ts-and-extension, vscode-plugin, jetbrains-plugin, rust-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

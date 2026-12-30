@@ -12,6 +12,7 @@ jobs:
   build-ts-ide:
     name: Build Extension & IDE Plugins
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: pnpm/action-setup@v6
@@ -70,6 +71,7 @@ jobs:
   build-rust-win:
     name: Build Windows clip-relay.exe & clip-relay-webview.exe
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -89,6 +91,7 @@ jobs:
     name: Publish GitHub Release
     needs: [build-ts-ide, build-rust-win]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v8
         with:
