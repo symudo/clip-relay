@@ -200,6 +200,7 @@
                     <span id="text-stats" class="muted tabular">0 字符 · 0 B</span>
                   </div>
                   <div class="row gap-sm">
+                    <label class="sr-only" for="text-custom-name">文件名（支持仅填 .md 改后缀）</label>
                     <input
                       id="text-custom-name"
                       class="input flex-1"
@@ -373,6 +374,7 @@
                   打开 <code>clip-relay-reader.exe</code> →「浏览器桥接」→ 粘贴上方扩展 ID 并点「一键免管理员注册 (HKCU)」，即可零端口双向直读本地 <code>relay.db</code>。
                 </div>
                 <div class="row gap-sm">
+                  <label class="sr-only" for="lib-search-input">搜索本地 relay.db 标题、正文或归档路径</label>
                   <input
                     id="lib-search-input"
                     class="input flex-1"
@@ -567,7 +569,14 @@
         </main>
       </div>
 
-      <section id="status-recovery-bar" class="status-recovery-bar hidden" aria-label="注入失败恢复操作">
+      <section
+        id="status-recovery-bar"
+        class="status-recovery-bar hidden"
+        role="alert"
+        aria-live="assertive"
+        aria-atomic="true"
+        aria-label="注入失败恢复操作"
+      >
         <span id="status-recovery-label" class="status-recovery-label">注入失败，可重试或下载本地手动上传</span>
         <div class="status-recovery-actions">
           <button id="btn-recovery-retry" type="button" class="btn btn-primary btn-sm">Retry</button>

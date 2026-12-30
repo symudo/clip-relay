@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it } from 'node:test'
 import { LazyOverlay } from '../browser-extension/src/content/overlay'
 import {
@@ -367,5 +369,40 @@ describe('SidepanelRecoveryState lifecycle', () => {
     assert.equal(state.get(), payload)
     state.clear()
     assert.equal(state.get(), null)
+  })
+})
+
+describe('Sidepanel accessibility markup and contrast tokens', () => {
+  const htmlPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html')
+  const cssPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/styles.css')
+
+  it('associates programmatic labels with #text-custom-name and #lib-search-input and marks #status-recovery-bar as assertive alert', () => {
+    const html = fs.readFileSync(htmlPath, 'utf8')
+    assert.match(html, /<label\b[^>]*for="text-custom-name"[^>]*>/)
+    assert.match(html, /<label\b[^>]*for="lib-search-input"[^>]*>/)
+
+    const recoveryTag = html.match(/<section\b[^>]*id="status-recovery-bar"[^>]*>/)?.[0]
+    assert.ok(recoveryTag, '#status-recovery-bar section should exist')
+    assert.match(recoveryTag, /\brole="alert"/)
+    assert.match(recoveryTag, /\baria-live="assertive"/)
+    assert.match(recoveryTag, /\baria-atomic="true"/)
+  })
+
+  it('sizes .recovery-close-btn to at least 24x24px and splits accent/danger tokens for WCAG 2.2 AA contrast', () => {
+    const css = fs.readFileSync(cssPath, 'utf8')
+    const closeRule = css.match(/\.recovery-close-btn\s*\{([^}]+)\}/)?.[1]
+    assert.ok(closeRule, '.recovery-close-btn rule should exist')
+    assert.match(closeRule, /min-width:\s*24px/)
+    assert.match(closeRule, /min-height:\s*24px/)
+    assert.match(closeRule, /display:\s*inline-flex/)
+    assert.match(closeRule, /align-items:\s*center/)
+    assert.match(closeRule, /justify-content:\s*center/)
+
+    assert.match(css, /--accent-fill:\s*#005ec4/)
+    assert.match(css, /--accent-fill:\s*#0060c7/)
+    assert.match(css, /--accent-fg:\s*#409cff/)
+    assert.match(css, /--switch-off:\s*#8e8e93/)
+    assert.match(css, /@media\s*\(prefers-contrast:\s*more\)/)
+    assert.match(css, /@media\s*\(forced-colors:\s*active\)/)
   })
 })

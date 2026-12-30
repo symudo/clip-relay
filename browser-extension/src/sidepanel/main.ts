@@ -138,13 +138,22 @@ function clearRecoveryActions(): void {
   document.getElementById('status-recovery-bar')?.classList.add('hidden')
 }
 
+const DEFAULT_RECOVERY_LABEL = '注入失败，可重试或下载本地手动上传'
+
 function showRecoveryActions(attachments: RecoveryAttachment[], summary: string, sourceLabel: string): void {
   recoveryState.set({ attachments, summary, sourceLabel })
   const downloadBtn = document.getElementById('btn-recovery-download')
   if (downloadBtn) {
     downloadBtn.textContent = getDownloadActionLabel(attachments)
   }
-  document.getElementById('status-recovery-bar')?.classList.remove('hidden')
+  const bar = document.getElementById('status-recovery-bar')
+  bar?.classList.remove('hidden')
+  const label = document.getElementById('status-recovery-label')
+  if (label) {
+    const message = label.textContent?.trim() || DEFAULT_RECOVERY_LABEL
+    label.textContent = ''
+    label.textContent = message
+  }
 }
 
 function setManualPasteExpanded(expanded: boolean, focusInput = false): void {

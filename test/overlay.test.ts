@@ -320,9 +320,49 @@ describe('LazyOverlay WCAG 2.2 Accessibility', () => {
     assert.equal(dom.getShadow(), null, 'Timed pill should dismiss after focus leaves')
   })
 
-  it('defines visible :focus-visible outlines and >= 4.5:1 WCAG AA contrast on primary button', () => {
+  it('uses role="alert" and aria-live="assertive" for error toasts and recreates container when switching politeness', () => {
+    const overlay = new LazyOverlay()
+    overlay.showToast('注入失败，请重试', 'error', 0)
+
+    const errorToast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(errorToast, 'Error toast container should exist')
+    assert.equal(errorToast.getAttribute('role'), 'alert')
+    assert.equal(errorToast.getAttribute('aria-live'), 'assertive')
+    assert.equal(errorToast.getAttribute('aria-atomic'), 'true')
+    assert.equal(errorToast.getAttribute('data-kind'), 'error')
+
+    // Switching from error (assertive) to info (polite) must recreate .bc-toast
+    overlay.showToast('已恢复正常', 'info', 3000)
+    const infoToast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(infoToast, 'Info toast container should exist')
+    assert.notEqual(infoToast, errorToast, 'Toast should be recreated when switching from error to info')
+    assert.equal(infoToast.getAttribute('role'), 'status')
+    assert.equal(infoToast.getAttribute('aria-live'), 'polite')
+    assert.equal(infoToast.getAttribute('aria-atomic'), 'true')
+    assert.equal(infoToast.getAttribute('data-kind'), 'info')
+
+    // Switching from info (polite) back to error (assertive) must also recreate .bc-toast
+    overlay.showToast('再次注入失败', 'error', 0)
+    const secondErrorToast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(secondErrorToast, 'Second error toast container should exist')
+    assert.notEqual(secondErrorToast, infoToast, 'Toast should be recreated when switching from info to error')
+    assert.equal(secondErrorToast.getAttribute('role'), 'alert')
+    assert.equal(secondErrorToast.getAttribute('aria-live'), 'assertive')
+
+    overlay.hideToast(false)
+  })
+
+  it('defines visible :focus-visible outlines, >= 24x24px .bc-close target, and >= 4.5:1 WCAG AA contrast on primary button', () => {
     assert.match(OVERLAY_CSS, /\.bc-btn:focus-visible[\s\S]*outline:\s*2px solid #ffffff/)
     assert.match(OVERLAY_CSS, /\.bc-close:focus-visible[\s\S]*outline:\s*2px solid #ffffff/)
+
+    const closeMatch = OVERLAY_CSS.match(/\.bc-close\s*\{([^}]+)\}/)
+    assert.ok(closeMatch, '.bc-close style block should exist')
+    assert.match(closeMatch[1], /min-width:\s*24px/)
+    assert.match(closeMatch[1], /min-height:\s*24px/)
+    assert.match(closeMatch[1], /display:\s*inline-flex/)
+    assert.match(closeMatch[1], /align-items:\s*center/)
+    assert.match(closeMatch[1], /justify-content:\s*center/)
 
     const primaryMatch = OVERLAY_CSS.match(/\.bc-btn\[data-primary="1"\]\s*\{([^}]+)\}/)
     assert.ok(primaryMatch, 'Primary button style block should exist')
