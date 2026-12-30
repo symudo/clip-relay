@@ -24,10 +24,10 @@
 
 ## 🚀 安装方法
 
-1. 从 GitHub Releases 下载 `clip-relay-jetbrains-1.2.2.zip`（或全家桶包内 `jetbrains\*.zip`）。
+1. 从 GitHub Releases 下载 `clip-relay-jetbrains-1.3.0.zip`（或全家桶包内 `jetbrains\*.zip`）。
 2. 打开 **IntelliJ IDEA / WebStorm / PyCharm** 等 JetBrains IDE。
 3. 打开 **Settings / Preferences** → **Plugins** → 右上角 ⚙️ → **Install Plugin from Disk...**。
-4. 选择 `clip-relay-jetbrains-1.2.2.zip` 并确认安装。
+4. 选择 `clip-relay-jetbrains-1.3.0.zip` 并确认安装。
 
 ---
 
@@ -39,6 +39,6 @@
 # 运行单元测试
 ./gradlew test
 
-# 打包插件（产物位于 build/distributions/clip-relay-jetbrains-1.2.2.zip）
+# 打包插件（产物位于 build/distributions/clip-relay-jetbrains-1.3.0.zip）
 ./gradlew buildPlugin
 ```

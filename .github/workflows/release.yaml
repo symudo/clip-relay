@@ -130,7 +130,7 @@ jobs:
           3. 加载浏览器扩展：
              - Chrome / Edge：打开 chrome://extensions -> 开启开发者模式 -> 加载已解压的扩展程序 -> 选择 chrome-extension 文件夹。
              - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
-          3. 安装 IDE 插件（可选）：
+          4. 安装 IDE 插件（可选）：
              - VS Code：扩展面板右上角「...」-> 从 VSIX 安装 -> 选择 vscode\*.vsix（快捷键 Alt+Shift+A 复制完整归档）。
              - JetBrains：Settings -> Plugins -> Install Plugin from Disk -> 选择 jetbrains\*.zip（快捷键 Alt+Shift+A 复制完整归档）。
           EOF
