@@ -1,4 +1,8 @@
+import { makeTextFileName } from '../../../protocol/ts/fileNaming'
 import type { PillAction } from '../content/overlay'
+import { restoreZipBytesToAttachments, splitPlainTextAttachment } from './archiveRestore'
+import type { BgNativeExportResponse, BgPushArchivePartResponse } from './messages'
+import type { ExtensionSettings } from './settings'
 
 export interface NamedPayloadLike {
   name?: string
@@ -20,13 +24,13 @@ export interface FailedInjectionPayload {
 }
 
 export function getDownloadActionLabel(files: readonly NamedPayloadLike[]): string {
-  if (files.length === 0) return 'Download'
+  if (files.length === 0) return '下载'
   const allZip = files.every((f) => {
     const fileName = (f.name ?? f.fileName ?? '').toLowerCase()
     const mimeType = (f.type ?? f.mimeType ?? '').toLowerCase()
     return fileName.endsWith('.zip') || mimeType === 'application/zip' || mimeType === 'application/x-zip-compressed'
   })
-  return allZip ? 'Download .zip' : 'Download'
+  return allZip ? '下载 .zip' : '下载'
 }
 
 export function downloadFilesLocally(files: readonly File[], revokeDelayMs = 30_000): void {
@@ -61,7 +65,7 @@ export function buildDeliveryErrorActions(opts: DeliveryErrorRecoveryOptions): P
   const download = opts.onDownload ?? ((files: File[]) => downloadFilesLocally(files))
   return [
     {
-      label: 'Retry',
+      label: '重试',
       primary: true,
       onClick: () => {
         if (opts.isBusy()) return
@@ -79,6 +83,87 @@ export function buildDeliveryErrorActions(opts: DeliveryErrorRecoveryOptions): P
       }
     }
   ]
+}
+
+export function shouldShowArchiveInjectFallbackToast(
+  injectResult: { ok?: boolean; error?: string } | undefined,
+  hasActiveFailedDelivery: boolean
+): boolean {
+  return Boolean(injectResult && !injectResult.ok) && !hasActiveFailedDelivery
+}
+
+export type ZipPayloadResponseLike = Pick<BgPushArchivePartResponse, 'zipBase64' | 'downloadToken' | 'totalChunks'>
+
+export interface RecoveryRestoreSettings
+  extends Pick<
+    ExtensionSettings,
+    'restoreMode' | 'excludeSensitiveByDefault' | 'maxAttachmentSizeMb' | 'defaultTextExt' | 'smartFileName'
+  > {}
+
+export async function reconstructQuickInjectRecoveryPayload(
+  res: BgPushArchivePartResponse,
+  settings: RecoveryRestoreSettings,
+  readZipBytes: (response: ZipPayloadResponseLike) => Promise<Uint8Array>
+): Promise<FailedInjectionPayload | null> {
+  if (!res.zipBase64 && (!res.downloadToken || !res.totalChunks)) {
+    return null
+  }
+  const zipBytes = await readZipBytes(res)
+  const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+  const mode = res.progress?.restoreMode ?? settings.restoreMode
+  const restored = await restoreZipBytesToAttachments(
+    zipBytes,
+    res.progress?.name || 'archive.zip',
+    mode,
+    settings.excludeSensitiveByDefault,
+    res.progress?.customName ?? '',
+    { maxAttachmentBytes }
+  )
+  return {
+    attachments: restored.attachments,
+    summary: res.injectResult?.summary || restored.summary,
+    sourceLabel: restored.summary
+  }
+}
+
+export async function reconstructNativeExportRecoveryPayload(
+  res: BgNativeExportResponse,
+  fallbackTitle: string,
+  settings: RecoveryRestoreSettings,
+  readZipBytes: (response: ZipPayloadResponseLike) => Promise<Uint8Array>
+): Promise<FailedInjectionPayload | null> {
+  const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+  if (res.isPlainText && typeof res.text === 'string') {
+    const { fileName } = makeTextFileName(
+      res.text,
+      res.archiveName || fallbackTitle || '',
+      settings.defaultTextExt,
+      settings.smartFileName
+    )
+    const attachments = splitPlainTextAttachment(res.text, fileName, maxAttachmentBytes)
+    const summary =
+      res.injectResult?.summary || (attachments.length > 1 ? `${fileName} (${attachments.length} 份拆分)` : fileName)
+    const sourceLabel = attachments.length > 1 ? `Reader (${attachments.length} parts)` : 'Reader'
+    return { attachments, summary, sourceLabel }
+  }
+
+  if (!res.zipBase64 && (!res.downloadToken || !res.totalChunks)) {
+    return null
+  }
+  const zipBytes = await readZipBytes(res)
+  const restored = await restoreZipBytesToAttachments(
+    zipBytes,
+    res.archiveName || fallbackTitle || 'relay.zip',
+    settings.restoreMode,
+    settings.excludeSensitiveByDefault,
+    '',
+    { maxAttachmentBytes }
+  )
+  return {
+    attachments: restored.attachments,
+    summary: res.injectResult?.summary || restored.summary,
+    sourceLabel: restored.summary
+  }
 }
 
 export class SidepanelRecoveryState {
