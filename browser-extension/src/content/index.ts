@@ -1,13 +1,9 @@
-import { ArchivePartReassembler, base64ToBytes, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
+import { base64ToBytes, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
 import { estimateBlockClipForChat, mergeParsedFiles, parseBlockClipText } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
-import {
-  buildRestoreAttachments,
-  restoreZipBytesToAttachments,
-  splitPlainTextAttachment
-} from '../shared/archiveRestore'
+import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
-import type { ContentInjectResponse, ContentRequest } from '../shared/messages'
+import type { BgPushArchivePartResponse, ContentInjectResponse, ContentRequest } from '../shared/messages'
 import { buildDeliveryErrorActions } from '../shared/recovery'
 import {
   type ExtensionSettings,
@@ -110,7 +106,6 @@ export function initContentScript(): void {
 
   const adapter = resolveSiteAdapter(location.hostname)
   const overlay = new LazyOverlay()
-  const reassembler = new ArchivePartReassembler()
   let busy = false
   let decodingArchive = false
   let pendingFailedDelivery: { files: File[]; label: string } | null = null
@@ -250,34 +245,32 @@ export function initContentScript(): void {
     try {
       const settings = await loadFreshSettings()
       const mode = modeOverride ?? settings.restoreMode
-      const progress = await reassembler.pushText(rawText)
-      if (!progress.complete || !progress.zipBytes) {
-        overlay.showToast(
-          `📦 已接收归档分片 ${progress.receivedParts.length}/${progress.total} (${progress.name})，请继续粘贴下一片`,
-          'info',
-          4200
-        )
+      const res = await sendRuntimeMessage<BgPushArchivePartResponse>({
+        type: 'bg:pushArchivePart',
+        rawText,
+        intent: 'quick_inject',
+        restoreMode: mode
+      })
+      if (!res?.ok) {
+        overlay.showToast(`❌ 归档解码失败: ${res?.error || '未知错误'}`, 'error', 4000)
+        return false
+      }
+      if (!res.complete) {
+        const progress = res.progress
+        if (progress) {
+          overlay.showToast(
+            `📦 已接收归档分片 ${progress.receivedParts.length}/${progress.total} (${progress.name})，请继续粘贴下一片或在侧边栏继续`,
+            'info',
+            4200
+          )
+        }
         return true
       }
-      const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
-      const restored = await restoreZipBytesToAttachments(
-        progress.zipBytes,
-        progress.name,
-        mode,
-        settings.excludeSensitiveByDefault,
-        '',
-        { maxAttachmentBytes }
-      )
-      const files = restored.attachments.map((att) => {
-        const buf = att.bytes.buffer.slice(
-          att.bytes.byteOffset,
-          att.bytes.byteOffset + att.bytes.byteLength
-        ) as ArrayBuffer
-        return new File([buf], att.fileName, { type: att.mimeType })
-      })
-      decodingArchive = false
-      const res = await deliverFilesWithFeedback(files, restored.summary)
-      return res.ok
+      if (res.injectResult && !res.injectResult.ok) {
+        overlay.showToast(`⚠️ ${res.injectResult.error || '未能挂载附件'}`, 'error', 3600)
+        return false
+      }
+      return Boolean(res.injectResult?.ok ?? true)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       overlay.showToast(`❌ 归档解码失败: ${msg}`, 'error', 4000)

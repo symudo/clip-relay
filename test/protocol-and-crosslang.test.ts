@@ -3,6 +3,10 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
 import * as zlib from 'node:zlib'
+import {
+  ArchiveReassemblyStore,
+  MemoryReassemblyBackend
+} from '../browser-extension/src/background/archiveReassemblyStore'
 import { chatgptAdapter } from '../browser-extension/src/content/adapters/chatgpt'
 import { genericAdapter } from '../browser-extension/src/content/adapters/generic'
 import { resolveSiteAdapter } from '../browser-extension/src/content/adapters/registry'
@@ -30,6 +34,8 @@ import {
   ArchivePartReassembler,
   decodeSinglePartArchive,
   encodeArchiveParts,
+  MAX_PENDING_TRANSFERS,
+  PENDING_TRANSFER_TTL_MS,
   probeArchiveEnvelope,
   sha256HexSync
 } from '../protocol/ts/archiveEnvelope'
@@ -1579,5 +1585,157 @@ describe('Attachment Confirmation Incremental MutationObserver', () => {
       container.appendChild(silentChip, true) // silent=true: no MutationObserver notification
       assert.equal(await unobservedWatcher.promise, true, 'final timeoutMs check must catch unobserved changes')
     })
+  })
+})
+
+describe('Background IndexedDB Multipart Reassembly & Unified Sidepanel', () => {
+  it('persists multipart reassembly across service worker restarts, preserves intent, and cleans up on completion/error/cancel/TTL/LRU', async () => {
+    const makeNoise = (seed: number, len: number) => {
+      const out = new Uint8Array(len)
+      let x = seed >>> 0
+      for (let i = 0; i < len; i++) {
+        x = (Math.imul(x, 1664525) + 1013904223) >>> 0
+        out[i] = (x >>> 24) & 0xff
+      }
+      return out
+    }
+
+    const backend = new MemoryReassemblyBackend()
+    const raw = makeNoise(42, 130 * 1024)
+    const { parts } = await encodeArchiveParts(raw, { name: 'cross-surface.zip', partRawBytes: 64 * 1024 })
+    assert.equal(parts.length, 3)
+
+    // Simulate Part 1 arriving from content script (quick_inject) before MV3 service worker suspension
+    const workerBeforeSuspend = new ArchiveReassemblyStore(backend)
+    const t0 = 1_700_000_000_000
+    const p1 = await workerBeforeSuspend.pushText(parts[0], {
+      intent: 'quick_inject',
+      restoreMode: 'hybrid_md',
+      customName: 'custom-out',
+      tabId: 77,
+      now: t0
+    })
+    assert.equal(p1.complete, false)
+    assert.deepEqual(p1.summary.receivedParts, [1])
+    assert.equal(p1.summary.intent, 'quick_inject')
+    assert.equal(p1.summary.restoreMode, 'hybrid_md')
+    assert.equal(p1.summary.customName, 'custom-out')
+    assert.equal(backend.getTransferCount(), 1)
+    assert.equal(backend.getPartCount(), 1)
+
+    // Simulate MV3 service worker waking up fresh with a brand-new ArchiveReassemblyStore instance
+    const workerAfterWake = new ArchiveReassemblyStore(backend)
+    const pendingAfterWake = await workerAfterWake.getPending(undefined, t0 + 1000)
+    assert.ok(pendingAfterWake)
+    assert.equal(pendingAfterWake.name, 'cross-surface.zip')
+    assert.equal(pendingAfterWake.intent, 'quick_inject')
+    assert.equal(pendingAfterWake.restoreMode, 'hybrid_md')
+    assert.equal(pendingAfterWake.customName, 'custom-out')
+    assert.equal(pendingAfterWake.tabId, 77)
+
+    // Part 2 & Part 3 arrive via #btn-multipart-next (omitting intent -> inherits quick_inject)
+    const p2 = await workerAfterWake.pushText(parts[1], { now: t0 + 2000 })
+    assert.equal(p2.complete, false)
+    assert.equal(p2.summary.intent, 'quick_inject')
+    assert.deepEqual(p2.summary.receivedParts, [1, 2])
+
+    const p3 = await workerAfterWake.pushText(parts[2], { now: t0 + 3000 })
+    assert.equal(p3.complete, true)
+    assert.equal(p3.summary.intent, 'quick_inject')
+    assert.equal(p3.summary.restoreMode, 'hybrid_md')
+    assert.equal(p3.summary.customName, 'custom-out')
+    assert.ok(p3.zipBytes)
+    assert.equal(sha256HexSync(p3.zipBytes), sha256HexSync(raw))
+    // Must immediately clear transfer and part records after SHA-256 verification
+    assert.equal(backend.getTransferCount(), 0)
+    assert.equal(backend.getPartCount(), 0)
+
+    // SHA-256 mismatch must reject AND immediately delete persisted part records
+    const lines = parts[2].split('\n')
+    const flipped = lines[2][0] === 'A' ? 'B' : 'A'
+    const tamperedPart3 = [lines[0], lines[1], `${flipped}${lines[2].slice(1)}`, lines[3]].join('\n')
+    await workerAfterWake.pushText(parts[0], { intent: 'workbench_load', now: t0 + 4000 })
+    await workerAfterWake.pushText(parts[1], { now: t0 + 4100 })
+    await assert.rejects(() => workerAfterWake.pushText(tamperedPart3, { now: t0 + 4200 }), /SHA-256 mismatch/)
+    assert.equal(backend.getTransferCount(), 0)
+    assert.equal(backend.getPartCount(), 0)
+
+    // Size mismatch must reject AND immediately delete persisted part records
+    const truncatedPart3 = [lines[0], lines[1], lines[2].slice(0, 16), lines[3]].join('\n')
+    await workerAfterWake.pushText(parts[0], { intent: 'workbench_load', now: t0 + 5000 })
+    await workerAfterWake.pushText(parts[1], { now: t0 + 5100 })
+    await assert.rejects(() => workerAfterWake.pushText(truncatedPart3, { now: t0 + 5200 }), /size mismatch/)
+    assert.equal(backend.getTransferCount(), 0)
+    assert.equal(backend.getPartCount(), 0)
+
+    // LRU cap (MAX_PENDING_TRANSFERS = 4) and TTL expiration (PENDING_TRANSFER_TTL_MS = 10 min)
+    for (let i = 0; i < MAX_PENDING_TRANSFERS + 1; i++) {
+      const multi = await encodeArchiveParts(makeNoise(100 + i, 130 * 1024), {
+        name: `lru_${i}.zip`,
+        partRawBytes: 64 * 1024
+      })
+      await workerAfterWake.pushText(multi.parts[0], { intent: 'workbench_load', now: t0 + 10_000 + i * 100 })
+    }
+    assert.equal(backend.getTransferCount(), MAX_PENDING_TRANSFERS)
+    assert.equal(backend.getPartCount(), MAX_PENDING_TRANSFERS)
+
+    // Advancing beyond TTL prunes all expired transfers & parts
+    const expiredCheck = await workerAfterWake.getPending(undefined, t0 + 10_000 + PENDING_TRANSFER_TTL_MS + 10_000)
+    assert.equal(expiredCheck, null)
+    assert.equal(backend.getTransferCount(), 0)
+    assert.equal(backend.getPartCount(), 0)
+
+    // Explicit clear removes pending transfer & parts
+    await workerAfterWake.pushText(parts[0], { intent: 'quick_inject', now: t0 + 20_000 })
+    assert.equal(backend.getTransferCount(), 1)
+    await workerAfterWake.clear()
+    assert.equal(backend.getTransferCount(), 0)
+    assert.equal(backend.getPartCount(), 0)
+  })
+
+  it('unifies sidepanel into Workbench and Settings tabs without duplicate controls or local reassemblers', () => {
+    const html = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html'), 'utf8')
+    const contentTs = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/content/index.ts'), 'utf8')
+    const sidepanelTs = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts'), 'utf8')
+
+    // Exactly two top-level tabs: pack (Workbench) and settings
+    const tabMatches = [...html.matchAll(/data-tab="([^"]+)"/g)].map((m) => m[1])
+    assert.deepEqual(tabMatches, ['pack', 'settings'])
+
+    // #bc-paste-wrap collapsed by default behind toggle
+    assert.match(html, /id="bc-paste-wrap"\s+class="[^"]*\bhidden\b[^"]*"/)
+    assert.match(html, /id="btn-toggle-manual-paste"/)
+    assert.match(html, /aria-expanded="false"/)
+
+    // Removed legacy tab 2 and duplicate restore mode / routing controls
+    for (const removedId of [
+      'panel-text',
+      'set-restore-mode',
+      'text-bc-hint',
+      'btn-text-to-tree',
+      'btn-text-bc-zip',
+      'btn-text-bc-md'
+    ]) {
+      assert.equal(html.includes(`id="${removedId}"`), false, `Expected #${removedId} to be removed`)
+    }
+
+    // Inline plain-text controls & single restore mode exist in Workbench
+    for (const requiredId of [
+      'btn-clip-quick-inject',
+      'btn-paste-bc',
+      'mode-segmented',
+      'text-custom-name',
+      'text-ext-select',
+      'btn-inject-text',
+      'btn-download-text',
+      'btn-multipart-next',
+      'btn-multipart-cancel'
+    ]) {
+      assert.ok(html.includes(`id="${requiredId}"`), `Expected #${requiredId} to exist in sidepanel HTML`)
+    }
+
+    // No local ArchivePartReassembler in content script or sidepanel
+    assert.equal(contentTs.includes('ArchivePartReassembler'), false)
+    assert.equal(sidepanelTs.includes('ArchivePartReassembler'), false)
   })
 })
