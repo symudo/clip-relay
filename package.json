@@ -9,7 +9,7 @@
     "build:vscode": "node scripts/build-all.mjs --only=vscode",
     "build:tests": "node scripts/build-all.mjs --only=tests",
     "test:ts": "node scripts/build-all.mjs --only=tests && node --test out/tests/*.test.cjs",
-    "test:rust": "cargo test --manifest-path relay-app/Cargo.toml --workspace",
+    "test:rust": "cargo test --manifest-path relay-app/Cargo.toml --workspace --locked",
     "test:all": "pnpm run test:ts && pnpm run test:rust",
     "lint": "biome check --no-errors-on-unmatched",
     "lint:fix": "biome check --write --no-errors-on-unmatched",

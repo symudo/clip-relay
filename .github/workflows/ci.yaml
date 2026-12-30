@@ -108,11 +108,11 @@ jobs:
           workspaces: "relay-app -> target"
 
       - name: Run Rust Integration, Persistence, CPUI Offscreen & Cross-Language Golden Tests
-        run: cargo test --manifest-path relay-app/Cargo.toml --workspace -- --nocapture
+        run: cargo test --manifest-path relay-app/Cargo.toml --workspace --locked -- --nocapture
 
       - name: Build Standalone Dual-Edition Windows EXEs (CPUI + Tauri WebView)
         run: |
-          cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-webview
+          cargo build --manifest-path relay-app/Cargo.toml --release --locked --bin clip-relay --bin clip-relay-webview
           $cpuiExe = Get-Item "relay-app\target\release\clip-relay.exe"
           $tauriExe = Get-Item "relay-app\target\release\clip-relay-webview.exe"
           Write-Host "Built clip-relay.exe (CPUI): $([math]::Round($cpuiExe.Length / 1MB, 2)) MB"

@@ -76,8 +76,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "relay-app -> target"
-      - run: cargo test --manifest-path relay-app/Cargo.toml --workspace
-      - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-webview
+      - run: cargo test --manifest-path relay-app/Cargo.toml --workspace --locked
+      - run: cargo build --manifest-path relay-app/Cargo.toml --release --locked --bin clip-relay --bin clip-relay-webview
       - uses: actions/upload-artifact@v7
         with:
           name: release-rust-win
