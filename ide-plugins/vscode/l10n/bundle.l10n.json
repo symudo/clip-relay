@@ -49,5 +49,14 @@
   "Formatting and copying Clip Stack...": "Formatting and copying Clip Stack...",
   "Scanning files ({0} found)...": "Scanning files ({0} found)...",
   "No file or folder selected.": "No file or folder selected.",
-  "Clip stack is empty.": "Clip stack is empty."
+  "Clip stack is empty.": "Clip stack is empty.",
+  "ClipRelay: Packing full archive (including images/binaries)...": "ClipRelay: Packing full archive (including images/binaries)...",
+  "No files found to pack.": "No files found to pack.",
+  "Copied full archive {0} ({1} files, including {2} media/binary · ZIP {3}). Ready to paste into ClipRelay or AI web chat.": "Copied full archive {0} ({1} files, including {2} media/binary · ZIP {3}). Ready to paste into ClipRelay or AI web chat.",
+  "Copied full archive {0} ({1} files · ZIP {2}). Ready to paste into ClipRelay or AI web chat.": "Copied full archive {0} ({1} files · ZIP {2}). Ready to paste into ClipRelay or AI web chat.",
+  "Failed to pack ClipRelay archive: {0}": "Failed to pack ClipRelay archive: {0}",
+  "ClipRelay: Packing clip stack full archive...": "ClipRelay: Packing clip stack full archive...",
+  "Copied clip stack full archive {0} ({1} files, including {2} media/binary · ZIP {3}).": "Copied clip stack full archive {0} ({1} files, including {2} media/binary · ZIP {3}).",
+  "Copied clip stack full archive {0} ({1} files · ZIP {2}).": "Copied clip stack full archive {0} ({1} files · ZIP {2}).",
+  "Failed to pack clip stack archive: {0}": "Failed to pack clip stack archive: {0}"
 }

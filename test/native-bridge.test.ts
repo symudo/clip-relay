@@ -7,6 +7,7 @@ import {
   type NativePortLike,
   NativeReaderBridge
 } from '../browser-extension/src/background/nativeBridge'
+import { classifyNativeBridgeError, describeNativeBridgeError } from '../browser-extension/src/shared/bridgeCopy'
 import { bytesToBase64, sha256Hex } from '../protocol/ts/archiveEnvelope'
 
 function createMockPort() {
@@ -169,5 +170,45 @@ describe('Native Messaging reader bridge', () => {
     const failingList = bridge.listOrSearchItems('all', '')
     mock.emitDisconnect()
     await assert.rejects(() => failingList, /native messaging host/i)
+  })
+
+  it('classifies raw browser errors into structured errorCode and plain-language user copy', () => {
+    const missing = classifyNativeBridgeError('Specified native messaging host not found.')
+    assert.equal(missing.errorCode, 'host_not_found')
+    assert.equal(missing.diagnosticDetail, 'Specified native messaging host not found.')
+
+    const unsupported = classifyNativeBridgeError('Browser runtime does not support connectNative.')
+    assert.equal(unsupported.errorCode, 'browser_unsupported')
+
+    const timeout = classifyNativeBridgeError('Desktop companion request timed out (ping)')
+    assert.equal(timeout.errorCode, 'timeout')
+
+    const disconnected = classifyNativeBridgeError('Native host has exited.')
+    assert.equal(disconnected.errorCode, 'disconnected')
+
+    for (const code of ['host_not_found', 'browser_unsupported', 'timeout', 'disconnected', 'unknown'] as const) {
+      const copy = describeNativeBridgeError({ connected: false, errorCode: code })
+      const combined = `${copy.pillText} ${copy.emptyTitle} ${copy.emptyHint}`
+      assert.doesNotMatch(combined, /HKCU|Native Messaging|clip-relay-reader\.exe|relay\.db/i)
+    }
+  })
+
+  it('returns structured errorCode and diagnosticDetail from getStatus when disconnected', async () => {
+    const mock = createMockPort()
+    const bridge = new NativeReaderBridge(
+      {},
+      {
+        connectNative: () => mock.port,
+        getLastRuntimeError: () => 'Specified native messaging host not found.'
+      }
+    )
+
+    const statusPromise = bridge.getStatus('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+    mock.emitDisconnect()
+    const status = await statusPromise
+    assert.equal(status.connected, false)
+    assert.equal(status.errorCode, 'host_not_found')
+    assert.equal(status.diagnosticDetail, 'Specified native messaging host not found.')
+    assert.equal(status.extensionId, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
   })
 })

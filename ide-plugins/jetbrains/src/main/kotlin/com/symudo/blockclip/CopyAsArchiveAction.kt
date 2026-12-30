@@ -127,15 +127,31 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
                     if (project != null && project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
 
-                    val mediaSuffix = if (output.mediaCount > 0) " (含 ${output.mediaCount} 媒体/非文本)" else ""
-                    notify(
-                        project,
-                        "✅ 已复制完整归档 ${output.archiveName}：${output.fileCount} 文件$mediaSuffix · ZIP ${ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())}",
-                        NotificationType.INFORMATION
-                    )
+                    val formattedSize = ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())
+                    val successMsg = if (output.mediaCount > 0) {
+                        BlockClipBundle.message(
+                            "notification.archive.copied.media",
+                            output.archiveName,
+                            output.fileCount,
+                            output.mediaCount,
+                            formattedSize
+                        )
+                    } else {
+                        BlockClipBundle.message(
+                            "notification.archive.copied",
+                            output.archiveName,
+                            output.fileCount,
+                            formattedSize
+                        )
+                    }
+                    notify(project, successMsg, NotificationType.INFORMATION)
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) throw ex
-                    notify(project, "ClipRelay 打包失败: ${ex.message ?: "Unknown error"}", NotificationType.ERROR)
+                    notify(
+                        project,
+                        BlockClipBundle.message("notification.archive.error", ex.message ?: "Unknown error"),
+                        NotificationType.ERROR
+                    )
                 }
             }
         })

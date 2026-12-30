@@ -1189,7 +1189,7 @@ export function activate(context: vscode.ExtensionContext) {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: 'ClipRelay: 正在打包完整归档（含图片/二进制）…',
+          title: vscode.l10n.t('ClipRelay: Packing full archive (including images/binaries)...'),
           cancellable: true
         },
         async (progress, token) => {
@@ -1198,19 +1198,32 @@ export function activate(context: vscode.ExtensionContext) {
             const collected = await collectTargetFileUris(resolvedTargets, progress, token)
             if (collected.cancelled) return
             if (collected.files.length === 0) {
-              vscode.window.showWarningMessage('未找到可打包的文件')
+              vscode.window.showWarningMessage(vscode.l10n.t('No files found to pack.'))
               return
             }
             const res = await exportUrisAsArchiveEnvelope(collected.files, maxBytes, token)
             if (!res || token.isCancellationRequested) return
             await vscode.env.clipboard.writeText(res.envelopeText)
-            const mediaInfo = res.mediaCount > 0 ? `，含 ${res.mediaCount} 个图片/非文本` : ''
+            const formattedSize = formatBytes(res.zipBytesLength)
             vscode.window.showInformationMessage(
-              `✅ 已复制完整归档 ${res.archiveName}（${res.fileCount} 文件${mediaInfo} · ZIP ${formatBytes(res.zipBytesLength)}），可粘贴到 ClipRelay 或 AI 网页`
+              res.mediaCount > 0
+                ? vscode.l10n.t(
+                    'Copied full archive {0} ({1} files, including {2} media/binary · ZIP {3}). Ready to paste into ClipRelay or AI web chat.',
+                    res.archiveName,
+                    res.fileCount,
+                    res.mediaCount,
+                    formattedSize
+                  )
+                : vscode.l10n.t(
+                    'Copied full archive {0} ({1} files · ZIP {2}). Ready to paste into ClipRelay or AI web chat.',
+                    res.archiveName,
+                    res.fileCount,
+                    formattedSize
+                  )
             )
           } catch (err) {
             if (token.isCancellationRequested || getErrorMessage(err) === 'CANCELLED') return
-            vscode.window.showErrorMessage(`ClipRelay 归档打包失败: ${getErrorMessage(err)}`)
+            vscode.window.showErrorMessage(vscode.l10n.t('Failed to pack ClipRelay archive: {0}', getErrorMessage(err)))
           }
         }
       )
@@ -1231,7 +1244,7 @@ export function activate(context: vscode.ExtensionContext) {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: 'ClipRelay: 正在打包暂存栈完整归档…',
+          title: vscode.l10n.t('ClipRelay: Packing clip stack full archive...'),
           cancellable: true
         },
         async (_progress, token) => {
@@ -1239,13 +1252,28 @@ export function activate(context: vscode.ExtensionContext) {
             const res = await exportStackItemsAsArchiveEnvelope(items, maxBytes, token)
             if (!res || token.isCancellationRequested) return
             await vscode.env.clipboard.writeText(res.envelopeText)
-            const mediaInfo = res.mediaCount > 0 ? `，含 ${res.mediaCount} 个图片/非文本` : ''
+            const formattedSize = formatBytes(res.zipBytesLength)
             vscode.window.showInformationMessage(
-              `✅ 已复制暂存栈完整归档 ${res.archiveName}（${res.fileCount} 文件${mediaInfo} · ZIP ${formatBytes(res.zipBytesLength)}）`
+              res.mediaCount > 0
+                ? vscode.l10n.t(
+                    'Copied clip stack full archive {0} ({1} files, including {2} media/binary · ZIP {3}).',
+                    res.archiveName,
+                    res.fileCount,
+                    res.mediaCount,
+                    formattedSize
+                  )
+                : vscode.l10n.t(
+                    'Copied clip stack full archive {0} ({1} files · ZIP {2}).',
+                    res.archiveName,
+                    res.fileCount,
+                    formattedSize
+                  )
             )
           } catch (err) {
             if (token.isCancellationRequested || getErrorMessage(err) === 'CANCELLED') return
-            vscode.window.showErrorMessage(`ClipRelay 暂存栈打包失败: ${getErrorMessage(err)}`)
+            vscode.window.showErrorMessage(
+              vscode.l10n.t('Failed to pack clip stack archive: {0}', getErrorMessage(err))
+            )
           }
         }
       )

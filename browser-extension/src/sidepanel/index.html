@@ -192,7 +192,7 @@
                   id="bc-paste-input"
                   class="textarea compact-textarea"
                   rows="4"
-                  placeholder="在此 Ctrl+V 粘贴归档信封、BlockClip 代码，或任意长文本/日志…"
+                  placeholder="在此 Ctrl+V 粘贴 ClipRelay 归档、代码片段，或任意长文本/日志…"
                 ></textarea>
                 <div id="plain-text-controls" class="sub-banner stack-col hidden">
                   <div class="row between center gap-xs">
@@ -347,37 +347,46 @@
             </div>
           </section>
 
-          <!-- Tab 2: Local Read-Only SQLite Library via Native Messaging -->
+          <!-- Tab 2: Local Library -->
           <section id="panel-library" class="tab-panel">
             <div class="section-block">
               <div class="group-header">
-                <span class="group-label">本地数据库直读（零端口 Native Messaging）</span>
+                <span class="group-label">本地资料库</span>
                 <button id="btn-lib-refresh" class="link" type="button">刷新</button>
               </div>
               <div class="card card-padded stack-col">
                 <div class="row between center gap-sm">
                   <div id="lib-bridge-pill" class="status-pill" data-state="idle">
                     <span class="status-dot" aria-hidden="true"></span>
-                    <span id="lib-bridge-text">正在检测 clip-relay-reader.exe 桥接…</span>
+                    <span id="lib-bridge-text">正在检查 ClipRelay 桌面端连接…</span>
                   </div>
                   <button
                     id="btn-copy-ext-id"
                     class="btn btn-secondary btn-sm"
                     type="button"
-                    title="复制当前浏览器扩展 ID，粘贴到 clip-relay-reader.exe 浏览器桥接页一键注册"
+                    title="复制当前浏览器 ID，粘贴到 ClipRelay 桌面端「设置 → 浏览器连接」完成配对"
                   >
-                    复制扩展 ID
+                    复制浏览器 ID
                   </button>
                 </div>
                 <div id="lib-setup-hint" class="lib-hint hidden">
-                  打开 <code>clip-relay-reader.exe</code> →「浏览器桥接」→ 粘贴上方扩展 ID 并点「一键免管理员注册 (HKCU)」，即可零端口双向直读本地 <code>relay.db</code>。
+                  <div class="setup-card-title">连接 ClipRelay 桌面端（3 步完成）</div>
+                  <ol class="setup-steps">
+                    <li>点击上方「复制浏览器 ID」（Firefox 用户可跳过此步）。</li>
+                    <li>打开 ClipRelay 桌面端，进入「设置 → 浏览器连接」。</li>
+                    <li>粘贴浏览器 ID 并点击「连接浏览器」，完成后点右上角「刷新」。</li>
+                  </ol>
                 </div>
+                <details id="lib-tech-details" class="tech-details">
+                  <summary class="tech-details-summary">技术详情</summary>
+                  <div id="lib-tech-details-body" class="tech-details-body">暂无连接诊断信息</div>
+                </details>
                 <div class="row gap-sm">
                   <input
                     id="lib-search-input"
                     class="input flex-1"
                     type="search"
-                    placeholder="搜索本地 relay.db 标题、正文或归档路径…"
+                    placeholder="搜索本地资料库标题、正文或文件名…"
                   />
                   <select id="lib-kind-select" class="select lib-kind-select" aria-label="按类型筛选本地库">
                     <option value="all">全部</option>
@@ -394,7 +403,7 @@
             <div class="section-block">
               <div class="group-header">
                 <span id="lib-count-label" class="group-label">本地库记录 · 0 条</span>
-                <span id="lib-db-meta" class="muted tabular">只读短连接</span>
+                <span id="lib-db-meta" class="muted tabular">本地只读</span>
               </div>
               <div id="lib-item-list" class="card file-list"></div>
             </div>
@@ -491,7 +500,7 @@
 
                 <label class="group-row switch-row">
                   <div class="group-row-main">
-                    <div class="row-title">BlockClip 代码 Ctrl+V 直接按默认模式转附件</div>
+                    <div class="row-title">代码归档 Ctrl+V 直接按默认模式转附件</div>
                     <div class="row-sub">关闭时在输入框下方浮出快捷操作胶囊</div>
                   </div>
                   <span class="mac-switch">
@@ -543,7 +552,7 @@
                 <div class="group-row">
                   <div class="group-row-main">
                     <div class="row-title">网页输入框直接粘贴</div>
-                    <div class="row-sub">自动解码 CR-ARCHIVE-V1 归档并按当前模式还原</div>
+                    <div class="row-sub">自动解析 ClipRelay 归档并按当前模式还原</div>
                   </div>
                   <kbd class="kbd">Ctrl+V</kbd>
                 </div>
@@ -578,7 +587,7 @@
         </div>
       </section>
       <footer id="status-bar" class="status-bar" role="status" aria-live="polite">
-        就绪 · 支持 CR-ARCHIVE-V1 全媒体归档与 BlockClip 代码
+        就绪 · 支持 ClipRelay 归档与代码片段
       </footer>
     </div>
     <script type="module" src="./main.js"></script>

@@ -16,10 +16,16 @@ use relay_core::ipc::{
     QuitSignalGuard,
 };
 use relay_core::protocol::{format_bytes, is_image_path, sanitize_suggested_filename};
+use relay_core::register::{
+    expected_reader_exe, inspect_registration_status, load_saved_chrome_extension_ids,
+    parse_chrome_extension_ids, register_native_host, resolve_reader_exe,
+    save_chrome_extension_ids, unregister_native_host, RegistrationStatus,
+};
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -239,6 +245,12 @@ struct ClipRelayApp {
     set_chunk_size_mb: u32,
     set_max_items: u32,
     set_max_total_mb: u32,
+
+    // Unified browser connection pairing state (synchronized with reader-config.json)
+    browser_reg_status: RegistrationStatus,
+    reader_exe_path: Option<PathBuf>,
+    browser_chrome_ids_input: String,
+    settings_show_advanced: bool,
 }
 
 impl ClipRelayApp {
@@ -260,6 +272,12 @@ impl ClipRelayApp {
         let sidebar_width = initial_settings.sidebar_width.clamp(256.0, 460.0);
         let tree_pane_height = initial_settings.tree_pane_height.clamp(130.0, 520.0);
         let preview_word_wrap = initial_settings.preview_word_wrap;
+        let reader_exe_path = resolve_reader_exe();
+        let target_exe = reader_exe_path
+            .clone()
+            .unwrap_or_else(expected_reader_exe);
+        let browser_reg_status = inspect_registration_status(&target_exe);
+        let browser_chrome_ids_input = load_saved_chrome_extension_ids().join(", ");
 
         Self {
             core,
@@ -325,7 +343,30 @@ impl ClipRelayApp {
             open_confirm_clear_requested: false,
             pending_delete: None,
             scroll_to_selected: true,
+            browser_reg_status,
+            reader_exe_path,
+            browser_chrome_ids_input,
+            settings_show_advanced: false,
         }
+    }
+
+    fn refresh_browser_bridge_state(&mut self, reload_saved_ids: bool) {
+        self.reader_exe_path = resolve_reader_exe();
+        let target_exe = self
+            .reader_exe_path
+            .clone()
+            .unwrap_or_else(expected_reader_exe);
+        self.browser_reg_status = inspect_registration_status(&target_exe);
+        if reload_saved_ids {
+            self.browser_chrome_ids_input = load_saved_chrome_extension_ids().join(", ");
+        }
+    }
+
+    fn push_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.pending_toasts.push(PendingToast {
+            text: text.into(),
+            is_error,
+        });
     }
 
     fn register_waker(&mut self, w: Waker) {
@@ -1162,9 +1203,10 @@ impl ClipRelayApp {
                     .icon(IconName::Settings)
                     .icon_only()
                     .outline()
-                    .tooltip("管理本地 SQLite 存储策略、分片大小与外观主题")
+                    .tooltip("管理本地资料库、浏览器连接与外观主题")
                     .clicked()
                 {
+                    self.refresh_browser_bridge_state(true);
                     ui.open_dialog("settings");
                 }
 
@@ -2013,7 +2055,7 @@ impl ClipRelayApp {
                         ui.column().fill().children(|ui| {
                             ui.card().w_fill().gap(10).children(|ui| {
                                 kv_row(ui, "文件名", &item.title);
-                                kv_row(ui, "MIME 类型", &item.mime);
+                                kv_row(ui, "文件类型", &item.mime);
                                 kv_row(ui, "原始体积", &format_bytes(item.raw_size));
                                 ui.separator();
                                 ui.text("点击顶部「复制送入 AI」(Enter) 即可封装为无损纯文本载荷，在浏览器扩展中还原为原始文件附件。")
@@ -2558,7 +2600,7 @@ impl ClipRelayApp {
                     .total_items
                     .saturating_sub(usize::from(self.pending_delete.is_some()));
                 ui.text(format!(
-                    "{} 条 ({} 置顶) · 占用 {} / 原始 {} · CPUI",
+                    "{} 条 ({} 置顶) · 占用 {} / 原始 {}",
                     visible_total,
                     self.stats.pinned_items,
                     format_bytes(self.stats.total_stored_bytes),
@@ -2570,16 +2612,36 @@ impl ClipRelayApp {
             });
     }
 
-    /// 设置弹窗（自带右上角关闭 `×` + 严格居中全宽布局 + 大号清晰「完成」按钮）
+    /// 设置弹窗（自带右上角关闭 `×` + 严格居中全宽布局 + 统一浏览器连接 + 大号清晰「完成」按钮）
     fn render_settings_dialog(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
+        let sem = SemanticPalette::for_theme(&t);
         let db_path_str = self.core.db_path.display().to_string();
+        let reader_exe_display = self
+            .reader_exe_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| format!("未找到（预期位于 {}）", expected_reader_exe().display()));
+        let chrome_manifest_display = self
+            .browser_reg_status
+            .chrome_manifest_path
+            .display()
+            .to_string();
+        let firefox_manifest_display = self
+            .browser_reg_status
+            .firefox_manifest_path
+            .display()
+            .to_string();
+
         let mut save_regular = false;
         let mut save_with_retention = false;
         let mut close_now = false;
+        let mut do_browser_connect = false;
+        let mut do_browser_recheck = false;
+        let mut do_browser_disconnect = false;
 
         ui.dialog("settings").children(|ui| {
-            ui.column().w_fill().gap(14).children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
                 // Custom dialog header with clear title, description, and top-right close button (×)
                 ui.row()
                     .w_fill()
@@ -2589,7 +2651,7 @@ impl ClipRelayApp {
                     .children(|ui| {
                         ui.column().w_fill().gap(3).children(|ui| {
                             ui.heading("设置");
-                            ui.text("管理本地 SQLite 存储策略、分片大小与外观主题")
+                            ui.text("管理本地资料库、浏览器连接、传输设置与外观主题")
                                 .text_sm()
                                 .muted();
                         });
@@ -2614,132 +2676,309 @@ impl ClipRelayApp {
 
                 ui.separator();
 
-                // Database path card (full-width balanced)
-                ui.column()
-                    .w_fill()
-                    .px(12)
-                    .py(10)
-                    .gap(4)
-                    .bg(t.muted)
-                    .border(1, t.border)
-                    .rounded_md()
-                    .children(|ui| {
-                        ui.text("本地 SQLite WAL 数据库")
-                            .text_sm()
-                            .muted();
-                        ui.text(&db_path_str)
-                            .mono()
-                            .text_sm()
-                            .selectable()
-                            .w_fill();
+                ui.scroll().w_fill().max_h(520).children(|ui| {
+                    ui.column().w_fill().gap(14).pr(4).children(|ui| {
+                        // Browser Connection unified pairing card
+                        let any_reg = self.browser_reg_status.any_registered();
+                        let stale_path = any_reg && !self.browser_reg_status.exe_matches;
+                        ui.column()
+                            .w_fill()
+                            .p(12)
+                            .gap(10)
+                            .bg(t.muted)
+                            .border(1, t.border)
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.column().gap(2).children(|ui| {
+                                            ui.text("浏览器连接").font_semibold();
+                                            ui.text("无需开放网络端口，连接后可在浏览器扩展中直接读取本地资料库")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                    });
+
+                                // Status pills for Chrome, Edge, Firefox
+                                ui.row().w_fill().gap(8).children(|ui| {
+                                    browser_status_badge(
+                                        ui,
+                                        "Chrome",
+                                        self.browser_reg_status.chrome_registered,
+                                        &sem,
+                                    );
+                                    browser_status_badge(
+                                        ui,
+                                        "Edge",
+                                        self.browser_reg_status.edge_registered,
+                                        &sem,
+                                    );
+                                    browser_status_badge(
+                                        ui,
+                                        "Firefox",
+                                        self.browser_reg_status.firefox_registered,
+                                        &sem,
+                                    );
+                                });
+
+                                if stale_path {
+                                    ui.row()
+                                        .w_fill()
+                                        .px(10)
+                                        .py(8)
+                                        .rounded_sm()
+                                        .bg(sem.amber_bg)
+                                        .border(1, sem.amber_border)
+                                        .children(|ui| {
+                                            ui.text("检测到应用文件夹位置已变化，请点击下方「一键修复连接」自动更新。")
+                                                .text_sm()
+                                                .text_color(sem.amber_fg);
+                                        });
+                                } else if self.reader_exe_path.is_none() {
+                                    ui.row()
+                                        .w_fill()
+                                        .px(10)
+                                        .py(8)
+                                        .rounded_sm()
+                                        .bg(sem.amber_bg)
+                                        .border(1, sem.amber_border)
+                                        .children(|ui| {
+                                            ui.text("当前目录未找到浏览器连接配套组件，请确认程序包文件完整。")
+                                                .text_sm()
+                                                .text_color(sem.amber_fg);
+                                        });
+                                }
+
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.text("Chrome / Edge 扩展 ID（在浏览器扩展「本地库」页点击「复制浏览器 ID」后粘贴）")
+                                        .text_sm()
+                                        .font_medium();
+                                    let id_resp = ui
+                                        .text_input(&mut self.browser_chrome_ids_input)
+                                        .placeholder("例如：abcdefghijklmnopabcdefghijklmnop（支持逗号分隔多个）")
+                                        .w_fill()
+                                        .response();
+                                    if id_resp.focused() {
+                                        *any_input_focused = true;
+                                    }
+                                    let parsed_cnt =
+                                        parse_chrome_extension_ids(&self.browser_chrome_ids_input)
+                                            .len();
+                                    ui.text(format!(
+                                        "已识别 {parsed_cnt} 个有效扩展 ID（Firefox 会自动配对，无需手填）"
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    let connect_label = if stale_path {
+                                        "一键修复连接"
+                                    } else if any_reg {
+                                        "更新连接"
+                                    } else {
+                                        "连接浏览器"
+                                    };
+                                    if ui
+                                        .button(connect_label)
+                                        .icon(IconName::Shield)
+                                        .primary()
+                                        .small()
+                                        .clicked()
+                                    {
+                                        do_browser_connect = true;
+                                    }
+                                    if ui.button("检查状态").outline().small().clicked() {
+                                        do_browser_recheck = true;
+                                    }
+                                    ui.spacer();
+                                    if any_reg
+                                        && ui.button("断开连接").outline().small().clicked()
+                                    {
+                                        do_browser_disconnect = true;
+                                    }
+                                });
+                            });
+
+                        // Appearance setting row
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.text("外观主题").font_medium();
+                                let mut tc = self.theme_choice;
+                                ui.column().w(240).children(|ui| {
+                                    if ui.segmented(&mut tc).small().w_fill().children(|g| {
+                                        g.item(ThemeChoice::System, "跟随系统");
+                                        g.item(ThemeChoice::Light, "浅色");
+                                        g.item(ThemeChoice::Dark, "深色");
+                                    }) {
+                                        self.theme_choice = tc;
+                                        self.pending_appearance = Some(tc.to_appearance());
+                                        save_regular = true;
+                                    }
+                                });
+                            });
+
+                        // Font clarity & size preset (integer logical pixels for crisp Windows Hinting)
+                        ui.row()
+                            .w_fill()
+                            .items_center()
+                            .justify_between()
+                            .gap(12)
+                            .children(|ui| {
+                                ui.column().gap(2).children(|ui| {
+                                    ui.text("界面字号").font_medium();
+                                    ui.text("均采用整像素对齐；125% 缩放屏推荐「清晰」")
+                                        .text_sm()
+                                        .muted();
+                                });
+                                let mut fs = self.font_scale;
+                                ui.column().w(240).children(|ui| {
+                                    if ui.segmented(&mut fs).small().w_fill().children(|g| {
+                                        g.item(FontScalePreset::Compact, "紧凑");
+                                        g.item(FontScalePreset::Standard, "标准");
+                                        g.item(FontScalePreset::Comfort, "清晰");
+                                    }) {
+                                        self.font_scale = fs;
+                                        self.pending_font_scale = Some(fs);
+                                        save_regular = true;
+                                    }
+                                });
+                            });
+
+                        // Numeric setting rows (uniform right-aligned inputs)
+                        if setting_number_row(
+                            ui,
+                            "单归档体积上限 (MB)",
+                            Some("文件夹扫描先遵循 .gitignore，最终按压缩后归档体积校验"),
+                            &mut self.set_max_archive_mb,
+                            5..=500,
+                            5,
+                            any_input_focused,
+                        ) {
+                            save_regular = true;
+                        }
+                        if setting_number_row(
+                            ui,
+                            "自动分片阈值 (MB)",
+                            Some("设为 0 不分片直出；默认 6 MB 兼顾浏览器与远程桌面粘贴流畅度"),
+                            &mut self.set_chunk_size_mb,
+                            0..=5000,
+                            1,
+                            any_input_focused,
+                        ) {
+                            save_regular = true;
+                        }
+                        if setting_number_row(
+                            ui,
+                            "历史最多保留条数",
+                            None,
+                            &mut self.set_max_items,
+                            10..=5000,
+                            10,
+                            any_input_focused,
+                        ) {
+                            save_with_retention = true;
+                        }
+                        if setting_number_row(
+                            ui,
+                            "单库最大总容量 (MB)",
+                            None,
+                            &mut self.set_max_total_mb,
+                            50..=20_000,
+                            50,
+                            any_input_focused,
+                        ) {
+                            save_with_retention = true;
+                        }
+
+                        ui.separator();
+
+                        if ui
+                            .switch(
+                                &mut self.settings.exclude_sensitive_by_default,
+                                "入库归档时默认取消勾选敏感文件（.env / 私钥 / 凭证）",
+                            )
+                            .changed()
+                        {
+                            save_regular = true;
+                        }
+
+                        // Expandable Advanced details (collapsed by default)
+                        ui.column()
+                            .w_fill()
+                            .bg(t.muted)
+                            .border(1, t.border)
+                            .rounded_md()
+                            .children(|ui| {
+                                let (_, toggle_resp) = ui
+                                    .row()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(8)
+                                    .gap(6)
+                                    .items_center()
+                                    .hover(|s| s.bg(t.border.alpha(0.35)))
+                                    .children_with_response(|ui| {
+                                        ui.icon(if self.settings_show_advanced {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(13)
+                                        .text_color(t.muted_foreground);
+                                        ui.text("高级详情").text_sm().font_medium();
+                                        ui.spacer();
+                                        ui.text(if self.settings_show_advanced {
+                                            "收起"
+                                        } else {
+                                            "查看本地路径与诊断信息"
+                                        })
+                                        .text_sm()
+                                        .muted();
+                                    });
+                                if toggle_resp.clicked() {
+                                    self.settings_show_advanced = !self.settings_show_advanced;
+                                }
+                                if self.settings_show_advanced {
+                                    ui.separator();
+                                    ui.column().w_fill().px(12).py(10).gap(6).children(|ui| {
+                                        ui.text("本地资料库位置").text_sm().muted();
+                                        ui.text(&db_path_str)
+                                            .mono()
+                                            .text_sm()
+                                            .selectable()
+                                            .w_fill();
+                                        ui.text("浏览器连接宿主程序").text_sm().muted();
+                                        ui.text(&reader_exe_display)
+                                            .mono()
+                                            .text_sm()
+                                            .selectable()
+                                            .w_fill();
+                                        ui.text("Chrome / Edge 连接清单").text_sm().muted();
+                                        ui.text(&chrome_manifest_display)
+                                            .mono()
+                                            .text_sm()
+                                            .selectable()
+                                            .w_fill();
+                                        ui.text("Firefox 连接清单").text_sm().muted();
+                                        ui.text(&firefox_manifest_display)
+                                            .mono()
+                                            .text_sm()
+                                            .selectable()
+                                            .w_fill();
+                                    });
+                                }
+                            });
                     });
-
-                // Appearance setting row
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .children(|ui| {
-                        ui.text("外观主题").font_medium();
-                        let mut tc = self.theme_choice;
-                        ui.column().w(240).children(|ui| {
-                            if ui.segmented(&mut tc).small().w_fill().children(|g| {
-                                g.item(ThemeChoice::System, "跟随系统");
-                                g.item(ThemeChoice::Light, "浅色");
-                                g.item(ThemeChoice::Dark, "深色");
-                            }) {
-                                self.theme_choice = tc;
-                                self.pending_appearance = Some(tc.to_appearance());
-                                save_regular = true;
-                            }
-                        });
-                    });
-
-                // Font clarity & size preset (integer logical pixels for crisp Windows Hinting)
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .children(|ui| {
-                        ui.column().gap(2).children(|ui| {
-                            ui.text("界面字号").font_medium();
-                            ui.text("均采用整像素对齐；125% 缩放屏推荐「清晰」")
-                                .text_sm()
-                                .muted();
-                        });
-                        let mut fs = self.font_scale;
-                        ui.column().w(240).children(|ui| {
-                            if ui.segmented(&mut fs).small().w_fill().children(|g| {
-                                g.item(FontScalePreset::Compact, "紧凑");
-                                g.item(FontScalePreset::Standard, "标准");
-                                g.item(FontScalePreset::Comfort, "清晰");
-                            }) {
-                                self.font_scale = fs;
-                                self.pending_font_scale = Some(fs);
-                                save_regular = true;
-                            }
-                        });
-                    });
-
-                // Numeric setting rows (uniform right-aligned inputs)
-                if setting_number_row(
-                    ui,
-                    "单归档体积上限 (MB)",
-                    Some("文件夹扫描先遵循 .gitignore，最终按压缩后归档体积校验"),
-                    &mut self.set_max_archive_mb,
-                    5..=500,
-                    5,
-                    any_input_focused,
-                ) {
-                    save_regular = true;
-                }
-                if setting_number_row(
-                    ui,
-                    "自动分片阈值 (MB)",
-                    Some("设为 0 不分片直出；默认 6 MB 兼顾浏览器与远程桌面粘贴流畅度"),
-                    &mut self.set_chunk_size_mb,
-                    0..=5000,
-                    1,
-                    any_input_focused,
-                ) {
-                    save_regular = true;
-                }
-                if setting_number_row(
-                    ui,
-                    "历史最多保留条数",
-                    None,
-                    &mut self.set_max_items,
-                    10..=5000,
-                    10,
-                    any_input_focused,
-                ) {
-                    save_with_retention = true;
-                }
-                if setting_number_row(
-                    ui,
-                    "单库最大总容量 (MB)",
-                    None,
-                    &mut self.set_max_total_mb,
-                    50..=20_000,
-                    50,
-                    any_input_focused,
-                ) {
-                    save_with_retention = true;
-                }
-
-                ui.separator();
-
-                if ui
-                    .switch(
-                        &mut self.settings.exclude_sensitive_by_default,
-                        "入库归档时默认取消勾选敏感文件（.env / 私钥 / 凭证）",
-                    )
-                    .changed()
-                {
-                    save_regular = true;
-                }
+                });
 
                 ui.separator();
 
@@ -2754,6 +2993,39 @@ impl ClipRelayApp {
                     });
             });
         });
+
+        if do_browser_connect {
+            let ids = parse_chrome_extension_ids(&self.browser_chrome_ids_input);
+            if let Err(err) = save_chrome_extension_ids(&ids) {
+                self.push_toast(err, true);
+            } else if let Some(reader_exe) = resolve_reader_exe() {
+                match register_native_host(&reader_exe, &ids) {
+                    Ok(msg) => {
+                        self.refresh_browser_bridge_state(false);
+                        self.push_toast(msg, false);
+                    }
+                    Err(err) => self.push_toast(err, true),
+                }
+            } else {
+                self.push_toast(
+                    "未在当前目录找到浏览器连接配套组件，请确认应用文件完整后再试",
+                    true,
+                );
+            }
+        }
+        if do_browser_recheck {
+            self.refresh_browser_bridge_state(true);
+            self.push_toast("已更新浏览器连接状态", false);
+        }
+        if do_browser_disconnect {
+            match unregister_native_host() {
+                Ok(msg) => {
+                    self.refresh_browser_bridge_state(false);
+                    self.push_toast(msg, false);
+                }
+                Err(err) => self.push_toast(err, true),
+            }
+        }
 
         if close_now {
             ui.close_dialog("settings");
@@ -2956,6 +3228,7 @@ impl App for ClipRelayApp {
 
         if self.open_settings_requested {
             self.open_settings_requested = false;
+            self.refresh_browser_bridge_state(true);
             ui.open_dialog("settings");
         }
         if self.open_confirm_clear_requested {
@@ -3087,6 +3360,32 @@ impl App for ClipRelayApp {
             }
         }
     }
+}
+
+fn browser_status_badge(
+    ui: &mut Ui<'_>,
+    browser_name: &str,
+    connected: bool,
+    sem: &SemanticPalette,
+) {
+    let t = ui.theme();
+    let (bg, border, fg, label) = if connected {
+        (sem.emerald_bg, sem.emerald_border, sem.emerald_fg, "已连接")
+    } else {
+        (t.surface, t.border, t.muted_foreground, "未连接")
+    };
+    ui.row()
+        .px(10)
+        .py(5)
+        .gap(6)
+        .items_center()
+        .rounded_sm()
+        .bg(bg)
+        .border(1, border)
+        .children(|ui| {
+            ui.text(browser_name).text_sm().font_medium();
+            ui.text(label).text_sm().text_color(fg);
+        });
 }
 
 fn setting_number_row(

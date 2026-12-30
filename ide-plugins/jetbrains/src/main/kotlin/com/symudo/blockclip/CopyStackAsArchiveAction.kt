@@ -123,17 +123,29 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                     if (project.isDisposed) return
                     CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
 
-                    val mediaSuffix = if (output.mediaCount > 0) " (含 ${output.mediaCount} 媒体/非文本)" else ""
-                    CopyAsArchiveAction.notify(
-                        project,
-                        "✅ 已复制暂存栈完整归档 ${output.archiveName}：${output.fileCount} 文件$mediaSuffix · ZIP ${ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())}",
-                        NotificationType.INFORMATION
-                    )
+                    val formattedSize = ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())
+                    val successMsg = if (output.mediaCount > 0) {
+                        BlockClipBundle.message(
+                            "notification.stack.archive.copied.media",
+                            output.archiveName,
+                            output.fileCount,
+                            output.mediaCount,
+                            formattedSize
+                        )
+                    } else {
+                        BlockClipBundle.message(
+                            "notification.stack.archive.copied",
+                            output.archiveName,
+                            output.fileCount,
+                            formattedSize
+                        )
+                    }
+                    CopyAsArchiveAction.notify(project, successMsg, NotificationType.INFORMATION)
                 } catch (ex: Exception) {
                     if (ex is ProcessCanceledException) throw ex
                     CopyAsArchiveAction.notify(
                         project,
-                        "ClipRelay 暂存栈打包失败: ${ex.message ?: "Unknown error"}",
+                        BlockClipBundle.message("notification.stack.archive.error", ex.message ?: "Unknown error"),
                         NotificationType.ERROR
                     )
                 }

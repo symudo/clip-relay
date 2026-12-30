@@ -20,6 +20,7 @@ import {
   readZipArchive
 } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
+import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import {
   type ArchiveTransferIntent,
@@ -1021,7 +1022,7 @@ async function handleMultipartNext(): Promise<void> {
       return
     }
     if (!probeArchiveEnvelope(txt).match) {
-      setStatus('剪贴板当前内容不是 CR-ARCHIVE-V1 归档分片，请先复制下一片')
+      setStatus('剪贴板当前内容不是 ClipRelay 归档分片，请先复制下一片')
       return
     }
     // Omit intent so background preserves the pending transfer's recorded intent, restoreMode, and customName
@@ -1204,6 +1205,12 @@ function libTintClass(kind: NativeDbItemSummary['kind']): string {
   }
 }
 
+function setLibraryTechnicalDetails(lines: string[]): void {
+  const detailsBody = document.getElementById('lib-tech-details-body')
+  if (!detailsBody) return
+  detailsBody.textContent = lines.filter((line) => line.trim().length > 0).join('\n') || '暂无连接诊断信息'
+}
+
 function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   libConnected = status.connected
   if (status.extensionId) {
@@ -1214,24 +1221,52 @@ function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   const hintEl = $('lib-setup-hint')
   if (status.connected) {
     pill.dataset.state = 'ready'
-    textEl.textContent = status.dbExists ? '已桥接 clip-relay-reader.exe（只读）' : '已桥接（等待主库 relay.db 创建）'
+    textEl.textContent = status.dbExists ? '已连接 ClipRelay 桌面端' : '已连接（等待首次保存内容）'
     hintEl.classList.add('hidden')
+    const diagLines = [
+      '连接状态：已连接',
+      status.version ? `桌面端版本：${status.version}` : '',
+      status.dbPath ? `本地资料库路径：${status.dbPath}` : '',
+      status.extensionId ? `当前浏览器 ID：${status.extensionId}` : ''
+    ]
+    setLibraryTechnicalDetails(diagLines)
   } else {
+    const copy = describeNativeBridgeError(status)
     pill.dataset.state = 'idle'
-    textEl.textContent = '未连接本地读库宿主'
+    textEl.textContent = copy.pillText
     hintEl.classList.remove('hidden')
+    const diagLines = [
+      '连接状态：未连接',
+      status.errorCode ? `错误分类：${status.errorCode}` : '',
+      status.diagnosticDetail || status.error ? `诊断详情：${status.diagnosticDetail || status.error}` : '',
+      status.extensionId ? `当前浏览器 ID：${status.extensionId}` : ''
+    ]
+    setLibraryTechnicalDetails(diagLines)
   }
 }
 
-function renderLocalLibraryList(emptyHint?: string): void {
+function renderLocalLibraryList(emptyTitle?: string, emptyHint?: string): void {
   const listEl = $('lib-item-list')
   listEl.innerHTML = ''
   if (libItems.length === 0) {
     const empty = document.createElement('div')
     empty.className = 'empty-state'
-    empty.textContent =
-      emptyHint ||
-      (libConnected ? '当前筛选下没有本地库记录' : '完成 HKCU 注册后即可在此直读本地 relay.db 并一键注入 AI')
+    if (emptyTitle && emptyHint) {
+      const titleEl = document.createElement('div')
+      titleEl.className = 'lib-empty-title'
+      titleEl.textContent = emptyTitle
+      const hintEl = document.createElement('div')
+      hintEl.className = 'lib-empty-hint'
+      hintEl.textContent = emptyHint
+      empty.appendChild(titleEl)
+      empty.appendChild(hintEl)
+    } else {
+      empty.textContent =
+        emptyTitle ||
+        (libConnected
+          ? '当前筛选下没有本地资料库记录'
+          : '连接 ClipRelay 桌面端后，即可在此浏览本地资料库并一键发送到 AI 对话')
+    }
     listEl.appendChild(empty)
     return
   }
@@ -1305,10 +1340,11 @@ async function refreshLocalLibrary(silent = false): Promise<void> {
       updateLibraryBridgeUi(statusRes.status)
     }
     if (!statusRes?.status?.connected) {
+      const copy = describeNativeBridgeError(statusRes?.status)
       libItems = []
       $('lib-count-label').textContent = '本地库记录 · 未连接'
-      $('lib-db-meta').textContent = '等待注册'
-      renderLocalLibraryList(statusRes?.status?.error)
+      $('lib-db-meta').textContent = '等待连接'
+      renderLocalLibraryList(copy.emptyTitle, copy.emptyHint)
       return
     }
 
@@ -1322,8 +1358,11 @@ async function refreshLocalLibrary(silent = false): Promise<void> {
     if (!res?.ok) {
       libItems = []
       $('lib-count-label').textContent = '本地库读取失败'
-      renderLocalLibraryList(res?.error || '读取本地 relay.db 失败')
-      if (!silent && res?.error) setStatus(`❌ 本地库读取失败：${res.error}`)
+      if (res?.error) {
+        setLibraryTechnicalDetails(['连接状态：读取异常', `诊断详情：${res.error}`])
+      }
+      renderLocalLibraryList('暂时无法读取本地资料库', '请确认 ClipRelay 桌面端正常运行，然后点击「刷新」重试。')
+      if (!silent) setStatus('❌ 暂时无法读取本地资料库，可展开「技术详情」查看原因')
       return
     }
 
@@ -1334,8 +1373,11 @@ async function refreshLocalLibrary(silent = false): Promise<void> {
     }
     renderLocalLibraryList()
   } catch (err) {
+    const rawDetail = err instanceof Error ? err.message : String(err)
+    const copy = describeNativeBridgeError({ connected: false, diagnosticDetail: rawDetail })
     libItems = []
-    renderLocalLibraryList(err instanceof Error ? err.message : String(err))
+    setLibraryTechnicalDetails(['连接状态：通信异常', `诊断详情：${rawDetail}`])
+    renderLocalLibraryList(copy.emptyTitle, copy.emptyHint)
   } finally {
     libLoading = false
   }
@@ -1552,7 +1594,7 @@ function bindEvents(): void {
   $('btn-parse-bc').addEventListener('click', () => {
     if (!pasteInput.value.trim()) {
       pasteInput.focus()
-      setStatus('请先粘贴归档信封、BlockClip 代码或纯文本')
+      setStatus('请先粘贴 ClipRelay 归档、代码片段或纯文本')
       return
     }
     void tryParsePasteBox()
@@ -1633,7 +1675,7 @@ function bindEvents(): void {
     }
     try {
       await navigator.clipboard.writeText(extId)
-      setStatus(`✅ 已复制扩展 ID (${extId})，请粘贴到 clip-relay-reader.exe「浏览器桥接」页完成注册`)
+      setStatus(`✅ 已复制浏览器 ID (${extId})，请打开 ClipRelay 桌面端「设置 → 浏览器连接」粘贴并连接`)
     } catch {
       setStatus(`扩展 ID：${extId}`)
     }
