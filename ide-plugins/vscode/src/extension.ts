@@ -138,6 +138,25 @@ async function readGitIgnoreScope(dirUri: vscode.Uri, includeDefaults = false): 
   return hasRules ? { baseDir: dirUri.fsPath, ig } : null
 }
 
+async function isSymbolicLinkUri(uri: vscode.Uri): Promise<boolean> {
+  if (uri.scheme === 'file') {
+    try {
+      const stat = await fs.lstat(uri.fsPath)
+      if (stat.isSymbolicLink()) {
+        return true
+      }
+    } catch {
+      // Fall through to workspace.fs.stat
+    }
+  }
+  try {
+    const stat = await vscode.workspace.fs.stat(uri)
+    return (stat.type & vscode.FileType.SymbolicLink) !== 0
+  } catch {
+    return false
+  }
+}
+
 async function getAllFileUris(
   directoryUri: vscode.Uri,
   scopes: ScopedIgnore[],
@@ -186,6 +205,10 @@ async function getAllFileUris(
       return []
     }
 
+    if ((type & vscode.FileType.SymbolicLink) !== 0) {
+      continue
+    }
+
     const entryUri = vscode.Uri.joinPath(directoryUri, name)
     const isDir = (type & vscode.FileType.Directory) !== 0
     const isFile = (type & vscode.FileType.File) !== 0
@@ -220,6 +243,12 @@ async function collectFolderFileUris(
   counter: { count: number } = { count: 0 }
 ): Promise<vscode.Uri[]> {
   if (token?.isCancellationRequested) {
+    return []
+  }
+
+  const isWorkspaceRoot =
+    workspaceFolder !== undefined && normalizePathKey(folderUri.fsPath) === normalizePathKey(workspaceFolder.uri.fsPath)
+  if (!isWorkspaceRoot && (await isSymbolicLinkUri(folderUri))) {
     return []
   }
 

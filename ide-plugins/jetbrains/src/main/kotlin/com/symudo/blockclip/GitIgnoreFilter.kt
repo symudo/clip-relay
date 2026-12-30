@@ -7,9 +7,12 @@ import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ProjectFileIndex
+import com.intellij.openapi.vfs.VFileProperty
 import com.intellij.openapi.vfs.VirtualFile
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
 
 class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true) {
 
@@ -291,6 +294,17 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             return collectAllFilesInternal(folder, projectBaseDir, indicator, project, onFileFound = null)
         }
 
+        private fun isSymbolicLink(file: VirtualFile): Boolean {
+            if (file.`is`(VFileProperty.SYMLINK)) {
+                return true
+            }
+            return try {
+                Files.isSymbolicLink(Path.of(file.path))
+            } catch (_: Exception) {
+                false
+            }
+        }
+
         private fun collectAllFilesInternal(
             folder: VirtualFile,
             projectBaseDir: File?,
@@ -307,6 +321,10 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             val rawFolder = folderFile.path.replace('\\', '/').trimEnd('/')
             val rootNorm = rawRoot?.let { MarkdownFormatter.normalizePathKey(it) }
             val folderNorm = MarkdownFormatter.normalizePathKey(rawFolder)
+            val isProjectRoot = rootNorm != null && folderNorm == rootNorm
+            if (!isProjectRoot && isSymbolicLink(folder)) {
+                return emptyList()
+            }
             val isUnderProjectBase = projectBaseDir != null && projectBaseDir.exists() && rootNorm != null &&
                 (folderNorm == rootNorm || folderNorm.startsWith("$rootNorm/"))
 
@@ -399,6 +417,7 @@ class GitIgnoreFilter(private val rootDir: File, includeDefaults: Boolean = true
             for (child in children) {
                 indicator?.checkCanceled()
                 if (!child.isValid) continue
+                if (isSymbolicLink(child)) continue
                 // 敏感文件属于安全红线，不可被任何子目录 .gitignore 的 ! 规则反选放行
                 if (!child.isDirectory && MarkdownFormatter.isSensitiveFile(child.name)) {
                     continue

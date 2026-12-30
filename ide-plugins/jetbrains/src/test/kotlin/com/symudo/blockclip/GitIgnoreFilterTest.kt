@@ -2,6 +2,7 @@ package com.symudo.blockclip
 
 import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.vfs.VFileProperty
 import com.intellij.openapi.vfs.VirtualFile
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -13,6 +14,7 @@ import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.lang.reflect.Proxy
+import java.nio.file.Files
 import java.text.MessageFormat
 import java.util.Properties
 
@@ -334,6 +336,88 @@ class GitIgnoreFilterTest {
                 indicator = createTestIndicator(cancelAfterChecks = 5)
             )
         }
+    }
+
+    @Test
+    fun testSkipsSymbolicLinksDuringRecursiveTraversal(@TempDir tempDir: File) {
+        val workspaceDir = File(tempDir, "workspace").apply { mkdirs() }
+        val docsDir = File(workspaceDir, "docs").apply { mkdirs() }
+        val nestedDir = File(docsDir, "nested").apply { mkdirs() }
+        val outsideDir = File(tempDir, "outside").apply { mkdirs() }
+        val outsideSubDir = File(outsideDir, "sub").apply { mkdirs() }
+
+        val legitFile = File(docsDir, "legit.txt").apply { writeText("legit_content") }
+        val nestedFile = File(nestedDir, "inner.kt").apply { writeText("val inner = 1") }
+        val envFile = File(workspaceDir, ".env").apply { writeText("SECRET_KEY=sensitive_env_symlink_bypass") }
+        val outsideFile = File(outsideDir, "secret.txt").apply { writeText("outside_file_symlink") }
+        File(outsideSubDir, "leak.txt").writeText("outside_dir_symlink")
+
+        val fileSymlink = File(docsDir, "note.txt").toPath()
+        val envSymlink = File(docsDir, "config.txt").toPath()
+        val dirSymlink = File(docsDir, "ext").toPath()
+
+        Files.createSymbolicLink(fileSymlink, outsideFile.toPath())
+        Files.createSymbolicLink(envSymlink, envFile.toPath())
+        Files.createSymbolicLink(dirSymlink, outsideSubDir.toPath())
+
+        val collected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(docsDir), workspaceDir)
+        val collectedKeys = collected.map { MarkdownFormatter.normalizePathKey(it.path) }.toSet()
+
+        assertEquals(
+            setOf(
+                MarkdownFormatter.normalizePathKey(legitFile.absolutePath),
+                MarkdownFormatter.normalizePathKey(nestedFile.absolutePath)
+            ),
+            collectedKeys,
+            "Only regular files inside docs should be collected; symlinks must be skipped"
+        )
+
+        val collectedViaTargets = GitIgnoreFilter.collectFilesFromTargets(listOf(FsVirtualFile(docsDir)), workspaceDir)
+        val targetKeys = collectedViaTargets.map { MarkdownFormatter.normalizePathKey(it.path) }.toSet()
+        assertEquals(collectedKeys, targetKeys)
+
+        // Starting folder that is itself a symlink pointing outside the workspace root must be skipped
+        val directSymlinkFolderCollected = GitIgnoreFilter.collectAllFiles(FsVirtualFile(dirSymlink.toFile()), workspaceDir)
+        assertTrue(directSymlinkFolderCollected.isEmpty(), "Symlink starting folder must not be traversed")
+
+        // Also verify VFileProperty.SYMLINK flag is respected even for virtual files
+        val vfsSymlinkChild = object : VirtualFile() {
+            override fun getName(): String = "virtual-link.txt"
+            override fun getFileSystem() = throw UnsupportedOperationException()
+            override fun getPath(): String = "${docsDir.absolutePath}/virtual-link.txt"
+            override fun isWritable(): Boolean = false
+            override fun isDirectory(): Boolean = false
+            override fun isValid(): Boolean = true
+            override fun `is`(property: VFileProperty): Boolean = property == VFileProperty.SYMLINK
+            override fun getParent(): VirtualFile? = null
+            override fun getChildren(): Array<VirtualFile> = emptyArray()
+            override fun getOutputStream(requestor: Any?, newModificationStamp: Long, newTimeStamp: Long): OutputStream =
+                throw UnsupportedOperationException()
+            override fun contentsToByteArray(): ByteArray = "virtual_symlink".toByteArray()
+            override fun getTimeStamp(): Long = 0
+            override fun getLength(): Long = 0
+            override fun refresh(asynchronous: Boolean, recursive: Boolean, postRunnable: Runnable?) {}
+            override fun getInputStream(): InputStream = throw UnsupportedOperationException()
+        }
+        val dirWithVfsSymlink = object : VirtualFile() {
+            override fun getName(): String = docsDir.name
+            override fun getFileSystem() = throw UnsupportedOperationException()
+            override fun getPath(): String = docsDir.absolutePath.replace('\\', '/')
+            override fun isWritable(): Boolean = false
+            override fun isDirectory(): Boolean = true
+            override fun isValid(): Boolean = true
+            override fun getParent(): VirtualFile? = null
+            override fun getChildren(): Array<VirtualFile> = arrayOf(FsVirtualFile(legitFile), vfsSymlinkChild)
+            override fun getOutputStream(requestor: Any?, newModificationStamp: Long, newTimeStamp: Long): OutputStream =
+                throw UnsupportedOperationException()
+            override fun contentsToByteArray(): ByteArray = ByteArray(0)
+            override fun getTimeStamp(): Long = 0
+            override fun getLength(): Long = 0
+            override fun refresh(asynchronous: Boolean, recursive: Boolean, postRunnable: Runnable?) {}
+            override fun getInputStream(): InputStream = throw UnsupportedOperationException()
+        }
+        val vfsCollected = GitIgnoreFilter.collectAllFiles(dirWithVfsSymlink, workspaceDir)
+        assertEquals(listOf("legit.txt"), vfsCollected.map { it.name })
     }
 
     @Test
