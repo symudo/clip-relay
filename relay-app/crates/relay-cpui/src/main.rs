@@ -3360,6 +3360,7 @@ mod tests {
             _ => panic!("expected stored"),
         };
 
+        std::thread::sleep(Duration::from_millis(5));
         let bc2 = "File: frontend/widgets/chart_view.ts\n```ts\nexport const chart = true\n```\n";
         let archive2 = match ingest_text(&mut db, &mut ra, bc2.to_string(), &settings).unwrap() {
             relay_core::ingest::TextIngestOutcome::Stored(it) => it,
@@ -3544,6 +3545,7 @@ mod tests {
             relay_core::ingest::TextIngestOutcome::Stored(it) => it,
             _ => panic!("expected stored archive"),
         };
+        std::thread::sleep(Duration::from_millis(5));
         let text_item = match ingest_text(&mut db, &mut ra, "第二条文本".to_string(), &settings)
             .expect("ingest text")
         {
@@ -3599,12 +3601,18 @@ mod tests {
             .any(|t| t.is_error && t.text.contains("simulated sqlite write failure")));
         app.pending_toasts.clear();
 
-        // Load archive detail on demand before toggling unchecked paths
+        // Load archive detail + preview on demand before toggling unchecked paths
         app.select_item(archive_id.clone());
         let detail_deadline = std::time::Instant::now() + Duration::from_secs(3);
         while std::time::Instant::now() < detail_deadline {
             app.drain_events();
-            if app.detail_cache.contains_key(&archive_id) {
+            if app.detail_cache.contains_key(&archive_id)
+                && app
+                    .active_preview
+                    .as_ref()
+                    .map(|p| p.item_id == archive_id)
+                    .unwrap_or(false)
+            {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -3622,12 +3630,21 @@ mod tests {
             vec!["src/app.rs".to_string()]
         );
 
-        let ev = app
-            .rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("expected RollbackUnchecked event for unchecked failure");
-        app.tx.send(ev).expect("requeue");
-        app.drain_events();
+        let rb1_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < rb1_deadline {
+            app.drain_events();
+            if app
+                .detail_cache
+                .get(&archive_id)
+                .unwrap()
+                .unchecked_paths
+                .is_empty()
+                && !app.pending_toasts.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
 
         assert!(app
             .detail_cache
@@ -3646,24 +3663,35 @@ mod tests {
         core.close_cleanly(settings);
         app.toggle_pin(&text_id);
         assert_eq!(app.stats.pinned_items, 1);
-        let ev = app
-            .rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("expected RollbackPinned event");
-        app.tx.send(ev).expect("requeue");
-        app.drain_events();
+        let rb2_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < rb2_deadline {
+            app.drain_events();
+            if app.stats.pinned_items == 0 && !app.pending_toasts.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(app.stats.pinned_items, 0);
         assert!(!app.items.iter().find(|i| i.id == text_id).unwrap().pinned);
         assert!(app.pending_toasts.iter().any(|t| t.is_error));
         app.pending_toasts.clear();
 
         app.update_unchecked(&archive_id, vec!["src/lib.rs".to_string()]);
-        let ev = app
-            .rx
-            .recv_timeout(Duration::from_secs(3))
-            .expect("expected RollbackUnchecked event");
-        app.tx.send(ev).expect("requeue");
-        app.drain_events();
+        let rb3_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < rb3_deadline {
+            app.drain_events();
+            if app
+                .detail_cache
+                .get(&archive_id)
+                .unwrap()
+                .unchecked_paths
+                .is_empty()
+                && !app.pending_toasts.is_empty()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(app
             .detail_cache
             .get(&archive_id)
