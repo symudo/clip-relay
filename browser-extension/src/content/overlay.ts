@@ -23,6 +23,7 @@ const OVERLAY_CSS = `
   pointer-events: auto;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 10px 14px;
   border-radius: 12px;
@@ -107,6 +108,7 @@ export class LazyOverlay {
   private pillEl: HTMLElement | null = null
   private toastTimer: ReturnType<typeof setTimeout> | null = null
   private pillTimer: ReturnType<typeof setTimeout> | null = null
+  private toastOnDismiss: (() => void) | null = null
 
   private ensureMounted(): ShadowRoot {
     if (this.host?.isConnected && this.shadow) return this.shadow
@@ -149,33 +151,10 @@ export class LazyOverlay {
     message: string,
     kind: 'info' | 'success' | 'error' = 'info',
     durationMs = 2800,
-    action?: PillAction
+    action?: PillAction | PillAction[],
+    onDismiss?: () => void
   ): void {
     const shadow = this.ensureMounted()
-    if (this.toastTimer) clearTimeout(this.toastTimer)
-    if (this.toastEl) this.toastEl.remove()
-
-    const box = el('div', { class: 'bc-toast', 'data-kind': kind })
-    box.appendChild(el('span', {}, message))
-    if (action) {
-      const btn = el(
-        'button',
-        { class: 'bc-btn', type: 'button', 'data-primary': action.primary ? '1' : '0' },
-        action.label
-      )
-      btn.addEventListener('click', () => {
-        this.hideToast()
-        action.onClick()
-      })
-      box.appendChild(btn)
-    }
-    shadow.appendChild(box)
-    this.toastEl = box
-
-    this.toastTimer = setTimeout(() => this.hideToast(), durationMs)
-  }
-
-  public hideToast(): void {
     if (this.toastTimer) {
       clearTimeout(this.toastTimer)
       this.toastTimer = null
@@ -184,7 +163,55 @@ export class LazyOverlay {
       this.toastEl.remove()
       this.toastEl = null
     }
+    if (this.toastOnDismiss) {
+      const prevDismiss = this.toastOnDismiss
+      this.toastOnDismiss = null
+      prevDismiss()
+    }
+
+    const box = el('div', { class: 'bc-toast', 'data-kind': kind })
+    box.appendChild(el('span', {}, message))
+
+    const actions = !action ? [] : Array.isArray(action) ? action : [action]
+    for (const act of actions) {
+      const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
+      btn.addEventListener('click', () => {
+        this.hideToast(false)
+        act.onClick()
+      })
+      box.appendChild(btn)
+    }
+
+    if (durationMs <= 0 || kind === 'error') {
+      const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭', 'aria-label': '关闭' }, '✕')
+      closeBtn.addEventListener('click', () => this.hideToast())
+      box.appendChild(closeBtn)
+    }
+
+    shadow.appendChild(box)
+    this.toastEl = box
+    this.toastOnDismiss = onDismiss ?? null
+
+    if (durationMs > 0) {
+      this.toastTimer = setTimeout(() => this.hideToast(), durationMs)
+    }
+  }
+
+  public hideToast(invokeOnDismiss = true): void {
+    if (this.toastTimer) {
+      clearTimeout(this.toastTimer)
+      this.toastTimer = null
+    }
+    if (this.toastEl) {
+      this.toastEl.remove()
+      this.toastEl = null
+    }
+    const dismiss = this.toastOnDismiss
+    this.toastOnDismiss = null
     this.maybeUnmount()
+    if (invokeOnDismiss && dismiss) {
+      dismiss()
+    }
   }
 
   public showActionPill(summary: string, actions: PillAction[], durationMs = 12_000): void {
