@@ -110,6 +110,18 @@ pub enum AppEvent {
         toast: bool,
         clears_busy: bool,
     },
+    RollbackPinned {
+        item_id: String,
+        pinned: bool,
+        seq: u64,
+        error: String,
+    },
+    RollbackUnchecked {
+        item_id: String,
+        unchecked: Vec<String>,
+        seq: u64,
+        error: String,
+    },
 }
 
 pub fn decode_bitmap_from_bytes(bytes: &[u8]) -> Option<(Bitmap, (u32, u32))> {
@@ -850,15 +862,91 @@ pub fn spawn_save_settings(
     });
 }
 
-pub fn persist_pinned_async(core: Arc<SharedCore>, item_id: String, pinned: bool) {
+pub fn persist_pinned_async(
+    core: Arc<SharedCore>,
+    item_id: String,
+    pinned: bool,
+    prev_pinned: bool,
+    seq: u64,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
     std::thread::spawn(move || {
-        let _ = core.with_db(|db| db.set_pinned(&item_id, pinned));
+        let res = core.with_db(|db| match db.set_pinned(&item_id, pinned) {
+            Ok(()) => Ok(None),
+            Err(err) => {
+                let msg = format!("更新置顶状态失败: {err}");
+                match build_snapshot(db, None, Some(msg.clone()), true, true) {
+                    Ok(snap) => Ok(Some(snap)),
+                    Err(_) => Err(msg),
+                }
+            }
+        });
+        match res {
+            Ok(Some(snap)) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: false,
+                },
+            ),
+            Ok(None) => {}
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::RollbackPinned {
+                    item_id,
+                    pinned: prev_pinned,
+                    seq,
+                    error: err,
+                },
+            ),
+        }
     });
 }
 
-pub fn persist_unchecked_async(core: Arc<SharedCore>, item_id: String, unchecked: Vec<String>) {
+pub fn persist_unchecked_async(
+    core: Arc<SharedCore>,
+    item_id: String,
+    unchecked: Vec<String>,
+    prev_unchecked: Vec<String>,
+    seq: u64,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
     std::thread::spawn(move || {
-        let _ = core.with_db(|db| db.set_unchecked_paths(&item_id, &unchecked));
+        let res = core.with_db(|db| match db.set_unchecked_paths(&item_id, &unchecked) {
+            Ok(()) => Ok(None),
+            Err(err) => {
+                let msg = format!("保存文件勾选状态失败: {err}");
+                match build_snapshot(db, None, Some(msg.clone()), true, true) {
+                    Ok(snap) => Ok(Some(snap)),
+                    Err(_) => Err(msg),
+                }
+            }
+        });
+        match res {
+            Ok(Some(snap)) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Snapshot {
+                    payload: snap,
+                    clears_busy: false,
+                },
+            ),
+            Ok(None) => {}
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::RollbackUnchecked {
+                    item_id,
+                    unchecked: prev_unchecked,
+                    seq,
+                    error: err,
+                },
+            ),
+        }
     });
 }
 

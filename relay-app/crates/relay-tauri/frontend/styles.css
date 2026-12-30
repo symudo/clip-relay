@@ -43,6 +43,55 @@
   --red-bg: #fef2f2;
   --red-border: #fecaca;
   --red-fg: #b91c1c;
+  --font-size-base: 14px;
+  --font-size-sm: 12.5px;
+  --font-size-xs: 11.5px;
+  --font-size-heading: 16px;
+  --font-size-title: 18px;
+  --font-size-code: 12px;
+  --control-height: 34px;
+  --control-height-sm: 30px;
+  --control-height-xs: 26px;
+  --tree-row-height: 28px;
+}
+
+html[data-font-scale="compact"] {
+  --font-size-base: 13px;
+  --font-size-sm: 12px;
+  --font-size-xs: 11px;
+  --font-size-heading: 16px;
+  --font-size-title: 17px;
+  --font-size-code: 11.5px;
+  --control-height: 32px;
+  --control-height-sm: 28px;
+  --control-height-xs: 24px;
+  --tree-row-height: 27px;
+}
+
+html[data-font-scale="standard"] {
+  --font-size-base: 14px;
+  --font-size-sm: 12.5px;
+  --font-size-xs: 11.5px;
+  --font-size-heading: 16px;
+  --font-size-title: 18px;
+  --font-size-code: 12px;
+  --control-height: 34px;
+  --control-height-sm: 30px;
+  --control-height-xs: 26px;
+  --tree-row-height: 28px;
+}
+
+html[data-font-scale="comfort"] {
+  --font-size-base: 16px;
+  --font-size-sm: 13.5px;
+  --font-size-xs: 12px;
+  --font-size-heading: 18px;
+  --font-size-title: 20px;
+  --font-size-code: 13.5px;
+  --control-height: 36px;
+  --control-height-sm: 32px;
+  --control-height-xs: 28px;
+  --tree-row-height: 30px;
 }
 
 html[data-theme="light"] {
@@ -109,7 +158,7 @@ body {
   color: hsl(var(--foreground));
   font-family:
     "Geist", "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", ui-sans-serif, system-ui, sans-serif;
-  font-size: 13.5px;
+  font-size: var(--font-size-base);
   line-height: 1.45;
   font-feature-settings: "cv11", "calt", "rlig";
   -webkit-font-smoothing: antialiased;
@@ -230,7 +279,7 @@ body {
 }
 
 .brand-name {
-  font-size: 14.5px;
+  font-size: var(--font-size-heading);
   font-weight: 600;
   letter-spacing: -0.02em;
 }
@@ -254,14 +303,14 @@ body {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  height: 34px;
+  height: var(--control-height);
   padding: 0 13px;
   border-radius: calc(var(--radius) - 2px);
   border: 1px solid transparent;
   background: transparent;
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 13px;
+  font-size: var(--font-size-sm);
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
@@ -323,15 +372,15 @@ body {
 }
 
 .btn-sm {
-  height: 30px;
+  height: var(--control-height-sm);
   padding: 0 10px;
-  font-size: 12.5px;
+  font-size: var(--font-size-sm);
 }
 
 .btn-xs {
-  height: 26px;
+  height: var(--control-height-xs);
   padding: 0 8px;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   border-radius: calc(var(--radius) - 4px);
 }
 
@@ -544,14 +593,14 @@ body.is-resizing-x * {
 
 .search-box input {
   width: 100%;
-  height: 34px;
+  height: var(--control-height);
   padding: 0 28px 0 32px;
   border-radius: calc(var(--radius) - 2px);
   border: 1px solid hsl(var(--input));
   background: hsl(var(--background));
   color: hsl(var(--foreground));
   font: inherit;
-  font-size: 12.5px;
+  font-size: var(--font-size-sm);
   box-shadow: var(--shadow-xs);
   outline: none;
   transition:
@@ -599,14 +648,14 @@ body.is-resizing-x * {
 }
 
 .seg-tab {
-  height: 26px;
+  height: var(--control-height-xs);
   padding: 0 8px;
   border: none;
   border-radius: calc(var(--radius) - 4px);
   background: transparent;
   color: hsl(var(--muted-foreground));
   font: inherit;
-  font-size: 11.5px;
+  font-size: var(--font-size-xs);
   font-weight: 500;
   cursor: pointer;
   display: inline-flex;
@@ -739,7 +788,7 @@ body.is-resizing-x * {
 
 .queue-title {
   font-weight: 600;
-  font-size: 12.8px;
+  font-size: var(--font-size-sm);
   color: hsl(var(--foreground));
   overflow: hidden;
   text-overflow: ellipsis;
@@ -747,7 +796,7 @@ body.is-resizing-x * {
 }
 
 .queue-meta {
-  font-size: 11px;
+  font-size: var(--font-size-xs);
   color: hsl(var(--muted-foreground));
   font-variant-numeric: tabular-nums;
   overflow: hidden;
@@ -901,6 +950,13 @@ body.is-resizing-x * {
   color: hsl(var(--primary-foreground));
 }
 
+.multipart-close {
+  margin-left: auto;
+  width: var(--control-height-xs);
+  padding: 0;
+  flex-shrink: 0;
+}
+
 .inspector-body {
   flex: 1;
   min-height: 0;
@@ -940,13 +996,13 @@ body.is-resizing-x * {
 }
 
 .empty-title {
-  font-size: 14px;
+  font-size: var(--font-size-base);
   font-weight: 600;
   color: hsl(var(--foreground));
 }
 
 .empty-sub {
-  font-size: 12.5px;
+  font-size: var(--font-size-sm);
   max-width: 340px;
   line-height: 1.6;
 }
@@ -994,7 +1050,7 @@ body.is-resizing-x * {
 
 .item-heading {
   margin: 0;
-  font-size: 17px;
+  font-size: var(--font-size-title);
   font-weight: 600;
   letter-spacing: -0.02em;
   overflow: hidden;
@@ -1004,7 +1060,7 @@ body.is-resizing-x * {
 
 .item-subtitle {
   margin-top: 4px;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   color: hsl(var(--muted-foreground));
   font-variant-numeric: tabular-nums;
 }
@@ -1083,11 +1139,11 @@ body.is-resizing-x * {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: var(--tree-row-height);
   padding-right: 8px;
   border-radius: calc(var(--radius) - 4px);
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: var(--font-size-sm);
   transition: background 0.1s ease;
 }
 
@@ -1207,7 +1263,7 @@ body.is-resizing-x * {
   padding: 10px 0;
   user-select: text;
   font-family: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
-  font-size: 12px;
+  font-size: var(--font-size-code);
   line-height: 1.6;
 }
 
@@ -1507,22 +1563,35 @@ body.is-resizing-x * {
 }
 
 .modal-title {
-  font-size: 15px;
+  font-size: var(--font-size-heading);
   font-weight: 600;
   letter-spacing: -0.01em;
 }
 
 .modal-desc {
   margin-top: 2px;
-  font-size: 12px;
+  font-size: var(--font-size-xs);
   color: hsl(var(--muted-foreground));
 }
 
 .modal-body {
-  padding: 16px 18px 20px;
+  padding: 16px 18px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.modal-footer {
+  padding: 12px 18px;
+  border-top: 1px solid hsl(var(--border));
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.modal-done-btn {
+  min-width: 104px;
 }
 
 .setting-db-path {
@@ -1553,8 +1622,19 @@ body.is-resizing-x * {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  font-size: 12.5px;
+  font-size: var(--font-size-sm);
   font-weight: 500;
+}
+
+.setting-segmented {
+  width: 176px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.setting-segmented .seg-tab {
+  flex: 1;
+  justify-content: center;
 }
 
 .setting-row-label {

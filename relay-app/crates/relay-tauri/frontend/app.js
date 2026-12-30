@@ -32,7 +32,9 @@
     binSm:
       '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /></svg>',
     upload:
-      '<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" x2="12" y1="3" y2="15" /></svg>'
+      '<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" x2="12" y1="3" y2="15" /></svg>',
+    search:
+      '<svg class="ic" aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" /></svg>'
   }
 
   const KIND_INFO = {
@@ -67,6 +69,7 @@
       exclude_sensitive_by_default: true,
       window_width: 1060,
       window_height: 680,
+      font_scale_preset: 'standard',
       filter_kind: 'all',
       selected_item_id: null
     },
@@ -78,6 +81,11 @@
     collapsedDirs: new Set(),
     activePreview: null,
     previewRequestSeq: 0,
+    mutationSeq: 0,
+    pinRequestSeq: new Map(),
+    pinRollbackBase: new Map(),
+    uncheckedRequestSeq: new Map(),
+    uncheckedRollbackBase: new Map(),
     imageActualSize: false,
     multipart: null,
     busyCount: 0,
@@ -128,8 +136,10 @@
     dropOverlay: document.getElementById('drop-overlay'),
     settingsModal: document.getElementById('settings-modal'),
     btnCloseSettings: document.getElementById('btn-close-settings'),
+    btnSettingsDone: document.getElementById('btn-settings-done'),
     settingsDbPath: document.getElementById('settings-db-path'),
     setThemeMode: document.getElementById('set-theme-mode'),
+    setFontScale: document.getElementById('set-font-scale'),
     setMaxArchive: document.getElementById('set-max-archive'),
     setChunkSize: document.getElementById('set-chunk-size'),
     setMaxItems: document.getElementById('set-max-items'),
@@ -183,6 +193,23 @@
     const mode = state.settings.theme_mode
     if (mode === 'dark' || mode === 'light') return mode
     return systemDarkMedia.matches ? 'dark' : 'light'
+  }
+
+  function normalizeFontScale(preset) {
+    if (preset === 'compact' || preset === 'comfort') return preset
+    return 'standard'
+  }
+
+  function applyFontScale() {
+    const preset = normalizeFontScale(state.settings.font_scale_preset)
+    document.documentElement.dataset.fontScale = preset
+    if (el.setFontScale) {
+      el.setFontScale.querySelectorAll('button[data-font-scale]').forEach((btn) => {
+        const active = btn.dataset.fontScale === preset
+        btn.classList.toggle('active', active)
+        btn.setAttribute('aria-pressed', String(active))
+      })
+    }
   }
 
   function applyTheme() {
@@ -371,6 +398,7 @@
       <strong>分片传输（${escapeHtml(mp.archiveName)} · ${mp.copiedParts.size}/${total} 已复制）：</strong>
       ${pills}
       <button class="btn btn-primary btn-xs" type="button" data-part-idx="${nextIdx}">复制下一片 (${nextIdx + 1}/${total})</button>
+      <button class="btn btn-ghost btn-xs multipart-close" type="button" data-multipart-close="1" title="关闭分片提示" aria-label="关闭分片提示">${ICONS.x}</button>
     `
   }
 
@@ -379,11 +407,16 @@
     renderComboBanner()
     const list = getFilteredItems()
     if (list.length === 0) {
+      const isEmptyQueue = state.items.length === 0
       el.queueList.innerHTML = `
         <div class="empty-state">
-          <div class="empty-icon-wrap">${ICONS.upload}</div>
-          <div class="empty-title">中转队列为空</div>
-          <div class="empty-sub">按 Ctrl+V 粘贴剪贴板，或直接拖入项目文件夹 / 图片 / PDF</div>
+          <div class="empty-icon-wrap">${isEmptyQueue ? ICONS.upload : ICONS.search}</div>
+          <div class="empty-title">${isEmptyQueue ? '中转队列为空' : '无匹配条目'}</div>
+          <div class="empty-sub">${
+            isEmptyQueue
+              ? '按 Ctrl+V 粘贴剪贴板，或直接拖入项目文件夹 / 图片 / PDF'
+              : '试试切换上方筛选分类或清空搜索词'
+          }</div>
         </div>
       `
       return
@@ -727,6 +760,15 @@
 
     const ki = KIND_INFO[item.kind] || KIND_INFO.text
     const mediaNote = item.mediaCount > 0 ? `（含 ${item.mediaCount} 媒体/非文本）` : ''
+    const nativeCopyBtn =
+      item.kind === 'image' || item.kind === 'text'
+        ? `
+          <button class="btn btn-outline btn-sm" id="btn-copy-native" type="button" title="图片按原生位图、文本按纯文本复制给本地其他软件">
+            ${ICONS.copy}
+            <span>原生复制</span>
+          </button>
+        `
+        : ''
     const headerHtml = `
       <div class="item-header">
         <div class="item-header-left">
@@ -737,10 +779,7 @@
           <div class="item-subtitle">${formatBytes(item.rawSize)} · ${item.fileCount} 文件${mediaNote} · 更新于 ${formatTime(item.updatedAt)}</div>
         </div>
         <div class="item-header-actions">
-          <button class="btn btn-outline btn-sm" id="btn-copy-native" type="button" title="图片按原生位图、文本按纯文本复制给本地其他软件">
-            ${ICONS.copy}
-            <span>原生复制</span>
-          </button>
+          ${nativeCopyBtn}
           <button class="btn btn-outline btn-sm" id="btn-save-as" type="button" title="另存原始文件或归档到磁盘">
             ${ICONS.save}
             <span>另存为</span>
@@ -811,6 +850,7 @@
 
   function renderAll() {
     applyTheme()
+    applyFontScale()
     syncControls()
     syncStatsBar()
     renderQueue()
@@ -867,6 +907,10 @@
     const { clearCheckedOnNew = false, toastOnSuccess = false } = options
     state.items = snap.items
     state.stats = snap.stats
+    state.pinRequestSeq.clear()
+    state.pinRollbackBase.clear()
+    state.uncheckedRequestSeq.clear()
+    state.uncheckedRollbackBase.clear()
     const validIds = new Set(state.items.map((i) => i.id))
 
     if (clearCheckedOnNew && snap.selectId) {
@@ -969,22 +1013,80 @@
   }
 
   function updateUncheckedOptimistic(item, nextSet) {
+    const itemId = item.id
+    if (!state.uncheckedRollbackBase.has(itemId)) {
+      state.uncheckedRollbackBase.set(itemId, [...item.uncheckedPaths])
+    }
+    const seq = ++state.mutationSeq
+    state.uncheckedRequestSeq.set(itemId, seq)
+
     const nextArr = [...nextSet]
     item.uncheckedPaths = nextArr
     renderTreeOnly()
-    invoke('set_unchecked_paths', { itemId: item.id, unchecked: nextArr }).catch((err) => setStatus(String(err), true))
+    invoke('set_unchecked_paths', { itemId, unchecked: nextArr })
+      .then(() => {
+        if (state.uncheckedRequestSeq.get(itemId) === seq) {
+          state.uncheckedRollbackBase.delete(itemId)
+        } else if (state.uncheckedRollbackBase.has(itemId)) {
+          state.uncheckedRollbackBase.set(itemId, [...nextArr])
+        }
+      })
+      .catch((err) => {
+        if (state.uncheckedRequestSeq.get(itemId) !== seq) return
+        const rollbackPaths = state.uncheckedRollbackBase.get(itemId) ?? []
+        state.uncheckedRollbackBase.delete(itemId)
+        const current = state.items.find((i) => i.id === itemId)
+        if (current) {
+          current.uncheckedPaths = [...rollbackPaths]
+          if (state.selectedId === itemId) {
+            renderTreeOnly()
+          }
+        }
+        const msg = `保存文件勾选状态失败: ${err}`
+        setStatus(msg, true)
+        showToast(msg, true)
+      })
   }
 
   function togglePinOptimistic(itemId) {
     const item = state.items.find((i) => i.id === itemId)
     if (!item) return
+    if (!state.pinRollbackBase.has(itemId)) {
+      state.pinRollbackBase.set(itemId, Boolean(item.pinned))
+    }
+    const seq = ++state.mutationSeq
+    state.pinRequestSeq.set(itemId, seq)
+
     const nextPinned = !item.pinned
     item.pinned = nextPinned
-    state.stats.pinnedItems = Math.max(0, state.stats.pinnedItems + (nextPinned ? 1 : -1))
+    state.stats.pinnedItems = state.items.filter((i) => i.pinned).length
     state.items.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
     syncStatsBar()
     renderQueue()
-    invoke('set_pinned', { itemId, pinned: nextPinned }).catch((err) => setStatus(String(err), true))
+    invoke('set_pinned', { itemId, pinned: nextPinned })
+      .then(() => {
+        if (state.pinRequestSeq.get(itemId) === seq) {
+          state.pinRollbackBase.delete(itemId)
+        } else if (state.pinRollbackBase.has(itemId)) {
+          state.pinRollbackBase.set(itemId, nextPinned)
+        }
+      })
+      .catch((err) => {
+        if (state.pinRequestSeq.get(itemId) !== seq) return
+        const rollbackPinned = state.pinRollbackBase.get(itemId) ?? !nextPinned
+        state.pinRollbackBase.delete(itemId)
+        const current = state.items.find((i) => i.id === itemId)
+        if (current) {
+          current.pinned = rollbackPinned
+          state.stats.pinnedItems = state.items.filter((i) => i.pinned).length
+          state.items.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
+          syncStatsBar()
+          renderQueue()
+        }
+        const msg = `更新置顶状态失败: ${err}`
+        setStatus(msg, true)
+        showToast(msg, true)
+      })
   }
 
   function closeAddMenu() {
@@ -995,6 +1097,7 @@
     el.settingsDbPath.textContent = state.dbPath
     const mode = state.settings.theme_mode
     el.setThemeMode.value = mode === 'light' || mode === 'dark' ? mode : 'system'
+    applyFontScale()
     el.setMaxArchive.value = String(state.settings.max_archive_mb)
     el.setChunkSize.value = String(state.settings.chunk_size_mb)
     el.setMaxItems.value = String(state.settings.max_items)
@@ -1107,6 +1210,7 @@
 
     el.btnSettings.addEventListener('click', openSettings)
     el.btnCloseSettings.addEventListener('click', closeSettings)
+    el.btnSettingsDone.addEventListener('click', closeSettings)
     el.settingsModal.addEventListener('click', (ev) => {
       if (ev.target === el.settingsModal) closeSettings()
     })
@@ -1116,6 +1220,16 @@
       state.settings.theme_mode = val === 'light' || val === 'dark' ? val : 'system'
       state.settings.dark_mode = effectiveTheme() === 'dark'
       applyThemeWithTransition(null)
+      persistSettings(false)
+    })
+
+    el.setFontScale.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('button[data-font-scale]')
+      if (!btn) return
+      const nextPreset = normalizeFontScale(btn.dataset.fontScale)
+      if (normalizeFontScale(state.settings.font_scale_preset) === nextPreset) return
+      state.settings.font_scale_preset = nextPreset
+      applyFontScale()
       persistSettings(false)
     })
 
@@ -1229,10 +1343,7 @@
       const item = selectedItem()
 
       if (ev.target.closest('#btn-copy-native') && item) {
-        if (item.kind !== 'image' && item.kind !== 'text') {
-          await triggerExport([item.id])
-          return
-        }
+        if (item.kind !== 'image' && item.kind !== 'text') return
         const msg = await runBusy('正在按原生格式复制…', () => invoke('copy_native', { itemId: item.id }))
         if (msg && msg !== BUSY_ERROR_SENTINEL) {
           setStatus(msg, false)
@@ -1341,8 +1452,13 @@
       }
     })
 
-    // 多分片复制
+    // 多分片复制与关闭
     el.multipartPanel.addEventListener('click', async (ev) => {
+      if (ev.target.closest('[data-multipart-close]')) {
+        state.multipart = null
+        renderTopExportAndMultipart()
+        return
+      }
       const btn = ev.target.closest('[data-part-idx]')
       if (!btn || !state.multipart) return
       const idx = Number.parseInt(btn.dataset.partIdx, 10)
@@ -1403,6 +1519,15 @@
         return
       }
 
+      const settingsOpen = !el.settingsModal.classList.contains('hidden')
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === 'f') {
+        if (settingsOpen) return
+        ev.preventDefault()
+        el.searchInput.focus()
+        el.searchInput.select()
+        return
+      }
+
       const tag = document.activeElement ? document.activeElement.tagName : ''
       const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
       if (inInput) return
@@ -1410,7 +1535,7 @@
       if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') {
         ev.preventDefault()
         triggerIngestClipboard()
-      } else if (ev.key === 'Enter' && el.settingsModal.classList.contains('hidden')) {
+      } else if (ev.key === 'Enter' && !settingsOpen) {
         const ids = activeExportIds()
         if (ids.length > 0) {
           ev.preventDefault()

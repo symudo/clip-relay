@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-font-scale="standard">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -314,6 +314,17 @@
               <option value="dark">深色 (Zinc Dark)</option>
             </select>
           </label>
+          <div class="setting-row">
+            <span class="setting-row-label">
+              <span>界面字号</span>
+              <small class="setting-row-hint">均采用整像素对齐；125% 缩放屏推荐「清晰」</small>
+            </span>
+            <div id="set-font-scale" class="segmented-tabs setting-segmented" role="radiogroup" aria-label="界面字号">
+              <button class="seg-tab" type="button" data-font-scale="compact" aria-pressed="false">紧凑</button>
+              <button class="seg-tab active" type="button" data-font-scale="standard" aria-pressed="true">标准</button>
+              <button class="seg-tab" type="button" data-font-scale="comfort" aria-pressed="false">清晰</button>
+            </div>
+          </div>
           <label class="setting-row">
             <span class="setting-row-label">
               <span>单归档体积上限 (MB)</span>
@@ -340,6 +351,9 @@
             <input id="set-exclude-sensitive" class="check-box" type="checkbox" />
             <span>入库归档时默认取消勾选敏感文件（.env / 私钥 / 凭证）</span>
           </label>
+        </div>
+        <div class="modal-footer">
+          <button id="btn-settings-done" class="btn btn-primary modal-done-btn" type="button">完成</button>
         </div>
       </div>
     </div>
