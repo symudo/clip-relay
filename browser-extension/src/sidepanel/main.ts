@@ -21,7 +21,6 @@ import {
 } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
-import { getDownloadActionLabel, type RecoveryAttachment, SidepanelRecoveryState } from '../shared/recovery'
 import {
   type ArchiveTransferIntent,
   type BgPendingArchiveResponse,
@@ -32,6 +31,7 @@ import {
   type PendingArchiveSummary,
   type SidepanelEvent
 } from '../shared/messages'
+import { getDownloadActionLabel, type RecoveryAttachment, SidepanelRecoveryState } from '../shared/recovery'
 import {
   DEFAULT_SETTINGS,
   type ExtensionSettings,

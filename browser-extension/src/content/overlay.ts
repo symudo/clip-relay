@@ -313,11 +313,7 @@ export class LazyOverlay {
 
     const actions = !action ? [] : Array.isArray(action) ? action : [action]
     for (const act of actions) {
-      const btn = el(
-        'button',
-        { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' },
-        act.label
-      )
+      const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
       btn.addEventListener('click', () => {
         this.hideToast(false)
         act.onClick()
