@@ -46,6 +46,8 @@ pub struct ArchiveEntryMeta {
     pub is_sensitive: bool,
     pub mime: String,
     pub language: String,
+    #[serde(default)]
+    pub estimated_tokens: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -533,6 +535,11 @@ pub fn build_zip_from_entries(entries: &[ZipBuildEntry]) -> Result<(Vec<u8>, Vec
                     m
                 }
             };
+            let estimated_tokens = if is_binary || is_media {
+                0
+            } else {
+                estimate_tokens_from_bytes(&entry.bytes)
+            };
             metas.push(ArchiveEntryMeta {
                 path: clean.clone(),
                 size: entry.bytes.len(),
@@ -541,6 +548,7 @@ pub fn build_zip_from_entries(entries: &[ZipBuildEntry]) -> Result<(Vec<u8>, Vec
                 is_sensitive: is_sensitive_path(&clean),
                 mime: mime.to_string(),
                 language: infer_language(&clean),
+                estimated_tokens,
             });
         }
         writer
@@ -583,6 +591,18 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
                 m
             }
         };
+        let estimated_tokens = if is_binary || is_media {
+            0
+        } else {
+            let cap = size.min(DEFAULT_MAX_EXTRACT_BYTES).min(1024 * 1024);
+            let mut full = Vec::with_capacity(cap.max(n));
+            full.extend_from_slice(&sample[..n]);
+            let remaining = DEFAULT_MAX_EXTRACT_BYTES.saturating_sub(n) as u64;
+            if remaining > 0 {
+                let _ = file.take(remaining).read_to_end(&mut full);
+            }
+            estimate_tokens_from_bytes(&full)
+        };
         metas.push(ArchiveEntryMeta {
             path: clean.clone(),
             size,
@@ -591,6 +611,7 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
             is_sensitive: is_sensitive_path(&clean),
             mime: mime.to_string(),
             language: infer_language(&clean),
+            estimated_tokens,
         });
     }
     Ok(metas)
@@ -1166,5 +1187,87 @@ pub fn format_bytes(bytes: usize) -> String {
         format!("{bytes} B")
     } else {
         format!("{val:.2} {}", UNITS[unit])
+    }
+}
+
+#[inline]
+fn is_cjk_codepoint(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x3000..=0x303F
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+#[inline]
+fn is_ascii_punct_codepoint(cp: u32) -> bool {
+    matches!(cp, 0x21..=0x2F | 0x3A..=0x40 | 0x5B..=0x60 | 0x7B..=0x7E)
+}
+
+/// Deterministic, zero-dependency CJK-aware heuristic LLM token estimator.
+/// Must stay bit-for-bit identical to `protocol/ts/tokenEstimator.ts`.
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut quarter_units: u64 = 0;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if is_cjk_codepoint(cp) {
+            quarter_units += 4;
+        } else if cp <= 0x7F {
+            if is_ascii_punct_codepoint(cp) {
+                quarter_units += 2;
+            } else {
+                quarter_units += 1;
+            }
+        } else {
+            quarter_units += 2;
+        }
+    }
+    ((quarter_units + 3) / 4) as usize
+}
+
+/// Estimate tokens from raw UTF-8 text bytes (returns 0 for empty slices).
+pub fn estimate_tokens_from_bytes(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    estimate_tokens(&text)
+}
+
+/// Format an estimated token count with a leading `~` prefix, e.g. `~42 tokens`, `~12.4k tokens`, `~1.2M tokens`.
+/// Must stay bit-for-bit identical to `protocol/ts/tokenEstimator.ts`.
+pub fn format_tokens(tokens: usize) -> String {
+    if tokens < 1_000 {
+        return format!("~{tokens} tokens");
+    }
+    let n = tokens as u64;
+    if n < 999_950 {
+        let tenths = (n + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("~{whole}k tokens")
+        } else {
+            format!("~{whole}.{frac}k tokens")
+        }
+    } else {
+        let tenths = (n + 50_000) / 100_000;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("~{whole}M tokens")
+        } else {
+            format!("~{whole}.{frac}M tokens")
+        }
     }
 }

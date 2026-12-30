@@ -1,9 +1,9 @@
 use crate::protocol::{
-    build_zip_from_entries, detect_binary, encode_archive_parts, extract_all_zip_entries_filtered,
-    extract_zip_entry, extract_zip_entry_limited, filter_zip_raw_copy, format_bytes,
-    infer_language, infer_mime, inspect_zip_bytes, is_image_path, is_sensitive_path,
-    normalize_rel_path, parse_blockclip_text, probe_archive_envelope, ArchiveEntryMeta,
-    ArchiveReassembler, ZipBuildEntry,
+    build_zip_from_entries, detect_binary, encode_archive_parts, estimate_tokens,
+    extract_all_zip_entries_filtered, extract_zip_entry, extract_zip_entry_limited,
+    filter_zip_raw_copy, format_bytes, infer_language, infer_mime, inspect_zip_bytes,
+    is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
+    probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler, ZipBuildEntry,
 };
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
 use chrono::Local;
@@ -58,6 +58,12 @@ pub fn make_thumbnail_png(image_bytes: &[u8], max_dim: u32) -> Option<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     thumb.write_to(&mut out, ImageFormat::Png).ok()?;
     Some(out.into_inner())
+}
+
+fn sum_manifest_tokens(manifest: &[ArchiveEntryMeta]) -> usize {
+    manifest
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens))
 }
 
 fn default_unchecked_paths(manifest: &[ArchiveEntryMeta], exclude_sensitive: bool) -> Vec<String> {
@@ -309,6 +315,7 @@ pub fn prepare_paths_ingest(
                     is_sensitive: is_sensitive_path(&name),
                     mime: mime.clone(),
                     language: "plaintext".to_string(),
+                    estimated_tokens: 0,
                 };
                 return Ok((
                     NewItemInput {
@@ -318,6 +325,7 @@ pub fn prepare_paths_ingest(
                         raw_bytes: bytes,
                         file_count: 1,
                         media_count: 1,
+                        estimated_tokens: 0,
                         preview_text: "图片文件".to_string(),
                         thumb_png: thumb,
                         manifest: vec![entry],
@@ -331,6 +339,7 @@ pub fn prepare_paths_ingest(
             if name.to_lowercase().ends_with(".zip") {
                 if let Ok(manifest) = inspect_zip_bytes(&bytes) {
                     let media_count = manifest.iter().filter(|m| m.is_media).count();
+                    let estimated_tokens = sum_manifest_tokens(&manifest);
                     let thumb = first_image_thumb_from_zip(&bytes, &manifest);
                     let unchecked =
                         default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
@@ -351,6 +360,7 @@ pub fn prepare_paths_ingest(
                             raw_bytes: bytes,
                             file_count: manifest.len(),
                             media_count,
+                            estimated_tokens,
                             preview_text: preview,
                             thumb_png: thumb,
                             manifest,
@@ -370,6 +380,7 @@ pub fn prepare_paths_ingest(
                 is_sensitive: is_sensitive_path(&name),
                 mime: mime.clone(),
                 language: "plaintext".to_string(),
+                estimated_tokens: 0,
             };
             return Ok((
                 NewItemInput {
@@ -379,6 +390,7 @@ pub fn prepare_paths_ingest(
                     raw_bytes: bytes,
                     file_count: 1,
                     media_count: 1,
+                    estimated_tokens: 0,
                     preview_text: format!("{name} ({mime})"),
                     thumb_png: None,
                     manifest: vec![entry],
@@ -404,6 +416,7 @@ pub fn prepare_paths_ingest(
     }
 
     let media_count = manifest.iter().filter(|m| m.is_media).count();
+    let estimated_tokens = sum_manifest_tokens(&manifest);
     let thumb = first_image_thumb_from_zip(&zip_bytes, &manifest);
     let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
     let title = if title_base.to_lowercase().ends_with(".zip") {
@@ -429,6 +442,7 @@ pub fn prepare_paths_ingest(
             raw_bytes: zip_bytes,
             file_count: manifest.len(),
             media_count,
+            estimated_tokens,
             preview_text: preview,
             thumb_png: thumb,
             manifest,
@@ -505,6 +519,7 @@ pub fn prepare_text_ingest(
         }
         let manifest = inspect_zip_bytes(&zip_bytes)?;
         let media_count = manifest.iter().filter(|m| m.is_media).count();
+        let estimated_tokens = sum_manifest_tokens(&manifest);
         let thumb = first_image_thumb_from_zip(&zip_bytes, &manifest);
         let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
         let preview = format!(
@@ -523,6 +538,7 @@ pub fn prepare_text_ingest(
             raw_bytes: zip_bytes,
             file_count: manifest.len(),
             media_count,
+            estimated_tokens,
             preview_text: preview,
             thumb_png: thumb,
             manifest,
@@ -543,6 +559,7 @@ pub fn prepare_text_ingest(
     if !bc_entries.is_empty() {
         let (zip_bytes, manifest) = build_zip_from_entries(&bc_entries)?;
         let media_count = manifest.iter().filter(|m| m.is_media).count();
+        let estimated_tokens = sum_manifest_tokens(&manifest);
         let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
         let title = infer_code_bundle_title(&manifest);
         let preview = format!("{} 个代码文件（BlockClip）", manifest.len());
@@ -553,6 +570,7 @@ pub fn prepare_text_ingest(
             raw_bytes: zip_bytes,
             file_count: manifest.len(),
             media_count,
+            estimated_tokens,
             preview_text: preview,
             thumb_png: None,
             manifest,
@@ -561,6 +579,7 @@ pub fn prepare_text_ingest(
     }
 
     // 3. Plain text / logs / JSON / Markdown
+    let estimated_tokens = estimate_tokens(&raw_text);
     let first_line = raw_text
         .lines()
         .map(str::trim)
@@ -583,6 +602,7 @@ pub fn prepare_text_ingest(
         raw_bytes,
         file_count: 1,
         media_count: 0,
+        estimated_tokens,
         preview_text: preview,
         thumb_png: None,
         manifest: Vec::new(),
@@ -638,6 +658,7 @@ pub fn prepare_clipboard_image_ingest(
         is_sensitive: false,
         mime: "image/png".to_string(),
         language: "plaintext".to_string(),
+        estimated_tokens: 0,
     };
     Ok(NewItemInput {
         kind: ItemKind::Image,
@@ -646,6 +667,7 @@ pub fn prepare_clipboard_image_ingest(
         raw_bytes: png_bytes,
         file_count: 1,
         media_count: 1,
+        estimated_tokens: 0,
         preview_text: format!("{width} × {height} PNG 截图"),
         thumb_png: thumb,
         manifest: vec![entry],

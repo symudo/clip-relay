@@ -433,6 +433,7 @@ fn handle_request(
                             "rawSize": meta.raw_size,
                             "fileCount": meta.file_count,
                             "mediaCount": meta.media_count,
+                            "estimatedTokens": meta.estimated_tokens,
                             "pinned": meta.pinned,
                             "createdAt": meta.created_at,
                             "updatedAt": meta.updated_at,

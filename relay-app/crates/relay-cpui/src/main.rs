@@ -15,7 +15,9 @@ use relay_core::ipc::{
     parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
     QuitSignalGuard,
 };
-use relay_core::protocol::{format_bytes, is_image_path, sanitize_suggested_filename};
+use relay_core::protocol::{
+    format_bytes, format_tokens, is_image_path, sanitize_suggested_filename,
+};
 use relay_core::storage::{
     default_db_path, ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
@@ -1432,18 +1434,25 @@ impl ClipRelayApp {
                             } else {
                                 t.accent.alpha(0.0)
                             };
+                            let token_part = if item.estimated_tokens > 0 {
+                                format!(" · {}", format_tokens(item.estimated_tokens))
+                            } else {
+                                String::new()
+                            };
                             let sub_meta = if item.file_count > 1 {
                                 format!(
-                                    "{} 文件 · {} · {}",
+                                    "{} 文件 · {}{} · {}",
                                     item.file_count,
                                     format_bytes(item.raw_size),
+                                    token_part,
                                     format_short_time(item.updated_at)
                                 )
                             } else {
                                 format!(
-                                    "{} · {} · {}",
+                                    "{} · {}{} · {}",
                                     kind_label(item.kind),
                                     format_bytes(item.raw_size),
+                                    token_part,
                                     format_short_time(item.updated_at)
                                 )
                             };
@@ -2063,6 +2072,15 @@ impl ClipRelayApp {
             .iter()
             .filter(|m| !unchecked_set.contains(m.path.as_str()))
             .count();
+        let total_tokens: usize = detail
+            .manifest
+            .iter()
+            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens));
+        let selected_tokens: usize = detail
+            .manifest
+            .iter()
+            .filter(|m| !unchecked_set.contains(m.path.as_str()))
+            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens));
         let sensitive_count = detail.manifest.iter().filter(|m| m.is_sensitive).count();
         let has_collapsed = !self.collapsed_dirs.is_empty();
 
@@ -2167,7 +2185,15 @@ impl ClipRelayApp {
                             }
                         });
 
-                        ui.text(format!("已选 {selected_files}/{total_files} 文件"))
+                        let header_summary = if total_tokens > 0 {
+                            format!(
+                                "已选 {selected_files}/{total_files} 文件 · {}",
+                                format_tokens(selected_tokens)
+                            )
+                        } else {
+                            format!("已选 {selected_files}/{total_files} 文件")
+                        };
+                        ui.text(header_summary)
                             .text_sm()
                             .muted()
                             .tabular_nums(true);
@@ -2200,6 +2226,8 @@ impl ClipRelayApp {
                                     collapsed,
                                     checked_count,
                                     total_count,
+                                    checked_tokens,
+                                    total_tokens: dir_total_tokens,
                                     check_state,
                                 } => {
                                     let mut box_changed = false;
@@ -2251,7 +2279,15 @@ impl ClipRelayApp {
                                                 .font_medium()
                                                 .truncate()
                                                 .w_fill();
-                                            ui.text(format!("{checked_count}/{total_count}"))
+                                            let dir_meta = if *dir_total_tokens > 0 {
+                                                format!(
+                                                    "{checked_count}/{total_count} · {}",
+                                                    format_tokens(*checked_tokens)
+                                                )
+                                            } else {
+                                                format!("{checked_count}/{total_count}")
+                                            };
+                                            ui.text(dir_meta)
                                                 .text_sm()
                                                 .muted()
                                                 .tabular_nums(true);
@@ -2263,6 +2299,7 @@ impl ClipRelayApp {
                                 FlatTreeRowKind::File {
                                     full_path,
                                     size,
+                                    estimated_tokens,
                                     checked,
                                     is_binary,
                                     is_media,
@@ -2329,6 +2366,12 @@ impl ClipRelayApp {
                                                             .font_medium()
                                                             .text_color(sem.red_fg);
                                                     });
+                                            }
+                                            if *estimated_tokens > 0 {
+                                                ui.text(format_tokens(*estimated_tokens))
+                                                    .text_sm()
+                                                    .muted()
+                                                    .tabular_nums(true);
                                             }
                                             ui.text(format_bytes(*size))
                                                 .text_sm()

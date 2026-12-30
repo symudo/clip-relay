@@ -41,6 +41,7 @@ import {
 } from '../protocol/ts/archiveEnvelope'
 import { parseBlockClipText } from '../protocol/ts/blockclipParser'
 import { inferArchiveFileName } from '../protocol/ts/fileNaming'
+import { estimateEntryTokens, estimateTokens, formatTokens } from '../protocol/ts/tokenEstimator'
 import { buildZipArchive } from '../protocol/ts/zipBuilder'
 import { readZipArchive, readZipManifest } from '../protocol/ts/zipReader'
 
@@ -1737,5 +1738,27 @@ describe('Background IndexedDB Multipart Reassembly & Unified Sidepanel', () => 
     // No local ArchivePartReassembler in content script or sidepanel
     assert.equal(contentTs.includes('ArchivePartReassembler'), false)
     assert.equal(sidepanelTs.includes('ArchivePartReassembler'), false)
+  })
+})
+
+describe('Cross-Language Heuristic Token Estimation', () => {
+  it('matches shared ASCII, code, CJK, binary, and formatting vectors in protocol/vectors/token-vectors.json', () => {
+    const raw = fs.readFileSync(path.resolve(process.cwd(), 'protocol/vectors/token-vectors.json'), 'utf8')
+    const vectors = JSON.parse(raw) as {
+      estimate: Array<{ name: string; text: string; isBinary: boolean; isMedia: boolean; expected: number }>
+      format: Array<{ tokens: number; expected: string }>
+    }
+
+    for (const tc of vectors.estimate) {
+      const actual = estimateEntryTokens(tc.text, tc.isBinary, tc.isMedia)
+      assert.equal(actual, tc.expected, `estimateEntryTokens mismatch for vector "${tc.name}"`)
+      if (!tc.isBinary && !tc.isMedia) {
+        assert.equal(estimateTokens(tc.text), tc.expected, `estimateTokens mismatch for vector "${tc.name}"`)
+      }
+    }
+
+    for (const fc of vectors.format) {
+      assert.equal(formatTokens(fc.tokens), fc.expected, `formatTokens mismatch for ${fc.tokens}`)
+    }
   })
 })

@@ -1,0 +1,100 @@
+{
+  "estimate": [
+    {
+      "name": "empty",
+      "text": "",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 0
+    },
+    {
+      "name": "single_ascii_char",
+      "text": "a",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 1
+    },
+    {
+      "name": "ascii_prose",
+      "text": "hello world",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 3
+    },
+    {
+      "name": "typescript_snippet",
+      "text": "export function boot() {\n  console.log(\"ClipRelay ready\")\n}\n",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 18
+    },
+    {
+      "name": "code_with_punctuation",
+      "text": "const sum = (a: number, b: number): number => a + b;",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 16
+    },
+    {
+      "name": "cjk_chinese",
+      "text": "你好世界",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 4
+    },
+    {
+      "name": "cjk_japanese",
+      "text": "こんにちは世界",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 7
+    },
+    {
+      "name": "cjk_korean_mixed",
+      "text": "안녕하세요 ClipRelay",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 8
+    },
+    {
+      "name": "mixed_markdown_cjk_ascii",
+      "text": "# 说明文档\n你好，ClipRelay！",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 12
+    },
+    {
+      "name": "accented_and_emoji",
+      "text": "Café 🚀",
+      "isBinary": false,
+      "isMedia": false,
+      "expected": 2
+    },
+    {
+      "name": "binary_returns_zero",
+      "text": "export const x = 1;",
+      "isBinary": true,
+      "isMedia": false,
+      "expected": 0
+    },
+    {
+      "name": "media_returns_zero",
+      "text": "<svg></svg>",
+      "isBinary": false,
+      "isMedia": true,
+      "expected": 0
+    }
+  ],
+  "format": [
+    { "tokens": 0, "expected": "~0 tokens" },
+    { "tokens": 1, "expected": "~1 tokens" },
+    { "tokens": 42, "expected": "~42 tokens" },
+    { "tokens": 999, "expected": "~999 tokens" },
+    { "tokens": 1000, "expected": "~1k tokens" },
+    { "tokens": 12400, "expected": "~12.4k tokens" },
+    { "tokens": 12450, "expected": "~12.5k tokens" },
+    { "tokens": 999949, "expected": "~999.9k tokens" },
+    { "tokens": 999950, "expected": "~1M tokens" },
+    { "tokens": 1250000, "expected": "~1.3M tokens" }
+  ]
+}

@@ -1017,3 +1017,215 @@ fn read_only_short_connection_reads_live_wal_rejects_writes_and_unblocks_clean_c
         .expect("read after writer close");
     assert_eq!(after_close.len(), 1);
 }
+
+#[test]
+fn verifies_cross_language_token_vectors_and_ingest_persistence() {
+    use relay_core::protocol::{estimate_tokens, format_tokens};
+
+    // 1. Verify shared cross-language token vectors match Rust implementation bit-for-bit
+    let vector_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../protocol/vectors/token-vectors.json");
+    let raw = std::fs::read_to_string(&vector_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", vector_path.display()));
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid token-vectors.json");
+
+    for tc in parsed["estimate"].as_array().expect("estimate array") {
+        let name = tc["name"].as_str().unwrap();
+        let text = tc["text"].as_str().unwrap();
+        let is_binary = tc["isBinary"].as_bool().unwrap();
+        let is_media = tc["isMedia"].as_bool().unwrap();
+        let expected = tc["expected"].as_u64().unwrap() as usize;
+        let actual = if is_binary || is_media {
+            0
+        } else {
+            estimate_tokens(text)
+        };
+        assert_eq!(actual, expected, "token estimate mismatch for vector {name}");
+    }
+
+    for fc in parsed["format"].as_array().expect("format array") {
+        let tokens = fc["tokens"].as_u64().unwrap() as usize;
+        let expected = fc["expected"].as_str().unwrap();
+        assert_eq!(
+            format_tokens(tokens),
+            expected,
+            "format_tokens mismatch for {tokens}"
+        );
+    }
+
+    // 2. Verify ingest paths populate estimated_tokens on ArchiveEntryMeta, RelayItemMeta, and RelayItemSummary
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("tokens_ingest.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // Folder with ASCII code, CJK markdown, and PNG binary
+    let proj_dir = tmp.path().join("sample_proj");
+    std::fs::create_dir_all(proj_dir.join("src")).unwrap();
+    let code_text = "export function boot() {\n  console.log(\"ClipRelay ready\")\n}\n";
+    let cjk_text = "# 说明文档\n你好，ClipRelay！";
+    let png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13];
+    std::fs::write(proj_dir.join("src/index.ts"), code_text).unwrap();
+    std::fs::write(proj_dir.join("README.md"), cjk_text).unwrap();
+    std::fs::write(proj_dir.join("logo.png"), &png_bytes).unwrap();
+
+    let (folder_item, _) = ingest_paths(&mut db, &[proj_dir], &settings).expect("folder ingest");
+    let code_entry = folder_item
+        .manifest
+        .iter()
+        .find(|m| m.path.ends_with("index.ts"))
+        .unwrap();
+    let cjk_entry = folder_item
+        .manifest
+        .iter()
+        .find(|m| m.path.ends_with("README.md"))
+        .unwrap();
+    let png_entry = folder_item
+        .manifest
+        .iter()
+        .find(|m| m.path.ends_with("logo.png"))
+        .unwrap();
+
+    assert_eq!(code_entry.estimated_tokens, estimate_tokens(code_text));
+    assert_eq!(cjk_entry.estimated_tokens, estimate_tokens(cjk_text));
+    assert_eq!(png_entry.estimated_tokens, 0);
+    assert_eq!(
+        folder_item.estimated_tokens,
+        code_entry.estimated_tokens + cjk_entry.estimated_tokens
+    );
+
+    // Re-ingest the generated ZIP bytes as a standalone .zip file (tests inspect_zip_bytes path)
+    let zip_bytes = db.get_item_bytes(&folder_item.id).unwrap();
+    let zip_file = tmp.path().join("reingested.zip");
+    std::fs::write(&zip_file, &zip_bytes).unwrap();
+    let (zip_item, _) = ingest_paths(&mut db, &[zip_file], &settings).expect("zip ingest");
+    assert_eq!(zip_item.estimated_tokens, folder_item.estimated_tokens);
+
+    // BlockClip code bundle ingest
+    let bc = format!("File: src/app.ts\n```ts\n{code_text}```\n");
+    let bc_item = match ingest_text(&mut db, &mut ra, bc, &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    assert!(bc_item.estimated_tokens > 0);
+    assert_eq!(bc_item.manifest[0].estimated_tokens, bc_item.estimated_tokens);
+
+    // Plain text ingest
+    let plain_item = match ingest_text(&mut db, &mut ra, cjk_text.to_string(), &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    assert_eq!(plain_item.estimated_tokens, estimate_tokens(cjk_text));
+
+    // Image ingest -> 0 text tokens
+    let img_item = ingest_clipboard_image(&mut db, 2, 2, vec![255; 16], &settings).unwrap();
+    assert_eq!(img_item.estimated_tokens, 0);
+
+    // RelayItemSummary reflects persisted estimated_tokens
+    let summaries = db.list_item_summaries().unwrap();
+    let folder_sum = summaries.iter().find(|s| s.id == folder_item.id).unwrap();
+    assert_eq!(folder_sum.estimated_tokens, folder_item.estimated_tokens);
+    let plain_sum = summaries.iter().find(|s| s.id == plain_item.id).unwrap();
+    assert_eq!(plain_sum.estimated_tokens, plain_item.estimated_tokens);
+}
+
+#[test]
+fn legacy_sqlite_db_without_estimated_tokens_column_opens_in_read_only_and_read_write_modes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("legacy_v1.db");
+
+    // Create a pre-existing legacy SQLite schema WITHOUT `estimated_tokens` column
+    // and with legacy manifest_json omitting `estimated_tokens`.
+    {
+        let conn = rusqlite::Connection::open(&db_file).expect("create legacy db");
+        conn.execute_batch(
+            "
+            CREATE TABLE blobs (
+                sha256 TEXT PRIMARY KEY,
+                compression TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_count INTEGER NOT NULL DEFAULT 1,
+                media_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                thumb_png BLOB,
+                blob_sha256 TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '[]',
+                unchecked_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            INSERT INTO blobs(sha256, compression, raw_size, data)
+                VALUES ('deadbeef', 'none', 5, X'68656C6C6F');
+            INSERT INTO items(
+                id, kind, title, mime, raw_size, file_count, media_count,
+                pinned, created_at, updated_at, preview_text, thumb_png,
+                blob_sha256, manifest_json, unchecked_json
+            ) VALUES (
+                'legacy-1', 'archive', 'legacy.zip', 'application/zip', 5, 1, 0,
+                0, 1000, 1000, 'legacy preview', NULL, 'deadbeef',
+                '[{\"path\":\"a.txt\",\"size\":5,\"is_binary\":false,\"is_media\":false,\"is_sensitive\":false,\"mime\":\"text/plain\",\"language\":\"plaintext\"}]',
+                '[]'
+            );
+            ",
+        )
+        .expect("seed legacy db");
+    }
+
+    // 1. Opening read-only BEFORE any migration must succeed cleanly
+    let ro = RelayDb::open_read_only(&db_file).expect("open legacy db read-only");
+    let ro_summaries = ro.list_item_summaries().expect("read-only summaries");
+    assert_eq!(ro_summaries.len(), 1);
+    assert_eq!(ro_summaries[0].id, "legacy-1");
+    assert_eq!(ro_summaries[0].estimated_tokens, 0);
+    let ro_meta = ro.get_item_meta("legacy-1").expect("read-only meta").unwrap();
+    assert_eq!(ro_meta.estimated_tokens, 0);
+    assert_eq!(ro_meta.manifest.len(), 1);
+    assert_eq!(ro_meta.manifest[0].estimated_tokens, 0);
+    drop(ro);
+
+    // 2. Opening read-write migrates the column additively without losing legacy rows
+    let mut rw = RelayDb::open_path(&db_file).expect("open legacy db read-write");
+    let rw_summaries = rw.list_item_summaries().expect("read-write summaries");
+    assert_eq!(rw_summaries.len(), 1);
+    assert_eq!(rw_summaries[0].id, "legacy-1");
+    assert_eq!(rw_summaries[0].estimated_tokens, 0);
+
+    // 3. New inserts after migration persist non-zero estimated_tokens
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+    let new_item = match ingest_text(&mut rw, &mut ra, "你好 ClipRelay!".to_string(), &settings)
+        .expect("insert after migration")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    assert!(new_item.estimated_tokens > 0);
+    drop(rw);
+
+    // 4. Subsequent read-only open sees both migrated legacy row (0) and new row (>0)
+    let ro2 = RelayDb::open_read_only(&db_file).expect("re-open read-only after migration");
+    let all = ro2.list_item_summaries().expect("list after migration");
+    assert_eq!(all.len(), 2);
+    assert_eq!(
+        all.iter().find(|s| s.id == "legacy-1").unwrap().estimated_tokens,
+        0
+    );
+    assert_eq!(
+        all.iter().find(|s| s.id == new_item.id).unwrap().estimated_tokens,
+        new_item.estimated_tokens
+    );
+}
