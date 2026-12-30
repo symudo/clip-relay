@@ -744,6 +744,15 @@ pub fn filter_zip_raw_copy(
     Ok((buf.into_inner(), kept_files, kept_media))
 }
 
+thread_local! {
+    static ENCODE_ARCHIVE_PARTS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub fn encode_archive_parts_call_count() -> usize {
+    ENCODE_ARCHIVE_PARTS_CALLS.with(|c| c.get())
+}
+
 pub fn encode_archive_parts(
     zip_bytes: &[u8],
     name: &str,
@@ -751,6 +760,7 @@ pub fn encode_archive_parts(
     media_count: Option<usize>,
     part_raw_bytes: usize,
 ) -> Vec<String> {
+    ENCODE_ARCHIVE_PARTS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     let raw_size = zip_bytes.len();
     let hash = sha256_hex(zip_bytes);
     let id = hash[..16].to_string();

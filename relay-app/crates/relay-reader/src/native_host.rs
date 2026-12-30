@@ -2,7 +2,7 @@ use crate::config::{validate_local_db_path, ReaderConfig};
 use crate::pipe::{GuiToHostMessage, HostToGuiMessage, PipeClientHandle};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use relay_core::ingest::{build_outbound_payload_from_loaded, LoadedRelayItem};
+use relay_core::ingest::{build_raw_export_from_loaded, LoadedRelayItem, RawExportPayload};
 use relay_core::protocol::sha256_hex;
 use relay_core::storage::{ItemKind, RelayDb};
 use serde::{Deserialize, Serialize};
@@ -45,16 +45,53 @@ struct HostRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct ExportHeaderInfo {
-    transfer_id: String,
-    archive_name: String,
+struct ExportHeaderInfo<'a> {
+    transfer_id: &'a str,
+    archive_name: &'a str,
     is_plain_text: bool,
     total_bytes: usize,
     total_chunks: usize,
-    sha256: String,
+    sha256: &'a str,
     file_count: usize,
     media_count: usize,
-    restore_mode: Option<String>,
+    restore_mode: Option<&'a str>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkStartFrame<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: String,
+    header: ExportHeaderInfo<'a>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkDataFrame<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: &'a str,
+    transfer_id: &'a str,
+    chunk_index: usize,
+    total_chunks: usize,
+    data_base64: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChunkEndFrame<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<&'a str>,
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    event: String,
+    transfer_id: &'a str,
+    ok: bool,
 }
 
 pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Value>> {
@@ -81,9 +118,16 @@ pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Value>>
     Ok(Some(val))
 }
 
-pub fn write_native_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
+pub fn write_native_message<W: Write, T: Serialize + ?Sized>(
+    writer: &mut W,
+    msg: &T,
+) -> io::Result<()> {
     let bytes = serde_json::to_vec(msg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JSON 序列化失败: {e}")))?;
+    write_native_payload(writer, &bytes)
+}
+
+fn write_native_payload<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
     let len = u32::try_from(bytes.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -91,15 +135,30 @@ pub fn write_native_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result
         )
     })?;
     writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&bytes)?;
+    writer.write_all(bytes)?;
     writer.flush()
 }
 
-fn send_locked(stdout: &Arc<Mutex<io::Stdout>>, msg: &Value) -> io::Result<()> {
-    let mut out = stdout
+fn serialize_frame_into<T: Serialize + ?Sized>(
+    msg: &T,
+    wire_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    wire_buf.clear();
+    serde_json::to_writer(wire_buf, msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JSON 序列化失败: {e}")))
+}
+
+fn send_payload_locked<W: Write>(writer: &Mutex<W>, payload: &[u8]) -> io::Result<()> {
+    let mut out = writer
         .lock()
         .map_err(|_| io::Error::new(io::ErrorKind::Other, "stdout lock poisoned"))?;
-    write_native_message(&mut *out, msg)
+    write_native_payload(&mut *out, payload)
+}
+
+fn send_locked<W: Write, T: Serialize + ?Sized>(writer: &Mutex<W>, msg: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec(msg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JSON 序列化失败: {e}")))?;
+    send_payload_locked(writer, &bytes)
 }
 
 fn resolve_push_db_path(pipe_db_path: &str, cfg: &ReaderConfig) -> Result<PathBuf, String> {
@@ -120,7 +179,7 @@ fn prepare_export_bytes(
     item_ids: &[String],
     unchecked_overrides: &HashMap<String, Vec<String>>,
     max_archive_mb: usize,
-) -> Result<(Vec<u8>, String, bool, usize, usize), String> {
+) -> Result<RawExportPayload, String> {
     if item_ids.is_empty() {
         return Err("请至少选择 1 条记录".to_string());
     }
@@ -139,70 +198,52 @@ fn prepare_export_bytes(
         Ok(out)
     })?;
 
-    // chunk_size_bytes = 0 (unsplit) because we extract the raw ZIP/text bytes and chunk them at 512 KiB for Native Messaging
-    let payload = build_outbound_payload_from_loaded(loaded, 0, max_archive_mb)?;
-    let bytes = if payload.is_plain_text {
-        payload
-            .parts
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .into_bytes()
-    } else {
-        payload
-            .raw_zip_bytes
-            .ok_or_else(|| "导出归档字节为空".to_string())?
-    };
-
-    Ok((
-        bytes,
-        payload.archive_name,
-        payload.is_plain_text,
-        payload.file_count,
-        payload.media_count,
-    ))
+    build_raw_export_from_loaded(loaded, max_archive_mb)
 }
 
-fn build_chunk_frames(
+#[allow(clippy::too_many_arguments)]
+fn stream_chunk_frames<W: Write>(
+    writer: &Mutex<W>,
     kind_prefix: &str,
     req_id: Option<&str>,
     transfer_id: &str,
     bytes: &[u8],
-    archive_name: String,
+    archive_name: &str,
     is_plain_text: bool,
     file_count: usize,
     media_count: usize,
-    restore_mode: Option<String>,
-) -> Vec<Value> {
+    restore_mode: Option<&str>,
+) -> io::Result<usize> {
     let sha = sha256_hex(bytes);
     let total_chunks = if bytes.is_empty() {
         1
     } else {
-        (bytes.len() + NATIVE_CHUNK_RAW_BYTES - 1) / NATIVE_CHUNK_RAW_BYTES
+        bytes.len().div_ceil(NATIVE_CHUNK_RAW_BYTES)
     };
-    let header = ExportHeaderInfo {
-        transfer_id: transfer_id.to_string(),
-        archive_name,
-        is_plain_text,
-        total_bytes: bytes.len(),
-        total_chunks,
-        sha256: sha,
-        file_count,
-        media_count,
-        restore_mode,
+    let max_b64_len = bytes.len().min(NATIVE_CHUNK_RAW_BYTES).div_ceil(3) * 4;
+    let mut b64_buf = String::with_capacity(max_b64_len);
+    let mut wire_buf = Vec::with_capacity(max_b64_len + 512);
+
+    let start_frame = ChunkStartFrame {
+        id: req_id,
+        frame_type: "event",
+        event: format!("{kind_prefix}Start"),
+        header: ExportHeaderInfo {
+            transfer_id,
+            archive_name,
+            is_plain_text,
+            total_bytes: bytes.len(),
+            total_chunks,
+            sha256: &sha,
+            file_count,
+            media_count,
+            restore_mode,
+        },
     };
+    serialize_frame_into(&start_frame, &mut wire_buf)?;
+    send_payload_locked(writer, &wire_buf)?;
 
-    let mut frames = Vec::with_capacity(total_chunks + 2);
-    let mut start_msg = json!({
-        "type": "event",
-        "event": format!("{kind_prefix}Start"),
-        "header": header,
-    });
-    if let Some(id) = req_id {
-        start_msg["id"] = json!(id);
-    }
-    frames.push(start_msg);
-
+    let chunk_event = format!("{kind_prefix}Chunk");
     for chunk_idx in 0..total_chunks {
         let start = chunk_idx * NATIVE_CHUNK_RAW_BYTES;
         let end = (start + NATIVE_CHUNK_RAW_BYTES).min(bytes.len());
@@ -211,31 +252,32 @@ fn build_chunk_frames(
         } else {
             &[]
         };
-        let mut chunk_msg = json!({
-            "type": "event",
-            "event": format!("{kind_prefix}Chunk"),
-            "transferId": transfer_id,
-            "chunkIndex": chunk_idx,
-            "totalChunks": total_chunks,
-            "dataBase64": BASE64.encode(slice),
-        });
-        if let Some(id) = req_id {
-            chunk_msg["id"] = json!(id);
-        }
-        frames.push(chunk_msg);
+        b64_buf.clear();
+        BASE64.encode_string(slice, &mut b64_buf);
+        let chunk_frame = ChunkDataFrame {
+            id: req_id,
+            frame_type: "event",
+            event: &chunk_event,
+            transfer_id,
+            chunk_index: chunk_idx,
+            total_chunks,
+            data_base64: &b64_buf,
+        };
+        serialize_frame_into(&chunk_frame, &mut wire_buf)?;
+        send_payload_locked(writer, &wire_buf)?;
     }
 
-    let mut end_msg = json!({
-        "type": "event",
-        "event": format!("{kind_prefix}End"),
-        "transferId": transfer_id,
-        "ok": true,
-    });
-    if let Some(id) = req_id {
-        end_msg["id"] = json!(id);
-    }
-    frames.push(end_msg);
-    frames
+    let end_frame = ChunkEndFrame {
+        id: req_id,
+        frame_type: "event",
+        event: format!("{kind_prefix}End"),
+        transfer_id,
+        ok: true,
+    };
+    serialize_frame_into(&end_frame, &mut wire_buf)?;
+    send_payload_locked(writer, &wire_buf)?;
+
+    Ok(total_chunks)
 }
 
 /// 启动无头 Native Messaging 宿主主循环（严格零 GUI、零端口、绝不向 stdout 打印任何非协议字符）
@@ -287,23 +329,19 @@ pub fn run_native_host() -> i32 {
                     &unchecked_overrides,
                     cfg.max_archive_mb.max(500),
                 ) {
-                    Ok((bytes, archive_name, is_plain_text, file_count, media_count)) => {
-                        let frames = build_chunk_frames(
+                    Ok(payload) => {
+                        let _ = stream_chunk_frames(
+                            stdout_bg.as_ref(),
                             "push",
                             None,
                             &transfer_id,
-                            &bytes,
-                            archive_name,
-                            is_plain_text,
-                            file_count,
-                            media_count,
-                            restore_mode,
+                            &payload.raw_bytes,
+                            &payload.archive_name,
+                            payload.is_plain_text,
+                            payload.file_count,
+                            payload.media_count,
+                            restore_mode.as_deref(),
                         );
-                        for frame in frames {
-                            if send_locked(&stdout_bg, &frame).is_err() {
-                                break;
-                            }
-                        }
                     }
                     Err(err) => {
                         let _ = send_locked(
@@ -362,22 +400,17 @@ fn handle_request(
     pipe_client: &PipeClientHandle,
 ) -> Value {
     let cfg = ReaderConfig::load();
-    handle_request_with_config(
-        req,
-        &cfg,
-        |frame| send_locked(stdout, frame),
-        |msg| pipe_client.send(&msg),
-    )
+    handle_request_with_config(req, &cfg, stdout.as_ref(), |msg| pipe_client.send(&msg))
 }
 
-fn handle_request_with_config<FSend, FPushAck>(
+fn handle_request_with_config<W, FPushAck>(
     req: HostRequest,
     cfg: &ReaderConfig,
-    mut send_frame: FSend,
+    writer: &Mutex<W>,
     mut send_push_ack: FPushAck,
 ) -> Value
 where
-    FSend: FnMut(&Value) -> io::Result<()>,
+    W: Write,
     FPushAck: FnMut(HostToGuiMessage),
 {
     let req_id = req.id.clone();
@@ -509,7 +542,7 @@ where
                 &overrides,
                 cfg.max_archive_mb.max(500),
             ) {
-                Ok((bytes, archive_name, is_plain_text, file_count, media_count)) => {
+                Ok(payload) => {
                     let transfer_id = req_id.clone().unwrap_or_else(|| {
                         format!(
                             "exp-{}",
@@ -519,31 +552,29 @@ where
                                 .as_millis()
                         )
                     });
-                    let frames = build_chunk_frames(
+                    let total_chunks = match stream_chunk_frames(
+                        writer,
                         "export",
                         req_id.as_deref(),
                         &transfer_id,
-                        &bytes,
-                        archive_name.clone(),
-                        is_plain_text,
-                        file_count,
-                        media_count,
-                        req.restore_mode,
-                    );
-                    let total_chunks = frames.len().saturating_sub(2);
-                    for frame in frames {
-                        if let Err(err) = send_frame(&frame) {
-                            return wrap_err(format!("发送分片失败: {err}"));
-                        }
-                    }
+                        &payload.raw_bytes,
+                        &payload.archive_name,
+                        payload.is_plain_text,
+                        payload.file_count,
+                        payload.media_count,
+                        req.restore_mode.as_deref(),
+                    ) {
+                        Ok(n) => n,
+                        Err(err) => return wrap_err(format!("发送分片失败: {err}")),
+                    };
                     json!({
                         "id": req_id,
                         "type": "response",
                         "ok": true,
                         "transferId": transfer_id,
-                        "archiveName": archive_name,
-                        "isPlainText": is_plain_text,
-                        "totalBytes": bytes.len(),
+                        "archiveName": payload.archive_name,
+                        "isPlainText": payload.is_plain_text,
+                        "totalBytes": payload.raw_bytes.len(),
                         "totalChunks": total_chunks,
                     })
                 }
@@ -601,6 +632,25 @@ mod tests {
             .is_none());
     }
 
+    fn decode_all_frames(buf: &[u8]) -> Vec<(usize, Value)> {
+        let mut cursor = Cursor::new(buf);
+        let mut out = Vec::new();
+        while (cursor.position() as usize) < buf.len() {
+            let pos = cursor.position() as usize;
+            let wire_len = u32::from_le_bytes([
+                buf[pos],
+                buf[pos + 1],
+                buf[pos + 2],
+                buf[pos + 3],
+            ]) as usize;
+            let val = read_native_message(&mut cursor)
+                .expect("read frame")
+                .expect("some frame");
+            out.push((wire_len, val));
+        }
+        out
+    }
+
     #[test]
     fn chunks_large_payload_strictly_under_chrome_1mib_limit_with_sha256_integrity() {
         // 1.35 MiB deterministic payload -> must split into 3 chunks (512 KiB + 512 KiB + remainder)
@@ -609,34 +659,61 @@ mod tests {
             .collect();
         let expected_sha = sha256_hex(&raw);
 
-        let frames = build_chunk_frames(
+        let sink = Mutex::new(Vec::<u8>::new());
+        let total_chunks = stream_chunk_frames(
+            &sink,
             "export",
             Some("req-42"),
             "tx-42",
             &raw,
-            "large.zip".to_string(),
+            "large.zip",
             false,
             12,
             2,
-            Some("zip".to_string()),
-        );
+            Some("zip"),
+        )
+        .expect("stream frames");
+        assert_eq!(total_chunks, 3);
+
+        let wire = sink.into_inner().unwrap();
+        let frames = decode_all_frames(&wire);
         // 1 start + 3 chunks + 1 end
         assert_eq!(frames.len(), 5);
-        assert_eq!(frames[0]["header"]["totalChunks"], 3);
-        assert_eq!(frames[0]["header"]["sha256"], expected_sha);
+        assert_eq!(frames[0].1["type"], "event");
+        assert_eq!(frames[0].1["event"], "exportStart");
+        assert_eq!(frames[0].1["id"], "req-42");
+        assert_eq!(frames[0].1["header"]["transferId"], "tx-42");
+        assert_eq!(frames[0].1["header"]["archiveName"], "large.zip");
+        assert_eq!(frames[0].1["header"]["isPlainText"], false);
+        assert_eq!(frames[0].1["header"]["totalBytes"], raw.len());
+        assert_eq!(frames[0].1["header"]["totalChunks"], 3);
+        assert_eq!(frames[0].1["header"]["sha256"], expected_sha);
+        assert_eq!(frames[0].1["header"]["fileCount"], 12);
+        assert_eq!(frames[0].1["header"]["mediaCount"], 2);
+        assert_eq!(frames[0].1["header"]["restoreMode"], "zip");
 
         let mut reassembled = Vec::new();
-        for frame in &frames {
-            let wire_len = serde_json::to_vec(frame).unwrap().len();
+        for (idx, (wire_len, frame)) in frames.iter().enumerate() {
             assert!(
-                wire_len < 1024 * 1024,
+                *wire_len < 1024 * 1024,
                 "every Native Messaging frame must stay strictly below Chrome 1 MiB limit, got {wire_len}"
             );
-            if frame["event"] == "exportChunk" {
+            if idx >= 1 && idx <= 3 {
+                assert_eq!(frame["type"], "event");
+                assert_eq!(frame["event"], "exportChunk");
+                assert_eq!(frame["id"], "req-42");
+                assert_eq!(frame["transferId"], "tx-42");
+                assert_eq!(frame["chunkIndex"], idx - 1);
+                assert_eq!(frame["totalChunks"], 3);
                 let b64 = frame["dataBase64"].as_str().unwrap();
                 reassembled.extend_from_slice(&BASE64.decode(b64).unwrap());
             }
         }
+        assert_eq!(frames[4].1["type"], "event");
+        assert_eq!(frames[4].1["event"], "exportEnd");
+        assert_eq!(frames[4].1["id"], "req-42");
+        assert_eq!(frames[4].1["transferId"], "tx-42");
+        assert_eq!(frames[4].1["ok"], true);
         assert_eq!(reassembled, raw);
         assert_eq!(sha256_hex(&reassembled), expected_sha);
     }
@@ -673,6 +750,7 @@ mod tests {
         ];
 
         for hostile in &hostile_paths {
+            let sink = Mutex::new(Vec::<u8>::new());
             // ping must always report configured dbPath
             let req: HostRequest = serde_json::from_value(json!({
                 "id": "p1",
@@ -680,7 +758,7 @@ mod tests {
                 "dbPath": hostile,
             }))
             .expect("parse ping");
-            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
             assert_eq!(resp["ok"], true);
             assert_eq!(resp["dbPath"], configured_db.to_string_lossy().as_ref());
             assert_eq!(resp["dbExists"], true);
@@ -692,7 +770,7 @@ mod tests {
                 "dbPath": hostile,
             }))
             .expect("parse listItems");
-            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
             assert_eq!(resp["ok"], true);
             assert_eq!(resp["dbPath"], configured_db.to_string_lossy().as_ref());
             let items = resp["items"].as_array().expect("items array");
@@ -707,7 +785,7 @@ mod tests {
                 "dbPath": hostile,
             }))
             .expect("parse searchItems");
-            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
             assert_eq!(resp["ok"], true);
             assert_eq!(resp["items"].as_array().expect("items").len(), 0);
 
@@ -719,11 +797,11 @@ mod tests {
                 "dbPath": hostile,
             }))
             .expect("parse getItemDetail");
-            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
             assert_eq!(resp["ok"], false);
 
             // exportItems must not export item from other_db
-            let mut frames = Vec::new();
+            let export_sink = Mutex::new(Vec::<u8>::new());
             let req: HostRequest = serde_json::from_value(json!({
                 "id": "e1",
                 "method": "exportItems",
@@ -731,21 +809,13 @@ mod tests {
                 "dbPath": hostile,
             }))
             .expect("parse exportItems");
-            let resp = handle_request_with_config(
-                req,
-                &cfg,
-                |frame| {
-                    frames.push(frame.clone());
-                    Ok(())
-                },
-                |_| {},
-            );
+            let resp = handle_request_with_config(req, &cfg, &export_sink, |_| {});
             assert_eq!(resp["ok"], false);
-            assert!(frames.is_empty());
+            assert!(export_sink.into_inner().unwrap().is_empty());
         }
 
         // Valid export from configured_db still succeeds even if hostile dbPath is sent
-        let mut frames = Vec::new();
+        let export_sink = Mutex::new(Vec::<u8>::new());
         let req: HostRequest = serde_json::from_value(json!({
             "id": "e2",
             "method": "exportItems",
@@ -753,16 +823,9 @@ mod tests {
             "dbPath": r"\\attacker-host\share\relay.db",
         }))
         .expect("parse exportItems");
-        let resp = handle_request_with_config(
-            req,
-            &cfg,
-            |frame| {
-                frames.push(frame.clone());
-                Ok(())
-            },
-            |_| {},
-        );
+        let resp = handle_request_with_config(req, &cfg, &export_sink, |_| {});
         assert_eq!(resp["ok"], true);
+        let frames = decode_all_frames(&export_sink.into_inner().unwrap());
         assert!(!frames.is_empty());
     }
 
@@ -772,13 +835,14 @@ mod tests {
         let missing_local = tmp.path().join("does-not-exist.db");
         let mut cfg = ReaderConfig::default();
         cfg.db_path = Some(missing_local.to_string_lossy().into_owned());
+        let sink = Mutex::new(Vec::<u8>::new());
 
         let req: HostRequest = serde_json::from_value(json!({
             "id": "p-missing",
             "method": "ping",
         }))
         .expect("parse ping");
-        let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+        let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
         assert_eq!(resp["ok"], true);
         assert_eq!(resp["dbExists"], false);
 
@@ -794,7 +858,7 @@ mod tests {
                 "method": "ping",
             }))
             .expect("parse ping");
-            let resp = handle_request_with_config(req, &cfg, |_| Ok(()), |_| {});
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
             assert_eq!(
                 resp["ok"], false,
                 "invalid configured path must be rejected: {invalid}"
@@ -831,5 +895,344 @@ mod tests {
                 "PushToBrowser must reject untrusted or mismatched db_path: {rejected:?}"
             );
         }
+    }
+
+    #[test]
+    fn stream_chunk_frames_preserves_push_schema_and_empty_payload_edge_case() {
+        let sink = Mutex::new(Vec::<u8>::new());
+        let total_chunks = stream_chunk_frames(
+            &sink,
+            "push",
+            None,
+            "push-empty-1",
+            &[],
+            "empty.txt",
+            true,
+            1,
+            0,
+            None,
+        )
+        .expect("stream empty payload");
+        assert_eq!(total_chunks, 1);
+
+        let wire = sink.into_inner().unwrap();
+        let frames = decode_all_frames(&wire);
+        assert_eq!(frames.len(), 3);
+
+        let expected_sha = sha256_hex(&[]);
+        assert_eq!(
+            frames[0].1,
+            json!({
+                "type": "event",
+                "event": "pushStart",
+                "header": {
+                    "transferId": "push-empty-1",
+                    "archiveName": "empty.txt",
+                    "isPlainText": true,
+                    "totalBytes": 0,
+                    "totalChunks": 1,
+                    "sha256": expected_sha,
+                    "fileCount": 1,
+                    "mediaCount": 0,
+                    "restoreMode": Value::Null,
+                }
+            })
+        );
+        assert!(frames[0].1.get("id").is_none());
+
+        assert_eq!(
+            frames[1].1,
+            json!({
+                "type": "event",
+                "event": "pushChunk",
+                "transferId": "push-empty-1",
+                "chunkIndex": 0,
+                "totalChunks": 1,
+                "dataBase64": "",
+            })
+        );
+        assert!(frames[1].1.get("id").is_none());
+
+        assert_eq!(
+            frames[2].1,
+            json!({
+                "type": "event",
+                "event": "pushEnd",
+                "transferId": "push-empty-1",
+                "ok": true,
+            })
+        );
+        assert!(frames[2].1.get("id").is_none());
+    }
+
+    #[test]
+    fn prepare_export_bytes_skips_encode_archive_parts() {
+        use relay_core::ingest::ingest_paths;
+        use relay_core::protocol::encode_archive_parts_call_count;
+        use relay_core::storage::RelaySettings;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let folder = tmp.path().join("demo");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("hello.txt"), b"hello streaming world").unwrap();
+
+        let db_path = tmp.path().join("relay.db");
+        let item_id = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let settings = RelaySettings::default();
+            let (item, _) = ingest_paths(&mut db, &[folder], &settings).expect("ingest");
+            item.id
+        };
+
+        let calls_before = encode_archive_parts_call_count();
+        let payload = prepare_export_bytes(&db_path, &[item_id], &HashMap::new(), 500)
+            .expect("prepare export bytes");
+        let calls_after = encode_archive_parts_call_count();
+
+        assert_eq!(
+            calls_after, calls_before,
+            "prepare_export_bytes must not invoke encode_archive_parts"
+        );
+        assert!(!payload.is_plain_text);
+        assert_eq!(payload.archive_name, "demo.zip");
+        assert_eq!(payload.file_count, 1);
+        assert!(!payload.raw_bytes.is_empty());
+    }
+
+    #[test]
+    fn stream_chunk_frames_emits_start_before_later_chunks_and_aborts_on_write_error() {
+        struct FailAfterNFrames {
+            max_frames: usize,
+            flushed_frames: usize,
+            buf: Vec<u8>,
+        }
+
+        impl Write for FailAfterNFrames {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if self.flushed_frames >= self.max_frames {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "browser closed"));
+                }
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushed_frames += 1;
+                Ok(())
+            }
+        }
+
+        // 4 chunks (2 MiB) payload, but sink fails right after Start frame is flushed.
+        let raw = vec![0xABu8; 2 * 1024 * 1024];
+        let sink = Mutex::new(FailAfterNFrames {
+            max_frames: 1,
+            flushed_frames: 0,
+            buf: Vec::new(),
+        });
+
+        let err = stream_chunk_frames(
+            &sink,
+            "push",
+            None,
+            "tx-abort",
+            &raw,
+            "big.zip",
+            false,
+            1,
+            0,
+            None,
+        )
+        .expect_err("should fail when sink disconnects after Start frame");
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+        let inner = sink.into_inner().unwrap();
+        assert_eq!(inner.flushed_frames, 1);
+        let frames = decode_all_frames(&inner.buf);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].1["event"], "pushStart");
+        assert_eq!(frames[0].1["header"]["totalChunks"], 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_vm_hwm_kib() -> Option<u64> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmHWM:") {
+                return rest.split_whitespace().next()?.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn read_vm_hwm_kib() -> Option<u64> {
+        None
+    }
+
+    fn make_synthetic_50mb_loaded_item() -> LoadedRelayItem {
+        use relay_core::storage::RelayItemMeta;
+
+        let size = 50 * 1024 * 1024;
+        let mut raw_bytes = vec![0u8; size];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in raw_bytes.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        let meta = RelayItemMeta {
+            id: "bench-50mb".to_string(),
+            kind: ItemKind::Archive,
+            title: "synthetic_50mb.zip".to_string(),
+            mime: "application/zip".to_string(),
+            raw_size: size,
+            file_count: 1,
+            media_count: 0,
+            pinned: false,
+            created_at: 0,
+            updated_at: 0,
+            blob_sha256: String::new(),
+            preview_text: String::new(),
+            thumb_png: None,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+        };
+        LoadedRelayItem { meta, raw_bytes }
+    }
+
+    struct TimingSink {
+        start: std::time::Instant,
+        flushes: usize,
+        first_chunk_elapsed_ms: Option<f64>,
+        bytes_written: usize,
+    }
+
+    impl TimingSink {
+        fn new(start: std::time::Instant) -> Self {
+            Self {
+                start,
+                flushes: 0,
+                first_chunk_elapsed_ms: None,
+                bytes_written: 0,
+            }
+        }
+    }
+
+    impl Write for TimingSink {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.bytes_written += data.len();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            // Frame 1 is Start, Frame 2 is Chunk 0
+            if self.flushes == 2 && self.first_chunk_elapsed_ms.is_none() {
+                self.first_chunk_elapsed_ms = Some(self.start.elapsed().as_secs_f64() * 1000.0);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_50mb_baseline_buffered_export() {
+        use relay_core::ingest::build_outbound_payload_from_loaded;
+
+        let loaded = make_synthetic_50mb_loaded_item();
+        let t0 = std::time::Instant::now();
+        let sink = Mutex::new(TimingSink::new(t0));
+
+        // Baseline path: build_outbound_payload_from_loaded(..., 0, 500) + buffered Vec<Value> frames
+        let payload = build_outbound_payload_from_loaded(vec![loaded], 0, 500).expect("baseline");
+        let bytes = payload.raw_zip_bytes.expect("raw zip");
+        let sha = sha256_hex(&bytes);
+        let total_chunks = bytes.len().div_ceil(NATIVE_CHUNK_RAW_BYTES);
+        let mut frames = Vec::with_capacity(total_chunks + 2);
+        frames.push(json!({
+            "type": "event",
+            "event": "exportStart",
+            "id": "bench-1",
+            "header": {
+                "transferId": "bench-1",
+                "archiveName": payload.archive_name,
+                "isPlainText": payload.is_plain_text,
+                "totalBytes": bytes.len(),
+                "totalChunks": total_chunks,
+                "sha256": sha,
+                "fileCount": payload.file_count,
+                "mediaCount": payload.media_count,
+                "restoreMode": "zip",
+            }
+        }));
+        for chunk_idx in 0..total_chunks {
+            let start = chunk_idx * NATIVE_CHUNK_RAW_BYTES;
+            let end = (start + NATIVE_CHUNK_RAW_BYTES).min(bytes.len());
+            frames.push(json!({
+                "type": "event",
+                "event": "exportChunk",
+                "id": "bench-1",
+                "transferId": "bench-1",
+                "chunkIndex": chunk_idx,
+                "totalChunks": total_chunks,
+                "dataBase64": BASE64.encode(&bytes[start..end]),
+            }));
+        }
+        frames.push(json!({
+            "type": "event",
+            "event": "exportEnd",
+            "id": "bench-1",
+            "transferId": "bench-1",
+            "ok": true,
+        }));
+        for frame in &frames {
+            send_locked(&sink, frame).expect("send frame");
+        }
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let stats = sink.into_inner().unwrap();
+        let peak_mib = read_vm_hwm_kib().map(|k| k as f64 / 1024.0).unwrap_or(0.0);
+        println!(
+            "[BENCH baseline] total_ms={:.2} first_chunk_ms={:.2} peak_rss_mib={:.2} wire_bytes={}",
+            total_ms,
+            stats.first_chunk_elapsed_ms.unwrap_or(0.0),
+            peak_mib,
+            stats.bytes_written
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_50mb_streaming_raw_export() {
+        let loaded = make_synthetic_50mb_loaded_item();
+        let t0 = std::time::Instant::now();
+        let sink = Mutex::new(TimingSink::new(t0));
+
+        // Optimized path: build_raw_export_from_loaded + stream_chunk_frames
+        let payload = build_raw_export_from_loaded(vec![loaded], 500).expect("raw export");
+        let total_chunks = stream_chunk_frames(
+            &sink,
+            "export",
+            Some("bench-1"),
+            "bench-1",
+            &payload.raw_bytes,
+            &payload.archive_name,
+            payload.is_plain_text,
+            payload.file_count,
+            payload.media_count,
+            Some("zip"),
+        )
+        .expect("stream frames");
+        assert_eq!(total_chunks, 100);
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let stats = sink.into_inner().unwrap();
+        let peak_mib = read_vm_hwm_kib().map(|k| k as f64 / 1024.0).unwrap_or(0.0);
+        println!(
+            "[BENCH streaming] total_ms={:.2} first_chunk_ms={:.2} peak_rss_mib={:.2} wire_bytes={}",
+            total_ms,
+            stats.first_chunk_elapsed_ms.unwrap_or(0.0),
+            peak_mib,
+            stats.bytes_written
+        );
     }
 }
