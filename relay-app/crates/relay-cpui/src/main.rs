@@ -40,7 +40,7 @@ use worker::{
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 
-/// 与 Tauri WebView 版完全一致的 6 项快捷筛选
+/// 6 项快捷筛选分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterKind {
     All,
@@ -1302,7 +1302,7 @@ impl ClipRelayApp {
                     }
                 }
 
-                // Sidebar footer: Auto-capture pill toggle + Clear unpinned (1:1 with Tauri)
+                // Sidebar footer: Auto-capture pill toggle + Clear unpinned
                 ui.separator();
                 let auto_on = self.settings.auto_capture;
                 let mut toggle_auto = false;
@@ -1681,7 +1681,7 @@ impl ClipRelayApp {
         });
     }
 
-    /// 目录树独立圆角卡片（对齐 Tauri `.tree-section` 视觉，带柔和「排除敏感」按钮）
+    /// 目录树独立圆角卡片（带柔和「排除敏感」按钮）
     fn render_archive_tree_card(
         &mut self,
         ui: &mut Ui<'_>,
@@ -2252,7 +2252,7 @@ impl ClipRelayApp {
                     .border(1, t.border)
                     .rounded_md()
                     .children(|ui| {
-                        ui.text("本地 SQLite WAL 数据库（与 WebView 版无缝共用）")
+                        ui.text("本地 SQLite WAL 数据库")
                             .text_sm()
                             .muted();
                         ui.text(&db_path_str)
@@ -2311,7 +2311,7 @@ impl ClipRelayApp {
                         });
                     });
 
-                // Numeric setting rows (uniform right-aligned inputs, matching Tauri & notepadcp)
+                // Numeric setting rows (uniform right-aligned inputs)
                 if setting_number_row(
                     ui,
                     "单归档体积上限 (MB)",
@@ -2716,7 +2716,7 @@ mod tests {
         let core = SharedCore::new(db_path.clone(), db, false);
         let mut app = ClipRelayApp::new(core, settings);
 
-        // Verify 6-category filter counts align with Tauri edition
+        // Verify 6-category filter counts
         assert_eq!(app.count_for_filter(FilterKind::All), 2);
         assert_eq!(app.count_for_filter(FilterKind::Archive), 1);
         assert_eq!(app.count_for_filter(FilterKind::Text), 1);

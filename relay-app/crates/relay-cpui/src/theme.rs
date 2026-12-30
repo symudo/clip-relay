@@ -39,7 +39,7 @@ impl FontScalePreset {
     }
 }
 
-/// shadcn/ui Zinc 亮色主题（与 Tauri WebView 版 CSS 变量对齐，针对 Windows 低中 DPI 屏幕清晰度调校）
+/// shadcn/ui Zinc 亮色主题（针对 Windows 低中 DPI 屏幕清晰度调校）
 pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
     let base = Theme::light();
     let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) = preset.metrics();
@@ -154,7 +154,7 @@ pub fn appearance_from_mode(mode: Option<&str>, dark_mode_fallback: bool) -> App
     }
 }
 
-/// 语义柔色调色板（对齐 Tauri 版；暗色下全部使用预混合不透明实色，彻底杜绝 Color::mix 跨 alpha 悬停闪烁）
+/// 语义柔色调色板（暗色下全部使用预混合不透明实色，彻底杜绝 Color::mix 跨 alpha 悬停闪烁）
 #[derive(Debug, Clone, Copy)]
 pub struct SemanticPalette {
     pub emerald_bg: Color,

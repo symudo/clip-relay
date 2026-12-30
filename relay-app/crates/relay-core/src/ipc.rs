@@ -1,4 +1,4 @@
-/// CLI action parsed before initializing any GUI, WebView2, or SQLite handles.
+/// CLI action parsed before initializing any GUI or SQLite handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CliAction {
     RunGui,
@@ -6,7 +6,7 @@ pub enum CliAction {
 }
 
 /// Parse command-line arguments to decide whether this invocation should start the GUI
-/// or gracefully shut down all running ClipRelay desktop instances (CPUI and WebView).
+/// or gracefully shut down running ClipRelay desktop instances.
 pub fn parse_cli_action_from<I, S>(args: I) -> CliAction
 where
     I: IntoIterator<Item = S>,
@@ -207,7 +207,7 @@ mod tests {
             CliAction::QuitRunning
         );
         assert_eq!(
-            parse_cli_action_from(["clip-relay-webview.exe", "--EXIT"]),
+            parse_cli_action_from(["clip-relay.exe", "--EXIT"]),
             CliAction::QuitRunning
         );
         assert_eq!(

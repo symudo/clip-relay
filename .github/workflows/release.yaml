@@ -30,7 +30,6 @@ jobs:
             const ver = process.argv[1];
             const checks = [
               ["package.json", JSON.parse(fs.readFileSync("package.json", "utf8")).version],
-              ["relay-app/crates/relay-tauri/tauri.conf.json", JSON.parse(fs.readFileSync("relay-app/crates/relay-tauri/tauri.conf.json", "utf8")).version],
               ["browser-extension/manifests/manifest.chrome.json", JSON.parse(fs.readFileSync("browser-extension/manifests/manifest.chrome.json", "utf8")).version],
               ["browser-extension/manifests/manifest.firefox.json", JSON.parse(fs.readFileSync("browser-extension/manifests/manifest.firefox.json", "utf8")).version],
               ["ide-plugins/vscode/package.json", JSON.parse(fs.readFileSync("ide-plugins/vscode/package.json", "utf8")).version],
@@ -42,7 +41,7 @@ jobs:
               console.error("Version mismatch against tag " + ver + ":", mismatches);
               process.exit(1);
             }
-            console.log("All 7 version manifests match " + ver);
+            console.log("All 6 version manifests match " + ver);
           ' "$TAG_VER"
       - run: pnpm run lint && pnpm run typecheck && pnpm run test:ts && pnpm run build:all -- --production
       - run: cd ide-plugins/vscode && ../../node_modules/.bin/vsce package --no-dependencies
@@ -68,7 +67,7 @@ jobs:
           path: dist-release/*
 
   build-rust-win:
-    name: Build Windows clip-relay.exe & clip-relay-webview.exe
+    name: Build Windows clip-relay.exe (CPUI)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -77,13 +76,11 @@ jobs:
         with:
           workspaces: "relay-app -> target"
       - run: cargo test --manifest-path relay-app/Cargo.toml --workspace
-      - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay --bin clip-relay-webview
+      - run: cargo build --manifest-path relay-app/Cargo.toml --release --bin clip-relay
       - uses: actions/upload-artifact@v7
         with:
           name: release-rust-win
-          path: |
-            relay-app/target/release/clip-relay.exe
-            relay-app/target/release/clip-relay-webview.exe
+          path: relay-app/target/release/clip-relay.exe
 
   publish:
     name: Publish GitHub Release
@@ -103,7 +100,6 @@ jobs:
           BUNDLE="all-in-one"
           mkdir -p "$BUNDLE/chrome-extension" "$BUNDLE/firefox-extension" "$BUNDLE/vscode" "$BUNDLE/jetbrains"
           cp assets/clip-relay.exe "$BUNDLE/"
-          cp assets/clip-relay-webview.exe "$BUNDLE/"
           unzip -q assets/clip-relay-chrome-extension.zip -d "$BUNDLE/chrome-extension"
           unzip -q assets/clip-relay-firefox-extension.zip -d "$BUNDLE/firefox-extension"
           cp assets/*.vsix "$BUNDLE/vscode/"
@@ -113,9 +109,8 @@ jobs:
           ==================================================================
 
           1. 启动与命令行优雅关闭中转站：
-             - 推荐主力版：直接双击 clip-relay.exe（Rust + CPUI 纯 CPU 渲染，零 WebView2、零 GPU、极低内存、秒开不闪，点 × 彻底退出不常驻）。
-             - WebView 备选版：clip-relay-webview.exe（Rust + Tauri v2，与主力版无缝共用 %APPDATA%\clip-relay\relay.db）。
-             - 命令行优雅秒关：执行 clip-relay.exe --quit（支持 -q / --exit / --stop / quit / exit / stop）即可自动落盘 SQLite WAL 并毫秒级退出所有运行中的桌面端实例，无需 taskkill /f。
+             - 直接双击 clip-relay.exe（Rust + CPUI 纯 CPU 渲染，零 WebView2、零 GPU、极低内存、秒开不闪，点 × 彻底退出不常驻，数据实时保存于 %APPDATA%\clip-relay\relay.db）。
+             - 命令行优雅秒关：执行 clip-relay.exe --quit（支持 -q / --exit / --stop / quit / exit / stop）即可自动落盘 SQLite WAL 并毫秒级退出运行中的桌面端实例，无需 taskkill /f。
           2. 加载浏览器扩展：
              - Chrome / Edge：打开 chrome://extensions -> 开启开发者模式 -> 加载已解压的扩展程序 -> 选择 chrome-extension 文件夹。
              - Firefox：打开 about:debugging#/runtime/this-firefox -> 临时载入 firefox-extension\manifest.json。
@@ -156,9 +151,8 @@ jobs:
           - 修复 JetBrains 插件文件大小格式化受系统 Locale 影响的问题（固定 `Locale.ROOT`）与 CI 说明文档缩进。
 
           ### 附件说明
-          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 主力版 + WebView 备选版 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）
-          - `clip-relay.exe`：Windows **CPUI 极致性能主力版**（零 WebView2、零 GPU）
-          - `clip-relay-webview.exe`：Windows **Tauri v2 WebView 备选版**
+          - `clip-relay-${GITHUB_REF_NAME}-windows-all-in-one.zip`：**推荐下载**（全家桶一站式免构建包，内含 CPUI 单文件桌面端 + Chrome/Firefox 扩展 + VS Code & JetBrains 插件）
+          - `clip-relay.exe`：Windows **CPUI 极致性能单文件版**（零 WebView2、零 GPU）
           - `clip-relay-chrome-extension.zip` / `clip-relay-firefox-extension.zip`：Chrome/Edge 与 Firefox 扩展包
           - `clip-relay-vscode-${VER}.vsix`：VS Code 插件安装包
           - `clip-relay-jetbrains-${VER}.zip`：JetBrains 全系列插件安装包
