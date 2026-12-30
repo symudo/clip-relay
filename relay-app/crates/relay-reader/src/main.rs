@@ -44,7 +44,7 @@ use relay_ui_common::tree::{
 use relay_ui_common::{app_locale, decode_bitmap_from_bytes, format_short_time};
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/reader-icon-256.png");
 const READER_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_ReaderQuit_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
