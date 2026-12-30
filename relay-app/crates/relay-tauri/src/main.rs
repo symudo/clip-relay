@@ -536,7 +536,7 @@ fn main() {
                 let state = app.state::<AppState>();
                 if let Ok(mut slot) = state._quit_guard.lock() {
                     *slot = Some(guard);
-                }
+                };
             }
 
             if let Some(win) = app.get_webview_window("main") {
