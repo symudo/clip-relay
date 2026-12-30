@@ -160,10 +160,6 @@ pub struct RelayDb {
 }
 
 impl RelayDb {
-    pub fn open_default() -> Result<Self, String> {
-        Self::open_path(default_db_path())
-    }
-
     pub fn open_path(path: impl AsRef<Path>) -> Result<Self, String> {
         let path_buf = path.as_ref().to_path_buf();
         if let Some(parent) = path_buf.parent() {

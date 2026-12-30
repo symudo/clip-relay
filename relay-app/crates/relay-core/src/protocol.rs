@@ -10,8 +10,6 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub const ARCHIVE_START_MARKER: &str = "<<<CLIP-RELAY-ARCHIVE-V1>>>";
 pub const ARCHIVE_END_MARKER: &str = "<<<END-CLIP-RELAY-ARCHIVE-V1>>>";
-pub const DEFAULT_ARCHIVE_MAX_BYTES: usize = 50 * 1024 * 1024;
-pub const DEFAULT_PART_RAW_BYTES: usize = 6 * 1024 * 1024;
 pub const DEFAULT_MAX_EXTRACT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_PENDING_REASSEMBLIES: usize = 4;
 const PENDING_REASSEMBLY_TTL: Duration = Duration::from_secs(600);

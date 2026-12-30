@@ -11,7 +11,6 @@ import javax.swing.SpinnerNumberModel
 
 class BlockClipConfigurable : Configurable {
 
-    private var mainPanel: JPanel? = null
     private var maxSizeSpinner: JSpinner? = null
 
     override fun getDisplayName(): String = BlockClipBundle.message("settings.display.name")
@@ -27,14 +26,11 @@ class BlockClipConfigurable : Configurable {
             font = UIUtil.getLabelFont(UIUtil.FontSize.SMALL)
         }
 
-        val panel = FormBuilder.createFormBuilder()
+        return FormBuilder.createFormBuilder()
             .addLabeledComponent(JBLabel(BlockClipBundle.message("settings.maxSizeMB.label")), spinner, 1, false)
             .addComponent(hintLabel, 4)
             .addComponentFillVertically(JPanel(), 0)
             .panel
-
-        mainPanel = panel
-        return panel
     }
 
     override fun isModified(): Boolean {
@@ -63,7 +59,6 @@ class BlockClipConfigurable : Configurable {
     }
 
     override fun disposeUIResources() {
-        mainPanel = null
         maxSizeSpinner = null
     }
 

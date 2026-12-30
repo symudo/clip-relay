@@ -11,7 +11,6 @@ export class ClipStackManager {
   private static instance: ClipStackManager | undefined
   private store = new ClipStackStore<ClipItem>()
   private statusBarItem: vscode.StatusBarItem
-  private changeListeners = new Set<() => void>()
 
   private constructor() {
     this.statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100)
@@ -27,16 +26,8 @@ export class ClipStackManager {
   }
 
   public static resetInstance(): void {
-    ClipStackManager.instance?.changeListeners.clear()
     ClipStackManager.instance?.statusBarItem.dispose()
     ClipStackManager.instance = undefined
-  }
-
-  public onDidChange(listener: () => void): vscode.Disposable {
-    this.changeListeners.add(listener)
-    return new vscode.Disposable(() => {
-      this.changeListeners.delete(listener)
-    })
   }
 
   public getStatusBarItem(): vscode.StatusBarItem {
@@ -107,11 +98,6 @@ export class ClipStackManager {
       this.statusBarItem.show()
     } else {
       this.statusBarItem.hide()
-    }
-    for (const listener of this.changeListeners) {
-      try {
-        listener()
-      } catch {}
     }
   }
 
