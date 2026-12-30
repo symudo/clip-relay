@@ -50,6 +50,29 @@ function pruneCompletedWorkbenchBuffers(now = Date.now()): void {
   }
 }
 
+function attachZipPayloadToResponse(
+  zipBytes: Uint8Array,
+  tokenPrefix: string
+): { zipBase64?: string; downloadToken?: string; totalChunks?: number; totalBytes: number } {
+  const totalBytes = zipBytes.byteLength
+  if (totalBytes <= DIRECT_IPC_MAX_RAW_BYTES) {
+    return {
+      zipBase64: bytesToBase64(zipBytes),
+      totalBytes
+    }
+  }
+
+  pruneCompletedWorkbenchBuffers()
+  const downloadToken = `${tokenPrefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  completedWorkbenchBuffers.set(downloadToken, { bytes: zipBytes, createdAt: Date.now() })
+  const totalChunks = Math.max(1, Math.ceil(totalBytes / IPC_CHUNK_RAW_BYTES))
+  return {
+    downloadToken,
+    totalChunks,
+    totalBytes
+  }
+}
+
 function broadcastSidepanelEvent(event: SidepanelEvent): void {
   try {
     if (isFirefoxRuntime()) {
@@ -447,6 +470,7 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
               intent: 'quick_inject',
               progress: result.summary,
               pending: nextPending,
+              ...(injectResult.ok ? {} : attachZipPayloadToResponse(result.zipBytes, 'qi')),
               injectResult
             }
             return quickRes
@@ -461,6 +485,7 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
               intent: 'quick_inject',
               progress: result.summary,
               pending: nextPending,
+              ...attachZipPayloadToResponse(result.zipBytes, 'qi'),
               injectResult
             }
             return quickErrRes
@@ -468,35 +493,15 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
         }
 
         // workbench_load intent: return direct base64 for <=16 MB, or chunked download token for >16 MB
-        const totalBytes = result.zipBytes.byteLength
-        if (totalBytes <= DIRECT_IPC_MAX_RAW_BYTES) {
-          const wbRes: BgPushArchivePartResponse = {
-            ok: true,
-            complete: true,
-            intent: 'workbench_load',
-            progress: result.summary,
-            pending: nextPending,
-            zipBase64: bytesToBase64(result.zipBytes),
-            totalBytes
-          }
-          return wbRes
-        }
-
-        pruneCompletedWorkbenchBuffers()
-        const downloadToken = `wb_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-        completedWorkbenchBuffers.set(downloadToken, { bytes: result.zipBytes, createdAt: Date.now() })
-        const totalChunks = Math.max(1, Math.ceil(totalBytes / IPC_CHUNK_RAW_BYTES))
-        const chunkedWbRes: BgPushArchivePartResponse = {
+        const wbRes: BgPushArchivePartResponse = {
           ok: true,
           complete: true,
           intent: 'workbench_load',
           progress: result.summary,
           pending: nextPending,
-          downloadToken,
-          totalChunks,
-          totalBytes
+          ...attachZipPayloadToResponse(result.zipBytes, 'wb')
         }
-        return chunkedWbRes
+        return wbRes
       } catch (err) {
         const pending = await archiveStore.getPending().catch(() => null)
         broadcastPendingArchive(pending)
@@ -609,16 +614,29 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
       try {
         const { header, bytes } = await nativeBridge.exportItems(msg.itemIds, msg.restoreMode)
         if (msg.intent === 'inject') {
-          const injectResult = await restoreNativePayloadAndInject(header, bytes, {
-            restoreMode: msg.restoreMode,
-            tabId: msg.tabId
-          })
+          let injectResult: BgArchiveInjectResult
+          try {
+            injectResult = await restoreNativePayloadAndInject(header, bytes, {
+              restoreMode: msg.restoreMode,
+              tabId: msg.tabId
+            })
+          } catch (err) {
+            injectResult = {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err)
+            }
+          }
+          const recoveryPayload = injectResult.ok
+            ? { totalBytes: bytes.byteLength }
+            : header.isPlainText
+              ? { text: new TextDecoder().decode(bytes), totalBytes: bytes.byteLength }
+              : attachZipPayloadToResponse(bytes, 'nm')
           const out: BgNativeExportResponse = {
-            ok: injectResult.ok,
+            ok: true,
             intent: 'inject',
             archiveName: header.archiveName,
             isPlainText: header.isPlainText,
-            totalBytes: bytes.byteLength,
+            ...recoveryPayload,
             injectResult,
             error: injectResult.error
           }
@@ -637,31 +655,12 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
           return out
         }
 
-        const totalBytes = bytes.byteLength
-        if (totalBytes <= DIRECT_IPC_MAX_RAW_BYTES) {
-          const out: BgNativeExportResponse = {
-            ok: true,
-            intent: 'workbench',
-            archiveName: header.archiveName,
-            isPlainText: false,
-            zipBase64: bytesToBase64(bytes),
-            totalBytes
-          }
-          return out
-        }
-
-        pruneCompletedWorkbenchBuffers()
-        const downloadToken = `nm_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
-        completedWorkbenchBuffers.set(downloadToken, { bytes, createdAt: Date.now() })
-        const totalChunks = Math.max(1, Math.ceil(totalBytes / IPC_CHUNK_RAW_BYTES))
         const out: BgNativeExportResponse = {
           ok: true,
           intent: 'workbench',
           archiveName: header.archiveName,
           isPlainText: false,
-          downloadToken,
-          totalChunks,
-          totalBytes
+          ...attachZipPayloadToResponse(bytes, 'nm')
         }
         return out
       } catch (err) {

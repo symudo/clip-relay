@@ -4,7 +4,7 @@ import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../.
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import type { BgPushArchivePartResponse, ContentInjectResponse, ContentRequest } from '../shared/messages'
-import { buildDeliveryErrorActions } from '../shared/recovery'
+import { buildDeliveryErrorActions, shouldShowArchiveInjectFallbackToast } from '../shared/recovery'
 import {
   type ExtensionSettings,
   loadSettings,
@@ -109,6 +109,7 @@ export function initContentScript(): void {
   let busy = false
   let decodingArchive = false
   let pendingFailedDelivery: { files: File[]; label: string } | null = null
+  let failedDeliverySeq = 0
 
   interface PendingChunkedTransfer {
     updatedAt: number
@@ -215,6 +216,7 @@ export function initContentScript(): void {
         }
       }
       pendingFailedDelivery = { files, label }
+      failedDeliverySeq++
       const actions = buildDeliveryErrorActions({
         isBusy: () => busy,
         takeFailedPayload: () => {
@@ -242,6 +244,7 @@ export function initContentScript(): void {
       return false
     }
     decodingArchive = true
+    const failedDeliverySeqBefore = failedDeliverySeq
     try {
       const settings = await loadFreshSettings()
       const mode = modeOverride ?? settings.restoreMode
@@ -267,7 +270,10 @@ export function initContentScript(): void {
         return true
       }
       if (res.injectResult && !res.injectResult.ok) {
-        overlay.showToast(`⚠️ ${res.injectResult.error || '未能挂载附件'}`, 'error', 3600)
+        const hasActiveFailedDelivery = pendingFailedDelivery !== null && failedDeliverySeq !== failedDeliverySeqBefore
+        if (shouldShowArchiveInjectFallbackToast(res.injectResult, hasActiveFailedDelivery)) {
+          overlay.showToast(`⚠️ ${res.injectResult.error || '未能挂载附件'}`, 'error', 3600)
+        }
         return false
       }
       return Boolean(res.injectResult?.ok ?? true)

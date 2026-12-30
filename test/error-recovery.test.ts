@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it } from 'node:test'
 import { LazyOverlay } from '../browser-extension/src/content/overlay'
+import type { BgNativeExportResponse, BgPushArchivePartResponse } from '../browser-extension/src/shared/messages'
 import {
   buildDeliveryErrorActions,
   downloadFilesLocally,
   getDownloadActionLabel,
-  SidepanelRecoveryState
+  reconstructNativeExportRecoveryPayload,
+  reconstructQuickInjectRecoveryPayload,
+  SidepanelRecoveryState,
+  shouldShowArchiveInjectFallbackToast
 } from '../browser-extension/src/shared/recovery'
+import { DEFAULT_SETTINGS } from '../browser-extension/src/shared/settings'
+import { base64ToBytes, bytesToBase64 } from '../protocol/ts/archiveEnvelope'
+import { buildZipArchive } from '../protocol/ts/zipBuilder'
 
 class FakeElement {
   public tagName: string
@@ -132,8 +141,8 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
         'error',
         0,
         [
-          { label: 'Retry', primary: true, onClick: () => events.push('retry') },
-          { label: 'Download .zip', onClick: () => events.push('download') }
+          { label: '重试', primary: true, onClick: () => events.push('retry') },
+          { label: '下载 .zip', onClick: () => events.push('download') }
         ],
         () => events.push('dismissed')
       )
@@ -146,10 +155,10 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
       assert.equal(toast.getAttribute('data-kind'), 'error')
 
       const buttons = toast.children.filter((c) => c.tagName === 'button')
-      assert.equal(buttons.length, 3, 'should render Retry, Download .zip, and close button')
-      assert.equal(buttons[0].textContent, 'Retry')
+      assert.equal(buttons.length, 3, 'should render 重试, 下载 .zip, and close button')
+      assert.equal(buttons[0].textContent, '重试')
       assert.equal(buttons[0].getAttribute('data-primary'), '1')
-      assert.equal(buttons[1].textContent, 'Download .zip')
+      assert.equal(buttons[1].textContent, '下载 .zip')
       assert.equal(buttons[1].getAttribute('data-primary'), '0')
       assert.equal(buttons[2].getAttribute('class'), 'bc-close')
 
@@ -241,24 +250,24 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
 })
 
 describe('Delivery recovery actions & download helpers', () => {
-  it('labels archive payloads as Download .zip and non-zip payloads as Download', () => {
-    assert.equal(getDownloadActionLabel([{ fileName: 'bundle.zip', mimeType: 'application/zip' }]), 'Download .zip')
+  it('labels archive payloads as 下载 .zip and non-zip payloads as 下载', () => {
+    assert.equal(getDownloadActionLabel([{ fileName: 'bundle.zip', mimeType: 'application/zip' }]), '下载 .zip')
     assert.equal(
       getDownloadActionLabel([
         { name: 'part1.zip', type: 'application/zip' },
         { name: 'part2.zip', type: 'application/zip' }
       ]),
-      'Download .zip'
+      '下载 .zip'
     )
-    assert.equal(getDownloadActionLabel([{ fileName: 'bundle.md', mimeType: 'text/markdown' }]), 'Download')
+    assert.equal(getDownloadActionLabel([{ fileName: 'bundle.md', mimeType: 'text/markdown' }]), '下载')
     assert.equal(
       getDownloadActionLabel([
         { fileName: 'bundle.md', mimeType: 'text/markdown' },
         { fileName: 'screenshot.png', mimeType: 'image/png' }
       ]),
-      'Download'
+      '下载'
     )
-    assert.equal(getDownloadActionLabel([]), 'Download')
+    assert.equal(getDownloadActionLabel([]), '下载')
   })
 
   it('guards Retry against busy re-entry and clears failed payload on retry or download', () => {
@@ -281,9 +290,9 @@ describe('Delivery recovery actions & download helpers', () => {
     })
 
     assert.equal(actions.length, 2)
-    assert.equal(actions[0].label, 'Retry')
+    assert.equal(actions[0].label, '重试')
     assert.equal(actions[0].primary, true)
-    assert.equal(actions[1].label, 'Download .zip')
+    assert.equal(actions[1].label, '下载 .zip')
 
     // While busy is true, Retry must be ignored and payload kept intact
     actions[0].onClick()
@@ -367,5 +376,200 @@ describe('SidepanelRecoveryState lifecycle', () => {
     assert.equal(state.get(), payload)
     state.clear()
     assert.equal(state.get(), null)
+  })
+})
+
+describe('Content archive fallback toast guard', () => {
+  it('preserves persistent recovery toast when deliverFilesWithFeedback has active pendingFailedDelivery', () => {
+    const dom = installFakeDom()
+    const origSetTimeout = globalThis.setTimeout
+    const scheduledTimers: Array<{ delay: number; fn: () => void }> = []
+    ;(globalThis as any).setTimeout = (fn: () => void, delay = 0) => {
+      scheduledTimers.push({ delay, fn })
+      return scheduledTimers.length
+    }
+
+    try {
+      const overlay = new LazyOverlay()
+      const zipFile = new File([new Uint8Array([80, 75, 5, 6])], 'repo.zip', { type: 'application/zip' })
+      let pendingFailedDelivery: { files: File[]; label: string } | null = { files: [zipFile], label: 'ZIP' }
+
+      const actions = buildDeliveryErrorActions({
+        isBusy: () => false,
+        takeFailedPayload: () => {
+          const cur = pendingFailedDelivery
+          pendingFailedDelivery = null
+          return cur
+        },
+        onRetry: () => {},
+        onDownload: () => {},
+        files: [zipFile]
+      })
+
+      overlay.showToast('⚠️ 未能挂载附件', 'error', 0, actions, () => {
+        pendingFailedDelivery = null
+      })
+
+      const failedInjectResult = { ok: false, error: '未能挂载附件' }
+      assert.equal(shouldShowArchiveInjectFallbackToast(failedInjectResult, pendingFailedDelivery !== null), false)
+
+      // Guard prevents calling showToast again, so persistent buttons & pending payload stay intact
+      if (shouldShowArchiveInjectFallbackToast(failedInjectResult, pendingFailedDelivery !== null)) {
+        overlay.showToast(`⚠️ ${failedInjectResult.error}`, 'error', 3600)
+      }
+
+      assert.notEqual(pendingFailedDelivery, null, 'pendingFailedDelivery must stay populated')
+      assert.equal(scheduledTimers.length, 0, 'persistent toast must not be replaced by a timed toast')
+      const shadow = dom.getShadow()!
+      const toast = shadow.children.find((c) => c.getAttribute('class') === 'bc-toast')!
+      const buttons = toast.children.filter((c) => c.tagName === 'button')
+      assert.equal(buttons.length, 3)
+      assert.equal(buttons[0].textContent, '重试')
+      assert.equal(buttons[1].textContent, '下载 .zip')
+    } finally {
+      ;(globalThis as any).setTimeout = origSetTimeout
+      dom.restore()
+    }
+  })
+
+  it('shows plain fallback error toast when no active failed delivery exists', () => {
+    assert.equal(shouldShowArchiveInjectFallbackToast({ ok: false, error: '受保护页面' }, false), true)
+    assert.equal(shouldShowArchiveInjectFallbackToast({ ok: true }, false), false)
+    assert.equal(shouldShowArchiveInjectFallbackToast(undefined, false), false)
+  })
+})
+
+describe('Sidepanel recovery payload reconstruction for quick-inject & Local Library', () => {
+  it('reconstructs quick-inject ZIP payload (inline & chunked) and clears state on success', async () => {
+    const zip = await buildZipArchive([
+      { relativePath: 'src/index.ts', content: new TextEncoder().encode('export const ok = 1\n') }
+    ])
+    const state = new SidepanelRecoveryState()
+
+    const inlineRes: BgPushArchivePartResponse = {
+      ok: true,
+      complete: true,
+      intent: 'quick_inject',
+      progress: {
+        id: 'arc-1',
+        name: 'demo.zip',
+        receivedParts: [1],
+        total: 1,
+        rawSize: zip.bytes.byteLength,
+        sha256: 'abc',
+        updatedAt: Date.now(),
+        intent: 'quick_inject',
+        restoreMode: 'zip'
+      },
+      zipBase64: bytesToBase64(zip.bytes),
+      totalBytes: zip.bytes.byteLength,
+      injectResult: { ok: false, summary: '完整目录树 ZIP (1 文件)', error: '当前标签页受保护' }
+    }
+
+    const inlinePayload = await reconstructQuickInjectRecoveryPayload(inlineRes, DEFAULT_SETTINGS, async (r) =>
+      base64ToBytes(r.zipBase64!)
+    )
+    assert.ok(inlinePayload)
+    assert.equal(inlinePayload.attachments.length, 1)
+    assert.equal(inlinePayload.attachments[0].fileName, 'demo.zip')
+    assert.equal(getDownloadActionLabel(inlinePayload.attachments), '下载 .zip')
+
+    state.set(inlinePayload)
+    assert.equal(state.get()?.attachments.length, 1)
+
+    // Chunked transfer fallback (e.g., >16 MiB archive)
+    const chunkedRes: BgPushArchivePartResponse = {
+      ...inlineRes,
+      zipBase64: undefined,
+      downloadToken: 'qi_token_1',
+      totalChunks: 2,
+      progress: { ...inlineRes.progress!, restoreMode: 'hybrid_md' }
+    }
+    const chunkedPayload = await reconstructQuickInjectRecoveryPayload(chunkedRes, DEFAULT_SETTINGS, async (r) => {
+      assert.equal(r.downloadToken, 'qi_token_1')
+      return zip.bytes
+    })
+    assert.ok(chunkedPayload)
+    assert.equal(chunkedPayload.attachments.length, 1)
+    assert.ok(chunkedPayload.attachments[0].fileName.endsWith('.md'))
+    assert.equal(getDownloadActionLabel(chunkedPayload.attachments), '下载')
+
+    // Clearing recovery bar on subsequent success
+    state.clear()
+    assert.equal(state.get(), null)
+
+    // Missing payload returns null gracefully
+    const noPayloadRes: BgPushArchivePartResponse = {
+      ok: true,
+      complete: true,
+      intent: 'quick_inject',
+      injectResult: { ok: false, error: '失败' }
+    }
+    const empty = await reconstructQuickInjectRecoveryPayload(noPayloadRes, DEFAULT_SETTINGS, async () => zip.bytes)
+    assert.equal(empty, null)
+  })
+
+  it('reconstructs Local Library recovery payloads for plain-text and ZIP failures', async () => {
+    const state = new SidepanelRecoveryState()
+
+    // Plain-text Local Library failure
+    const plainRes: BgNativeExportResponse = {
+      ok: true,
+      intent: 'inject',
+      archiveName: 'notes',
+      isPlainText: true,
+      text: 'Hello ClipRelay recovery',
+      totalBytes: 24,
+      injectResult: { ok: false, error: '当前标签页未接收附件' }
+    }
+    const plainPayload = await reconstructNativeExportRecoveryPayload(
+      plainRes,
+      'notes',
+      DEFAULT_SETTINGS,
+      async () => new Uint8Array()
+    )
+    assert.ok(plainPayload)
+    assert.equal(plainPayload.attachments.length, 1)
+    assert.equal(new TextDecoder().decode(plainPayload.attachments[0].bytes), 'Hello ClipRelay recovery')
+    assert.equal(getDownloadActionLabel(plainPayload.attachments), '下载')
+
+    state.set(plainPayload)
+    assert.equal(state.get(), plainPayload)
+
+    // ZIP Local Library failure
+    const zip = await buildZipArchive([
+      { relativePath: 'README.md', content: new TextEncoder().encode('# Local Library\n') }
+    ])
+    const zipRes: BgNativeExportResponse = {
+      ok: true,
+      intent: 'inject',
+      archiveName: 'library-bundle.zip',
+      isPlainText: false,
+      zipBase64: bytesToBase64(zip.bytes),
+      totalBytes: zip.bytes.byteLength,
+      injectResult: { ok: false, error: '受保护页面' }
+    }
+    const zipPayload = await reconstructNativeExportRecoveryPayload(
+      zipRes,
+      'library-bundle',
+      DEFAULT_SETTINGS,
+      async (r) => base64ToBytes(r.zipBase64!)
+    )
+    assert.ok(zipPayload)
+    assert.equal(zipPayload.attachments.length, 1)
+    assert.equal(zipPayload.attachments[0].fileName, 'library-bundle.zip')
+    assert.equal(getDownloadActionLabel(zipPayload.attachments), '下载 .zip')
+
+    state.set(zipPayload)
+    assert.equal(state.get(), zipPayload)
+    state.clear()
+    assert.equal(state.get(), null)
+  })
+
+  it('uses localized Simplified Chinese button labels in sidepanel/index.html', () => {
+    const htmlPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html')
+    const html = fs.readFileSync(htmlPath, 'utf8')
+    assert.match(html, /id="btn-recovery-retry"[^>]*>重试<\/button>/)
+    assert.match(html, /id="btn-recovery-download"[^>]*>下载 \.zip<\/button>/)
   })
 })

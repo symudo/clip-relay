@@ -35,7 +35,14 @@ import {
   type PendingArchiveSummary,
   type SidepanelEvent
 } from '../shared/messages'
-import { getDownloadActionLabel, type RecoveryAttachment, SidepanelRecoveryState } from '../shared/recovery'
+import {
+  getDownloadActionLabel,
+  type RecoveryAttachment,
+  reconstructNativeExportRecoveryPayload,
+  reconstructQuickInjectRecoveryPayload,
+  SidepanelRecoveryState,
+  type ZipPayloadResponseLike
+} from '../shared/recovery'
 import {
   DEFAULT_SETTINGS,
   type ExtensionSettings,
@@ -228,7 +235,7 @@ async function clearPendingArchiveInBackground(id?: string): Promise<void> {
   }
 }
 
-async function readWorkbenchZipFromBgResponse(res: BgPushArchivePartResponse): Promise<Uint8Array> {
+async function readWorkbenchZipFromBgResponse(res: ZipPayloadResponseLike): Promise<Uint8Array> {
   if (res.zipBase64) {
     return base64ToBytes(res.zipBase64)
   }
@@ -285,9 +292,10 @@ async function loadZipBytesIntoWorkbench(zipBytes: Uint8Array, name: string): Pr
   )
 }
 
-function reportQuickInjectResult(res: BgPushArchivePartResponse): boolean {
+async function reportQuickInjectResult(res: BgPushArchivePartResponse): Promise<boolean> {
   const injectRes = res.injectResult
   if (injectRes?.ok) {
+    clearRecoveryActions()
     const totalCount = injectRes.attachmentCount ?? injectRes.injectedCount ?? 1
     const okCount = injectRes.injectedCount ?? totalCount
     const partialNote = injectRes.failedCount && injectRes.failedCount > 0 ? `（失败 ${injectRes.failedCount} 个）` : ''
@@ -296,6 +304,16 @@ function reportQuickInjectResult(res: BgPushArchivePartResponse): boolean {
       `✅ 已注入 ${injectRes.summary || res.progress?.name || '归档'}（${okCount}/${totalCount} 个附件${partialNote}${totalBytesText} · ${injectRes.strategy || 'auto'}）`
     )
     return true
+  }
+  try {
+    const recoveryPayload = await reconstructQuickInjectRecoveryPayload(res, settings, readWorkbenchZipFromBgResponse)
+    if (recoveryPayload) {
+      showRecoveryActions(recoveryPayload.attachments, recoveryPayload.summary, recoveryPayload.sourceLabel)
+    } else {
+      clearRecoveryActions()
+    }
+  } catch {
+    clearRecoveryActions()
   }
   setStatus(`⚠️ 页面未接受注入：${injectRes?.error || '请刷新 AI 网页后重试'}`)
   return false
@@ -336,8 +354,8 @@ async function pushArchivePartToBackground(
   }
 
   if (res.intent === 'quick_inject') {
-    reportQuickInjectResult(res)
-    return 'injected'
+    const injected = await reportQuickInjectResult(res)
+    return injected ? 'injected' : 'error'
   }
 
   const zipBytes = await readWorkbenchZipFromBgResponse(res)
@@ -1363,10 +1381,26 @@ async function handleLocalLibraryExport(
     if (intent === 'inject') {
       const inj = res.injectResult
       if (inj?.ok) {
+        clearRecoveryActions()
         setStatus(
           `✅ 已从本地库注入 ${inj.injectedCount ?? inj.attachmentCount ?? 1} 个附件 (${inj.summary || item.title})`
         )
       } else {
+        try {
+          const recoveryPayload = await reconstructNativeExportRecoveryPayload(
+            res,
+            item.title,
+            settings,
+            readWorkbenchZipFromBgResponse
+          )
+          if (recoveryPayload) {
+            showRecoveryActions(recoveryPayload.attachments, recoveryPayload.summary, recoveryPayload.sourceLabel)
+          } else {
+            clearRecoveryActions()
+          }
+        } catch {
+          clearRecoveryActions()
+        }
         setStatus(`❌ 注入失败：${inj?.error || '当前标签页未接收附件'}`)
       }
       return
@@ -1379,35 +1413,7 @@ async function handleLocalLibraryExport(
       return
     }
 
-    let zipBytes: Uint8Array
-    if (res.zipBase64) {
-      zipBytes = base64ToBytes(res.zipBase64)
-    } else if (res.downloadToken && res.totalChunks) {
-      const parts: Uint8Array[] = []
-      let totalLen = 0
-      for (let i = 0; i < res.totalChunks; i++) {
-        const chunkRes = await sendRuntimeMessage<BgReadCompletedArchiveChunkResponse>({
-          type: 'bg:readCompletedArchiveChunk',
-          token: res.downloadToken,
-          chunkIndex: i
-        })
-        if (!chunkRes?.ok || !chunkRes.dataBase64) {
-          throw new Error(chunkRes?.error || `读取第 ${i + 1} 片失败`)
-        }
-        const raw = base64ToBytes(chunkRes.dataBase64)
-        parts.push(raw)
-        totalLen += raw.byteLength
-      }
-      zipBytes = new Uint8Array(totalLen)
-      let off = 0
-      for (const p of parts) {
-        zipBytes.set(p, off)
-        off += p.byteLength
-      }
-    } else {
-      throw new Error('未返回归档数据')
-    }
-
+    const zipBytes = await readWorkbenchZipFromBgResponse(res)
     await loadZipBytesIntoWorkbench(zipBytes, res.archiveName || item.title)
     activateTab('pack')
   } catch (err) {
