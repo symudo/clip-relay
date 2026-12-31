@@ -1824,6 +1824,484 @@ fn legacy_sqlite_db_without_estimated_tokens_column_opens_in_read_only_and_read_
 }
 
 #[test]
+fn verifies_cross_language_secret_vectors_and_redaction() {
+    #[derive(serde::Deserialize)]
+    struct SecretVectorCase {
+        name: String,
+        #[serde(rename = "inputParts")]
+        input_parts: Vec<String>,
+        #[serde(rename = "expectedMatchCount")]
+        expected_match_count: usize,
+        #[serde(rename = "expectedRules")]
+        expected_rules: Vec<String>,
+        #[serde(rename = "expectedRedacted")]
+        expected_redacted: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct SecretVectorFile {
+        cases: Vec<SecretVectorCase>,
+    }
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let vec_path = manifest_dir.join("../../../protocol/vectors/secret-vectors.json");
+    let raw = std::fs::read_to_string(&vec_path).expect("read secret-vectors.json");
+    let parsed: SecretVectorFile = serde_json::from_str(&raw).expect("parse secret-vectors.json");
+    assert!(parsed.cases.len() >= 15);
+
+    for tc in parsed.cases {
+        let input = tc.input_parts.concat();
+        let scan = relay_core::secret_scanner::scan_text_for_secrets(&input);
+        assert_eq!(
+            scan.match_count, tc.expected_match_count,
+            "match_count mismatch for {}",
+            tc.name
+        );
+        assert_eq!(
+            scan.rules, tc.expected_rules,
+            "rules mismatch for {}",
+            tc.name
+        );
+
+        let redacted = relay_core::secret_scanner::redact_secrets_in_text(&input);
+        assert_eq!(
+            redacted.redacted_text, tc.expected_redacted,
+            "redacted_text mismatch for {}",
+            tc.name
+        );
+        assert_eq!(redacted.match_count, tc.expected_match_count);
+
+        let rescan = relay_core::secret_scanner::scan_text_for_secrets(&redacted.redacted_text);
+        assert_eq!(
+            rescan.match_count, 0,
+            "rescan after redaction should be clean for {}",
+            tc.name
+        );
+    }
+}
+
+#[test]
+fn detects_and_redacts_secrets_in_source_files_archives_and_plain_text_without_touching_disk() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project_dir = dir.path().join("myproj");
+    std::fs::create_dir_all(project_dir.join("src")).unwrap();
+
+    let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+    let gh_tok = ["ghp_", "9kLmN2pQ5rS8tV1wX4yZ0aB3cD6eF9gH2jK4"].concat();
+    let config_src = format!(
+        "export const cfg = {{\n  aws: \"{aws_key}\",\n  gh: \"{gh_tok}\"\n}};\n"
+    );
+    let config_path = project_dir.join("src/config.ts");
+    std::fs::write(&config_path, &config_src).unwrap();
+    std::fs::write(project_dir.join("src/app.ts"), "export const ok = true;\n").unwrap();
+
+    let db_path = dir.path().join("relay.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+    let settings = RelaySettings::default(); // exclude_sensitive_by_default = true
+
+    // 1. Folder ingest flags src/config.ts as sensitive and unchecks it by default
+    let (item, _) = ingest_paths(&mut db, &[project_dir.clone()], &settings).unwrap();
+    let cfg_meta = item
+        .manifest
+        .iter()
+        .find(|m| m.path.ends_with("src/config.ts"))
+        .expect("config.ts in manifest");
+    assert!(cfg_meta.is_sensitive);
+    assert_eq!(cfg_meta.secret_match_count, 2);
+    assert_eq!(
+        cfg_meta.secret_rules,
+        vec!["AWS_ACCESS_KEY".to_string(), "GITHUB_TOKEN".to_string()]
+    );
+    assert!(item.unchecked_paths.iter().any(|p| p.ends_with("src/config.ts")));
+
+    // inspect_zip_bytes produces identical content-based sensitivity metadata
+    let raw_zip = db.get_item_bytes(&item.id).unwrap();
+    let inspected = inspect_zip_bytes(&raw_zip).unwrap();
+    let inspected_cfg = inspected
+        .iter()
+        .find(|m| m.path.ends_with("src/config.ts"))
+        .unwrap();
+    assert!(inspected_cfg.is_sensitive);
+    assert_eq!(inspected_cfg.secret_match_count, 2);
+
+    // 2. One-click redaction replaces matched spans in outbound copy, clears warning, re-checks file,
+    //    and leaves original file on disk untouched.
+    let loaded = relay_core::ingest::LoadedRelayItem {
+        meta: item.clone(),
+        raw_bytes: raw_zip,
+    };
+    let (redacted, count) =
+        relay_core::ingest::redact_loaded_item_with_options(&loaded, true, None).unwrap();
+    assert_eq!(count, 2);
+    let redacted_cfg_meta = redacted
+        .meta
+        .manifest
+        .iter()
+        .find(|m| m.path.ends_with("src/config.ts"))
+        .unwrap();
+    assert!(!redacted_cfg_meta.is_sensitive);
+    assert_eq!(redacted_cfg_meta.secret_match_count, 0);
+    assert!(redacted_cfg_meta.secret_rules.is_empty());
+    assert!(redacted.meta.unchecked_paths.is_empty());
+
+    let redacted_cfg_bytes =
+        relay_core::protocol::extract_zip_entry(&redacted.raw_bytes, &redacted_cfg_meta.path)
+            .unwrap();
+    let redacted_cfg_text = String::from_utf8(redacted_cfg_bytes).unwrap();
+    assert!(redacted_cfg_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(redacted_cfg_text.contains("[REDACTED:GITHUB_TOKEN]"));
+    assert!(!redacted_cfg_text.contains(&aws_key));
+    assert!(!redacted_cfg_text.contains(&gh_tok));
+    // Original file on disk must be untouched
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config_src);
+
+    // 3. Plain-text log with Bearer token triggers sensitive metadata and never stores raw token in SQLite metadata
+    let bearer_tok = [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0.",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ]
+    .concat();
+    let log_line = format!("Authorization: Bearer {bearer_tok}\nstatus=401\n");
+    let mut ra = ArchiveReassembler::default();
+    let text_item = match ingest_text(&mut db, &mut ra, log_line, &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored text item"),
+    };
+    assert_eq!(text_item.manifest.len(), 1);
+    assert!(text_item.manifest[0].is_sensitive);
+    assert_eq!(text_item.manifest[0].secret_match_count, 1);
+    assert_eq!(
+        text_item.manifest[0].secret_rules,
+        vec!["BEARER_TOKEN".to_string()]
+    );
+    assert!(!text_item.title.contains(&bearer_tok));
+    assert!(!text_item.preview_text.contains(&bearer_tok));
+    let manifest_json = serde_json::to_string(&text_item.manifest).unwrap();
+    assert!(!manifest_json.contains(&bearer_tok));
+
+    let text_raw = db.get_item_bytes(&text_item.id).unwrap();
+    let (redacted_text_item, text_redacted_count) =
+        relay_core::ingest::redact_loaded_item(&relay_core::ingest::LoadedRelayItem {
+            meta: text_item,
+            raw_bytes: text_raw,
+        })
+        .unwrap();
+    assert_eq!(text_redacted_count, 1);
+    let redacted_str = String::from_utf8(redacted_text_item.raw_bytes).unwrap();
+    assert!(redacted_str.contains("Authorization: Bearer [REDACTED:BEARER_TOKEN]"));
+    assert!(!redacted_str.contains(&bearer_tok));
+    assert!(!redacted_text_item.meta.manifest[0].is_sensitive);
+}
+
+#[test]
+fn secret_scanner_meets_50_file_performance_budget_and_skips_oversized() {
+    let oversized = format!(
+        "{}{}",
+        "a".repeat(relay_core::secret_scanner::MAX_SECRET_SCAN_BYTES + 16),
+        ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat()
+    );
+    assert_eq!(
+        relay_core::secret_scanner::scan_text_for_secrets(&oversized).match_count,
+        0
+    );
+
+    let sample_file: String = (0..80)
+        .map(|i| {
+            format!(
+                "export function helper{i}(input: string): string {{ return input.trim() + \"_{i}\"; }}\n"
+            )
+        })
+        .collect();
+    let bundle: Vec<&str> = (0..50).map(|_| sample_file.as_str()).collect();
+
+    let start = std::time::Instant::now();
+    let mut total = 0usize;
+    for content in &bundle {
+        total += relay_core::secret_scanner::scan_text_for_secrets(content).match_count;
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(total, 0);
+    assert!(
+        elapsed_ms < 50.0,
+        "Expected 50-file scan < 50ms, took {elapsed_ms:.2}ms"
+    );
+}
+
+#[test]
+fn plain_text_unchecked_paths_blocks_raw_export_and_save_until_redacted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut db = RelayDb::open_path(&tmp.path().join("relay.db")).unwrap();
+    let settings = db.load_settings();
+    let mut ra = ArchiveReassembler::default();
+
+    let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+    let secret_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        format!("AWS_ACCESS_KEY_ID={aws_key}\n"),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored secret text item"),
+    };
+    let clean_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "hello safe world\n".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored clean text item"),
+    };
+
+    assert!(relay_core::ingest::is_plain_text_excluded(&secret_item));
+    assert!(!relay_core::ingest::is_plain_text_excluded(&clean_item));
+
+    let secret_bytes = db.get_item_bytes(&secret_item.id).unwrap();
+    let clean_bytes = db.get_item_bytes(&clean_item.id).unwrap();
+
+    // Single excluded plain-text item must fail raw export and save_item_bytes_to_disk
+    let loaded_secret_single = relay_core::ingest::LoadedRelayItem {
+        meta: secret_item.clone(),
+        raw_bytes: secret_bytes.clone(),
+    };
+    assert!(
+        relay_core::ingest::build_raw_export_from_loaded(vec![loaded_secret_single], 16).is_err()
+    );
+    let blocked_path = tmp.path().join("blocked.txt");
+    assert!(
+        relay_core::ingest::save_item_bytes_to_disk(
+            &secret_item,
+            secret_bytes.clone(),
+            &blocked_path,
+        )
+        .is_err()
+    );
+    assert!(!blocked_path.exists());
+
+    // Multi-item combo export must return an error instead of silently dropping excluded plain text
+    let combo_err = relay_core::ingest::build_raw_export_from_loaded(
+        vec![
+            relay_core::ingest::LoadedRelayItem {
+                meta: secret_item.clone(),
+                raw_bytes: secret_bytes.clone(),
+            },
+            relay_core::ingest::LoadedRelayItem {
+                meta: clean_item,
+                raw_bytes: clean_bytes,
+            },
+        ],
+        16,
+    )
+    .unwrap_err();
+    assert!(
+        combo_err.contains("默认排除") || combo_err.contains("脱敏"),
+        "expected excluded plain-text error, got: {combo_err}"
+    );
+
+    // After on-demand redaction (re-checking content-secret entry), both raw export and save_item_bytes_to_disk succeed without raw key
+    let loaded_for_redact = relay_core::ingest::LoadedRelayItem {
+        meta: secret_item,
+        raw_bytes: secret_bytes,
+    };
+    let (redacted_loaded, count) =
+        relay_core::ingest::redact_loaded_item_with_options(&loaded_for_redact, true, None)
+            .unwrap();
+    assert_eq!(count, 1);
+    assert!(!relay_core::ingest::is_plain_text_excluded(
+        &redacted_loaded.meta
+    ));
+    let exported = relay_core::ingest::build_raw_export_from_loaded(
+        vec![relay_core::ingest::LoadedRelayItem {
+            meta: redacted_loaded.meta.clone(),
+            raw_bytes: redacted_loaded.raw_bytes.clone(),
+        }],
+        16,
+    )
+    .unwrap();
+    let exported_text = String::from_utf8(exported.raw_bytes).unwrap();
+    assert!(exported_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(!exported_text.contains(&aws_key));
+
+    let saved_path = tmp.path().join("redacted.txt");
+    relay_core::ingest::save_item_bytes_to_disk(
+        &redacted_loaded.meta,
+        redacted_loaded.raw_bytes,
+        &saved_path,
+    )
+    .unwrap();
+    let saved_text = std::fs::read_to_string(&saved_path).unwrap();
+    assert!(saved_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(!saved_text.contains(&aws_key));
+}
+
+#[test]
+fn streaming_zip_redaction_handles_large_non_secret_entry_above_extract_cap_and_preserves_manual_unchecks()
+{
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::CompressionMethod;
+
+    let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+    let secret_body = format!("export const AWS_KEY = '{aws_key}';\n");
+    let clean_body = "export const ok = true;\n";
+    // 135 MiB of zeros (exceeds DEFAULT_MAX_EXTRACT_BYTES = 128 MiB) compresses to ~135 KiB.
+    let large_size: usize = 135 * 1024 * 1024;
+    let zero_chunk = vec![0u8; 1024 * 1024];
+
+    let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("assets/big_zeros.bin", opts).unwrap();
+        for _ in 0..(large_size / zero_chunk.len()) {
+            writer.write_all(&zero_chunk).unwrap();
+        }
+        writer.start_file("src/secret.ts", opts).unwrap();
+        writer.write_all(secret_body.as_bytes()).unwrap();
+        writer.start_file("src/manual_skip.ts", opts).unwrap();
+        writer.write_all(clean_body.as_bytes()).unwrap();
+        writer.finish().unwrap();
+    }
+    let zip_bytes = cursor.into_inner();
+    assert!(
+        zip_bytes.len() < 2 * 1024 * 1024,
+        "compressed fixture should be compact, got {} bytes",
+        zip_bytes.len()
+    );
+
+    let meta = relay_core::storage::RelayItemMeta {
+        id: "large-stream-redact".to_string(),
+        kind: ItemKind::Archive,
+        title: "large.zip".to_string(),
+        mime: "application/zip".to_string(),
+        raw_size: zip_bytes.len(),
+        file_count: 3,
+        media_count: 0,
+        estimated_tokens: 100,
+        preview_text: String::new(),
+        thumb_png: None,
+        blob_sha256: String::new(),
+        pinned: false,
+        created_at: 1,
+        updated_at: 1,
+        manifest: vec![
+            relay_core::protocol::ArchiveEntryMeta {
+                path: "assets/big_zeros.bin".to_string(),
+                size: large_size,
+                is_binary: true,
+                is_media: false,
+                is_sensitive: false,
+                secret_match_count: 0,
+                secret_rules: Vec::new(),
+                mime: "application/octet-stream".to_string(),
+                language: "binary".to_string(),
+                estimated_tokens: 0,
+            },
+            relay_core::protocol::ArchiveEntryMeta {
+                path: "src/secret.ts".to_string(),
+                size: secret_body.len(),
+                is_binary: false,
+                is_media: false,
+                is_sensitive: true,
+                secret_match_count: 1,
+                secret_rules: vec!["AWS_ACCESS_KEY".to_string()],
+                mime: "text/typescript".to_string(),
+                language: "typescript".to_string(),
+                estimated_tokens: 10,
+            },
+            relay_core::protocol::ArchiveEntryMeta {
+                path: "src/manual_skip.ts".to_string(),
+                size: clean_body.len(),
+                is_binary: false,
+                is_media: false,
+                is_sensitive: false,
+                secret_match_count: 0,
+                secret_rules: Vec::new(),
+                mime: "text/typescript".to_string(),
+                language: "typescript".to_string(),
+                estimated_tokens: 6,
+            },
+        ],
+        unchecked_paths: vec![
+            "src/secret.ts".to_string(),
+            "src/manual_skip.ts".to_string(),
+        ],
+    };
+
+    let loaded = relay_core::ingest::LoadedRelayItem {
+        meta,
+        raw_bytes: zip_bytes,
+    };
+
+    // 1. Default redact_loaded_item (recheck=false) must respect ALL unchecked_paths (including
+    //    manually unchecked src/secret.ts and src/manual_skip.ts), strip them in one streaming pass,
+    //    and raw-copy the >128 MiB non-secret entry without tripping DEFAULT_MAX_EXTRACT_BYTES.
+    let (redacted_default, count_default) = relay_core::ingest::redact_loaded_item(&loaded)
+        .expect("streaming ZIP redaction must bypass 128 MiB extract cap for non-secret entries");
+    assert_eq!(count_default, 0);
+    assert_eq!(redacted_default.meta.manifest.len(), 1);
+    assert_eq!(redacted_default.meta.manifest[0].path, "assets/big_zeros.bin");
+    {
+        let mut out_zip =
+            zip::ZipArchive::new(std::io::Cursor::new(&redacted_default.raw_bytes)).unwrap();
+        assert_eq!(out_zip.len(), 1);
+        assert_eq!(
+            out_zip.by_name("assets/big_zeros.bin").unwrap().size() as usize,
+            large_size
+        );
+    }
+
+    // 2. One-shot recheck mode (recheck=true) re-checks only the content-secret file (src/secret.ts),
+    //    redacts it in-memory, raw-copies the >128 MiB entry, and STILL omits manually unchecked src/manual_skip.ts.
+    let (redacted_recheck, count_recheck) =
+        relay_core::ingest::redact_loaded_item_with_options(&loaded, true, None).unwrap();
+    assert_eq!(count_recheck, 1);
+    let paths: Vec<&str> = redacted_recheck
+        .meta
+        .manifest
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect();
+    assert!(paths.contains(&"assets/big_zeros.bin"));
+    assert!(paths.contains(&"src/secret.ts"));
+    assert!(!paths.contains(&"src/manual_skip.ts"));
+
+    let redacted_secret =
+        relay_core::protocol::extract_zip_entry(&redacted_recheck.raw_bytes, "src/secret.ts")
+            .unwrap();
+    let redacted_secret_str = String::from_utf8(redacted_secret).unwrap();
+    assert!(redacted_secret_str.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(!redacted_secret_str.contains(&aws_key));
+
+    let mut out_zip =
+        zip::ZipArchive::new(std::io::Cursor::new(&redacted_recheck.raw_bytes)).unwrap();
+    assert_eq!(out_zip.len(), 2);
+    assert_eq!(
+        out_zip.by_name("assets/big_zeros.bin").unwrap().size() as usize,
+        large_size
+    );
+    assert!(out_zip.by_name("src/manual_skip.ts").is_err());
+}
+
+#[test]
+fn pem_scanner_is_linear_on_repeated_unclosed_begin_markers() {
+    let pathological = "-----BEGIN RSA PRIVATE KEY-----\n".repeat(2_000);
+    let start = std::time::Instant::now();
+    let res = relay_core::secret_scanner::scan_text_for_secrets(&pathological);
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res.match_count, 0);
+    assert!(
+        elapsed_ms < 50.0,
+        "Expected linear PEM scan < 50ms on 2000 unclosed markers, took {elapsed_ms:.2}ms"
+    );
+}
+
+#[test]
 fn indexed_zip_archive_matches_load_entry_preview_and_handles_duplicates_dirs_and_truncation() {
     use relay_core::ingest::{load_entry_preview_from_bytes, MAX_TEXT_PREVIEW_BYTES};
     use relay_core::protocol::IndexedZipArchive;
@@ -2918,6 +3396,8 @@ fn manifest_fts_batched_backfill_handles_multiple_batches_and_malformed_json() {
                         mime: "text/x-rust".to_string(),
                         language: "rust".to_string(),
                         estimated_tokens: 32,
+                        secret_match_count: 0,
+                        secret_rules: Vec::new(),
                     }],
                     unchecked_paths: vec![],
                 })

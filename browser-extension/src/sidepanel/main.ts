@@ -13,6 +13,7 @@ import {
 } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
 import { buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
+import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { estimateEntryTokens, estimateTokens, formatTokens } from '../../../protocol/ts/tokenEstimator'
 import {
   type ExtractedZipFile,
@@ -70,6 +71,16 @@ import {
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
+interface WorkbenchItemRedactionBackup {
+  textContent: string
+  bytes: Uint8Array
+  estimatedTokens: number
+  secretMatchCount: number
+  secretRules: string[]
+  isSensitive: boolean
+  wasUnchecked: boolean
+}
+
 interface WorkbenchItem {
   id: string
   relativePath: string
@@ -82,6 +93,9 @@ interface WorkbenchItem {
   textContent?: string
   snippetCount: number
   estimatedTokens: number
+  secretMatchCount?: number
+  secretRules?: string[]
+  originalBeforeRedaction?: WorkbenchItemRedactionBackup
 }
 
 const DEMO_ITEMS: WorkbenchItem[] = [
@@ -242,18 +256,70 @@ function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
   }
 }
 
-function updatePlainTextControls(): void {
+let plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null = null
+let plainTextBeforeRedaction: string | null = null
+const PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS = 200
+
+function renderPlainTextSecretBanner(text: string): void {
+  const secretBanner = document.getElementById('plain-text-secret-banner')
+  if (!secretBanner) return
+  const redactBtn = document.getElementById('btn-redact-plain-text')
+  const undoBtn = document.getElementById('btn-undo-redact-plain-text')
+  const secretText = document.getElementById('plain-text-secret-text')
+  const scan = scanTextForSecrets(text)
+  if (scan.matchCount > 0) {
+    if (secretText) {
+      const rulesLabel = scan.rules.slice(0, 3).join(', ')
+      secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
+    }
+    redactBtn?.classList.remove('hidden')
+    undoBtn?.classList.toggle('hidden', plainTextBeforeRedaction === null)
+    secretBanner.classList.remove('hidden')
+  } else if (plainTextBeforeRedaction !== null) {
+    if (secretText) {
+      secretText.textContent = '已对发送副本一键脱敏（本地原件不受影响）'
+    }
+    redactBtn?.classList.add('hidden')
+    undoBtn?.classList.remove('hidden')
+    secretBanner.classList.remove('hidden')
+  } else {
+    secretBanner.classList.add('hidden')
+  }
+}
+
+function updatePlainTextControls(options: { immediateScan?: boolean } = {}): void {
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
   const text = pasteInput.value
   const controls = $('plain-text-controls')
+  const secretBanner = document.getElementById('plain-text-secret-banner')
+  if (plainTextSecretScanTimer !== null) {
+    clearTimeout(plainTextSecretScanTimer)
+    plainTextSecretScanTimer = null
+  }
   if (!text.trim() || probeArchiveEnvelope(text).match || estimateBlockClipForChat(text, 1).match) {
     controls.classList.add('hidden')
+    secretBanner?.classList.add('hidden')
     return
   }
   const bytes = utf8ByteLength(text)
   const lines = text.split('\n').length
   $('text-stats').textContent = `${text.length.toLocaleString()} 字符 · ${lines} 行 · ${formatBytes(bytes)}`
   controls.classList.remove('hidden')
+  if (secretBanner) {
+    if (options.immediateScan !== false) {
+      renderPlainTextSecretBanner(text)
+    } else {
+      plainTextSecretScanTimer = setTimeout(() => {
+        plainTextSecretScanTimer = null
+        const current = $<HTMLTextAreaElement>('bc-paste-input').value
+        if (!current.trim() || probeArchiveEnvelope(current).match || estimateBlockClipForChat(current, 1).match) {
+          secretBanner.classList.add('hidden')
+          return
+        }
+        renderPlainTextSecretBanner(current)
+      }, PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS)
+    }
+  }
 }
 
 function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
@@ -357,7 +423,9 @@ async function loadZipBytesIntoWorkbench(zipBytes: Uint8Array, name: string): Pr
     language: f.language,
     textContent: f.textContent,
     snippetCount: 1,
-    estimatedTokens: estimateEntryTokens(f.textContent, f.isBinary, f.isMedia)
+    estimatedTokens: estimateEntryTokens(f.textContent, f.isBinary, f.isMedia),
+    secretMatchCount: f.secretMatchCount ?? 0,
+    secretRules: f.secretRules ?? []
   }))
 
   const wasEmpty = items.length === 0
@@ -452,10 +520,19 @@ function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
     const clean = normalizePath(next.relativePath)
     if (!clean) continue
     touched++
+    let secretMatchCount = next.secretMatchCount
+    let secretRules = next.secretRules
+    if (secretMatchCount === undefined && !next.isBinary && next.textContent !== undefined) {
+      const scan = scanTextForSecrets(next.textContent)
+      secretMatchCount = scan.matchCount
+      secretRules = scan.rules
+    }
     const normalized: WorkbenchItem = {
       ...next,
       relativePath: clean,
-      isSensitive: isSensitivePath(clean)
+      secretMatchCount: secretMatchCount ?? 0,
+      secretRules: secretRules ?? [],
+      isSensitive: isSensitivePath(clean) || (secretMatchCount ?? 0) > 0
     }
     const existingIdx = byPath.get(clean)
     if (existingIdx !== undefined) {
@@ -502,7 +579,9 @@ function importBlockClipText(rawText: string): number {
     language: m.language,
     textContent: m.content,
     snippetCount: m.snippetCount,
-    estimatedTokens: estimateEntryTokens(m.content, m.isBinary, m.isBinary)
+    estimatedTokens: estimateEntryTokens(m.content, m.isBinary, m.isBinary),
+    secretMatchCount: m.secretMatchCount ?? 0,
+    secretRules: m.secretRules ?? []
   }))
   lastArchiveSource = null
   mergeIntoWorkbench(incoming)
@@ -517,6 +596,7 @@ function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
   const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
   const { fileName } = makeTextFileName(rawText, customName, ext, settings.smartFileName)
   const bytes = new TextEncoder().encode(rawText)
+  const scan = scanTextForSecrets(rawText)
   lastArchiveSource = null
   mergeIntoWorkbench([
     {
@@ -525,12 +605,14 @@ function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
       bytes,
       isBinary: false,
       isMedia: false,
-      isSensitive: isSensitivePath(fileName),
+      isSensitive: isSensitivePath(fileName) || scan.matchCount > 0,
       mimeType: inferMimeFromPath(fileName),
       language: inferLanguageFromPath(fileName),
       textContent: rawText,
       snippetCount: 1,
-      estimatedTokens: estimateTokens(rawText)
+      estimatedTokens: estimateTokens(rawText),
+      secretMatchCount: scan.matchCount,
+      secretRules: scan.rules
     }
   ])
   $<HTMLTextAreaElement>('bc-paste-input').value = ''
@@ -769,10 +851,35 @@ function syncWorkbenchSummary(): void {
   }
 
   const sensitiveChecked = checked.filter((it) => it.isSensitive)
+  const itemsWithSecrets = items.filter((it) => (it.secretMatchCount ?? 0) > 0)
+  const redactedItems = items.filter((it) => it.originalBeforeRedaction !== undefined)
   const banner = $('sensitive-banner')
-  if (sensitiveChecked.length > 0) {
+  const redactBtn = document.getElementById('btn-redact-sensitive')
+  const undoRedactBtn = document.getElementById('btn-undo-redact-sensitive')
+  const excludeBtn = document.getElementById('btn-exclude-sensitive')
+  if (sensitiveChecked.length > 0 || itemsWithSecrets.length > 0 || redactedItems.length > 0) {
     banner.classList.remove('hidden')
-    $('sensitive-text').textContent = `包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
+    const ruleSet = new Set<string>()
+    let totalSecretMatches = 0
+    for (const it of itemsWithSecrets) {
+      totalSecretMatches += it.secretMatchCount ?? 0
+      for (const r of it.secretRules ?? []) ruleSet.add(r)
+    }
+    const rulesSummary = Array.from(ruleSet).slice(0, 3).join(', ')
+    if (sensitiveChecked.length > 0 && totalSecretMatches > 0) {
+      $('sensitive-text').textContent =
+        `包含 ${sensitiveChecked.length} 个敏感文件（检测到 ${totalSecretMatches} 处密钥：${rulesSummary}）`
+    } else if (sensitiveChecked.length > 0) {
+      $('sensitive-text').textContent = `包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
+    } else if (totalSecretMatches > 0) {
+      $('sensitive-text').textContent =
+        `已拦截 ${itemsWithSecrets.length} 个含密钥文件（${totalSecretMatches} 处：${rulesSummary}），可一键脱敏后发送`
+    } else {
+      $('sensitive-text').textContent = `已对 ${redactedItems.length} 个含密钥文件开启出站脱敏（可随时撤销）`
+    }
+    redactBtn?.classList.toggle('hidden', totalSecretMatches === 0)
+    undoRedactBtn?.classList.toggle('hidden', redactedItems.length === 0)
+    excludeBtn?.classList.toggle('hidden', sensitiveChecked.length === 0)
   } else {
     banner.classList.add('hidden')
   }
@@ -860,7 +967,12 @@ function renderFileList(): void {
     if (item.snippetCount > 1) addTag(`${item.snippetCount} 切片`)
     addTag(formatBytes(item.bytes.byteLength))
     if (item.estimatedTokens > 0) addTag(formatTokens(item.estimatedTokens))
-    if (item.isSensitive) addTag('敏感', 'sensitive-tag')
+    if (item.secretMatchCount && item.secretMatchCount > 0) {
+      const ruleTag = (item.secretRules ?? []).slice(0, 2).join(', ')
+      addTag(`密钥 ${item.secretMatchCount} (${ruleTag})`, 'sensitive-tag')
+    } else if (item.isSensitive) {
+      addTag('敏感', 'sensitive-tag')
+    }
 
     meta.append(pathEl, sub)
     mainLabel.append(cb, tile, meta)
@@ -1100,7 +1212,18 @@ async function handleClipboardQuickInject(): Promise<void> {
       }
     }
 
-    // 3. Plain text fallback -> file attachment(s) respecting single-attachment size limit
+    // 3. Plain text fallback -> check for secrets before silent injection when protection is enabled
+    const plainScan = scanTextForSecrets(txt)
+    if (settings.excludeSensitiveByDefault && plainScan.matchCount > 0) {
+      setManualPasteExpanded(true, false)
+      $<HTMLTextAreaElement>('bc-paste-input').value = txt
+      updatePlainTextControls()
+      const rulesLabel = plainScan.rules.slice(0, 3).join(', ')
+      setStatus(
+        `⚠️ 检测到纯文本包含 ${plainScan.matchCount} 处密钥（${rulesLabel}），已拦截自动注入，可点击「一键脱敏」后发送`
+      )
+      return
+    }
     const { fileName } = makeTextFileName(txt, '', settings.defaultTextExt, settings.smartFileName)
     const attachments = splitPlainTextAttachment(txt, fileName, getMaxAttachmentBytes())
     const summary =
@@ -1481,22 +1604,26 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     const actions = document.createElement('div')
     actions.className = 'lib-item-actions'
 
+    const hasRedactedMarker = item.title.includes('[REDACTED:') || (item.preview_text ?? '').includes('[REDACTED:')
     const injectBtn = document.createElement('button')
     injectBtn.type = 'button'
     injectBtn.className = 'btn btn-primary btn-sm'
-    injectBtn.textContent = '注入'
-    injectBtn.title = '按当前还原模式直接注入当前 AI 对话'
+    injectBtn.dataset.redactSecrets = hasRedactedMarker ? '1' : '0'
+    injectBtn.textContent = hasRedactedMarker ? '脱敏注入' : '注入'
+    injectBtn.title = hasRedactedMarker
+      ? '该条目含疑似密钥：出站自动脱敏后注入当前 AI 对话（不修改本地原件）'
+      : '按当前还原模式直接注入当前 AI 对话'
     injectBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(item, 'inject', injectBtn)
+      void handleLocalLibraryExport(item, 'inject', injectBtn, injectBtn.dataset.redactSecrets === '1')
     })
 
     const loadBtn = document.createElement('button')
     loadBtn.type = 'button'
     loadBtn.className = 'btn btn-secondary btn-sm'
     loadBtn.textContent = '工作台'
-    loadBtn.title = '载入工作台预览与筛选文件'
+    loadBtn.title = '载入工作台预览、筛选文件或一键脱敏'
     loadBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(item, 'workbench', loadBtn)
+      void handleLocalLibraryExport(item, 'workbench', loadBtn, false)
     })
 
     actions.appendChild(injectBtn)
@@ -1576,19 +1703,35 @@ async function refreshLocalLibrary(trigger: LocalLibraryRefreshTrigger = 'tab', 
 async function handleLocalLibraryExport(
   item: NativeDbItemSummary,
   intent: 'inject' | 'workbench',
-  btn: HTMLButtonElement
+  btn: HTMLButtonElement,
+  redactSecrets = false
 ): Promise<void> {
   btn.disabled = true
-  setStatus(intent === 'inject' ? `正在从本地库读取并注入「${item.title}」…` : `正在将「${item.title}」载入工作台…`)
+  setStatus(
+    intent === 'inject'
+      ? redactSecrets
+        ? `正在对「${item.title}」出站脱敏并注入…`
+        : `正在从本地库读取并注入「${item.title}」…`
+      : `正在将「${item.title}」载入工作台…`
+  )
   try {
     const res = await sendRuntimeMessage<BgNativeExportResponse>({
       type: 'bg:nativeExportItems',
       itemIds: [item.id],
       intent,
-      restoreMode: settings.restoreMode
+      restoreMode: settings.restoreMode,
+      ...(redactSecrets ? { redactSecrets: true } : {})
     })
     if (!res?.ok) {
-      setStatus(`❌ 本地库操作失败：${res?.error || '未知错误'}`)
+      const errMsg = res?.error || '未知错误'
+      if (intent === 'inject' && !redactSecrets && (errMsg.includes('敏感密钥') || errMsg.includes('一键脱敏'))) {
+        btn.dataset.redactSecrets = '1'
+        btn.textContent = '脱敏注入'
+        btn.title = '点击出站脱敏后注入（不修改本地原件）'
+        setStatus(`⚠️ ${errMsg} — 可再次点击「脱敏注入」直接脱敏发送，或点击「工作台」预览`)
+        return
+      }
+      setStatus(`❌ 本地库操作失败：${errMsg}`)
       return
     }
 
@@ -1767,7 +1910,8 @@ function bindEvents(): void {
     setTimeout(() => void tryParsePasteBox(), 30)
   })
   pasteInput.addEventListener('input', () => {
-    updatePlainTextControls()
+    plainTextBeforeRedaction = null
+    updatePlainTextControls({ immediateScan: false })
   })
   $('btn-parse-bc').addEventListener('click', () => {
     if (!pasteInput.value.trim()) {
@@ -1779,9 +1923,27 @@ function bindEvents(): void {
   })
   $('btn-clear-paste').addEventListener('click', () => {
     pasteInput.value = ''
+    plainTextBeforeRedaction = null
     $('plain-text-controls').classList.add('hidden')
   })
   $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
+  $('btn-redact-plain-text').addEventListener('click', () => {
+    const res = redactSecretsInText(pasteInput.value)
+    if (res.matchCount === 0) return
+    if (plainTextBeforeRedaction === null) {
+      plainTextBeforeRedaction = pasteInput.value
+    }
+    pasteInput.value = res.redactedText
+    updatePlainTextControls()
+    setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，可随时撤销）`)
+  })
+  $('btn-undo-redact-plain-text').addEventListener('click', () => {
+    if (plainTextBeforeRedaction === null) return
+    pasteInput.value = plainTextBeforeRedaction
+    plainTextBeforeRedaction = null
+    updatePlainTextControls()
+    setStatus('已撤销纯文本脱敏，恢复原始内容')
+  })
   $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(false))
   $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(true))
 
@@ -1795,6 +1957,68 @@ function bindEvents(): void {
       else uncheckedIds.add(it.id)
     }
     renderFileList()
+  })
+  $('btn-redact-sensitive').addEventListener('click', () => {
+    const encoder = new TextEncoder()
+    let totalRedacted = 0
+    let redactedFiles = 0
+    for (const it of items) {
+      if (it.isBinary || it.textContent === undefined || (it.secretMatchCount ?? 0) === 0) continue
+      const res = redactSecretsInText(it.textContent)
+      if (res.matchCount > 0) {
+        totalRedacted += res.matchCount
+        redactedFiles++
+        const wasUnchecked = uncheckedIds.has(it.id)
+        if (!it.originalBeforeRedaction) {
+          it.originalBeforeRedaction = {
+            textContent: it.textContent,
+            bytes: it.bytes,
+            estimatedTokens: it.estimatedTokens,
+            secretMatchCount: it.secretMatchCount ?? 0,
+            secretRules: [...(it.secretRules ?? [])],
+            isSensitive: it.isSensitive,
+            wasUnchecked
+          }
+        }
+        it.textContent = res.redactedText
+        it.bytes = encoder.encode(res.redactedText)
+        it.estimatedTokens = estimateTokens(res.redactedText)
+        it.secretMatchCount = 0
+        it.secretRules = []
+        it.isSensitive = isSensitivePath(it.relativePath)
+        if (!it.isSensitive) {
+          uncheckedIds.delete(it.id)
+        }
+      }
+    }
+    if (totalRedacted > 0) {
+      lastArchiveSource = null
+      renderFileList()
+      setStatus(`✅ 已一键脱敏 ${redactedFiles} 个文件中的 ${totalRedacted} 处密钥（仅修改发送副本，可随时撤销）`)
+    }
+  })
+  $('btn-undo-redact-sensitive').addEventListener('click', () => {
+    let restoredFiles = 0
+    for (const it of items) {
+      const backup = it.originalBeforeRedaction
+      if (!backup) continue
+      it.textContent = backup.textContent
+      it.bytes = backup.bytes
+      it.estimatedTokens = backup.estimatedTokens
+      it.secretMatchCount = backup.secretMatchCount
+      it.secretRules = backup.secretRules
+      it.isSensitive = backup.isSensitive
+      if (backup.wasUnchecked) {
+        uncheckedIds.add(it.id)
+      }
+      it.originalBeforeRedaction = undefined
+      restoredFiles++
+    }
+    if (restoredFiles > 0) {
+      lastArchiveSource = null
+      renderFileList()
+      setStatus(`已撤销 ${restoredFiles} 个文件的出站脱敏，恢复原始内容`)
+    }
   })
   $('btn-exclude-sensitive').addEventListener('click', () => {
     for (const it of items) {

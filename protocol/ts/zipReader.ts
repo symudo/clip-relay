@@ -1,4 +1,5 @@
 import { isSensitivePath, normalizePath } from './blockclipParser'
+import { MAX_SECRET_SCAN_BYTES, scanTextForSecrets } from './secretScanner'
 import { computeCrc32 } from './zipBuilder'
 
 export interface ExtractedZipFile {
@@ -10,6 +11,8 @@ export interface ExtractedZipFile {
   mimeType: string
   language: string
   textContent?: string
+  secretMatchCount?: number
+  secretRules?: string[]
 }
 
 export interface ZipManifestEntry {
@@ -480,18 +483,68 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     const isMedia = isMediaPath(relativePath) || isBinary
     const mimeType = inferMimeFromPath(relativePath)
     const language = inferLanguageFromPath(relativePath)
+    const secretScan =
+      !isBinary && decodedText !== undefined
+        ? scanTextForSecrets(decodedText)
+        : { matchCount: 0, rules: [] as string[] }
+    const isSensitive = isSensitivePath(relativePath) || secretScan.matchCount > 0
 
     out.push({
       relativePath,
       bytes: rawBytes,
       isBinary,
       isMedia,
-      isSensitive: isSensitivePath(relativePath),
+      isSensitive,
       mimeType: isBinary ? mimeType : mimeType === 'application/octet-stream' ? 'text/plain' : mimeType,
       language,
+      secretMatchCount: secretScan.matchCount,
+      secretRules: secretScan.rules,
       ...(!isBinary && decodedText !== undefined ? { textContent: decodedText } : {})
     })
   }
 
   return out
+}
+
+/**
+ * Lightweight selective secret scan for ZIP archives:
+ * skips all known binary, media, and >512 KiB entries without inflating them,
+ * only inflating small text entries and short-circuiting on the first secret match.
+ */
+export async function hasZipContentSecrets(zipBytes: Uint8Array, options: ZipReadOptions = {}): Promise<boolean> {
+  const directoryEntries = parseZipDirectoryEntries(zipBytes)
+  const customInflate = options.inflateRaw
+  let totalScannedBytes = 0
+
+  for (const entry of directoryEntries) {
+    const { relativePath, method, uncompSize, dataStart, dataEnd } = entry
+    if (
+      isKnownBinaryPath(relativePath) ||
+      isMediaPath(relativePath) ||
+      uncompSize === 0 ||
+      uncompSize > MAX_SECRET_SCAN_BYTES
+    ) {
+      continue
+    }
+    const remainingBudget = DEFAULT_MAX_ZIP_EXTRACT_BYTES - totalScannedBytes
+    if (uncompSize > remainingBudget) {
+      continue
+    }
+    const compressedSlice = zipBytes.subarray(dataStart, dataEnd)
+    const rawBytes =
+      method === 0
+        ? compressedSlice.slice()
+        : customInflate
+          ? await customInflate(compressedSlice)
+          : await defaultBrowserInflateRaw(compressedSlice, Math.min(remainingBudget, MAX_SECRET_SCAN_BYTES))
+    totalScannedBytes += rawBytes.byteLength
+    if (rawBytes.byteLength > MAX_SECRET_SCAN_BYTES || detectBinaryBytes(relativePath, rawBytes)) {
+      continue
+    }
+    const decoded = decodeTextStrictWithFallback(rawBytes)
+    if (decoded !== null && scanTextForSecrets(decoded).matchCount > 0) {
+      return true
+    }
+  }
+  return false
 }

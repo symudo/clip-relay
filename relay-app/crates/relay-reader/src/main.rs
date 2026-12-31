@@ -21,9 +21,12 @@ use register::{
 };
 use relay_core::clipboard::{write_clipboard_png_as_image, write_clipboard_text};
 use relay_core::ingest::{
-    build_outbound_payload_from_loaded, load_non_archive_preview_from_bytes,
-    save_item_bytes_to_disk, EntryPreviewData, LoadedRelayItem,
+    apply_redacted_manifest_view, build_outbound_payload_from_loaded,
+    collect_redaction_auto_recheck_paths, is_plain_text_excluded,
+    load_non_archive_preview_from_bytes, redact_loaded_item, save_item_bytes_to_disk,
+    EntryPreviewData, LoadedRelayItem,
 };
+use relay_core::secret_scanner::redact_secrets_in_text;
 use relay_core::ipc::{
     parse_cli_action_from, signal_graceful_quit_named, spawn_quit_listener_named, CliAction,
     QuitSignalGuard,
@@ -364,6 +367,70 @@ fn load_preview_with_cache(
     }
 }
 
+fn format_reader_preview_text(data: &EntryPreviewData, is_redacted: bool) -> String {
+    if data.is_image || data.is_binary {
+        return String::new();
+    }
+    let raw_text = String::from_utf8_lossy(&data.bytes).into_owned();
+    if is_redacted {
+        redact_secrets_in_text(&raw_text).redacted_text
+    } else {
+        raw_text
+    }
+}
+
+enum NativeCopyPayload {
+    Image { bytes: Vec<u8>, title: String },
+    Text { text: String, title: String },
+}
+
+fn prepare_native_copy_payload(
+    db_path: &Path,
+    item_id: &str,
+    override_unchecked: Option<&[String]>,
+    is_redacted: bool,
+) -> Result<NativeCopyPayload, String> {
+    let (mut meta, mut bytes) = RelayDb::with_read_only_retry(db_path, |db| {
+        let mut meta = db
+            .get_item_meta(item_id)?
+            .ok_or_else(|| "记录不存在".to_string())?;
+        if let Some(ov) = override_unchecked {
+            meta.unchecked_paths = ov.to_vec();
+        }
+        let bytes = db.get_item_bytes(item_id)?;
+        Ok((meta, bytes))
+    })
+    .map_err(|err| format!("读取记录失败: {err}"))?;
+
+    if is_redacted {
+        let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
+            meta,
+            raw_bytes: bytes,
+        })
+        .map_err(|err| format!("脱敏处理失败: {err}"))?;
+        meta = redacted.meta;
+        bytes = redacted.raw_bytes;
+    }
+
+    if meta.kind == ItemKind::Image {
+        Ok(NativeCopyPayload::Image {
+            bytes,
+            title: meta.title,
+        })
+    } else if meta.kind == ItemKind::Text {
+        if is_plain_text_excluded(&meta) {
+            Err("当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再复制".to_string())
+        } else {
+            Ok(NativeCopyPayload::Text {
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                title: meta.title,
+            })
+        }
+    } else {
+        Err("归档与二进制文件请使用「发送到浏览器」或「复制送入 AI」".to_string())
+    }
+}
+
 struct ClipRelayReaderApp {
     config: ReaderConfig,
     db_path: PathBuf,
@@ -422,8 +489,10 @@ struct ClipRelayReaderApp {
     detail_cache: HashMap<String, ItemDetail>,
     detail_seq: u64,
     detail_loading_id: Option<String>,
-    // Session-only temporary unchecked overrides (NEVER persisted to relay.db)
+    // Session-only temporary unchecked overrides & export-time redaction flags (NEVER persisted to relay.db)
     temp_unchecked_overrides: HashMap<String, Vec<String>>,
+    redacted_items: HashSet<String>,
+    redaction_auto_rechecked: HashMap<String, Vec<String>>,
     tree_filter: String,
     collapsed_dirs: HashSet<String>,
     tree_cache_sig: (String, String, u64),
@@ -539,6 +608,8 @@ impl ClipRelayReaderApp {
             detail_seq: 0,
             detail_loading_id: None,
             temp_unchecked_overrides: HashMap::new(),
+            redacted_items: HashSet::new(),
+            redaction_auto_rechecked: HashMap::new(),
             tree_filter: String::new(),
             collapsed_dirs: HashSet::new(),
             tree_cache_sig: (String::new(), String::new(), 0),
@@ -721,6 +792,8 @@ impl ClipRelayReaderApp {
         self.detail_cache.clear();
         self.archive_cache.clear();
         self.temp_unchecked_overrides.clear();
+        self.redacted_items.clear();
+        self.redaction_auto_rechecked.clear();
         self.checked_ids.clear();
         self.active_preview = None;
         self.selected_id = None;
@@ -803,13 +876,17 @@ impl ClipRelayReaderApp {
         let seq = self.detail_seq;
         self.detail_loading_id = Some(item_id.clone());
         let db_path = self.db_path.clone();
+        let is_redacted = self.redacted_items.contains(&item_id);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
 
         std::thread::spawn(move || {
             let res = RelayDb::with_read_only_retry(&db_path, |db| db.get_item_meta(&item_id));
             match res {
-                Ok(Some(meta)) => {
+                Ok(Some(mut meta)) => {
+                    if is_redacted {
+                        apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
+                    }
                     let detail = ItemDetail {
                         manifest: meta.manifest,
                         default_unchecked: meta.unchecked_paths,
@@ -850,6 +927,7 @@ impl ClipRelayReaderApp {
         self.preview_seq = self.preview_seq.wrapping_add(1);
         let seq = self.preview_seq;
         let db_path = self.db_path.clone();
+        let is_redacted = self.redacted_items.contains(&item_id);
         let archive_cache = Arc::clone(&self.archive_cache);
         let item_hint = self
             .items
@@ -874,11 +952,7 @@ impl ClipRelayReaderApp {
                     } else {
                         None
                     };
-                    let text = if !data.is_image && !data.is_binary {
-                        String::from_utf8_lossy(&data.bytes).into_owned()
-                    } else {
-                        String::new()
-                    };
+                    let text = format_reader_preview_text(&data, is_redacted);
                     send_ev(
                         &tx,
                         &waker,
@@ -1033,6 +1107,11 @@ impl ClipRelayReaderApp {
                 overrides.insert(id.clone(), ov.clone());
             }
         }
+        let redacted_item_ids: Vec<String> = ids
+            .iter()
+            .filter(|id| self.redacted_items.contains(*id))
+            .cloned()
+            .collect();
         let transfer_id = format!(
             "gui-{}",
             std::time::SystemTime::now()
@@ -1046,6 +1125,7 @@ impl ClipRelayReaderApp {
             item_ids: ids.clone(),
             unchecked_overrides: overrides,
             restore_mode: None,
+            redacted_item_ids,
         });
         if delivered == 0 {
             self.push_toast(
@@ -1078,6 +1158,7 @@ impl ClipRelayReaderApp {
         self.busy_count += 1;
         let db_path = self.db_path.clone();
         let overrides = self.temp_unchecked_overrides.clone();
+        let redacted_items = self.redacted_items.clone();
         let chunk_bytes = (self.chunk_size_mb_input as usize).saturating_mul(1024 * 1024);
         let max_archive_mb = self.config.max_archive_mb.max(500);
         let tx = self.tx.clone();
@@ -1099,7 +1180,7 @@ impl ClipRelayReaderApp {
                     }
                     Ok(out)
                 });
-            let loaded = match loaded_res {
+            let mut loaded = match loaded_res {
                 Ok(v) => v,
                 Err(err) => {
                     send_ev(
@@ -1114,6 +1195,25 @@ impl ClipRelayReaderApp {
                     return;
                 }
             };
+            for item in &mut loaded {
+                if redacted_items.contains(&item.meta.id) {
+                    match redact_loaded_item(item) {
+                        Ok((redacted, _)) => *item = redacted,
+                        Err(err) => {
+                            send_ev(
+                                &tx,
+                                &waker,
+                                ReaderEvent::Status {
+                                    text: format!("脱敏处理失败: {err}"),
+                                    is_error: true,
+                                    toast: true,
+                                },
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
             match build_outbound_payload_from_loaded(loaded, chunk_bytes, max_archive_mb) {
                 Ok(payload) => {
                     if let Some(first) = payload.parts.first() {
@@ -1157,56 +1257,42 @@ impl ClipRelayReaderApp {
 
     fn trigger_copy_native(&mut self, item_id: String) {
         let db_path = self.db_path.clone();
+        let override_unchecked = self.temp_unchecked_overrides.get(&item_id).cloned();
+        let is_redacted = self.redacted_items.contains(&item_id);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.busy_count += 1;
 
         std::thread::spawn(move || {
-            let res = RelayDb::with_read_only_retry(&db_path, |db| {
-                let meta = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "记录不存在".to_string())?;
-                let bytes = db.get_item_bytes(&item_id)?;
-                Ok((meta, bytes))
-            });
-            match res {
-                Ok((meta, bytes)) => {
-                    let copy_res = if meta.kind == ItemKind::Image {
-                        write_clipboard_png_as_image(&bytes)
-                            .map(|_| format!("已原生复制图片「{}」到剪贴板", meta.title))
-                    } else if meta.kind == ItemKind::Text {
-                        let s = String::from_utf8_lossy(&bytes);
-                        write_clipboard_text(&s)
-                            .map(|_| format!("已原生复制文本「{}」到剪贴板", meta.title))
-                    } else {
-                        Err("归档与二进制文件请使用「发送到浏览器」或「复制送入 AI」".to_string())
-                    };
-                    match copy_res {
-                        Ok(msg) => send_ev(
-                            &tx,
-                            &waker,
-                            ReaderEvent::Status {
-                                text: msg,
-                                is_error: false,
-                                toast: true,
-                            },
-                        ),
-                        Err(err) => send_ev(
-                            &tx,
-                            &waker,
-                            ReaderEvent::Status {
-                                text: err,
-                                is_error: true,
-                                toast: true,
-                            },
-                        ),
-                    }
+            let copy_res = match prepare_native_copy_payload(
+                &db_path,
+                &item_id,
+                override_unchecked.as_deref(),
+                is_redacted,
+            ) {
+                Ok(NativeCopyPayload::Image { bytes, title }) => {
+                    write_clipboard_png_as_image(&bytes)
+                        .map(|_| format!("已原生复制图片「{title}」到剪贴板"))
                 }
+                Ok(NativeCopyPayload::Text { text, title }) => write_clipboard_text(&text)
+                    .map(|_| format!("已原生复制文本「{title}」到剪贴板")),
+                Err(err) => Err(err),
+            };
+            match copy_res {
+                Ok(msg) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: msg,
+                        is_error: false,
+                        toast: true,
+                    },
+                ),
                 Err(err) => send_ev(
                     &tx,
                     &waker,
                     ReaderEvent::Status {
-                        text: format!("读取记录失败: {err}"),
+                        text: err,
                         is_error: true,
                         toast: true,
                     },
@@ -1218,6 +1304,7 @@ impl ClipRelayReaderApp {
     fn trigger_save_item(&mut self, item_id: String, target: PathBuf) {
         let db_path = self.db_path.clone();
         let override_unchecked = self.temp_unchecked_overrides.get(&item_id).cloned();
+        let is_redacted = self.redacted_items.contains(&item_id);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.busy_count += 1;
@@ -1234,7 +1321,31 @@ impl ClipRelayReaderApp {
                 Ok((meta, raw))
             });
             match res {
-                Ok((meta, raw)) => match save_item_bytes_to_disk(&meta, raw, &target) {
+                Ok((mut meta, mut raw)) => {
+                    if is_redacted {
+                        match redact_loaded_item(&LoadedRelayItem {
+                            meta,
+                            raw_bytes: raw,
+                        }) {
+                            Ok((redacted, _)) => {
+                                meta = redacted.meta;
+                                raw = redacted.raw_bytes;
+                            }
+                            Err(err) => {
+                                send_ev(
+                                    &tx,
+                                    &waker,
+                                    ReaderEvent::Status {
+                                        text: format!("脱敏处理失败: {err}"),
+                                        is_error: true,
+                                        toast: true,
+                                    },
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    match save_item_bytes_to_disk(&meta, raw, &target) {
                     Ok(written) => send_ev(
                         &tx,
                         &waker,
@@ -1257,7 +1368,8 @@ impl ClipRelayReaderApp {
                             toast: true,
                         },
                     ),
-                },
+                    }
+                }
                 Err(err) => send_ev(
                     &tx,
                     &waker,
@@ -1309,6 +1421,10 @@ impl ClipRelayReaderApp {
                     self.detail_cache
                         .retain(|id, _| valid_ids.contains(id.as_str()));
                     self.temp_unchecked_overrides
+                        .retain(|id, _| valid_ids.contains(id.as_str()));
+                    self.redacted_items
+                        .retain(|id| valid_ids.contains(id.as_str()));
+                    self.redaction_auto_rechecked
                         .retain(|id, _| valid_ids.contains(id.as_str()));
 
                     if self
@@ -1375,7 +1491,21 @@ impl ClipRelayReaderApp {
                     self.tree_version = self.tree_version.wrapping_add(1);
 
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
-                        let entry = first_entry.or_else(|| {
+                        let preserved_entry = self
+                            .active_preview
+                            .as_ref()
+                            .filter(|p| p.item_id == item_id)
+                            .map(|p| p.entry_path.clone())
+                            .filter(|ep| {
+                                self.detail_cache
+                                    .get(&item_id)
+                                    .map(|d| {
+                                        d.manifest.is_empty()
+                                            || d.manifest.iter().any(|m| m.path == *ep)
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        let entry = preserved_entry.or(first_entry).or_else(|| {
                             self.items
                                 .iter()
                                 .find(|i| i.id == item_id)
@@ -2992,6 +3122,7 @@ impl ClipRelayReaderApp {
         let mut do_save_dialog = false;
         let mut preview_entry_req: Option<String> = None;
         let mut next_unchecked: Option<Vec<String>> = None;
+        let mut toggle_redact_to: Option<bool> = None;
         let mut toggle_collapse_dir: Option<String> = None;
         let mut toggle_wrap = false;
 
@@ -3038,9 +3169,86 @@ impl ClipRelayReaderApp {
                     });
                 ui.separator();
 
+                // Plain-text secret warning & one-click export-time redaction toggle
+                if item.kind == ItemKind::Text {
+                    let is_redacted = self.redacted_items.contains(&item.id);
+                    let text_secret_info = self.detail_cache.get(&item.id).and_then(|d| {
+                        let count: usize = d.manifest.iter().map(|m| m.secret_match_count).sum();
+                        if count > 0 {
+                            let mut rules: Vec<String> = Vec::new();
+                            for m in &d.manifest {
+                                for r in &m.secret_rules {
+                                    if !rules.contains(r) {
+                                        rules.push(r.clone());
+                                    }
+                                }
+                            }
+                            Some((count, rules))
+                        } else {
+                            None
+                        }
+                    });
+                    if is_redacted {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(7)
+                            .gap(8)
+                            .items_center()
+                            .bg(pal.pill_ok_bg)
+                            .children(|ui| {
+                                ui.icon(IconName::Shield)
+                                    .size(14)
+                                    .text_color(pal.pill_ok_fg);
+                                ui.text("已开启出站脱敏：预览、发送至浏览器、复制与另存为均自动替换为 [REDACTED:RULE]")
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(pal.pill_ok_fg)
+                                    .truncate()
+                                    .w_fill();
+                                if ui.button("撤销脱敏").outline().small().clicked() {
+                                    toggle_redact_to = Some(false);
+                                }
+                            });
+                        ui.separator();
+                    } else if let Some((secret_count, rules)) = text_secret_info {
+                        let rules_label = rules.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(7)
+                            .gap(8)
+                            .items_center()
+                            .bg(pal.pill_danger_bg)
+                            .children(|ui| {
+                                ui.icon(IconName::Shield)
+                                    .size(14)
+                                    .text_color(pal.pill_danger_fg);
+                                ui.text(format!(
+                                    "检测到 {secret_count} 处敏感密钥（{rules_label}），发送前建议一键脱敏"
+                                ))
+                                .text_sm()
+                                .font_medium()
+                                .text_color(pal.pill_danger_fg)
+                                .truncate()
+                                .w_fill();
+                                if ui.button("一键脱敏").outline().small().clicked() {
+                                    toggle_redact_to = Some(true);
+                                }
+                            });
+                        ui.separator();
+                    }
+                }
+
                 // Archive/Code temporary read-only tree filter
                 if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
                     if let Some(detail) = self.detail_cache.get(&item.id).cloned() {
+                        let is_redacted = self.redacted_items.contains(&item.id);
+                        let secret_match_total: usize = detail
+                            .manifest
+                            .iter()
+                            .map(|m| m.secret_match_count)
+                            .sum();
                         let cur_unchecked = self.effective_unchecked_for(&item.id);
                         let sig = (item.id.clone(), self.tree_filter.clone(), self.tree_version);
                         if self.tree_cache_sig != sig {
@@ -3083,6 +3291,19 @@ impl ClipRelayReaderApp {
                                         .tabular_nums(true);
                                     if ui.button("全选").ghost().small().clicked() {
                                         next_unchecked = Some(Vec::new());
+                                    }
+                                    if is_redacted {
+                                        if ui.button("已脱敏 · 撤销").outline().small().clicked() {
+                                            toggle_redact_to = Some(false);
+                                        }
+                                    } else if secret_match_total > 0
+                                        && ui
+                                            .button(format!("一键脱敏 ({secret_match_total})"))
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                    {
+                                        toggle_redact_to = Some(true);
                                     }
                                     if ui.button("排除敏感").ghost().small().clicked() {
                                         let mut set: HashSet<String> =
@@ -3175,6 +3396,8 @@ impl ClipRelayReaderApp {
                                                 is_binary,
                                                 is_media,
                                                 is_sensitive,
+                                                secret_match_count,
+                                                secret_rules,
                                                 ..
                                             } => {
                                                 let mut chk = *checked;
@@ -3246,6 +3469,28 @@ impl ClipRelayReaderApp {
                                                                 t.foreground
                                                             });
                                                         ui.spacer();
+                                                        if *is_sensitive {
+                                                            let badge_label = if *secret_match_count > 0 {
+                                                                let rule = secret_rules
+                                                                    .first()
+                                                                    .map(String::as_str)
+                                                                    .unwrap_or("SECRET");
+                                                                format!("密钥 {secret_match_count} · {rule}")
+                                                            } else {
+                                                                "敏感".to_string()
+                                                            };
+                                                            ui.row()
+                                                                .px(5)
+                                                                .py(1)
+                                                                .bg(pal.pill_danger_bg)
+                                                                .border(1, pal.pill_danger_border)
+                                                                .rounded_sm()
+                                                                .children(|ui| {
+                                                                    ui.text(&badge_label)
+                                                                        .text_sm()
+                                                                        .text_color(pal.pill_danger_fg);
+                                                                });
+                                                        }
                                                         ui.text(format_bytes(*size))
                                                             .text_sm()
                                                             .muted();
@@ -3398,8 +3643,19 @@ impl ClipRelayReaderApp {
             self.tree_version = self.tree_version.wrapping_add(1);
         }
         if let Some(nu) = next_unchecked {
-            self.temp_unchecked_overrides.insert(item.id.clone(), nu);
-            self.tree_version = self.tree_version.wrapping_add(1);
+            self.apply_temp_unchecked_override(&item.id, nu);
+        }
+        if let Some(enable_redact) = toggle_redact_to {
+            self.apply_redaction_toggle(&item.id, item.kind, enable_redact);
+            if enable_redact {
+                self.push_toast(
+                    "已开启出站脱敏（仅作用于预览与导出，不修改本地数据库）",
+                    false,
+                );
+            } else {
+                self.push_toast("已撤销脱敏，恢复原始内容", false);
+            }
+            self.load_item_detail_async(item.id.clone());
         }
         if let Some(ep) = preview_entry_req {
             self.load_preview_async(item.id.clone(), ep);
@@ -3417,6 +3673,56 @@ impl ClipRelayReaderApp {
                     .file_name(&suggested),
             );
         }
+    }
+
+    fn apply_temp_unchecked_override(&mut self, item_id: &str, next_unchecked: Vec<String>) {
+        // Do NOT prune `redaction_auto_rechecked` here: it tracks the original DB-protected
+        // content-secret paths for this item so unchecking and then re-checking a secret file
+        // while redaction is active still restores its exclusion when redaction is undone.
+        self.temp_unchecked_overrides
+            .insert(item_id.to_string(), next_unchecked);
+        self.tree_version = self.tree_version.wrapping_add(1);
+    }
+
+    fn apply_redaction_toggle(&mut self, item_id: &str, item_kind: ItemKind, enable_redact: bool) {
+        let mut current_unchecked = self.effective_unchecked_for(item_id);
+        if enable_redact {
+            let to_recheck = self
+                .detail_cache
+                .get(item_id)
+                .map(|detail| {
+                    collect_redaction_auto_recheck_paths(
+                        item_kind,
+                        &detail.manifest,
+                        &current_unchecked,
+                    )
+                })
+                .unwrap_or_default();
+            if !to_recheck.is_empty() {
+                let recheck_set: HashSet<&str> = to_recheck.iter().map(String::as_str).collect();
+                current_unchecked.retain(|p| !recheck_set.contains(p.as_str()));
+                self.temp_unchecked_overrides
+                    .insert(item_id.to_string(), current_unchecked);
+                self.redaction_auto_rechecked
+                    .insert(item_id.to_string(), to_recheck);
+            }
+            self.redacted_items.insert(item_id.to_string());
+        } else {
+            self.redacted_items.remove(item_id);
+            if let Some(prev_protected) = self.redaction_auto_rechecked.remove(item_id) {
+                if !prev_protected.is_empty() {
+                    let mut existing: HashSet<String> = current_unchecked.iter().cloned().collect();
+                    for p in prev_protected {
+                        if existing.insert(p.clone()) {
+                            current_unchecked.push(p);
+                        }
+                    }
+                    self.temp_unchecked_overrides
+                        .insert(item_id.to_string(), current_unchecked);
+                }
+            }
+        }
+        self.tree_version = self.tree_version.wrapping_add(1);
     }
 
     fn render_bridge_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
@@ -4711,5 +5017,172 @@ mod tests {
         assert!(app.last_dispatched_search.is_empty());
         assert!(app.pending_search_query.is_none());
         assert!(app.pending_search_deadline.is_none());
+    }
+
+    #[test]
+    fn native_copy_applies_temp_unchecked_overrides_for_redacted_plain_text() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_native_copy_redact.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let secret_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
+        let item = match ingest_text(&mut db, &mut ra, secret_text, &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored plain text"),
+        };
+        assert!(!item.unchecked_paths.is_empty());
+        db.prepare_clean_close();
+        drop(db);
+
+        // Before redaction (no override): native copy must refuse excluded secret plain text
+        let err = prepare_native_copy_payload(&db_path, &item.id, None, false)
+            .err()
+            .expect("excluded plain text must fail native copy before redaction");
+        assert!(err.contains("一键脱敏"));
+
+        // After one-click redaction in read-only reader: relay.db is untouched,
+        // temp_unchecked_overrides clears the plain-text exclusion in memory, and native copy succeeds!
+        let empty_override: Vec<String> = Vec::new();
+        match prepare_native_copy_payload(&db_path, &item.id, Some(&empty_override), true)
+            .expect("redacted plain text with temp_unchecked_overrides must succeed")
+        {
+            NativeCopyPayload::Text { text, .. } => {
+                assert!(text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+                assert!(!text.contains(&aws_key));
+            }
+            _ => panic!("expected NativeCopyPayload::Text"),
+        }
+
+        // After undo (override restored to DB default): native copy is blocked again
+        assert!(prepare_native_copy_payload(
+            &db_path,
+            &item.id,
+            Some(&item.unchecked_paths),
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cached_archive_preview_still_applies_redaction_on_cache_hit() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_cache_hit_redact_preview.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let blockclip = format!(
+            "File: src/config.ts\n```ts\nexport const AWS_KEY = \"{aws_key}\";\n```\n"
+        );
+        let item = match ingest_text(&mut db, &mut ra, blockclip, &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored archive"),
+        };
+        let entry_path = item.manifest[0].path.clone();
+        let hint = Some((item.kind, item.blob_sha256.clone()));
+        db.prepare_clean_close();
+        drop(db);
+
+        let cache = ActiveArchiveCache::new();
+
+        // 1. Cold load warms cache (miss = 1, hit = 0), unredacted preview contains raw secret
+        let cold = load_preview_with_cache(&db_path, &cache, &item.id, hint.clone(), &entry_path)
+            .expect("cold load");
+        let cold_text = format_reader_preview_text(&cold, false);
+        assert!(cold_text.contains(&aws_key));
+        assert_eq!(cache.stats(), ActiveArchiveCacheStats { hits: 0, misses: 1 });
+
+        // 2. Warm load hits cache (miss = 1, hit = 1) and with is_redacted=true must redact!
+        let warm = load_preview_with_cache(&db_path, &cache, &item.id, hint, &entry_path)
+            .expect("warm load");
+        let warm_text = format_reader_preview_text(&warm, true);
+        assert!(warm_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(
+            !warm_text.contains(&aws_key),
+            "cache-hit reader preview must not leak raw secret when redacted"
+        );
+        assert_eq!(cache.stats(), ActiveArchiveCacheStats { hits: 1, misses: 1 });
+    }
+
+    #[test]
+    fn reader_redaction_uncheck_then_recheck_secret_file_still_restores_exclusion_on_undo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_toggle_secret_cb.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let aws_key = ["AKIA", "6M5N4P3Q2R1S0T9U"].concat();
+        let blockclip = format!(
+            "File: src/config.ts\n```ts\nexport const AWS_KEY = \"{aws_key}\";\n```\n\
+             File: src/readme.md\n```md\n# hello\n```\n"
+        );
+        let item = match ingest_text(&mut db, &mut ra, blockclip, &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored archive"),
+        };
+        let config_path = item
+            .manifest
+            .iter()
+            .find(|m| m.path.ends_with("src/config.ts"))
+            .unwrap()
+            .path
+            .clone();
+        let readme_path = item
+            .manifest
+            .iter()
+            .find(|m| m.path.ends_with("src/readme.md"))
+            .unwrap()
+            .path
+            .clone();
+        assert!(item.unchecked_paths.contains(&config_path));
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.detail_cache.insert(
+            item.id.clone(),
+            ItemDetail {
+                manifest: item.manifest.clone(),
+                default_unchecked: item.unchecked_paths.clone(),
+            },
+        );
+
+        // 1. Enable redaction -> src/config.ts is auto-rechecked in session view.
+        app.apply_redaction_toggle(&item.id, item.kind, true);
+        assert!(app.redacted_items.contains(&item.id));
+        assert!(!app.effective_unchecked_for(&item.id).contains(&config_path));
+
+        // 2. While redacted, user manually unchecks src/config.ts and also unchecks src/readme.md.
+        app.apply_temp_unchecked_override(
+            &item.id,
+            vec![config_path.clone(), readme_path.clone()],
+        );
+        assert!(app.effective_unchecked_for(&item.id).contains(&config_path));
+        assert!(app.effective_unchecked_for(&item.id).contains(&readme_path));
+
+        // 3. Still redacted, user re-checks src/config.ts (leaving only src/readme.md unchecked).
+        app.apply_temp_unchecked_override(&item.id, vec![readme_path.clone()]);
+        assert!(!app.effective_unchecked_for(&item.id).contains(&config_path));
+
+        // 4. Undo redaction -> src/config.ts MUST be excluded again while keeping src/readme.md unchecked.
+        app.apply_redaction_toggle(&item.id, item.kind, false);
+        assert!(!app.redacted_items.contains(&item.id));
+        let restored = app.effective_unchecked_for(&item.id);
+        assert!(
+            restored.contains(&config_path),
+            "undoing redaction in relay-reader must restore exclusion of src/config.ts"
+        );
+        assert!(
+            restored.contains(&readme_path),
+            "undoing redaction must preserve manual uncheck of normal file src/readme.md"
+        );
     }
 }

@@ -3,13 +3,14 @@ use crate::pipe::{GuiToHostMessage, HostToGuiMessage, PipeClientHandle};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use relay_core::ingest::{
-    build_raw_export_from_loaded_with_cancel, LoadedRelayItem, RawExportPayload,
+    build_raw_export_from_loaded_with_cancel, redact_loaded_item_with_options, LoadedRelayItem,
+    RawExportPayload,
 };
 use relay_core::protocol::sha256_hex;
-use relay_core::storage::{RelayDb, RelayItemSummary, StorageStats};
+use relay_core::storage::{ItemKind, RelayDb, RelayItemSummary, StorageStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,6 +57,10 @@ struct HostRequest {
     unchecked_overrides: Option<HashMap<String, Vec<String>>>,
     #[serde(default)]
     restore_mode: Option<String>,
+    #[serde(default)]
+    redact_secrets: bool,
+    #[serde(default)]
+    allow_excluded_plain_text: bool,
     #[serde(default)]
     transfer_id: Option<String>,
     #[serde(default)]
@@ -256,21 +261,30 @@ fn prepare_export_bytes(
     db_path: &Path,
     item_ids: &[String],
     unchecked_overrides: &HashMap<String, Vec<String>>,
+    redact_item_ids: &HashSet<String>,
+    redact_all: bool,
     max_archive_mb: usize,
 ) -> Result<RawExportPayload, String> {
     prepare_export_bytes_with_shutdown(
         db_path,
         item_ids,
         unchecked_overrides,
+        redact_item_ids,
+        redact_all,
+        false,
         max_archive_mb,
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_export_bytes_with_shutdown(
     db_path: &Path,
     item_ids: &[String],
     unchecked_overrides: &HashMap<String, Vec<String>>,
+    redact_item_ids: &HashSet<String>,
+    redact_all: bool,
+    allow_excluded_plain_text: bool,
     max_archive_mb: usize,
     shutdown: Option<&AtomicBool>,
 ) -> Result<RawExportPayload, String> {
@@ -280,7 +294,7 @@ fn prepare_export_bytes_with_shutdown(
     if item_ids.is_empty() {
         return Err("请至少选择 1 条记录".to_string());
     }
-    let loaded: Vec<LoadedRelayItem> = RelayDb::with_read_only_retry(db_path, |db| {
+    let mut loaded: Vec<LoadedRelayItem> = RelayDb::with_read_only_retry(db_path, |db| {
         if is_shutdown(shutdown) {
             return Err("native host shutting down".to_string());
         }
@@ -294,6 +308,10 @@ fn prepare_export_bytes_with_shutdown(
                 .ok_or_else(|| format!("记录不存在或已被清理: {id}"))?;
             if let Some(override_unchecked) = unchecked_overrides.get(id) {
                 meta.unchecked_paths = override_unchecked.clone();
+            } else if allow_excluded_plain_text && meta.kind == ItemKind::Text {
+                // Workbench load intent: allow loading raw plain text into the sidepanel workbench
+                // where the extension's scanner immediately flags secrets and offers one-click redaction.
+                meta.unchecked_paths.clear();
             }
             if is_shutdown(shutdown) {
                 return Err("native host shutting down".to_string());
@@ -306,6 +324,19 @@ fn prepare_export_bytes_with_shutdown(
         }
         Ok(out)
     })?;
+
+    if redact_all || !redact_item_ids.is_empty() {
+        for item in &mut loaded {
+            if is_shutdown(shutdown) {
+                return Err("native host shutting down".to_string());
+            }
+            if redact_all || redact_item_ids.contains(&item.meta.id) {
+                let recheck = !unchecked_overrides.contains_key(&item.meta.id);
+                let (redacted, _) = redact_loaded_item_with_options(item, recheck, shutdown)?;
+                *item = redacted;
+            }
+        }
+    }
 
     if is_shutdown(shutdown) {
         return Err("native host shutting down".to_string());
@@ -464,6 +495,7 @@ enum ExportJob {
         item_ids: Vec<String>,
         unchecked_overrides: HashMap<String, Vec<String>>,
         restore_mode: Option<String>,
+        redacted_item_ids: Vec<String>,
         cfg: ReaderConfig,
     },
 }
@@ -525,6 +557,7 @@ impl ExportPoolSubmitter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_push(
         &self,
         transfer_id: String,
@@ -532,6 +565,7 @@ impl ExportPoolSubmitter {
         item_ids: Vec<String>,
         unchecked_overrides: HashMap<String, Vec<String>>,
         restore_mode: Option<String>,
+        redacted_item_ids: Vec<String>,
         cfg: ReaderConfig,
     ) -> Result<(), String> {
         if self.shutdown.load(Ordering::Acquire) {
@@ -550,6 +584,7 @@ impl ExportPoolSubmitter {
             item_ids,
             unchecked_overrides,
             restore_mode,
+            redacted_item_ids,
             cfg,
         }) {
             Ok(()) => Ok(()),
@@ -637,6 +672,7 @@ impl ExportWorkerPool {
                                 item_ids,
                                 unchecked_overrides,
                                 restore_mode,
+                                redacted_item_ids,
                                 cfg,
                             } => {
                                 execute_push_job(
@@ -645,6 +681,7 @@ impl ExportWorkerPool {
                                     item_ids,
                                     unchecked_overrides,
                                     restore_mode,
+                                    redacted_item_ids,
                                     &cfg,
                                     writer_worker.as_ref(),
                                     shutdown_worker.as_ref(),
@@ -703,6 +740,7 @@ fn execute_push_job<W: Write>(
     item_ids: Vec<String>,
     unchecked_overrides: HashMap<String, Vec<String>>,
     restore_mode: Option<String>,
+    redacted_item_ids: Vec<String>,
     cfg: &ReaderConfig,
     writer: &Mutex<W>,
     shutdown: &AtomicBool,
@@ -721,10 +759,14 @@ fn execute_push_job<W: Write>(
             return;
         }
     };
+    let redact_set: HashSet<String> = redacted_item_ids.into_iter().collect();
     match prepare_export_bytes_with_shutdown(
         &path,
         &item_ids,
         &unchecked_overrides,
+        &redact_set,
+        false,
+        false,
         cfg.max_archive_mb.max(500),
         Some(shutdown),
     ) {
@@ -803,6 +845,7 @@ fn handle_gui_message<W: Write, FLoadConfig>(
             item_ids,
             unchecked_overrides,
             restore_mode,
+            redacted_item_ids,
         } => {
             let cfg = load_config();
             if let Err(err) = submitter.submit_push(
@@ -811,6 +854,7 @@ fn handle_gui_message<W: Write, FLoadConfig>(
                 item_ids,
                 unchecked_overrides,
                 restore_mode,
+                redacted_item_ids,
                 cfg,
             ) {
                 if !shutdown.load(Ordering::Acquire)
@@ -853,10 +897,14 @@ fn execute_export_request<W: Write>(
         .or_else(|| req.item_id.map(|id| vec![id]))
         .unwrap_or_default();
     let overrides = req.unchecked_overrides.unwrap_or_default();
+    let empty_redact_set = HashSet::new();
     match prepare_export_bytes_with_shutdown(
         &db_path,
         &item_ids,
         &overrides,
+        &empty_redact_set,
+        req.redact_secrets,
+        req.allow_excluded_plain_text,
         cfg.max_archive_mb.max(500),
         shutdown,
     ) {
@@ -1699,7 +1747,14 @@ mod tests {
         };
 
         let calls_before = encode_archive_parts_call_count();
-        let payload = prepare_export_bytes(&db_path, &[item_id], &HashMap::new(), 500)
+        let payload = prepare_export_bytes(
+            &db_path,
+            &[item_id],
+            &HashMap::new(),
+            &HashSet::new(),
+            false,
+            500,
+        )
             .expect("prepare export bytes");
         let calls_after = encode_archive_parts_call_count();
 
@@ -2928,6 +2983,8 @@ mod tests {
                     mime: "text/typescript".to_string(),
                     language: "typescript".to_string(),
                     estimated_tokens: 256,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
                 })
                 .collect();
             let manifest_item = db
@@ -2982,6 +3039,97 @@ mod tests {
         assert!(resp2["error"].as_str().unwrap_or("").contains("上限"));
         let wire2 = serde_json::to_vec(&resp2).expect("serialize resp2");
         assert!(wire2.len() < MAX_OUTBOUND_FRAME_BYTES);
+    }
+
+    #[test]
+    fn prepare_export_bytes_and_native_host_redact_secrets_on_demand() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("relay.db");
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let original_text = format!("AWS_ACCESS_KEY_ID={aws_key}\n");
+
+        let item_id = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let mut ra = relay_core::protocol::ArchiveReassembler::default();
+            let settings = db.load_settings();
+            let item = match relay_core::ingest::ingest_text(
+                &mut db,
+                &mut ra,
+                original_text.clone(),
+                &settings,
+            )
+            .expect("ingest secret text")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored text item"),
+            };
+            db.prepare_clean_close();
+            item.id
+        };
+
+        // 1) Direct prepare_export_bytes with redact_item_ids produces redacted bytes
+        {
+            let mut redact_ids = std::collections::HashSet::new();
+            redact_ids.insert(item_id.clone());
+            let payload = prepare_export_bytes(
+                &db_path,
+                &[item_id.clone()],
+                &HashMap::new(),
+                &redact_ids,
+                false,
+                16,
+            )
+            .expect("prepare_export_bytes redacted");
+            assert!(payload.is_plain_text);
+            let exported = String::from_utf8(payload.raw_bytes).expect("utf8");
+            assert!(exported.contains("[REDACTED:AWS_ACCESS_KEY]"));
+            assert!(!exported.contains(&aws_key));
+        }
+
+        // 2) Native host exportItems with redactSecrets=true streams redacted chunks while DB stays lossless
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let sink = Mutex::new(Vec::<u8>::new());
+        let req: HostRequest = serde_json::from_value(json!({
+            "id": "export-redacted",
+            "method": "exportItems",
+            "itemIds": [item_id.clone()],
+            "redactSecrets": true,
+        }))
+        .expect("parse exportItems request");
+        let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+        assert_eq!(resp["ok"], true, "resp={resp}");
+
+        let framed = sink.lock().unwrap().clone();
+        let mut offset = 0usize;
+        let mut reassembled = Vec::<u8>::new();
+        while offset + 4 <= framed.len() {
+            let len = u32::from_le_bytes([
+                framed[offset],
+                framed[offset + 1],
+                framed[offset + 2],
+                framed[offset + 3],
+            ]) as usize;
+            offset += 4;
+            let msg: serde_json::Value =
+                serde_json::from_slice(&framed[offset..offset + len]).expect("chunk json");
+            offset += len;
+            if msg["event"] == "exportChunk" {
+                let b64 = msg["dataBase64"].as_str().expect("dataBase64");
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64)
+                    .expect("decode b64");
+                reassembled.extend_from_slice(&bytes);
+            }
+        }
+        let streamed_text = String::from_utf8(reassembled).expect("streamed utf8");
+        assert!(streamed_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(!streamed_text.contains(&aws_key));
+
+        // Verify relay.db still holds the unmodified original plaintext
+        let db = RelayDb::open_read_only(&db_path).expect("open ro verify");
+        let stored_raw = db.get_item_bytes(&item_id).expect("stored bytes");
+        assert_eq!(String::from_utf8(stored_raw).unwrap(), original_text);
     }
 
     #[test]
@@ -3085,6 +3233,8 @@ mod tests {
                     is_binary: false,
                     is_media: false,
                     is_sensitive: false,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
                     mime: "text/typescript".to_string(),
                     language: "typescript".to_string(),
                     estimated_tokens: 256,
@@ -3169,6 +3319,8 @@ mod tests {
                 item_id: None,
                 item_ids: None,
                 unchecked_overrides: None,
+                redact_secrets: false,
+                allow_excluded_plain_text: false,
                 restore_mode: None,
                 transfer_id: None,
                 ok: None,
@@ -3190,6 +3342,8 @@ mod tests {
                 item_id: None,
                 item_ids: None,
                 unchecked_overrides: None,
+                redact_secrets: false,
+                allow_excluded_plain_text: false,
                 restore_mode: None,
                 transfer_id: None,
                 ok: None,
@@ -3279,6 +3433,8 @@ mod tests {
             item_id: None,
             item_ids: None,
             unchecked_overrides: None,
+            redact_secrets: false,
+            allow_excluded_plain_text: false,
             restore_mode: None,
             transfer_id: None,
             ok: None,
@@ -3383,6 +3539,7 @@ mod tests {
                 item_ids: vec![item_id.clone()],
                 unchecked_overrides: HashMap::new(),
                 restore_mode: Some("zip".to_string()),
+                redacted_item_ids: Vec::new(),
             },
             writer.as_ref(),
             &submitter,
@@ -3405,6 +3562,7 @@ mod tests {
                 item_ids: vec![item_id.clone()],
                 unchecked_overrides: HashMap::new(),
                 restore_mode: Some("zip".to_string()),
+                redacted_item_ids: Vec::new(),
             },
             writer.as_ref(),
             &submitter,
@@ -3420,6 +3578,7 @@ mod tests {
                 item_ids: vec![item_id],
                 unchecked_overrides: HashMap::new(),
                 restore_mode: Some("zip".to_string()),
+                redacted_item_ids: Vec::new(),
             },
             writer.as_ref(),
             &submitter,
@@ -3634,6 +3793,9 @@ mod tests {
             &db_path,
             &[id1.clone(), id2.clone()],
             &HashMap::new(),
+            &HashSet::new(),
+            false,
+            false,
             500,
             Some(&cancelled),
         )
@@ -3765,5 +3927,93 @@ mod tests {
         assert_eq!(frames[0].1["event"], "pushError");
         assert_eq!(frames[0].1["transferId"], "push-huge");
         assert!(frames[0].1["error"].as_str().unwrap_or("").contains("过大"));
+    }
+
+    #[test]
+    fn export_item_honors_redact_secrets_and_allow_excluded_plain_text_contract() {
+        use relay_core::ingest::{ingest_text, TextIngestOutcome};
+        use relay_core::protocol::ArchiveReassembler;
+        use relay_core::storage::RelaySettings;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("native_host_plain_text_redaction.db");
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let item_id = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let mut ra = ArchiveReassembler::default();
+            let settings = RelaySettings::default();
+            let item = match ingest_text(
+                &mut db,
+                &mut ra,
+                format!("AWS_ACCESS_KEY_ID={aws_key}\n"),
+                &settings,
+            )
+            .unwrap()
+            {
+                TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored text item"),
+            };
+            db.prepare_clean_close();
+            item.id
+        };
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+
+        let make_export = |id: &str, redact: bool, allow_excluded: bool| HostRequest {
+            id: Some(id.to_string()),
+            method: "exportItems".to_string(),
+            query: None,
+            kind: None,
+            offset: None,
+            limit: None,
+            item_id: None,
+            item_ids: Some(vec![item_id.clone()]),
+            unchecked_overrides: None,
+            redact_secrets: redact,
+            allow_excluded_plain_text: allow_excluded,
+            restore_mode: None,
+            transfer_id: None,
+            ok: None,
+            summary: None,
+        };
+
+        let decode_chunks = |sink: Mutex<Vec<u8>>| -> String {
+            let frames = decode_all_frames(&sink.into_inner().unwrap());
+            let mut out = Vec::new();
+            for (_, v) in frames {
+                if v["event"] == "exportChunk" {
+                    let b64 = v["dataBase64"].as_str().expect("dataBase64");
+                    out.extend_from_slice(
+                        &base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .expect("decode chunk"),
+                    );
+                }
+            }
+            String::from_utf8(out).expect("utf8")
+        };
+
+        // 1. Default direct export blocks excluded secret plain text
+        let sink1 = Mutex::new(Vec::<u8>::new());
+        let blocked = handle_request_with_config(make_export("e1", false, false), &cfg, &sink1, |_| {});
+        assert_eq!(blocked["ok"], false);
+
+        // 2. Workbench load (allowExcludedPlainText = true) succeeds with raw text so user can inspect/redact
+        let sink2 = Mutex::new(Vec::<u8>::new());
+        let workbench = handle_request_with_config(make_export("e2", false, true), &cfg, &sink2, |_| {});
+        assert_eq!(workbench["ok"], true);
+        let raw_decoded = decode_chunks(sink2);
+        assert!(raw_decoded.contains(&aws_key));
+
+        // 3. Redacted export (redactSecrets = true) succeeds and replaces secret with placeholder
+        let sink3 = Mutex::new(Vec::<u8>::new());
+        let redacted = handle_request_with_config(make_export("e3", true, false), &cfg, &sink3, |_| {});
+        assert_eq!(redacted["ok"], true);
+        let red_decoded = decode_chunks(sink3);
+        assert!(red_decoded.contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(!red_decoded.contains(&aws_key));
     }
 }

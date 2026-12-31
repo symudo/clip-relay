@@ -5,8 +5,10 @@ use crate::protocol::{
     extract_zip_entry, extract_zip_entry_limited, filter_zip_raw_copy,
     filter_zip_raw_copy_with_cancel, format_bytes, infer_language, infer_mime, inspect_zip_bytes,
     is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
-    probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler, IndexedZipArchive, ZipBuildEntry,
+    probe_archive_envelope, redact_zip_streaming_with_cancel, ArchiveEntryMeta, ArchiveReassembler,
+    IndexedZipArchive, ZipBuildEntry,
 };
+use crate::secret_scanner::{redact_secrets_in_text, scan_text_for_secrets};
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
 use chrono::Local;
 use ignore::WalkBuilder;
@@ -434,6 +436,8 @@ pub fn prepare_paths_ingest_with_overrides(
                     mime: mime.clone(),
                     language: "plaintext".to_string(),
                     estimated_tokens: 0,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
                 };
                 return Ok((
                     NewItemInput {
@@ -499,6 +503,8 @@ pub fn prepare_paths_ingest_with_overrides(
                 mime: mime.clone(),
                 language: "plaintext".to_string(),
                 estimated_tokens: 0,
+                secret_match_count: 0,
+                secret_rules: Vec::new(),
             };
             return Ok((
                 NewItemInput {
@@ -661,13 +667,19 @@ pub fn prepare_text_ingest(
 
     // 3. Plain text / logs / JSON / Markdown
     let estimated_tokens = estimate_tokens(&raw_text);
-    let first_line = raw_text
+    let secret_scan = scan_text_for_secrets(&raw_text);
+    let safe_meta_source = if secret_scan.match_count > 0 {
+        redact_secrets_in_text(&raw_text).redacted_text
+    } else {
+        raw_text.clone()
+    };
+    let first_line = safe_meta_source
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("文本片段");
     let title: String = first_line.chars().take(48).collect();
-    let preview: String = raw_text
+    let preview: String = safe_meta_source
         .lines()
         .take(3)
         .collect::<Vec<_>>()
@@ -676,6 +688,28 @@ pub fn prepare_text_ingest(
         .take(140)
         .collect();
     let raw_bytes = raw_text.into_bytes();
+    let (manifest, unchecked_paths) = if secret_scan.match_count > 0 {
+        let entry = ArchiveEntryMeta {
+            path: title.clone(),
+            size: raw_bytes.len(),
+            is_binary: false,
+            is_media: false,
+            is_sensitive: true,
+            mime: "text/plain".to_string(),
+            language: "plaintext".to_string(),
+            estimated_tokens,
+            secret_match_count: secret_scan.match_count,
+            secret_rules: secret_scan.rules,
+        };
+        let unchecked = if settings.exclude_sensitive_by_default {
+            vec![title.clone()]
+        } else {
+            Vec::new()
+        };
+        (vec![entry], unchecked)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(PreparedTextIngest::Ready(NewItemInput {
         kind: ItemKind::Text,
         title,
@@ -686,8 +720,8 @@ pub fn prepare_text_ingest(
         estimated_tokens,
         preview_text: preview,
         thumb_png: None,
-        manifest: Vec::new(),
-        unchecked_paths: Vec::new(),
+        manifest,
+        unchecked_paths,
     }))
 }
 
@@ -740,6 +774,8 @@ pub fn prepare_clipboard_image_ingest(
         mime: "image/png".to_string(),
         language: "plaintext".to_string(),
         estimated_tokens: 0,
+        secret_match_count: 0,
+        secret_rules: Vec::new(),
     };
     Ok(NewItemInput {
         kind: ItemKind::Image,
@@ -823,6 +859,202 @@ pub struct LoadedRelayItem {
     pub raw_bytes: Vec<u8>,
 }
 
+/// Return the paths in `unchecked_paths` that were excluded only because of content secrets
+/// (and are not path-sensitive), so callers can selectively re-check them on one-click redaction
+/// without disturbing any user-manually-unchecked normal files.
+pub fn collect_redaction_auto_recheck_paths(
+    kind: ItemKind,
+    manifest: &[ArchiveEntryMeta],
+    unchecked_paths: &[String],
+) -> Vec<String> {
+    if unchecked_paths.is_empty() {
+        return Vec::new();
+    }
+    let unchecked_set: HashSet<&str> = unchecked_paths.iter().map(String::as_str).collect();
+    match kind {
+        ItemKind::Text => {
+            if manifest.is_empty() {
+                unchecked_paths.to_vec()
+            } else {
+                manifest
+                    .iter()
+                    .filter(|m| m.secret_match_count > 0 && unchecked_set.contains(m.path.as_str()))
+                    .map(|m| m.path.clone())
+                    .collect()
+            }
+        }
+        ItemKind::Archive | ItemKind::Code => manifest
+            .iter()
+            .filter(|m| {
+                m.secret_match_count > 0
+                    && !is_sensitive_path(&m.path)
+                    && unchecked_set.contains(m.path.as_str())
+            })
+            .map(|m| m.path.clone())
+            .collect(),
+        ItemKind::Image | ItemKind::File => Vec::new(),
+    }
+}
+
+/// Update an item's in-memory manifest to reflect export-time redaction
+/// without decompressing/re-compressing the underlying ZIP archive or clobbering user manual unchecks.
+pub fn apply_redacted_manifest_view(kind: ItemKind, manifest: &mut [ArchiveEntryMeta]) {
+    match kind {
+        ItemKind::Text => {
+            for entry in manifest.iter_mut() {
+                entry.secret_match_count = 0;
+                entry.secret_rules.clear();
+                entry.is_sensitive = false;
+            }
+        }
+        ItemKind::Archive | ItemKind::Code => {
+            for entry in manifest.iter_mut() {
+                if entry.secret_match_count > 0 {
+                    entry.secret_match_count = 0;
+                    entry.secret_rules.clear();
+                    entry.is_sensitive = is_sensitive_path(&entry.path);
+                }
+            }
+        }
+        ItemKind::Image | ItemKind::File => {}
+    }
+}
+
+pub fn is_plain_text_excluded(meta: &RelayItemMeta) -> bool {
+    if meta.kind != ItemKind::Text || meta.unchecked_paths.is_empty() {
+        return false;
+    }
+    if meta.manifest.is_empty() {
+        return true;
+    }
+    let unchecked: HashSet<&str> = meta.unchecked_paths.iter().map(String::as_str).collect();
+    meta.manifest
+        .iter()
+        .all(|m| unchecked.contains(m.path.as_str()))
+}
+
+/// Produce an in-memory redacted copy of a loaded relay item (without modifying any files on disk).
+/// Uses single-pass streaming ZIP rewriting (`raw_copy_file_rename` for non-secret entries) so
+/// large archives (>128 MiB uncompressed) never hit the extraction ceiling or spike memory.
+/// Preserves `item.meta.unchecked_paths` (never overrides user manual unchecks).
+pub fn redact_loaded_item(item: &LoadedRelayItem) -> Result<(LoadedRelayItem, usize), String> {
+    redact_loaded_item_with_options(item, false, None)
+}
+
+/// Cancellable variant of [`redact_loaded_item`] with explicit control over whether content-secret
+/// entries currently in `unchecked_paths` should be auto-rechecked (used for one-shot Native Host
+/// `exportItems { redactSecrets: true }` without GUI overrides; GUI paths pass `false`).
+pub fn redact_loaded_item_with_options(
+    item: &LoadedRelayItem,
+    recheck_content_secret_entries: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(LoadedRelayItem, usize), String> {
+    match item.meta.kind {
+        ItemKind::Text => {
+            let text = String::from_utf8_lossy(&item.raw_bytes);
+            let res = redact_secrets_in_text(&text);
+            let mut next_meta = item.meta.clone();
+            let redacted_bytes = res.redacted_text.into_bytes();
+            next_meta.raw_size = redacted_bytes.len();
+            next_meta.estimated_tokens =
+                estimate_tokens(std::str::from_utf8(&redacted_bytes).unwrap_or_default());
+            for entry in &mut next_meta.manifest {
+                entry.size = redacted_bytes.len();
+                entry.estimated_tokens = next_meta.estimated_tokens;
+                entry.secret_match_count = 0;
+                entry.secret_rules.clear();
+                entry.is_sensitive = false;
+            }
+            if recheck_content_secret_entries {
+                next_meta.unchecked_paths.clear();
+            }
+            Ok((
+                LoadedRelayItem {
+                    meta: next_meta,
+                    raw_bytes: redacted_bytes,
+                },
+                res.match_count,
+            ))
+        }
+        ItemKind::Archive | ItemKind::Code => {
+            let mut effective_unchecked: Vec<String> = item.meta.unchecked_paths.clone();
+            if recheck_content_secret_entries {
+                let to_recheck: HashSet<String> = collect_redaction_auto_recheck_paths(
+                    item.meta.kind,
+                    &item.meta.manifest,
+                    &effective_unchecked,
+                )
+                .into_iter()
+                .collect();
+                if !to_recheck.is_empty() {
+                    effective_unchecked.retain(|p| !to_recheck.contains(p));
+                }
+            }
+
+            let skip_paths: HashSet<&str> =
+                effective_unchecked.iter().map(String::as_str).collect();
+            let secret_paths: HashSet<&str> = item
+                .meta
+                .manifest
+                .iter()
+                .filter(|m| {
+                    m.secret_match_count > 0
+                        && !m.is_binary
+                        && !skip_paths.contains(m.path.as_str())
+                })
+                .map(|m| m.path.as_str())
+                .collect();
+
+            let (new_zip, updated_stats, total_redacted) = redact_zip_streaming_with_cancel(
+                &item.raw_bytes,
+                &secret_paths,
+                &skip_paths,
+                cancel,
+            )?;
+
+            let mut next_meta = item.meta.clone();
+            next_meta.raw_size = new_zip.len();
+            // Since unchecked entries were already stripped in this single streaming pass,
+            // keep only surviving manifest entries and clear unchecked_paths so downstream
+            // export/save avoids a second ZIP copy pass.
+            let mut next_manifest: Vec<ArchiveEntryMeta> = Vec::with_capacity(item.meta.manifest.len());
+            for mut entry in item.meta.manifest.clone() {
+                if skip_paths.contains(entry.path.as_str()) {
+                    continue;
+                }
+                if let Some(&(new_size, new_tokens, _)) = updated_stats.get(&entry.path) {
+                    entry.size = new_size;
+                    entry.estimated_tokens = new_tokens;
+                    entry.secret_match_count = 0;
+                    entry.secret_rules.clear();
+                    entry.is_sensitive = is_sensitive_path(&entry.path);
+                }
+                next_manifest.push(entry);
+            }
+            next_meta.file_count = next_manifest.len();
+            next_meta.media_count = next_manifest.iter().filter(|m| m.is_media).count();
+            next_meta.estimated_tokens = sum_manifest_tokens(&next_manifest);
+            next_meta.manifest = next_manifest;
+            next_meta.unchecked_paths.clear();
+
+            Ok((
+                LoadedRelayItem {
+                    meta: next_meta,
+                    raw_bytes: new_zip,
+                },
+                total_redacted,
+            ))
+        }
+        ItemKind::Image | ItemKind::File => Ok((
+            LoadedRelayItem {
+                meta: item.meta.clone(),
+                raw_bytes: item.raw_bytes.clone(),
+            },
+            0,
+        )),
+    }
+}
+
 /// Build the raw outbound payload (UTF-8 text bytes for single plain text, or raw ZIP bytes)
 /// from already-loaded item metadata and raw bytes without Base64/CR-ARCHIVE-V1 envelope encoding.
 /// Runs completely off the database lock.
@@ -851,6 +1083,11 @@ pub fn build_raw_export_from_loaded_with_cancel(
     // Fast path: single plain text item
     if items.len() == 1 && items[0].meta.kind == ItemKind::Text {
         let single = items.remove(0);
+        if is_plain_text_excluded(&single.meta) {
+            return Err(
+                "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再导出".to_string(),
+            );
+        }
         let text = String::from_utf8_lossy(&single.raw_bytes).into_owned();
         return Ok(RawExportPayload {
             archive_name: single.meta.title,
@@ -940,6 +1177,12 @@ pub fn build_raw_export_from_loaded_with_cancel(
                 });
             }
             ItemKind::Text => {
+                if is_plain_text_excluded(&item) {
+                    return Err(format!(
+                        "纯文本「{}」包含敏感密钥且已被默认排除，请先点击「一键脱敏」或取消勾选该条目后再导出",
+                        item.title
+                    ));
+                }
                 let base_name = format!(
                     "notes/{}.txt",
                     sanitize_simple_name(&item.title, "note")
@@ -1101,6 +1344,11 @@ pub fn save_item_bytes_to_disk(
     raw_bytes: Vec<u8>,
     target: &Path,
 ) -> Result<usize, String> {
+    if is_plain_text_excluded(item) {
+        return Err(
+            "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再保存".to_string(),
+        );
+    }
     let bytes = if matches!(item.kind, ItemKind::Archive | ItemKind::Code)
         && !item.unchecked_paths.is_empty()
     {

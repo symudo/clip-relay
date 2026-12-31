@@ -1,3 +1,4 @@
+use crate::secret_scanner::{redact_secrets_in_text, scan_bytes_for_secrets, MAX_SECRET_SCAN_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,10 @@ pub struct ArchiveEntryMeta {
     pub language: String,
     #[serde(default)]
     pub estimated_tokens: usize,
+    #[serde(default)]
+    pub secret_match_count: usize,
+    #[serde(default)]
+    pub secret_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -553,20 +558,26 @@ pub fn build_zip_from_entries_with_cancel(
                     m
                 }
             };
-            let estimated_tokens = if is_binary || is_media {
-                0
+            let (estimated_tokens, secret_scan) = if is_binary || is_media {
+                (0, Default::default())
             } else {
-                estimate_tokens_from_bytes(&entry.bytes)
+                (
+                    estimate_tokens_from_bytes(&entry.bytes),
+                    scan_bytes_for_secrets(&entry.bytes),
+                )
             };
+            let is_sensitive = is_sensitive_path(&clean) || secret_scan.match_count > 0;
             metas.push(ArchiveEntryMeta {
                 path: clean.clone(),
                 size: entry.bytes.len(),
                 is_binary,
                 is_media,
-                is_sensitive: is_sensitive_path(&clean),
+                is_sensitive,
                 mime: mime.to_string(),
                 language: infer_language(&clean),
                 estimated_tokens,
+                secret_match_count: secret_scan.match_count,
+                secret_rules: secret_scan.rules,
             });
         }
         writer
@@ -609,8 +620,8 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
                 m
             }
         };
-        let estimated_tokens = if is_binary || is_media {
-            0
+        let (estimated_tokens, secret_scan) = if is_binary || is_media {
+            (0, Default::default())
         } else {
             let cap = size.min(DEFAULT_MAX_EXTRACT_BYTES).min(1024 * 1024);
             let mut full = Vec::with_capacity(cap.max(n));
@@ -619,17 +630,23 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
             if remaining > 0 {
                 let _ = file.take(remaining).read_to_end(&mut full);
             }
-            estimate_tokens_from_bytes(&full)
+            (
+                estimate_tokens_from_bytes(&full),
+                scan_bytes_for_secrets(&full),
+            )
         };
+        let is_sensitive = is_sensitive_path(&clean) || secret_scan.match_count > 0;
         metas.push(ArchiveEntryMeta {
             path: clean.clone(),
             size,
             is_binary,
             is_media,
-            is_sensitive: is_sensitive_path(&clean),
+            is_sensitive,
             mime: mime.to_string(),
             language: infer_language(&clean),
             estimated_tokens,
+            secret_match_count: secret_scan.match_count,
+            secret_rules: secret_scan.rules,
         });
     }
     Ok(metas)
@@ -1307,6 +1324,120 @@ pub fn filter_zip_raw_copy_with_cancel(
         return Err("当前没有勾选任何可导出的文件".to_string());
     }
     Ok((buf.into_inner(), kept_files, kept_media))
+}
+
+/// Single-pass streaming ZIP redaction and optional unchecked-entry filtering:
+/// - Entries in `skip_paths` are omitted without decompression.
+/// - Entries NOT in `secret_paths` (large binaries, media, clean source files) are raw-copied
+///   via `writer.raw_copy_file_rename` (zero decompression, zero recompression, never trips the
+///   128 MiB `DEFAULT_MAX_EXTRACT_BYTES` guard).
+/// - Only entries in `secret_paths` are decompressed (bounded by `MAX_SECRET_SCAN_BYTES`),
+///   redacted with `redact_secrets_in_text`, and written back.
+///
+/// Returns `(rewritten_zip_bytes, redacted_entry_stats, total_redacted_matches)` where
+/// `redacted_entry_stats` maps `clean_path -> (new_size, new_estimated_tokens, match_count)`.
+pub type RedactedZipEntryStats = HashMap<String, (usize, usize, usize)>;
+
+pub fn redact_zip_streaming_with_cancel(
+    zip_bytes: &[u8],
+    secret_paths: &HashSet<&str>,
+    skip_paths: &HashSet<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<u8>, RedactedZipEntryStats, usize), String> {
+    if is_cancelled(cancel) {
+        return Err("export cancelled".to_string());
+    }
+    if secret_paths.is_empty() && skip_paths.is_empty() {
+        return Ok((zip_bytes.to_vec(), HashMap::new(), 0));
+    }
+
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
+    let mut buf = Cursor::new(Vec::with_capacity(zip_bytes.len().min(4 * 1024 * 1024)));
+    let mut updated: HashMap<String, (usize, usize, usize)> = HashMap::new();
+    let mut total_redacted = 0usize;
+    let mut kept_files = 0usize;
+
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        for i in 0..archive.len() {
+            if is_cancelled(cancel) {
+                return Err("export cancelled".to_string());
+            }
+            let (clean, data) = {
+                let file = archive
+                    .by_index(i)
+                    .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+                if file.is_dir() {
+                    continue;
+                }
+                let clean = normalize_rel_path(file.name());
+                if clean.is_empty()
+                    || !seen.insert(clean.clone())
+                    || skip_paths.contains(clean.as_str())
+                {
+                    continue;
+                }
+                if !secret_paths.contains(clean.as_str()) {
+                    writer
+                        .raw_copy_file_rename(file, &clean)
+                        .map_err(|e| format!("zip raw_copy failed for {clean}: {e}"))?;
+                    kept_files += 1;
+                    continue;
+                }
+                let mut data = Vec::new();
+                let limit = (MAX_SECRET_SCAN_BYTES as u64).saturating_add(1);
+                file.take(limit)
+                    .read_to_end(&mut data)
+                    .map_err(|e| format!("read {clean}: {e}"))?;
+                (clean, data)
+            };
+
+            if data.len() <= MAX_SECRET_SCAN_BYTES && !detect_binary(&clean, &data) {
+                let text = String::from_utf8_lossy(&data);
+                let res = redact_secrets_in_text(&text);
+                if res.match_count > 0 {
+                    let redacted_bytes = res.redacted_text.into_bytes();
+                    let new_tokens = estimate_tokens(
+                        std::str::from_utf8(&redacted_bytes).unwrap_or_default(),
+                    );
+                    let method = if redacted_bytes.len() < 64 {
+                        CompressionMethod::Stored
+                    } else {
+                        CompressionMethod::Deflated
+                    };
+                    let options = SimpleFileOptions::default().compression_method(method);
+                    writer
+                        .start_file(&clean, options)
+                        .map_err(|e| format!("zip start_file failed for {clean}: {e}"))?;
+                    writer
+                        .write_all(&redacted_bytes)
+                        .map_err(|e| format!("zip write failed for {clean}: {e}"))?;
+                    updated.insert(clean, (redacted_bytes.len(), new_tokens, res.match_count));
+                    total_redacted += res.match_count;
+                    kept_files += 1;
+                    continue;
+                }
+            }
+            // Fallback: entry exceeded scan cap, turned out binary, or had 0 matches -> raw copy losslessly
+            let file = archive
+                .by_index(i)
+                .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+            writer
+                .raw_copy_file_rename(file, &clean)
+                .map_err(|e| format!("zip raw_copy failed for {clean}: {e}"))?;
+            kept_files += 1;
+        }
+        writer
+            .finish()
+            .map_err(|e| format!("zip finish failed: {e}"))?;
+    }
+
+    if kept_files == 0 {
+        return Err("当前没有勾选任何可导出的文件".to_string());
+    }
+    Ok((buf.into_inner(), updated, total_redacted))
 }
 
 thread_local! {

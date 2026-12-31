@@ -128,6 +128,7 @@ export type BgRequest =
       itemIds: string[]
       intent: 'inject' | 'workbench'
       restoreMode?: RestoreMode
+      redactSecrets?: boolean
       tabId?: number
     }
   | { type: 'bg:getExtensionId' }
