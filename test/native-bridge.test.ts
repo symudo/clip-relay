@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   NATIVE_HOST_NAME,
+  NATIVE_LIST_PAGE_LIMIT,
   NativeChunkAssembler,
   type NativeExportHeader,
   type NativePortLike,
@@ -615,5 +616,174 @@ describe('Native Messaging reader bridge', () => {
       await assert.rejects(() => exportPromise, /Native host has exited/)
       assert.deepEqual(getBridgeExportCounts(bridge2), { transfers: 0, activeExports: 0 })
     })
+  })
+
+  function makeSummary(id: string, title = `Item ${id}`) {
+    return {
+      id,
+      kind: 'text' as const,
+      title,
+      mime: 'text/plain',
+      raw_size: 128,
+      file_count: 1,
+      media_count: 0,
+      estimated_tokens: 32,
+      pinned: false,
+      created_at: 1000,
+      updated_at: 2000,
+      preview_text: `preview-${id}`,
+      blob_sha256: 'a'.repeat(64)
+    }
+  }
+
+  it('paginates listItems and searchItems sequentially and deduplicates overlapping IDs across pages', async () => {
+    const mock = createMockPort()
+    const stats = {
+      total_items: 2500,
+      pinned_items: 3,
+      total_raw_bytes: 1_000_000,
+      total_stored_bytes: 500_000
+    }
+
+    // Intercept postMessage to reply asynchronously with paginated responses
+    const origPost = mock.port.postMessage
+    mock.port.postMessage = (msg: any) => {
+      origPost(msg)
+      queueMicrotask(() => {
+        if (msg.method === 'listItems') {
+          if (msg.offset === 0) {
+            mock.emitMessage({
+              id: msg.id,
+              type: 'response',
+              ok: true,
+              dbPath: 'C:\\relay.db',
+              items: [makeSummary('a'), makeSummary('b'), makeSummary('c')],
+              stats,
+              totalMatched: 5,
+              hasMore: true,
+              nextOffset: 3
+            })
+          } else if (msg.offset === 3) {
+            // Simulate concurrent write shifting 'c' into page 2
+            mock.emitMessage({
+              id: msg.id,
+              type: 'response',
+              ok: true,
+              dbPath: 'C:\\relay.db',
+              items: [makeSummary('c'), makeSummary('d'), makeSummary('e')],
+              stats,
+              totalMatched: 6,
+              hasMore: false,
+              nextOffset: 6
+            })
+          }
+        } else if (msg.method === 'searchItems') {
+          if (msg.offset === 0) {
+            mock.emitMessage({
+              id: msg.id,
+              type: 'response',
+              ok: true,
+              dbPath: 'C:\\relay.db',
+              items: [makeSummary('s1'), makeSummary('s2')],
+              stats,
+              totalMatched: 3,
+              hasMore: true,
+              nextOffset: 2
+            })
+          } else if (msg.offset === 2) {
+            mock.emitMessage({
+              id: msg.id,
+              type: 'response',
+              ok: true,
+              dbPath: 'C:\\relay.db',
+              items: [makeSummary('s3')],
+              stats,
+              totalMatched: 3,
+              hasMore: false,
+              nextOffset: 3
+            })
+          }
+        }
+      })
+    }
+
+    const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+    const listed = await bridge.listOrSearchItems('all', '')
+    assert.equal(listed.dbPath, 'C:\\relay.db')
+    assert.deepEqual(listed.stats, stats)
+    assert.deepEqual(
+      listed.items.map((it) => it.id),
+      ['a', 'b', 'c', 'd', 'e']
+    )
+    assert.equal(mock.posted.length, 2)
+    assert.equal(mock.posted[0].method, 'listItems')
+    assert.equal(mock.posted[0].offset, 0)
+    assert.equal(mock.posted[0].limit, NATIVE_LIST_PAGE_LIMIT)
+    assert.equal(mock.posted[1].offset, 3)
+    assert.equal(mock.posted[1].limit, NATIVE_LIST_PAGE_LIMIT)
+
+    const searched = await bridge.listOrSearchItems('text', '  needle  ')
+    assert.deepEqual(
+      searched.items.map((it) => it.id),
+      ['s1', 's2', 's3']
+    )
+    assert.equal(mock.posted.length, 4)
+    assert.equal(mock.posted[2].method, 'searchItems')
+    assert.equal(mock.posted[2].query, 'needle')
+    assert.equal(mock.posted[2].offset, 0)
+    assert.equal(mock.posted[3].offset, 2)
+  })
+
+  it('treats omitted hasMore as a single complete page for legacy hosts and guards non-advancing cursors', async () => {
+    const mock = createMockPort()
+    const origPost = mock.port.postMessage
+    let callCount = 0
+    mock.port.postMessage = (msg: any) => {
+      origPost(msg)
+      callCount += 1
+      const currentCall = callCount
+      queueMicrotask(() => {
+        if (currentCall === 1) {
+          // Legacy host: omits hasMore and nextOffset
+          mock.emitMessage({
+            id: msg.id,
+            type: 'response',
+            ok: true,
+            dbPath: 'C:\\legacy.db',
+            items: [makeSummary('legacy-1'), makeSummary('legacy-2')],
+            stats: { total_items: 2, pinned_items: 0, total_raw_bytes: 256, total_stored_bytes: 256 }
+          })
+        } else {
+          // Malformed host: hasMore: true with non-advancing nextOffset
+          mock.emitMessage({
+            id: msg.id,
+            type: 'response',
+            ok: true,
+            dbPath: 'C:\\broken.db',
+            items: [makeSummary('stuck-1')],
+            hasMore: true,
+            nextOffset: 0
+          })
+        }
+      })
+    }
+
+    const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+    const legacy = await bridge.listOrSearchItems('all', '')
+    assert.equal(legacy.dbPath, 'C:\\legacy.db')
+    assert.deepEqual(
+      legacy.items.map((it) => it.id),
+      ['legacy-1', 'legacy-2']
+    )
+    assert.equal(mock.posted.length, 1)
+
+    const stalled = await bridge.listOrSearchItems('all', '')
+    assert.deepEqual(
+      stalled.items.map((it) => it.id),
+      ['stuck-1']
+    )
+    assert.equal(mock.posted.length, 2)
   })
 })

@@ -9,6 +9,7 @@ import { buildZipArchive, type ZipInputEntry } from '../../../protocol/ts/zipBui
 import { detectBinaryBytes, isMediaPath } from '../../../protocol/ts/zipReader'
 import type { ClipItem } from './clipStack'
 import { normalizePathKey } from './formatter'
+import { findOpenDocument } from './vscodeFileUtils'
 
 const deflateRawAsync = promisify(zlib.deflateRaw)
 
@@ -60,12 +61,7 @@ async function readUriBytesDirtyFirst(
   remainingBytes: number,
   overflowMessage: string
 ): Promise<Uint8Array | null> {
-  const targetStr = uri.toString()
-  const targetKey = normalizePathKey(uri.fsPath)
-  const openDoc = vscode.workspace.textDocuments.find(
-    (d) =>
-      d.uri.toString() === targetStr || (d.uri.scheme === uri.scheme && normalizePathKey(d.uri.fsPath) === targetKey)
-  )
+  const openDoc = findOpenDocument(uri)
   // Only read in-memory editor text when unsaved (dirty); saved files read lossless disk bytes
   // so non-UTF-8 encodings, UTF-8 BOM, and original CRLF/LF line endings are never altered.
   if (openDoc?.isDirty) {
@@ -92,6 +88,49 @@ async function readUriBytesDirtyFirst(
   } catch (err) {
     if (err instanceof Error && err.message === overflowMessage) throw err
     return null
+  }
+}
+
+async function finalizeArchiveEnvelope(
+  entries: ZipInputEntry[],
+  mediaCount: number,
+  maxBytes: number,
+  overflowPrefix: string,
+  token?: vscode.CancellationToken
+): Promise<ArchiveExportResult | null> {
+  const zip = await buildZipArchive(entries, {
+    deflateRaw: async (raw) => {
+      if (token?.isCancellationRequested) throw new Error('CANCELLED')
+      const buf = (await deflateRawAsync(raw, { level: 6 })) as Buffer
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    }
+  })
+
+  if (maxBytes > 0 && zip.bytes.byteLength > maxBytes) {
+    throw new Error(
+      `${overflowPrefix} ${formatBytes(zip.bytes.byteLength)} 超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
+    )
+  }
+
+  if (token?.isCancellationRequested) return null
+  const { fileName } = inferArchiveFileName(
+    entries.map((e) => e.relativePath),
+    '.zip'
+  )
+  const { parts } = await encodeArchiveParts(zip.bytes, {
+    name: fileName,
+    files: zip.fileCount,
+    mediaCount,
+    // Keep single-part envelope for IDE -> ClipRelay desktop transfer (ClipRelay handles chunking outbound to browser)
+    partRawBytes: Math.max(zip.bytes.byteLength, 64 * 1024)
+  })
+
+  return {
+    envelopeText: parts[0],
+    archiveName: fileName,
+    fileCount: zip.fileCount,
+    mediaCount,
+    zipBytesLength: zip.bytes.byteLength
   }
 }
 
@@ -130,40 +169,7 @@ export async function exportUrisAsArchiveEnvelope(
     throw new Error('未收集到可打包的文件')
   }
 
-  const zip = await buildZipArchive(entries, {
-    deflateRaw: async (raw) => {
-      if (token?.isCancellationRequested) throw new Error('CANCELLED')
-      const buf = (await deflateRawAsync(raw, { level: 6 })) as Buffer
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-    }
-  })
-
-  if (enforceLimit && zip.bytes.byteLength > maxBytes) {
-    throw new Error(
-      `打包后归档体积 ${formatBytes(zip.bytes.byteLength)} 超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
-    )
-  }
-
-  if (token?.isCancellationRequested) return null
-  const { fileName } = inferArchiveFileName(
-    entries.map((e) => e.relativePath),
-    '.zip'
-  )
-  const { parts } = await encodeArchiveParts(zip.bytes, {
-    name: fileName,
-    files: zip.fileCount,
-    mediaCount,
-    // Keep single-part envelope for IDE -> ClipRelay desktop transfer (ClipRelay handles chunking outbound to browser)
-    partRawBytes: Math.max(zip.bytes.byteLength, 64 * 1024)
-  })
-
-  return {
-    envelopeText: parts[0],
-    archiveName: fileName,
-    fileCount: zip.fileCount,
-    mediaCount,
-    zipBytesLength: zip.bytes.byteLength
-  }
+  return finalizeArchiveEnvelope(entries, mediaCount, maxBytes, '打包后归档体积', token)
 }
 
 export async function exportStackItemsAsArchiveEnvelope(
@@ -225,38 +231,5 @@ export async function exportStackItemsAsArchiveEnvelope(
     throw new Error('暂存栈为空或无可读取文件')
   }
 
-  const zip = await buildZipArchive(entries, {
-    deflateRaw: async (raw) => {
-      if (token?.isCancellationRequested) throw new Error('CANCELLED')
-      const buf = (await deflateRawAsync(raw, { level: 6 })) as Buffer
-      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-    }
-  })
-
-  if (enforceLimit && zip.bytes.byteLength > maxBytes) {
-    throw new Error(
-      `暂存栈打包后体积 ${formatBytes(zip.bytes.byteLength)} 超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
-    )
-  }
-
-  if (token?.isCancellationRequested) return null
-
-  const { fileName } = inferArchiveFileName(
-    entries.map((e) => e.relativePath),
-    '.zip'
-  )
-  const { parts } = await encodeArchiveParts(zip.bytes, {
-    name: fileName,
-    files: zip.fileCount,
-    mediaCount,
-    partRawBytes: Math.max(zip.bytes.byteLength, 64 * 1024)
-  })
-
-  return {
-    envelopeText: parts[0],
-    archiveName: fileName,
-    fileCount: zip.fileCount,
-    mediaCount,
-    zipBytesLength: zip.bytes.byteLength
-  }
+  return finalizeArchiveEnvelope(entries, mediaCount, maxBytes, '暂存栈打包后体积', token)
 }

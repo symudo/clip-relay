@@ -1,9 +1,11 @@
 use crate::protocol::{
-    build_zip_from_entries, detect_binary, encode_archive_parts, estimate_tokens,
-    extract_all_zip_entries_filtered, extract_zip_entry, extract_zip_entry_limited,
-    filter_zip_raw_copy, format_bytes, infer_language, infer_mime, inspect_zip_bytes,
-    is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
-    probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler, ZipBuildEntry,
+    build_zip_from_entries, build_zip_from_entries_with_cancel, detect_binary,
+    encode_archive_parts, estimate_tokens, extract_all_zip_entries_filtered_with_cancel,
+    extract_zip_entry, extract_zip_entry_limited, filter_zip_raw_copy,
+    filter_zip_raw_copy_with_cancel, format_bytes,
+    infer_language, infer_mime, inspect_zip_bytes, is_image_path, is_sensitive_path,
+    normalize_rel_path, parse_blockclip_text, probe_archive_envelope, ArchiveEntryMeta,
+    ArchiveReassembler, ZipBuildEntry,
 };
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
 use chrono::Local;
@@ -13,6 +15,7 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const HARD_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -746,9 +749,23 @@ pub struct LoadedRelayItem {
 /// from already-loaded item metadata and raw bytes without Base64/CR-ARCHIVE-V1 envelope encoding.
 /// Runs completely off the database lock.
 pub fn build_raw_export_from_loaded(
-    mut items: Vec<LoadedRelayItem>,
+    items: Vec<LoadedRelayItem>,
     max_archive_mb: usize,
 ) -> Result<RawExportPayload, String> {
+    build_raw_export_from_loaded_with_cancel(items, max_archive_mb, None)
+}
+
+/// Cancellable variant of [`build_raw_export_from_loaded`] that checks `cancel` before and during
+/// archive filtering, extraction, and ZIP repacking so host shutdown never stalls on large archives.
+pub fn build_raw_export_from_loaded_with_cancel(
+    mut items: Vec<LoadedRelayItem>,
+    max_archive_mb: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<RawExportPayload, String> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err("export cancelled".to_string());
+    }
     if items.is_empty() {
         return Err("请先选中或勾选至少 1 条记录".to_string());
     }
@@ -789,7 +806,7 @@ pub fn build_raw_export_from_loaded(
             .map(String::as_str)
             .collect();
         let (filtered_zip, kept_files, kept_media) =
-            filter_zip_raw_copy(&raw_zip, &unchecked, &single.meta.manifest)?;
+            filter_zip_raw_copy_with_cancel(&raw_zip, &unchecked, &single.meta.manifest, cancel)?;
         return Ok(RawExportPayload {
             archive_name,
             raw_bytes: filtered_zip,
@@ -810,14 +827,21 @@ pub fn build_raw_export_from_loaded(
     let mut used_paths: HashSet<String> = HashSet::new();
 
     for loaded in items {
+        if is_cancelled() {
+            return Err("export cancelled".to_string());
+        }
         let item = loaded.meta;
         let raw = loaded.raw_bytes;
         let unchecked: HashSet<&str> = item.unchecked_paths.iter().map(String::as_str).collect();
 
         match item.kind {
             ItemKind::Archive | ItemKind::Code => {
-                let entries = extract_all_zip_entries_filtered(&raw, &unchecked)?;
+                let entries =
+                    extract_all_zip_entries_filtered_with_cancel(&raw, &unchecked, cancel)?;
                 for ent in entries {
+                    if is_cancelled() {
+                        return Err("export cancelled".to_string());
+                    }
                     let unique = make_unique_path(&ent.relative_path, &mut used_paths);
                     combined.push(ZipBuildEntry {
                         relative_path: unique,
@@ -851,11 +875,14 @@ pub fn build_raw_export_from_loaded(
         }
     }
 
+    if is_cancelled() {
+        return Err("export cancelled".to_string());
+    }
     if combined.is_empty() {
         return Err("当前没有勾选任何可导出的文件".to_string());
     }
 
-    let (zip_bytes, manifest) = build_zip_from_entries(&combined)?;
+    let (zip_bytes, manifest) = build_zip_from_entries_with_cancel(&combined, cancel)?;
     let max_export_bytes = max_archive_mb.max(1) * 1024 * 1024;
     if item_count > 1 && zip_bytes.len() > max_export_bytes {
         return Err(format!(
