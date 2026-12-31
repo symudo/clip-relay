@@ -61,6 +61,7 @@ import {
   type UploadMode
 } from '../shared/settings'
 import { WORKBENCH_CLEAR_UNDO_MS, type WorkbenchArchiveSource, WorkbenchClearUndoState } from '../shared/workbenchUndo'
+import { focusFirstVisible, restoreFocusIfContained } from './focusHandoff'
 import {
   formatLocalLibraryAnnouncement,
   formatLocalLibraryCountLabel,
@@ -181,9 +182,43 @@ function clearRecoveryActions(): void {
   document.getElementById('status-recovery-bar')?.classList.add('hidden')
 }
 
+let undoBarPointerHovered = false
+let undoBarFocusWithin = false
+
+function syncClearUndoPauseState(): void {
+  if (!clearUndoState.get()) return
+  if (undoBarPointerHovered || undoBarFocusWithin) {
+    clearUndoState.pause()
+  } else {
+    clearUndoState.resume()
+  }
+}
+
+function getClearUndoFocusFallbackCandidates(): (HTMLElement | null)[] {
+  return [
+    document.getElementById('btn-clear-workbench'),
+    document.getElementById('btn-select-all'),
+    document.querySelector<HTMLElement>('.tabs .tab.active')
+  ]
+}
+
+function needsFocusHandoff(triggerEl: Element | null): boolean {
+  const active = document.activeElement
+  return active === null || active === document.body || active === triggerEl
+}
+
+function formatClearUndoMessage(clearedCount: number): string {
+  const undoSeconds = Math.max(1, Math.round(WORKBENCH_CLEAR_UNDO_MS / 1000))
+  return `已清空 ${clearedCount} 个文件（${undoSeconds} 秒内可撤销，悬停/聚焦暂停）`
+}
+
 function hideClearUndoBar(): void {
+  undoBarPointerHovered = false
+  undoBarFocusWithin = false
   clearUndoState.discard()
-  document.getElementById('status-undo-bar')?.classList.add('hidden')
+  const bar = document.getElementById('status-undo-bar')
+  restoreFocusIfContained(bar, getClearUndoFocusFallbackCandidates())
+  bar?.classList.add('hidden')
 }
 
 function showClearUndoBar(clearedCount: number): void {
@@ -191,20 +226,27 @@ function showClearUndoBar(clearedCount: number): void {
   bar?.classList.remove('hidden')
   const label = document.getElementById('status-undo-label')
   if (label) {
-    const message = `已清空 ${clearedCount} 个文件（5 秒内可撤销）`
+    const message = formatClearUndoMessage(clearedCount)
     label.textContent = ''
     label.textContent = message
   }
+  undoBarPointerHovered = bar ? bar.matches(':hover') : false
+  undoBarFocusWithin = bar !== null && document.activeElement instanceof Node && bar.contains(document.activeElement)
+  syncClearUndoPauseState()
 }
 
 function clearWorkbenchList(): void {
   if (items.length === 0) return
+  const clearBtn = document.getElementById('btn-clear-workbench')
+  const fileListEl = document.getElementById('file-list')
+  const activeEl = document.activeElement
+  const shouldMoveFocusToUndo = activeEl !== null && (activeEl === clearBtn || Boolean(fileListEl?.contains(activeEl)))
   const snapshot = clearUndoState.capture(
     items,
     uncheckedIds,
     lastArchiveSource,
     () => {
-      document.getElementById('status-undo-bar')?.classList.add('hidden')
+      hideClearUndoBar()
     },
     WORKBENCH_CLEAR_UNDO_MS
   )
@@ -213,13 +255,32 @@ function clearWorkbenchList(): void {
   lastArchiveSource = null
   renderFileList()
   showClearUndoBar(snapshot.clearedCount)
-  setStatus(`已清空 ${snapshot.clearedCount} 个文件（5 秒内可撤销）`)
+  setStatus(formatClearUndoMessage(snapshot.clearedCount))
+  if (shouldMoveFocusToUndo) {
+    focusFirstVisible([
+      document.getElementById('btn-undo-clear'),
+      document.getElementById('btn-select-all'),
+      document.querySelector<HTMLElement>('.tabs .tab.active')
+    ])
+  }
 }
 
 function undoClearWorkbenchList(): void {
+  undoBarPointerHovered = false
+  undoBarFocusWithin = false
+  const bar = document.getElementById('status-undo-bar')
+  const shouldRestoreFocus =
+    bar !== null &&
+    document.activeElement !== null &&
+    (bar === document.activeElement || bar.contains(document.activeElement))
   const snapshot = clearUndoState.take()
-  document.getElementById('status-undo-bar')?.classList.add('hidden')
-  if (!snapshot) return
+  bar?.classList.add('hidden')
+  if (!snapshot) {
+    if (shouldRestoreFocus) {
+      focusFirstVisible(getClearUndoFocusFallbackCandidates())
+    }
+    return
+  }
   items = [...snapshot.items]
   uncheckedIds.clear()
   for (const id of snapshot.uncheckedIds) {
@@ -228,6 +289,9 @@ function undoClearWorkbenchList(): void {
   lastArchiveSource = snapshot.lastArchiveSource
   renderFileList()
   setStatus(`已恢复 ${snapshot.items.length} 个文件`)
+  if (shouldRestoreFocus) {
+    focusFirstVisible(getClearUndoFocusFallbackCandidates())
+  }
 }
 
 const DEFAULT_RECOVERY_LABEL = '注入失败，可重试或下载本地手动上传'
@@ -285,6 +349,7 @@ function renderPlainTextSecretBanner(text: string): void {
     undoBtn?.classList.remove('hidden')
     secretBanner.classList.remove('hidden')
   } else {
+    restoreFocusIfContained(secretBanner, [document.getElementById('bc-paste-input')])
     secretBanner.classList.add('hidden')
   }
 }
@@ -883,6 +948,7 @@ function syncWorkbenchSummary(): void {
     undoRedactBtn?.classList.toggle('hidden', redactedItems.length === 0)
     excludeBtn?.classList.toggle('hidden', sensitiveChecked.length === 0)
   } else {
+    restoreFocusIfContained(banner, [document.getElementById('btn-select-all')])
     banner.classList.add('hidden')
   }
 
@@ -988,10 +1054,21 @@ function renderFileList(): void {
       '<svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'
     rmBtn.addEventListener('click', (ev) => {
       ev.stopPropagation()
+      const removedIndex = items.findIndex((x) => x.id === item.id)
+      const shouldRestoreFocus = document.activeElement === rmBtn
       items = items.filter((x) => x.id !== item.id)
       uncheckedIds.delete(item.id)
       lastArchiveSource = null
       renderFileList()
+      if (shouldRestoreFocus) {
+        const remainingBtns = Array.from(container.querySelectorAll<HTMLButtonElement>('.row-remove-btn'))
+        const targetIndex =
+          remainingBtns.length > 0 ? Math.min(Math.max(removedIndex, 0), remainingBtns.length - 1) : -1
+        focusFirstVisible([
+          targetIndex >= 0 ? remainingBtns[targetIndex] : null,
+          document.getElementById('btn-select-all')
+        ])
+      }
     })
     row.append(mainLabel, rmBtn)
 
@@ -1505,7 +1582,9 @@ function cancelPendingLibrarySearchTimer(): void {
 
 function resetLocalLibraryFilters(): void {
   cancelPendingLibrarySearchTimer()
-  $<HTMLInputElement>('lib-search-input').value = ''
+  const searchInput = $<HTMLInputElement>('lib-search-input')
+  restoreFocusIfContained(document.getElementById('lib-item-list'), [searchInput])
+  searchInput.value = ''
   $<HTMLSelectElement>('lib-kind-select').value = 'all'
   void refreshLocalLibrary('reset', true)
 }
@@ -1694,7 +1773,7 @@ function applyLocalLibrarySnapshot(snapshot: LocalLibraryStateSnapshot): void {
   listEl.classList.toggle('is-loading', snapshot.loading && snapshot.items.length > 0)
 
   const refreshBtn = $<HTMLButtonElement>('btn-lib-refresh')
-  refreshBtn.disabled = snapshot.loading
+  refreshBtn.setAttribute('aria-disabled', snapshot.loading ? 'true' : 'false')
   refreshBtn.setAttribute('aria-busy', snapshot.loading ? 'true' : 'false')
   refreshBtn.classList.toggle('is-busy', snapshot.loading)
   refreshBtn.textContent = snapshot.loading ? '刷新中…' : '刷新'
@@ -1915,6 +1994,25 @@ function bindEvents(): void {
     clearWorkbenchList()
   })
 
+  const undoBar = $('status-undo-bar')
+  undoBar.addEventListener('mouseenter', () => {
+    undoBarPointerHovered = true
+    syncClearUndoPauseState()
+  })
+  undoBar.addEventListener('mouseleave', () => {
+    undoBarPointerHovered = false
+    syncClearUndoPauseState()
+  })
+  undoBar.addEventListener('focusin', () => {
+    undoBarFocusWithin = true
+    syncClearUndoPauseState()
+  })
+  undoBar.addEventListener('focusout', (ev) => {
+    const next = ev.relatedTarget
+    undoBarFocusWithin = next instanceof Node && undoBar.contains(next)
+    syncClearUndoPauseState()
+  })
+
   $('btn-undo-clear').addEventListener('click', () => {
     undoClearWorkbenchList()
   })
@@ -1983,22 +2081,36 @@ function bindEvents(): void {
     $('plain-text-controls').classList.add('hidden')
   })
   $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
-  $('btn-redact-plain-text').addEventListener('click', () => {
+  const redactPlainTextBtn = $('btn-redact-plain-text')
+  redactPlainTextBtn.addEventListener('click', () => {
     const res = redactSecretsInText(pasteInput.value)
     if (res.matchCount === 0) return
+    const shouldRestoreFocus = document.activeElement === redactPlainTextBtn
     if (plainTextBeforeRedaction === null) {
       plainTextBeforeRedaction = pasteInput.value
     }
     pasteInput.value = res.redactedText
     updatePlainTextControls()
     setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，可随时撤销）`)
+    if (shouldRestoreFocus && needsFocusHandoff(redactPlainTextBtn)) {
+      focusFirstVisible([
+        document.getElementById('btn-undo-redact-plain-text'),
+        document.getElementById('btn-redact-plain-text'),
+        pasteInput
+      ])
+    }
   })
-  $('btn-undo-redact-plain-text').addEventListener('click', () => {
+  const undoRedactPlainTextBtn = $('btn-undo-redact-plain-text')
+  undoRedactPlainTextBtn.addEventListener('click', () => {
     if (plainTextBeforeRedaction === null) return
+    const shouldRestoreFocus = document.activeElement === undoRedactPlainTextBtn
     pasteInput.value = plainTextBeforeRedaction
     plainTextBeforeRedaction = null
     updatePlainTextControls()
     setStatus('已撤销纯文本脱敏，恢复原始内容')
+    if (shouldRestoreFocus && needsFocusHandoff(undoRedactPlainTextBtn)) {
+      focusFirstVisible([document.getElementById('btn-redact-plain-text'), pasteInput])
+    }
   })
   $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(false))
   $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(true))
@@ -2014,7 +2126,9 @@ function bindEvents(): void {
     }
     renderFileList()
   })
-  $('btn-redact-sensitive').addEventListener('click', () => {
+  const redactSensitiveBtn = $('btn-redact-sensitive')
+  redactSensitiveBtn.addEventListener('click', () => {
+    const shouldRestoreFocus = document.activeElement === redactSensitiveBtn
     const encoder = new TextEncoder()
     let totalRedacted = 0
     let redactedFiles = 0
@@ -2051,9 +2165,18 @@ function bindEvents(): void {
       lastArchiveSource = null
       renderFileList()
       setStatus(`✅ 已一键脱敏 ${redactedFiles} 个文件中的 ${totalRedacted} 处密钥（仅修改发送副本，可随时撤销）`)
+      if (shouldRestoreFocus && needsFocusHandoff(redactSensitiveBtn)) {
+        focusFirstVisible([
+          document.getElementById('btn-undo-redact-sensitive'),
+          document.getElementById('btn-exclude-sensitive'),
+          document.getElementById('btn-select-all')
+        ])
+      }
     }
   })
-  $('btn-undo-redact-sensitive').addEventListener('click', () => {
+  const undoRedactSensitiveBtn = $('btn-undo-redact-sensitive')
+  undoRedactSensitiveBtn.addEventListener('click', () => {
+    const shouldRestoreFocus = document.activeElement === undoRedactSensitiveBtn
     let restoredFiles = 0
     for (const it of items) {
       const backup = it.originalBeforeRedaction
@@ -2074,13 +2197,29 @@ function bindEvents(): void {
       lastArchiveSource = null
       renderFileList()
       setStatus(`已撤销 ${restoredFiles} 个文件的出站脱敏，恢复原始内容`)
+      if (shouldRestoreFocus && needsFocusHandoff(undoRedactSensitiveBtn)) {
+        focusFirstVisible([
+          document.getElementById('btn-redact-sensitive'),
+          document.getElementById('btn-exclude-sensitive'),
+          document.getElementById('btn-select-all')
+        ])
+      }
     }
   })
-  $('btn-exclude-sensitive').addEventListener('click', () => {
+  const excludeSensitiveBtn = $('btn-exclude-sensitive')
+  excludeSensitiveBtn.addEventListener('click', () => {
+    const shouldRestoreFocus = document.activeElement === excludeSensitiveBtn
     for (const it of items) {
       if (it.isSensitive) uncheckedIds.add(it.id)
     }
     renderFileList()
+    if (shouldRestoreFocus && needsFocusHandoff(excludeSensitiveBtn)) {
+      focusFirstVisible([
+        document.getElementById('btn-redact-sensitive'),
+        document.getElementById('btn-undo-redact-sensitive'),
+        document.getElementById('btn-select-all')
+      ])
+    }
   })
 
   document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg-item').forEach((btn) => {
@@ -2116,7 +2255,13 @@ function bindEvents(): void {
   }
 
   // Local SQLite Library Tab controls
-  $('btn-lib-refresh').addEventListener('click', () => void refreshLocalLibrary('manual', false))
+  const libRefreshBtn = $<HTMLButtonElement>('btn-lib-refresh')
+  libRefreshBtn.addEventListener('click', () => {
+    if (libRefreshBtn.getAttribute('aria-disabled') === 'true' || libController.getSnapshot().loading) {
+      return
+    }
+    void refreshLocalLibrary('manual', false)
+  })
   $('lib-kind-select').addEventListener('change', () => void refreshLocalLibrary('filter', true))
   $('lib-search-input').addEventListener('input', () => {
     cancelPendingLibrarySearchTimer()

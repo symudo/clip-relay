@@ -916,13 +916,14 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   cursor: pointer;
 }
 
-.link:disabled {
+.link:disabled,
+.link[aria-disabled="true"] {
   opacity: 0.45;
   cursor: default;
   text-decoration: none;
 }
 
-.link:hover:not(:disabled) {
+.link:hover:not(:disabled):not([aria-disabled="true"]) {
   text-decoration: underline;
 }
 
