@@ -117,7 +117,7 @@ class SendToRelayAction : AnAction(), DumbAware {
                     }
                     BlockClipActionSupport.notify(
                         project,
-                        BlockClipBundle.message("notification.relay.error", result.error ?: "unknown"),
+                        BlockClipBundle.message("notification.relay.error", RelayPipeErrorFormatter.formatError(result)),
                         NotificationType.WARNING,
                         fallbackBtn
                     )

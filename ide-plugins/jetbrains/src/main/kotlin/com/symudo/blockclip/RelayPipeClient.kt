@@ -30,12 +30,22 @@ data class IngestPipeResponse(
     val estimatedTokens: Long? = null
 )
 
+enum class RelayPipeErrorCode {
+    ENDPOINT_MISSING,
+    EXECUTABLE_NOT_FOUND,
+    SPAWN_FAILED,
+    INGEST_FAILED,
+    READY_TIMEOUT,
+    TRANSPORT_ERROR
+}
+
 data class PushToRelayResult(
     val ok: Boolean,
     val autoLaunched: Boolean = false,
     val endpointMissing: Boolean = false,
     val response: IngestPipeResponse? = null,
-    val error: String? = null
+    val errorCode: RelayPipeErrorCode? = null,
+    val errorDetail: String? = null
 )
 
 object RelayPipeClient {
@@ -206,7 +216,7 @@ object RelayPipeClient {
             ?: return PushToRelayResult(
                 ok = false,
                 endpointMissing = true,
-                error = "未找到 ClipRelay 主程序端点（请先启动一次 clip-relay.exe）"
+                errorCode = RelayPipeErrorCode.ENDPOINT_MISSING
             )
 
         try {
@@ -214,17 +224,28 @@ object RelayPipeClient {
             return if (resp.ok) {
                 PushToRelayResult(ok = true, autoLaunched = false, response = resp)
             } else {
-                PushToRelayResult(ok = false, response = resp, error = resp.error ?: "ClipRelay 入库失败")
+                PushToRelayResult(
+                    ok = false,
+                    response = resp,
+                    errorCode = RelayPipeErrorCode.INGEST_FAILED,
+                    errorDetail = resp.error?.takeIf { it.isNotBlank() }
+                )
             }
         } catch (_: IOException) {
             // Pipe unavailable -> fall through to silent auto-launch
+        } catch (e: Exception) {
+            return PushToRelayResult(
+                ok = false,
+                errorCode = RelayPipeErrorCode.TRANSPORT_ERROR,
+                errorDetail = e.message ?: e.javaClass.simpleName
+            )
         }
 
         if (endpoint.exePath.isBlank() || !File(endpoint.exePath).isFile) {
             return PushToRelayResult(
                 ok = false,
                 endpointMissing = true,
-                error = "ClipRelay 主程序未运行且未找到可执行文件路径"
+                errorCode = RelayPipeErrorCode.EXECUTABLE_NOT_FOUND
             )
         }
 
@@ -233,7 +254,8 @@ object RelayPipeClient {
         } catch (e: Exception) {
             return PushToRelayResult(
                 ok = false,
-                error = "自动启动 ClipRelay 失败: ${e.message ?: e.javaClass.simpleName}"
+                errorCode = RelayPipeErrorCode.SPAWN_FAILED,
+                errorDetail = e.message ?: e.javaClass.simpleName
             )
         }
 
@@ -257,19 +279,27 @@ object RelayPipeClient {
                             ok = false,
                             autoLaunched = true,
                             response = resp,
-                            error = resp.error ?: "ClipRelay 入库失败"
+                            errorCode = RelayPipeErrorCode.INGEST_FAILED,
+                            errorDetail = resp.error?.takeIf { it.isNotBlank() }
                         )
                     }
                 }
             } catch (_: IOException) {
                 // keep waiting until deadline
+            } catch (e: Exception) {
+                return PushToRelayResult(
+                    ok = false,
+                    autoLaunched = true,
+                    errorCode = RelayPipeErrorCode.TRANSPORT_ERROR,
+                    errorDetail = e.message ?: e.javaClass.simpleName
+                )
             }
         }
 
         return PushToRelayResult(
             ok = false,
             autoLaunched = true,
-            error = "已尝试启动 ClipRelay 主程序，但等待管道就绪超时"
+            errorCode = RelayPipeErrorCode.READY_TIMEOUT
         )
     }
 

@@ -122,7 +122,7 @@ test('sendIngestPipeRequest sends NDJSON and receives stored metadata response',
   }
 })
 
-test('pushToRelayWithAutoStart returns endpointMissing when no endpoint file exists', async () => {
+test('pushToRelayWithAutoStart returns ENDPOINT_MISSING when no endpoint file exists', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-missing-'))
   try {
     const res = await pushToRelayWithAutoStart(
@@ -131,7 +131,185 @@ test('pushToRelayWithAutoStart returns endpointMissing when no endpoint file exi
     )
     assert.equal(res.ok, false)
     assert.equal(res.endpointMissing, true)
+    assert.equal(res.errorCode, 'ENDPOINT_MISSING')
+    assert.equal(res.errorDetail, undefined)
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('pushToRelayWithAutoStart returns EXECUTABLE_NOT_FOUND when pipe is down and executable is missing', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-noexe-'))
+  const pipeAddr = makeTestPipeAddress('noexe')
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: path.join(tmpDir, 'does-not-exist'),
+      pid: 9999
+    }),
+    'utf8'
+  )
+
+  try {
+    const res = await pushToRelayWithAutoStart({ method: 'ingestText', text: 'hello' }, { endpointPath: epFile })
+    assert.equal(res.ok, false)
+    assert.equal(res.endpointMissing, true)
+    assert.equal(res.errorCode, 'EXECUTABLE_NOT_FOUND')
+    assert.equal(res.errorDetail, undefined)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('pushToRelayWithAutoStart returns SPAWN_FAILED with errorDetail when auto-launch throws', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-spawn-'))
+  const pipeAddr = makeTestPipeAddress('spawnfail')
+  const fakeExe = path.join(tmpDir, 'clip-relay-bin')
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(fakeExe, 'stub', 'utf8')
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: fakeExe,
+      pid: 9999
+    }),
+    'utf8'
+  )
+
+  try {
+    const res = await pushToRelayWithAutoStart(
+      { method: 'ingestText', text: 'hello' },
+      {
+        endpointPath: epFile,
+        spawnApp: () => {
+          throw new Error('EACCES permission denied')
+        }
+      }
+    )
+    assert.equal(res.ok, false)
+    assert.equal(res.errorCode, 'SPAWN_FAILED')
+    assert.equal(res.errorDetail, 'EACCES permission denied')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('pushToRelayWithAutoStart returns INGEST_FAILED and preserves server errorDetail', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-ingestfail-'))
+  const pipeAddr = makeTestPipeAddress('ingestfail')
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: '',
+      pid: process.pid
+    }),
+    'utf8'
+  )
+
+  let responseError: string | undefined = 'database locked'
+  const server = await startMockIngestServer(pipeAddr, () => ({
+    ok: false,
+    ...(responseError ? { error: responseError } : {})
+  }))
+
+  try {
+    const withDetail = await pushToRelayWithAutoStart({ method: 'ingestText', text: 'hello' }, { endpointPath: epFile })
+    assert.equal(withDetail.ok, false)
+    assert.equal(withDetail.errorCode, 'INGEST_FAILED')
+    assert.equal(withDetail.errorDetail, 'database locked')
+
+    responseError = undefined
+    const withoutDetail = await pushToRelayWithAutoStart(
+      { method: 'ingestText', text: 'hello' },
+      { endpointPath: epFile }
+    )
+    assert.equal(withoutDetail.ok, false)
+    assert.equal(withoutDetail.errorCode, 'INGEST_FAILED')
+    assert.equal(withoutDetail.errorDetail, undefined)
+  } finally {
+    await closeServer(server, pipeAddr)
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('pushToRelayWithAutoStart returns READY_TIMEOUT when auto-launched pipe never becomes ready', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-timeout-'))
+  const pipeAddr = makeTestPipeAddress('timeout')
+  const fakeExe = path.join(tmpDir, 'clip-relay-bin')
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(fakeExe, 'stub', 'utf8')
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: fakeExe,
+      pid: 9999
+    }),
+    'utf8'
+  )
+
+  try {
+    const res = await pushToRelayWithAutoStart(
+      { method: 'ingestText', text: 'hello' },
+      {
+        endpointPath: epFile,
+        launchWaitMs: 90,
+        pollIntervalMs: 25,
+        spawnApp: () => {
+          // do not start server
+        }
+      }
+    )
+    assert.equal(res.ok, false)
+    assert.equal(res.autoLaunched, true)
+    assert.equal(res.errorCode, 'READY_TIMEOUT')
+    assert.equal(res.errorDetail, undefined)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('pushToRelayWithAutoStart returns TRANSPORT_ERROR when pipe returns malformed response', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-transport-'))
+  const pipeAddr = makeTestPipeAddress('transport')
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: '',
+      pid: process.pid
+    }),
+    'utf8'
+  )
+
+  const server = await new Promise<net.Server>((resolve, reject) => {
+    const s = net.createServer((socket) => {
+      socket.once('data', () => {
+        socket.end('not-valid-json\n', 'utf8')
+      })
+    })
+    s.once('error', reject)
+    s.listen(pipeAddr, () => resolve(s))
+  })
+
+  try {
+    const res = await pushToRelayWithAutoStart({ method: 'ingestText', text: 'hello' }, { endpointPath: epFile })
+    assert.equal(res.ok, false)
+    assert.equal(res.errorCode, 'TRANSPORT_ERROR')
+    assert.ok(res.errorDetail?.includes('Invalid ClipRelay pipe response'))
+  } finally {
+    await closeServer(server, pipeAddr)
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })

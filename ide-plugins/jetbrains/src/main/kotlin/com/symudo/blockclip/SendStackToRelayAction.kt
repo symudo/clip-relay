@@ -63,7 +63,7 @@ class SendStackToRelayAction : AnAction(), DumbAware {
                 val requestJson = RelayPipeClient.buildIngestEntriesJson(
                     title = "${project.name}_stack",
                     entries = entries,
-                    source = "JetBrains 暂存栈"
+                    source = BlockClipBundle.message("relay.source.stack")
                 )
                 val result = RelayPipeClient.pushWithAutoStart(requestJson)
                 if (result.ok && result.response != null) {
@@ -86,7 +86,7 @@ class SendStackToRelayAction : AnAction(), DumbAware {
                     }
                     BlockClipActionSupport.notify(
                         project,
-                        BlockClipBundle.message("notification.relay.error", result.error ?: "unknown"),
+                        BlockClipBundle.message("notification.relay.error", RelayPipeErrorFormatter.formatError(result)),
                         NotificationType.WARNING,
                         fallbackBtn
                     )

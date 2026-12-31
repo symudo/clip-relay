@@ -102,6 +102,105 @@ class RelayPipeClientTest {
             )
             assertFalse(missing.ok)
             assertTrue(missing.endpointMissing)
+            assertEquals(RelayPipeErrorCode.ENDPOINT_MISSING, missing.errorCode)
+            assertNull(missing.errorDetail)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun returnsTypedErrorCodesForAllFailurePaths() {
+        val dir = Files.createTempDirectory("cliprelay-jb-errors").toFile()
+        try {
+            val reqJson = RelayPipeClient.buildIngestTextJson(text = "hello", title = "hello.txt")
+
+            // 1. ENDPOINT_MISSING
+            val endpointMissing = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = File(dir, "nope.json")
+            )
+            assertFalse(endpointMissing.ok)
+            assertTrue(endpointMissing.endpointMissing)
+            assertEquals(RelayPipeErrorCode.ENDPOINT_MISSING, endpointMissing.errorCode)
+            assertNull(endpointMissing.errorDetail)
+
+            // 2. EXECUTABLE_NOT_FOUND
+            val missingExeEp = File(dir, "missing-exe.json").apply {
+                writeText(
+                    """{"protocolVersion":1,"pipeName":"\\\\.\\pipe\\test_pipe","exePath":${RelayPipeClient.jsonQuote(File(dir, "absent").absolutePath)},"pid":99}"""
+                )
+            }
+            val exeNotFound = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = missingExeEp,
+                transport = { _, _ -> throw IOException("pipe unavailable") }
+            )
+            assertFalse(exeNotFound.ok)
+            assertTrue(exeNotFound.endpointMissing)
+            assertEquals(RelayPipeErrorCode.EXECUTABLE_NOT_FOUND, exeNotFound.errorCode)
+            assertNull(exeNotFound.errorDetail)
+
+            val fakeExe = File(dir, "clip-relay-bin").apply { writeText("stub") }
+            val epFile = File(dir, "valid-endpoint.json").apply {
+                writeText(
+                    """{"protocolVersion":1,"pipeName":"\\\\.\\pipe\\test_pipe","exePath":${RelayPipeClient.jsonQuote(fakeExe.absolutePath)},"pid":99}"""
+                )
+            }
+
+            // 3. SPAWN_FAILED
+            val spawnFailed = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = epFile,
+                transport = { _, _ -> throw IOException("pipe unavailable") },
+                spawnApp = { throw IllegalStateException("spawn denied") }
+            )
+            assertFalse(spawnFailed.ok)
+            assertEquals(RelayPipeErrorCode.SPAWN_FAILED, spawnFailed.errorCode)
+            assertEquals("spawn denied", spawnFailed.errorDetail)
+
+            // 4. INGEST_FAILED (with and without server detail)
+            val ingestWithDetail = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = epFile,
+                transport = { _, _ -> IngestPipeResponse(ok = false, error = "database locked") }
+            )
+            assertFalse(ingestWithDetail.ok)
+            assertEquals(RelayPipeErrorCode.INGEST_FAILED, ingestWithDetail.errorCode)
+            assertEquals("database locked", ingestWithDetail.errorDetail)
+
+            val ingestWithoutDetail = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = epFile,
+                transport = { _, _ -> IngestPipeResponse(ok = false) }
+            )
+            assertFalse(ingestWithoutDetail.ok)
+            assertEquals(RelayPipeErrorCode.INGEST_FAILED, ingestWithoutDetail.errorCode)
+            assertNull(ingestWithoutDetail.errorDetail)
+
+            // 5. READY_TIMEOUT
+            val readyTimeout = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = epFile,
+                launchWaitMs = 60L,
+                pollIntervalMs = 15L,
+                transport = { _, _ -> throw IOException("still starting") },
+                spawnApp = { /* no-op */ }
+            )
+            assertFalse(readyTimeout.ok)
+            assertTrue(readyTimeout.autoLaunched)
+            assertEquals(RelayPipeErrorCode.READY_TIMEOUT, readyTimeout.errorCode)
+            assertNull(readyTimeout.errorDetail)
+
+            // 6. TRANSPORT_ERROR
+            val transportError = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = epFile,
+                transport = { _, _ -> throw IllegalArgumentException("corrupt frame") }
+            )
+            assertFalse(transportError.ok)
+            assertEquals(RelayPipeErrorCode.TRANSPORT_ERROR, transportError.errorCode)
+            assertEquals("corrupt frame", transportError.errorDetail)
         } finally {
             dir.deleteRecursively()
         }

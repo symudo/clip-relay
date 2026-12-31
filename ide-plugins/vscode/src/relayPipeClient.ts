@@ -51,12 +51,25 @@ export interface IngestPipeResponse {
   estimatedTokens?: number
 }
 
+export type RelayPipeErrorCode =
+  'ENDPOINT_MISSING' | 'EXECUTABLE_NOT_FOUND' | 'SPAWN_FAILED' | 'INGEST_FAILED' | 'READY_TIMEOUT' | 'TRANSPORT_ERROR'
+
+export const RELAY_PIPE_ERROR_CODES: readonly RelayPipeErrorCode[] = [
+  'ENDPOINT_MISSING',
+  'EXECUTABLE_NOT_FOUND',
+  'SPAWN_FAILED',
+  'INGEST_FAILED',
+  'READY_TIMEOUT',
+  'TRANSPORT_ERROR'
+] as const
+
 export interface PushToRelayResult {
   ok: boolean
   autoLaunched?: boolean
   endpointMissing?: boolean
   response?: IngestPipeResponse
-  error?: string
+  errorCode?: RelayPipeErrorCode
+  errorDetail?: string
 }
 
 export interface PushToRelayOptions {
@@ -205,7 +218,7 @@ export async function pushToRelayWithAutoStart(
     return {
       ok: false,
       endpointMissing: true,
-      error: '未找到 ClipRelay 主程序端点（请先启动一次 clip-relay.exe）'
+      errorCode: 'ENDPOINT_MISSING'
     }
   }
 
@@ -214,10 +227,19 @@ export async function pushToRelayWithAutoStart(
     if (response.ok) {
       return { ok: true, autoLaunched: false, response }
     }
-    return { ok: false, response, error: response.error || 'ClipRelay 返回入库失败' }
+    return {
+      ok: false,
+      response,
+      errorCode: 'INGEST_FAILED',
+      errorDetail: response.error?.trim() ? response.error : undefined
+    }
   } catch (err) {
     if (!isPipeUnavailableError(err)) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+      return {
+        ok: false,
+        errorCode: 'TRANSPORT_ERROR',
+        errorDetail: err instanceof Error ? err.message : String(err)
+      }
     }
   }
 
@@ -226,7 +248,7 @@ export async function pushToRelayWithAutoStart(
     return {
       ok: false,
       endpointMissing: true,
-      error: 'ClipRelay 主程序未运行且未找到可执行文件路径'
+      errorCode: 'EXECUTABLE_NOT_FOUND'
     }
   }
 
@@ -235,7 +257,8 @@ export async function pushToRelayWithAutoStart(
   } catch (err) {
     return {
       ok: false,
-      error: `自动启动 ClipRelay 失败: ${err instanceof Error ? err.message : String(err)}`
+      errorCode: 'SPAWN_FAILED',
+      errorDetail: err instanceof Error ? err.message : String(err)
     }
   }
 
@@ -250,7 +273,13 @@ export async function pushToRelayWithAutoStart(
         if (response.ok) {
           return { ok: true, autoLaunched: true, response }
         }
-        return { ok: false, autoLaunched: true, response, error: response.error || 'ClipRelay 返回入库失败' }
+        return {
+          ok: false,
+          autoLaunched: true,
+          response,
+          errorCode: 'INGEST_FAILED',
+          errorDetail: response.error?.trim() ? response.error : undefined
+        }
       }
     } catch {
       // keep polling until deadline
@@ -260,6 +289,6 @@ export async function pushToRelayWithAutoStart(
   return {
     ok: false,
     autoLaunched: true,
-    error: '已尝试启动 ClipRelay 主程序，但等待管道就绪超时'
+    errorCode: 'READY_TIMEOUT'
   }
 }
