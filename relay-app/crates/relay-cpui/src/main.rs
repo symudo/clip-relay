@@ -4894,6 +4894,22 @@ mod tests {
         let raw_bytes = db.get_blob_by_sha256(&blob_ref.blob_sha256).unwrap();
 
         let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+        // Render one normal frame first (window is open and settled), then seed cache & trigger hide
+        let mut target = Offscreen::new(980.0, 640.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_dark());
+        let open_out = ctx.frame(&mut target, &mut app);
+        assert!(!open_out.hide_window);
+        // Drain any initial async preview spawned during first frame before seeding cache
+        let drain_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < drain_deadline {
+            app.drain_events();
+            if app.detail_cache.contains_key(&item.id) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
         let _ = core
             .archive_cache
             .get_or_load(&blob_ref.blob_sha256, || {
@@ -4905,16 +4921,16 @@ mod tests {
             Some(blob_ref.blob_sha256.as_str())
         );
 
-        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
         app.set_excluded_apps_input = "keepass.exe, bitwarden.exe".to_string();
         app.pending_hide_to_tray = true;
 
-        // Next ui() frame must immediately consume pending_hide_to_tray, flush excluded_apps,
-        // and clear active archive cache (never waiting on App::update()).
-        let mut target = Offscreen::new(980.0, 640.0, 1.0).expect("offscreen");
-        let mut ctx = Context::new(zinc_dark());
-        ctx.frame(&mut target, &mut app);
-
+        // Next ui() frame must immediately emit FrameOutput::hide_window, consume pending_hide_to_tray,
+        // flush excluded_apps, and evict active archive cache (never waiting on App::update()).
+        let hide_out = ctx.frame(&mut target, &mut app);
+        assert!(
+            hide_out.hide_window,
+            "ui() must emit hide_window=true immediately on pending_hide_to_tray"
+        );
         assert!(
             !app.pending_hide_to_tray,
             "ui() must consume pending_hide_to_tray on the very next frame"

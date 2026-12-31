@@ -5362,6 +5362,11 @@ mod tests {
 
         let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
         app.bg_started = true;
+        let mut target = Offscreen::new(900.0, 620.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(theme::macos_dark());
+        let open_out = ctx.frame(&mut target, &mut app);
+        assert!(!open_out.hide_window);
+
         // Seed active archive cache to verify hiding to tray clears it immediately
         let _ = app
             .archive_cache
@@ -5375,11 +5380,13 @@ mod tests {
         );
 
         // When pending_hide_to_tray is flagged (e.g. close_requested -> false), next ui() frame
-        // must consume it immediately and clear archive_cache without waiting for App::update().
+        // must emit hide_window=true immediately and clear archive_cache without waiting for App::update().
         app.pending_hide_to_tray = true;
-        let mut target = Offscreen::new(900.0, 620.0, 1.0).expect("offscreen");
-        let mut ctx = Context::new(theme::macos_dark());
-        ctx.frame(&mut target, &mut app);
+        let hide_out = ctx.frame(&mut target, &mut app);
+        assert!(
+            hide_out.hide_window,
+            "reader ui() must emit hide_window=true immediately on pending_hide_to_tray"
+        );
         assert!(
             !app.pending_hide_to_tray,
             "ui() must consume pending_hide_to_tray immediately"
