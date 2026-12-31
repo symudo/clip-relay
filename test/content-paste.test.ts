@@ -334,8 +334,20 @@ const SAMPLE_BLOCKCLIP = [
   '```'
 ].join('\n')
 
-async function flushAsync(ms = 25): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms))
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 1500, intervalMs = 5): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (true) {
+    if (await predicate()) return
+    if (Date.now() >= deadline) {
+      throw new Error(`waitFor timed out after ${timeoutMs}ms`)
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
 }
 
 interface ContentTestHarness {
@@ -345,6 +357,7 @@ interface ContentTestHarness {
   pasteListeners: Array<(e: any) => void>
   sentMessages: any[]
   deliveredFiles: File[][]
+  getSettingsReadCount: () => number
   dispatchPaste: (ev: SyntheticPasteEvent) => void
   cleanup: () => void
 }
@@ -353,6 +366,31 @@ function setupContentHarness(options: {
   settings?: Partial<ExtensionSettings>
   onRuntimeMessage?: (msg: any) => Promise<any>
 }): ContentTestHarness {
+  const origSetTimeout = globalThis.setTimeout
+  const origClearTimeout = globalThis.clearTimeout
+  const activeTimers = new Set<ReturnType<typeof setTimeout>>()
+
+  ;(globalThis as any).setTimeout = ((
+    callback: (...args: any[]) => void,
+    delay?: number,
+    ...args: any[]
+  ): ReturnType<typeof setTimeout> => {
+    const id = origSetTimeout(
+      (...cbArgs: any[]) => {
+        activeTimers.delete(id)
+        callback(...cbArgs)
+      },
+      delay,
+      ...args
+    )
+    activeTimers.add(id)
+    return id
+  }) as typeof setTimeout
+  ;(globalThis as any).clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+    if (id !== undefined) activeTimers.delete(id)
+    origClearTimeout(id)
+  }) as typeof clearTimeout
+
   const prevGlobals = {
     window: (globalThis as any).window,
     document: (globalThis as any).document,
@@ -407,6 +445,7 @@ function setupContentHarness(options: {
 
   const pasteListeners: Array<(e: any) => void> = []
   const sentMessages: any[] = []
+  let settingsReadCount = 0
   const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, ...options.settings }
   const storageData: Record<string, unknown> = {
     [SETTINGS_STORAGE_KEY]: settings
@@ -446,6 +485,7 @@ function setupContentHarness(options: {
     storage: {
       local: {
         async get(key: string) {
+          if (key === SETTINGS_STORAGE_KEY) settingsReadCount++
           return { [key]: storageData[key] }
         },
         async set(items: Record<string, unknown>) {
@@ -493,10 +533,17 @@ function setupContentHarness(options: {
     pasteListeners,
     sentMessages,
     deliveredFiles,
+    getSettingsReadCount: () => settingsReadCount,
     dispatchPaste(ev: SyntheticPasteEvent) {
       for (const fn of [...pasteListeners]) fn(ev)
     },
     cleanup() {
+      for (const id of activeTimers) {
+        origClearTimeout(id)
+      }
+      activeTimers.clear()
+      ;(globalThis as any).setTimeout = origSetTimeout
+      ;(globalThis as any).clearTimeout = origClearTimeout
       for (const [key, val] of Object.entries(prevGlobals)) {
         if (val === undefined) {
           delete (globalThis as any)[key]
@@ -515,19 +562,21 @@ describe('Content script onPaste trusted event guard', () => {
     harness = null
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await flushMicrotasks()
     harness?.cleanup()
     harness = null
   })
 
   it('ignores untrusted CR-ARCHIVE-V1 paste events and still handles subsequent trusted pastes', async () => {
     harness = setupContentHarness({})
-    await flushAsync()
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
 
     const archiveText = await makeArchiveEnvelopeText('archive-trusted-check', 2)
     const untrusted = makePasteEvent(archiveText, harness.editor, false)
     harness.dispatchPaste(untrusted)
-    await flushAsync()
+    await flushMicrotasks()
 
     assert.equal(untrusted.defaultPrevented, false)
     assert.equal(untrusted.propagationStopped, false)
@@ -536,7 +585,7 @@ describe('Content script onPaste trusted event guard', () => {
 
     const trusted = makePasteEvent(archiveText, harness.editor, true)
     harness.dispatchPaste(trusted)
-    await flushAsync()
+    await waitFor(() => harness!.sentMessages.some((m) => m?.type === 'bg:pushArchivePart'))
 
     assert.equal(trusted.defaultPrevented, true)
     assert.equal(trusted.propagationStopped, true)
@@ -550,11 +599,12 @@ describe('Content script onPaste trusted event guard', () => {
     harness = setupContentHarness({
       settings: { autoInterceptBlockClip: false }
     })
-    await flushAsync()
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
 
     const untrusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, false)
     harness.dispatchPaste(untrusted)
-    await flushAsync()
+    await flushMicrotasks()
 
     assert.equal(untrusted.defaultPrevented, false)
     assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null)
@@ -562,7 +612,7 @@ describe('Content script onPaste trusted event guard', () => {
 
     const trusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, true)
     harness.dispatchPaste(trusted)
-    await flushAsync()
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
 
     assert.equal(trusted.defaultPrevented, false, 'manual BlockClip mode shows action pill without preventing default')
     assert.ok(harness.doc.getElementById(OVERLAY_HOST_ID), 'trusted BlockClip paste should mount overlay action pill')
@@ -572,18 +622,19 @@ describe('Content script onPaste trusted event guard', () => {
     harness = setupContentHarness({
       settings: { autoInterceptBlockClip: true, restoreMode: 'zip' }
     })
-    await flushAsync()
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
 
     const untrusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, false)
     harness.dispatchPaste(untrusted)
-    await flushAsync()
+    await flushMicrotasks()
 
     assert.equal(untrusted.defaultPrevented, false)
     assert.equal(harness.deliveredFiles.length, 0)
 
     const trusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, true)
     harness.dispatchPaste(trusted)
-    await flushAsync(80)
+    await waitFor(() => harness!.deliveredFiles.length === 1)
 
     assert.equal(trusted.defaultPrevented, true)
     assert.equal(harness.deliveredFiles.length, 1)
@@ -595,19 +646,20 @@ describe('Content script onPaste trusted event guard', () => {
     harness = setupContentHarness({
       settings: { autoInterceptLongText: true, longTextThreshold: 100 }
     })
-    await flushAsync()
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
 
     const longText = 'Lorem ipsum dolor sit amet. '.repeat(20)
     const untrusted = makePasteEvent(longText, harness.editor, false)
     harness.dispatchPaste(untrusted)
-    await flushAsync()
+    await flushMicrotasks()
 
     assert.equal(untrusted.defaultPrevented, false)
     assert.equal(harness.deliveredFiles.length, 0)
 
     const trusted = makePasteEvent(longText, harness.editor, true)
     harness.dispatchPaste(trusted)
-    await flushAsync(80)
+    await waitFor(() => harness!.deliveredFiles.length === 1)
 
     assert.equal(trusted.defaultPrevented, true)
     assert.equal(harness.deliveredFiles.length, 1)
@@ -636,14 +688,15 @@ describe('Content script onPaste trusted event guard', () => {
         return { ok: true }
       }
     })
-    await flushAsync()
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
 
     // Dispatch 4 untrusted paste events on Tab 2 attempting to exceed MAX_PENDING_TRANSFERS (4)
     for (let i = 1; i <= 4; i++) {
       const ev = makePasteEvent(await makeArchiveEnvelopeText(`evict-${i}`, 2), harness.editor, false)
       harness.dispatchPaste(ev)
     }
-    await flushAsync()
+    await flushMicrotasks()
 
     assert.equal(harness.sentMessages.filter((m) => m?.type === 'bg:pushArchivePart').length, 0)
     const pendingAfterUntrusted = await store.getPending()
@@ -652,7 +705,7 @@ describe('Content script onPaste trusted event guard', () => {
     // Control: a trusted paste event still reaches bg:pushArchivePart
     const controlEv = makePasteEvent(await makeArchiveEnvelopeText('trusted-control', 2), harness.editor, true)
     harness.dispatchPaste(controlEv)
-    await flushAsync()
+    await waitFor(async () => (await store.getPending())?.id === 'trusted-control')
 
     const pushMsgs = harness.sentMessages.filter((m) => m?.type === 'bg:pushArchivePart')
     assert.equal(pushMsgs.length, 1)
