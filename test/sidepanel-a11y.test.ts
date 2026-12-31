@@ -149,4 +149,114 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
       'styles.css should define an outline on .file-checkbox:focus-visible'
     )
   })
+
+  function extractDivBlockById(markup: string, id: string): string {
+    const startRegex = new RegExp(`<div\\b[^>]*\\bid="${id}"[^>]*>`)
+    const match = startRegex.exec(markup)
+    assert.ok(match, `Expected <div id="${id}"> in sidepanel/index.html`)
+    const startIdx = match.index
+    const tagRegex = /<\/?div\b[^>]*>/g
+    tagRegex.lastIndex = startIdx
+    let depth = 0
+    for (let tag = tagRegex.exec(markup); tag !== null; tag = tagRegex.exec(markup)) {
+      if (tag[0].startsWith('</div')) {
+        depth--
+        if (depth === 0) {
+          return markup.slice(startIdx, tagRegex.lastIndex)
+        }
+      } else {
+        depth++
+      }
+    }
+    assert.fail(`Unbalanced <div> tags while extracting #${id}`)
+  }
+
+  it('uses wrapping .notice-banner-* classes instead of .truncate on both secret banners in index.html', () => {
+    const banners = [
+      {
+        id: 'plain-text-secret-banner',
+        textId: 'plain-text-secret-text',
+        buttonIds: ['btn-redact-plain-text', 'btn-undo-redact-plain-text']
+      },
+      {
+        id: 'sensitive-banner',
+        textId: 'sensitive-text',
+        buttonIds: ['btn-redact-sensitive', 'btn-undo-redact-sensitive', 'btn-exclude-sensitive']
+      }
+    ] as const
+
+    for (const banner of banners) {
+      const block = extractDivBlockById(html, banner.id)
+      assert.match(block, /\brole="alert"/, `#${banner.id} should preserve role="alert"`)
+      assert.match(block, /\bclass="[^"]*\bhidden\b[^"]*"/, `#${banner.id} should preserve .hidden`)
+      assert.doesNotMatch(block, /\bclass="[^"]*\btruncate\b[^"]*"/, `#${banner.id} must not use .truncate`)
+      assert.match(block, /\bclass="[^"]*\bnotice-banner-row\b[^"]*"/, `#${banner.id} should use .notice-banner-row`)
+      assert.match(block, /\bclass="[^"]*\bnotice-banner-lead\b[^"]*"/, `#${banner.id} should use .notice-banner-lead`)
+      assert.match(
+        block,
+        new RegExp(`<span\\b[^>]*\\bid="${banner.textId}"[^>]*\\bclass="[^"]*\\bnotice-banner-text\\b[^"]*"[^>]*>`),
+        `#${banner.textId} should use .notice-banner-text`
+      )
+      assert.match(
+        block,
+        /\bclass="[^"]*\bnotice-banner-actions\b[^"]*"/,
+        `#${banner.id} should use .notice-banner-actions`
+      )
+      for (const btnId of banner.buttonIds) {
+        assert.match(block, new RegExp(`\\bid="${btnId}"`), `#${banner.id} should preserve #${btnId}`)
+      }
+    }
+  })
+
+  it('defines wrapping .notice-banner-* reflow styles in styles.css while keeping .truncate intact', () => {
+    const rules = parseCssRuleBlocks(css)
+    const findRule = (selector: string): string => {
+      const found = rules.find((r) => r.selectors.includes(selector))
+      assert.ok(found, `Expected CSS rule for "${selector}" in styles.css`)
+      return found.body
+    }
+
+    const rowBody = findRule('.notice-banner-row')
+    assert.match(rowBody, /\bdisplay\s*:\s*flex\b/)
+    assert.match(rowBody, /\balign-items\s*:\s*flex-start\b/)
+    assert.match(rowBody, /\bjustify-content\s*:\s*space-between\b/)
+    assert.match(rowBody, /\bflex-wrap\s*:\s*wrap\b/)
+
+    const leadBody = findRule('.notice-banner-lead')
+    assert.match(leadBody, /\bdisplay\s*:\s*flex\b/)
+    assert.match(leadBody, /\balign-items\s*:\s*flex-start\b/)
+    assert.match(leadBody, /\bmin-width\s*:\s*0\b/)
+
+    const leadIconBody = findRule('.notice-banner-lead > .ic')
+    assert.match(leadIconBody, /\bmargin-top\s*:\s*2px\b/)
+
+    const textBody = findRule('.notice-banner-text')
+    assert.match(textBody, /\bmin-width\s*:\s*0\b/)
+    assert.match(textBody, /\bwhite-space\s*:\s*normal\b/)
+    assert.match(textBody, /\boverflow-wrap\s*:\s*anywhere\b/)
+    assert.match(textBody, /\bword-break\s*:\s*break-word\b/)
+
+    const actionsBody = findRule('.notice-banner-actions')
+    assert.match(actionsBody, /\bdisplay\s*:\s*flex\b/)
+    assert.match(actionsBody, /\bflex-wrap\s*:\s*wrap\b/)
+    assert.match(actionsBody, /\bmax-width\s*:\s*100%/)
+
+    const actionsBtnBody = findRule('.notice-banner-actions .btn')
+    assert.match(actionsBtnBody, /\bwhite-space\s*:\s*normal\b/)
+
+    // Ensure .truncate utility remains intact for unrelated UI elements
+    const truncateBody = findRule('.truncate')
+    assert.match(truncateBody, /\btext-overflow\s*:\s*ellipsis\b/)
+    assert.match(truncateBody, /\bwhite-space\s*:\s*nowrap\b/)
+
+    // Ensure .hidden retains display: none !important and appears after .notice-banner-row
+    const rowRuleIdx = rules.findIndex((r) => r.selectors.includes('.notice-banner-row'))
+    const hiddenRuleIdx = rules.findIndex((r) => r.selectors.includes('.hidden'))
+    assert.ok(hiddenRuleIdx >= 0, 'Expected CSS rule for ".hidden" in styles.css')
+    assert.match(rules[hiddenRuleIdx].body, /\bdisplay\s*:\s*none\s*!important\b/)
+    assert.ok(
+      hiddenRuleIdx > rowRuleIdx,
+      '.hidden should be declared after .notice-banner-row so hidden banners stay hidden'
+    )
+  })
 })
