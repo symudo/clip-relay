@@ -2,7 +2,13 @@ import * as assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
-import { classifyActiveTab, describeRestrictedPage } from '../browser-extension/src/background/tabStatus'
+import {
+  type ActiveTabBroadcastPayload,
+  ActiveTabStatusCoordinator,
+  classifyActiveTab,
+  describeRestrictedPage
+} from '../browser-extension/src/background/tabStatus'
+import { shouldApplyActiveTabStatusEvent } from '../browser-extension/src/shared/messages'
 
 describe('Active Tab Status Classification', () => {
   it('classifies all 8 recognized AI chat hosts as ready with siteId and displayName', () => {
@@ -111,6 +117,150 @@ describe('Active Tab Status Classification', () => {
       assert.ok(status.label.length > 0)
       assert.ok(status.detail.length > 0)
     }
+  })
+
+  it('falls back to pendingUrl during initial navigation to avoid flashing restricted state', () => {
+    const emptyUrlAi = classifyActiveTab({
+      id: 21,
+      windowId: 3,
+      url: '',
+      pendingUrl: 'https://chatgpt.com/c/new'
+    })
+    assert.equal(emptyUrlAi.state, 'ready')
+    assert.equal(emptyUrlAi.siteId, 'chatgpt')
+    assert.equal(emptyUrlAi.windowId, 3)
+
+    const undefinedUrlGeneric = classifyActiveTab({
+      id: 22,
+      windowId: 3,
+      pendingUrl: 'https://example.com/docs'
+    })
+    assert.equal(undefinedUrlGeneric.state, 'warning')
+    assert.equal(undefinedUrlGeneric.siteId, 'generic')
+    assert.equal(undefinedUrlGeneric.windowId, 3)
+
+    const aboutBlankWithPendingAi = classifyActiveTab({
+      id: 23,
+      windowId: 3,
+      url: 'about:blank',
+      pendingUrl: 'https://claude.ai/new'
+    })
+    assert.equal(aboutBlankWithPendingAi.state, 'ready')
+    assert.equal(aboutBlankWithPendingAi.siteId, 'claude')
+
+    const emptyUrlPendingRestricted = classifyActiveTab({
+      id: 24,
+      url: '',
+      pendingUrl: 'chrome://settings/'
+    })
+    assert.equal(emptyUrlPendingRestricted.state, 'restricted')
+
+    const activeUrlTakesPrecedence = classifyActiveTab({
+      id: 25,
+      url: 'https://gemini.google.com/app',
+      pendingUrl: 'https://example.com/'
+    })
+    assert.equal(activeUrlTakesPrecedence.state, 'ready')
+    assert.equal(activeUrlTakesPrecedence.siteId, 'gemini')
+  })
+})
+
+describe('Multi-window Isolation & Monotonic Sequence Coordination', () => {
+  it('filters sp:activeTabChanged events by sidepanel windowId', () => {
+    assert.equal(shouldApplyActiveTabStatusEvent(1, 1), true)
+    assert.equal(shouldApplyActiveTabStatusEvent(2, 1), false)
+    assert.equal(shouldApplyActiveTabStatusEvent(undefined, 1), true)
+    assert.equal(shouldApplyActiveTabStatusEvent(2, undefined), true)
+    assert.equal(shouldApplyActiveTabStatusEvent(undefined, undefined), true)
+  })
+
+  it('discards stale async onActivated results superseded by synchronous onUpdated in the same window', async () => {
+    const broadcasts: ActiveTabBroadcastPayload[] = []
+    const coordinator = new ActiveTabStatusCoordinator((payload) => broadcasts.push(payload))
+
+    let resolveSlowActivated!: (tab: { id: number; windowId: number; url: string }) => void
+    const slowActivatedPromise = coordinator.publishAsync(
+      1,
+      () =>
+        new Promise((resolve) => {
+          resolveSlowActivated = resolve
+        })
+    )
+
+    // Synchronous tabs.onUpdated arrives before async tabs.onActivated resolves
+    const syncCommitted = coordinator.publishSync({ id: 102, windowId: 1, url: 'https://claude.ai/new' }, 1)
+    assert.equal(syncCommitted, true)
+    assert.equal(broadcasts.length, 1)
+    assert.equal(broadcasts[0].windowId, 1)
+    assert.equal(broadcasts[0].status.siteId, 'claude')
+
+    // Stale async onActivated resolves late -> must be discarded
+    resolveSlowActivated({ id: 101, windowId: 1, url: 'chrome://settings/' })
+    const asyncCommitted = await slowActivatedPromise
+    assert.equal(asyncCommitted, false)
+    assert.equal(broadcasts.length, 1)
+  })
+
+  it('discards older async activation when rapid tab switches complete out of order', async () => {
+    const broadcasts: ActiveTabBroadcastPayload[] = []
+    const coordinator = new ActiveTabStatusCoordinator((payload) => broadcasts.push(payload))
+
+    let resolveFirst!: (tab: { id: number; windowId: number; url: string }) => void
+    let resolveSecond!: (tab: { id: number; windowId: number; url: string }) => void
+
+    const first = coordinator.publishAsync(
+      10,
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve
+        })
+    )
+    const second = coordinator.publishAsync(
+      10,
+      () =>
+        new Promise((resolve) => {
+          resolveSecond = resolve
+        })
+    )
+
+    resolveSecond({ id: 202, windowId: 10, url: 'https://chatgpt.com/' })
+    assert.equal(await second, true)
+
+    resolveFirst({ id: 201, windowId: 10, url: 'https://example.com/' })
+    assert.equal(await first, false)
+
+    assert.equal(broadcasts.length, 1)
+    assert.equal(broadcasts[0].windowId, 10)
+    assert.equal(broadcasts[0].status.siteId, 'chatgpt')
+  })
+
+  it('isolates sequence tracking across windows so background window updates do not cancel foreground window updates', async () => {
+    const broadcasts: ActiveTabBroadcastPayload[] = []
+    const coordinator = new ActiveTabStatusCoordinator((payload) => broadcasts.push(payload))
+
+    let resolveWindow1!: (tab: { id: number; windowId: number; url: string }) => void
+    const win1Update = coordinator.publishAsync(
+      1,
+      () =>
+        new Promise((resolve) => {
+          resolveWindow1 = resolve
+        })
+    )
+
+    // Window 2 updates synchronously while Window 1 async lookup is still in flight
+    assert.equal(coordinator.publishSync({ id: 301, windowId: 2, url: 'chrome://extensions/' }, 2), true)
+
+    // Window 1 resolves and must still broadcast with windowId: 1
+    resolveWindow1({ id: 302, windowId: 1, url: 'https://gemini.google.com/app' })
+    assert.equal(await win1Update, true)
+
+    assert.equal(broadcasts.length, 2)
+    assert.equal(broadcasts[0].windowId, 2)
+    assert.equal(broadcasts[0].status.state, 'restricted')
+    assert.equal(broadcasts[1].windowId, 1)
+    assert.equal(broadcasts[1].status.siteId, 'gemini')
+
+    coordinator.clearWindow(2)
   })
 })
 

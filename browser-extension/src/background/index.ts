@@ -32,7 +32,7 @@ import {
 import { type ExtensionSettings, loadSettings, type RestoreMode, saveSettings } from '../shared/settings'
 import { ArchiveReassemblyStore } from './archiveReassemblyStore'
 import { type NativeExportHeader, NativeReaderBridge } from './nativeBridge'
-import { classifyActiveTab, describeRestrictedPage, type TabLike } from './tabStatus'
+import { ActiveTabStatusCoordinator, classifyActiveTab, describeRestrictedPage, type TabLike } from './tabStatus'
 
 const archiveStore = new ArchiveReassemblyStore()
 
@@ -665,7 +665,7 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
     }
 
     case 'bg:getActiveTabInfo': {
-      const tab = await queryActiveTab()
+      const tab = await queryActiveTabForWindow(msg.windowId)
       const status = classifyActiveTab(tab)
       const out: BgActiveTabInfoResponse = { ok: true, status, tab }
       return out
@@ -781,32 +781,33 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
   }
 })
 
-function broadcastActiveTabStatus(tab: TabLike | null | undefined): void {
+const activeTabStatusCoordinator = new ActiveTabStatusCoordinator(({ status, windowId }) => {
   broadcastSidepanelEvent({
     type: 'sp:activeTabChanged',
-    status: classifyActiveTab(tab)
+    status,
+    ...(windowId !== undefined ? { windowId } : {})
   })
-}
+})
 
 async function queryActiveTabForWindow(windowId?: number): Promise<TabLike | null> {
   if (typeof windowId === 'number' && windowId >= 0) {
     try {
       const tabs = await extApi.tabs?.query?.({ active: true, windowId })
-      if (tabs?.[0]) return tabs[0]
-    } catch {}
+      return tabs?.[0] ?? null
+    } catch {
+      return null
+    }
   }
   return queryActiveTab()
 }
 
 // Live active tab readiness updates pushed passively to the sidepanel
 extApi.tabs?.onActivated?.addListener((activeInfo: { tabId?: number; windowId?: number }) => {
-  void (async () => {
-    const tab =
-      typeof activeInfo?.tabId === 'number'
-        ? ((await getTabById(activeInfo.tabId)) ?? (await queryActiveTabForWindow(activeInfo.windowId)))
-        : await queryActiveTabForWindow(activeInfo?.windowId)
-    broadcastActiveTabStatus(tab)
-  })()
+  void activeTabStatusCoordinator.publishAsync(activeInfo?.windowId, async () =>
+    typeof activeInfo?.tabId === 'number'
+      ? ((await getTabById(activeInfo.tabId)) ?? (await queryActiveTabForWindow(activeInfo.windowId)))
+      : await queryActiveTabForWindow(activeInfo?.windowId)
+  )
 })
 
 extApi.tabs?.onUpdated?.addListener(
@@ -815,20 +816,27 @@ extApi.tabs?.onUpdated?.addListener(
     if (changeInfo?.url === undefined && changeInfo?.status !== 'loading' && changeInfo?.status !== 'complete') {
       return
     }
-    broadcastActiveTabStatus({
-      id: tab.id ?? tabId,
-      url: changeInfo.url ?? tab.url,
-      title: tab.title
-    })
+    activeTabStatusCoordinator.publishSync(
+      {
+        id: tab.id ?? tabId,
+        windowId: tab.windowId,
+        url: changeInfo.url ?? tab.url,
+        pendingUrl: tab.pendingUrl,
+        title: tab.title
+      },
+      tab.windowId
+    )
   }
 )
 
 extApi.windows?.onFocusChanged?.addListener((windowId: number) => {
   const noneId = typeof extApi.windows?.WINDOW_ID_NONE === 'number' ? extApi.windows.WINDOW_ID_NONE : -1
   if (windowId === noneId) return
-  void queryActiveTabForWindow(windowId).then((tab) => {
-    broadcastActiveTabStatus(tab)
-  })
+  void activeTabStatusCoordinator.publishAsync(windowId, () => queryActiveTabForWindow(windowId))
+})
+
+extApi.windows?.onRemoved?.addListener((windowId: number) => {
+  activeTabStatusCoordinator.clearWindow(windowId)
 })
 
 extApi.runtime?.onMessage?.addListener((msg: BgRequest, sender: any, sendResponse: (res: any) => void) => {

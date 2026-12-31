@@ -22,7 +22,7 @@ import {
 } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
-import { extApi, sendRuntimeMessage } from '../shared/browserApi'
+import { extApi, getCurrentWindowId, sendRuntimeMessage } from '../shared/browserApi'
 import {
   type ActiveTabStatus,
   type ArchiveTransferIntent,
@@ -37,7 +37,8 @@ import {
   type NativeBridgeStatus,
   type NativeDbItemSummary,
   type PendingArchiveSummary,
-  type SidepanelEvent
+  type SidepanelEvent,
+  shouldApplyActiveTabStatusEvent
 } from '../shared/messages'
 import {
   getDownloadActionLabel,
@@ -152,6 +153,8 @@ let libConnected = false
 let libExtensionId = ''
 let libRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let libSearchTimer: ReturnType<typeof setTimeout> | null = null
+let sidepanelWindowId: number | undefined
+let siteStatusRevision = 0
 
 function setStatus(text: string): void {
   $('status-bar').textContent = text
@@ -1823,7 +1826,11 @@ function bindEvents(): void {
       } else if (msg?.type === 'sp:nativePushResult') {
         setStatus(msg.ok ? `✅ ${msg.summary}` : `❌ ${msg.summary}`)
       } else if (msg?.type === 'sp:activeTabChanged' && msg.status) {
-        updateSiteStatusUi(msg.status)
+        const eventWindowId = msg.windowId ?? msg.status.windowId
+        if (shouldApplyActiveTabStatusEvent(eventWindowId, sidepanelWindowId)) {
+          siteStatusRevision++
+          updateSiteStatusUi(msg.status)
+        }
       }
     })
   }
@@ -1985,16 +1992,31 @@ async function boot(): Promise<void> {
   } else {
     renderFileList()
     await syncPendingArchiveFromBackground()
-    void sendRuntimeMessage<BgActiveTabInfoResponse>({ type: 'bg:getActiveTabInfo' })
+    sidepanelWindowId = await getCurrentWindowId()
+    const initialStatusRevision = siteStatusRevision
+    void sendRuntimeMessage<BgActiveTabInfoResponse>({
+      type: 'bg:getActiveTabInfo',
+      ...(sidepanelWindowId !== undefined ? { windowId: sidepanelWindowId } : {})
+    })
       .then((res) => {
-        if (res?.status) updateSiteStatusUi(res.status)
+        if (sidepanelWindowId === undefined) {
+          const discovered = res?.tab?.windowId ?? res?.status?.windowId
+          if (typeof discovered === 'number' && discovered >= 0) {
+            sidepanelWindowId = discovered
+          }
+        }
+        if (siteStatusRevision === initialStatusRevision && res?.status) {
+          updateSiteStatusUi(res.status)
+        }
       })
       .catch(() => {
-        updateSiteStatusUi({
-          state: 'idle',
-          label: '状态检测暂不可用',
-          detail: '无法与扩展后台通信，请重新打开侧边栏或刷新扩展'
-        })
+        if (siteStatusRevision === initialStatusRevision) {
+          updateSiteStatusUi({
+            state: 'idle',
+            label: '状态检测暂不可用',
+            detail: '无法与扩展后台通信，请重新打开侧边栏或刷新扩展'
+          })
+        }
       })
     // Gently probe Native Messaging host in background so clip-relay-reader.exe lights up green when registered
     void sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' })
