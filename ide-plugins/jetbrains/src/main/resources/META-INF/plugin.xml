@@ -67,6 +67,16 @@
             <keyboard-shortcut keymap="$default" first-keystroke="alt shift A"/>
         </action>
 
+        <action id="com.symudo.blockclip.SendToRelayAction"
+                class="com.symudo.blockclip.SendToRelayAction"
+                text="Send Directly to ClipRelay App (No Clipboard)"
+                description="Push selected code, files, or folders directly into ClipRelay over local named pipe without touching the system clipboard">
+            <add-to-group group-id="ProjectViewPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyAsArchiveAction"/>
+            <add-to-group group-id="EditorTabPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyAsArchiveAction"/>
+            <add-to-group group-id="EditorPopupMenu" anchor="after" relative-to-action="com.symudo.blockclip.CopyAsArchiveAction"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="alt shift R"/>
+        </action>
+
         <group id="com.symudo.blockclip.ClipStackActionGroup"
                class="com.symudo.blockclip.ClipStackActionGroup"
                text="Clip Stack"
@@ -91,6 +101,9 @@
             <action id="com.symudo.blockclip.CopyStackAsArchiveAction"
                     class="com.symudo.blockclip.CopyStackAsArchiveAction"
                     text="Copy Clip Stack as Full Archive (with Images/Binaries)"/>
+            <action id="com.symudo.blockclip.SendStackToRelayAction"
+                    class="com.symudo.blockclip.SendStackToRelayAction"
+                    text="Send Clip Stack Directly to ClipRelay App"/>
             <separator/>
             <action id="com.symudo.blockclip.ManageStackAction"
                     class="com.symudo.blockclip.ManageStackAction"

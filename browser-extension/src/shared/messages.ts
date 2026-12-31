@@ -128,13 +128,14 @@ export type BgRequest =
       itemIds: string[]
       intent: 'inject' | 'workbench'
       restoreMode?: RestoreMode
+      redactSecrets?: boolean
       tabId?: number
     }
   | { type: 'bg:getExtensionId' }
   | { type: 'bg:getSettings' }
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
   | { type: 'bg:broadcastSettings'; settings: ExtensionSettings }
-  | { type: 'bg:getActiveTabInfo' }
+  | { type: 'bg:getActiveTabInfo'; windowId?: number }
 
 export interface BgArchiveInjectResult {
   ok: boolean
@@ -176,6 +177,38 @@ export interface BgReadCompletedArchiveChunkResponse {
   error?: string
 }
 
+export type ActiveTabStatusState = 'ready' | 'warning' | 'restricted' | 'idle'
+
+export interface ActiveTabStatus {
+  state: ActiveTabStatusState
+  label: string
+  detail: string
+  siteId?: string
+  tabId?: number
+  windowId?: number
+}
+
+export interface BgActiveTabInfoResponse {
+  ok: boolean
+  status: ActiveTabStatus
+  tab?: { id?: number; windowId?: number; url?: string; pendingUrl?: string; title?: string } | null
+}
+
+export function shouldApplyActiveTabStatusEvent(
+  eventWindowId: number | undefined,
+  sidepanelWindowId: number | undefined
+): boolean {
+  if (
+    typeof sidepanelWindowId === 'number' &&
+    sidepanelWindowId >= 0 &&
+    typeof eventWindowId === 'number' &&
+    eventWindowId >= 0
+  ) {
+    return eventWindowId === sidepanelWindowId
+  }
+  return true
+}
+
 export type SidepanelEvent =
   | {
       type: 'sp:pendingArchiveUpdated'
@@ -190,6 +223,11 @@ export type SidepanelEvent =
       type: 'sp:nativePushResult'
       ok: boolean
       summary: string
+    }
+  | {
+      type: 'sp:activeTabChanged'
+      status: ActiveTabStatus
+      windowId?: number
     }
 
 export type ContentRequest =

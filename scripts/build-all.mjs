@@ -105,6 +105,7 @@ async function buildTests() {
     path.join(rootDir, 'test', 'browserApi.test.ts'),
     path.join(rootDir, 'test', 'overlay.test.ts'),
     path.join(rootDir, 'test', 'error-recovery.test.ts'),
+    path.join(rootDir, 'test', 'tab-status.test.ts'),
     path.join(rootDir, 'test', 'workbench-clear-undo.test.ts'),
     path.join(rootDir, 'test', 'local-library-controller.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'formatter.test.ts'),
@@ -112,7 +113,8 @@ async function buildTests() {
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'ignoreUtils.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'targetCollector.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'extensionSymlink.test.ts'),
-    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'vscodeFileUtils.test.ts')
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'vscodeFileUtils.test.ts'),
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'relayPipeClient.test.ts')
   ]
 
   for (const tf of testFiles) {

@@ -1,9 +1,12 @@
+use crate::ingest_pipe::normalize_fs_lookup_key;
 use crate::protocol::{
-    build_zip_from_entries, detect_binary, encode_archive_parts, estimate_tokens,
-    extract_all_zip_entries, extract_all_zip_entries_filtered, extract_zip_entry,
-    extract_zip_entry_limited, filter_zip_raw_copy, format_bytes, infer_language, infer_mime,
-    inspect_zip_bytes, is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
-    probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler, ZipBuildEntry,
+    build_zip_from_entries, build_zip_from_entries_with_cancel, detect_binary,
+    encode_archive_parts, estimate_tokens, extract_all_zip_entries_filtered_with_cancel,
+    extract_zip_entry, extract_zip_entry_limited, filter_zip_raw_copy,
+    filter_zip_raw_copy_with_cancel, format_bytes, infer_language, infer_mime, inspect_zip_bytes,
+    is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
+    probe_archive_envelope, redact_zip_streaming_with_cancel, ArchiveEntryMeta, ArchiveReassembler,
+    ZipBuildEntry,
 };
 use crate::secret_scanner::{redact_secrets_in_text, scan_text_for_secrets};
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
@@ -11,9 +14,10 @@ use chrono::Local;
 use ignore::WalkBuilder;
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, RgbaImage};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const HARD_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -88,7 +92,31 @@ fn should_skip_dir_name(name: &str) -> bool {
     HARD_IGNORED_DIRS.contains(&name)
 }
 
-fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Result<(String, Vec<ZipBuildEntry>, usize), String> {
+fn lookup_dirty_override<'a>(
+    path: &Path,
+    overrides: &'a HashMap<String, Vec<u8>>,
+) -> Option<&'a [u8]> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let key = normalize_fs_lookup_key(path);
+    if let Some(bytes) = overrides.get(&key) {
+        return Some(bytes.as_slice());
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        let canon_key = normalize_fs_lookup_key(&canon);
+        if let Some(bytes) = overrides.get(&canon_key) {
+            return Some(bytes.as_slice());
+        }
+    }
+    None
+}
+
+fn collect_entries_from_paths_with_overrides(
+    paths: &[PathBuf],
+    dirty_overrides: &HashMap<String, Vec<u8>>,
+    max_total_bytes: usize,
+) -> Result<(String, Vec<ZipBuildEntry>, usize), String> {
     let mut entries: Vec<ZipBuildEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut running_bytes = 0usize;
@@ -117,17 +145,27 @@ fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Resu
             if clean.is_empty() {
                 continue;
             }
-            let meta = std::fs::metadata(root)
-                .map_err(|e| format!("Read file metadata {} failed: {e}", root.display()))?;
-            let file_len = meta.len();
-            if (running_bytes as u64).saturating_add(file_len) > max_total_bytes as u64 {
-                return Err(format!(
-                    "所选文件总大小超过上限 ({})，请分批或调大上限",
-                    format_bytes(max_total_bytes)
-                ));
-            }
-            let bytes = std::fs::read(root)
-                .map_err(|e| format!("Read file {} failed: {e}", root.display()))?;
+            let bytes = if let Some(ov) = lookup_dirty_override(root, dirty_overrides) {
+                if (running_bytes as u64).saturating_add(ov.len() as u64) > max_total_bytes as u64 {
+                    return Err(format!(
+                        "所选文件总大小超过上限 ({})，请分批或调大上限",
+                        format_bytes(max_total_bytes)
+                    ));
+                }
+                ov.to_vec()
+            } else {
+                let meta = std::fs::metadata(root)
+                    .map_err(|e| format!("Read file metadata {} failed: {e}", root.display()))?;
+                let file_len = meta.len();
+                if (running_bytes as u64).saturating_add(file_len) > max_total_bytes as u64 {
+                    return Err(format!(
+                        "所选文件总大小超过上限 ({})，请分批或调大上限",
+                        format_bytes(max_total_bytes)
+                    ));
+                }
+                std::fs::read(root)
+                    .map_err(|e| format!("Read file {} failed: {e}", root.display()))?
+            };
             if running_bytes.saturating_add(bytes.len()) > max_total_bytes {
                 return Err(format!(
                     "所选文件总大小超过上限 ({})，请分批或调大上限",
@@ -207,21 +245,35 @@ fn collect_entries_from_paths(paths: &[PathBuf], max_total_bytes: usize) -> Resu
                 if clean.is_empty() {
                     continue;
                 }
-                let Ok(meta) = std::fs::metadata(full_path) else {
-                    skipped_count += 1;
-                    continue;
-                };
-                let file_len = meta.len();
-                if (running_bytes as u64).saturating_add(file_len) > max_total_bytes as u64 {
-                    return Err(format!(
-                        "文件夹 {} 内容总大小超过上限 ({})，已中止扫描（可在设置调大上限）",
-                        root_name,
-                        format_bytes(max_total_bytes)
-                    ));
-                }
-                let Ok(bytes) = std::fs::read(full_path) else {
-                    skipped_count += 1;
-                    continue;
+                let bytes = if let Some(ov) = lookup_dirty_override(full_path, dirty_overrides) {
+                    if (running_bytes as u64).saturating_add(ov.len() as u64)
+                        > max_total_bytes as u64
+                    {
+                        return Err(format!(
+                            "文件夹 {} 内容总大小超过上限 ({})，已中止扫描（可在设置调大上限）",
+                            root_name,
+                            format_bytes(max_total_bytes)
+                        ));
+                    }
+                    ov.to_vec()
+                } else {
+                    let Ok(meta) = std::fs::metadata(full_path) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    let file_len = meta.len();
+                    if (running_bytes as u64).saturating_add(file_len) > max_total_bytes as u64 {
+                        return Err(format!(
+                            "文件夹 {} 内容总大小超过上限 ({})，已中止扫描（可在设置调大上限）",
+                            root_name,
+                            format_bytes(max_total_bytes)
+                        ));
+                    }
+                    let Ok(disk_bytes) = std::fs::read(full_path) else {
+                        skipped_count += 1;
+                        continue;
+                    };
+                    disk_bytes
                 };
                 if running_bytes.saturating_add(bytes.len()) > max_total_bytes {
                     return Err(format!(
@@ -261,15 +313,82 @@ pub fn commit_prepared_item(
     Ok(item)
 }
 
+pub fn prepare_entries_ingest(
+    title_base: &str,
+    entries: Vec<ZipBuildEntry>,
+    settings: &RelaySettings,
+) -> Result<NewItemInput, String> {
+    if entries.is_empty() {
+        return Err("没有可入库的文件条目".to_string());
+    }
+    let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
+    let (zip_bytes, manifest) = build_zip_from_entries(&entries)?;
+    if zip_bytes.len() > max_bytes {
+        return Err(format!(
+            "打包后 ZIP 体积 {} 超过上限 {}",
+            format_bytes(zip_bytes.len()),
+            format_bytes(max_bytes)
+        ));
+    }
+
+    let media_count = manifest.iter().filter(|m| m.is_media).count();
+    let estimated_tokens = sum_manifest_tokens(&manifest);
+    let thumb = first_image_thumb_from_zip(&zip_bytes, &manifest);
+    let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
+    let base = title_base.trim();
+    let clean_base = if base.is_empty() { "archive" } else { base };
+    let title = if clean_base.to_lowercase().ends_with(".zip") {
+        clean_base.to_string()
+    } else {
+        format!("{clean_base}.zip")
+    };
+    let preview = format!(
+        "{} 个文件{}",
+        manifest.len(),
+        if media_count > 0 {
+            format!("（含 {media_count} 个图片/非文本）")
+        } else {
+            "（纯代码/文本）".to_string()
+        }
+    );
+
+    Ok(NewItemInput {
+        kind: ItemKind::Archive,
+        title,
+        mime: "application/zip".to_string(),
+        raw_bytes: zip_bytes,
+        file_count: manifest.len(),
+        media_count,
+        estimated_tokens,
+        preview_text: preview,
+        thumb_png: thumb,
+        manifest,
+        unchecked_paths: unchecked,
+    })
+}
+
 pub fn prepare_paths_ingest(
     paths: &[PathBuf],
     settings: &RelaySettings,
 ) -> Result<(NewItemInput, usize), String> {
+    prepare_paths_ingest_with_overrides(paths, &HashMap::new(), None, settings)
+}
+
+pub fn prepare_paths_ingest_with_overrides(
+    paths: &[PathBuf],
+    dirty_overrides_raw: &HashMap<String, String>,
+    title_override: Option<&str>,
+    settings: &RelaySettings,
+) -> Result<(NewItemInput, usize), String> {
     let max_bytes = settings.max_archive_mb.max(1) * 1024 * 1024;
+    let mut dirty_overrides: HashMap<String, Vec<u8>> = HashMap::with_capacity(dirty_overrides_raw.len());
+    for (k, v) in dirty_overrides_raw {
+        dirty_overrides.insert(normalize_fs_lookup_key(Path::new(k)), v.as_bytes().to_vec());
+    }
 
     // Single standalone image or non-text binary file -> inspect only first 8 KB first (no double read!)
     // Single text/code file falls through to the unified 4x scan + compressed ZIP size check below.
-    if paths.len() == 1 && paths[0].is_file() {
+    if dirty_overrides.is_empty() && paths.len() == 1 && paths[0].is_file() {
         let p = &paths[0];
         let name = p
             .file_name()
@@ -410,51 +529,14 @@ pub fn prepare_paths_ingest(
     // Allow up to 4x raw bytes during filtered scan (code compresses ~75-85%) so folders that
     // fit well within `max_bytes` after `.gitignore` & ZIP compression are never rejected prematurely.
     let scan_raw_limit = max_bytes.saturating_mul(4);
-    let (title_base, entries, skipped) = collect_entries_from_paths(paths, scan_raw_limit)?;
-    let (zip_bytes, manifest) = build_zip_from_entries(&entries)?;
-    if zip_bytes.len() > max_bytes {
-        return Err(format!(
-            "打包后 ZIP 体积 {} 超过上限 {}",
-            format_bytes(zip_bytes.len()),
-            format_bytes(max_bytes)
-        ));
-    }
-
-    let media_count = manifest.iter().filter(|m| m.is_media).count();
-    let estimated_tokens = sum_manifest_tokens(&manifest);
-    let thumb = first_image_thumb_from_zip(&zip_bytes, &manifest);
-    let unchecked = default_unchecked_paths(&manifest, settings.exclude_sensitive_by_default);
-    let title = if title_base.to_lowercase().ends_with(".zip") {
-        title_base
-    } else {
-        format!("{title_base}.zip")
-    };
-    let preview = format!(
-        "{} 个文件{}",
-        manifest.len(),
-        if media_count > 0 {
-            format!("（含 {media_count} 个图片/非文本）")
-        } else {
-            "（纯代码/文本）".to_string()
-        }
-    );
-
-    Ok((
-        NewItemInput {
-            kind: ItemKind::Archive,
-            title,
-            mime: "application/zip".to_string(),
-            raw_bytes: zip_bytes,
-            file_count: manifest.len(),
-            media_count,
-            estimated_tokens,
-            preview_text: preview,
-            thumb_png: thumb,
-            manifest,
-            unchecked_paths: unchecked,
-        },
-        skipped,
-    ))
+    let (title_base, entries, skipped) =
+        collect_entries_from_paths_with_overrides(paths, &dirty_overrides, scan_raw_limit)?;
+    let chosen_title = title_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&title_base);
+    let input = prepare_entries_ingest(chosen_title, entries, settings)?;
+    Ok((input, skipped))
 }
 
 pub fn ingest_paths(
@@ -777,13 +859,46 @@ pub struct LoadedRelayItem {
     pub raw_bytes: Vec<u8>,
 }
 
-/// Update an item's in-memory manifest & unchecked_paths to reflect export-time redaction
-/// without decompressing or re-compressing the underlying ZIP archive.
-pub fn apply_redacted_manifest_view(
+/// Return the paths in `unchecked_paths` that were excluded only because of content secrets
+/// (and are not path-sensitive), so callers can selectively re-check them on one-click redaction
+/// without disturbing any user-manually-unchecked normal files.
+pub fn collect_redaction_auto_recheck_paths(
     kind: ItemKind,
-    manifest: &mut [ArchiveEntryMeta],
-    unchecked_paths: &mut Vec<String>,
-) {
+    manifest: &[ArchiveEntryMeta],
+    unchecked_paths: &[String],
+) -> Vec<String> {
+    if unchecked_paths.is_empty() {
+        return Vec::new();
+    }
+    let unchecked_set: HashSet<&str> = unchecked_paths.iter().map(String::as_str).collect();
+    match kind {
+        ItemKind::Text => {
+            if manifest.is_empty() {
+                unchecked_paths.to_vec()
+            } else {
+                manifest
+                    .iter()
+                    .filter(|m| m.secret_match_count > 0 && unchecked_set.contains(m.path.as_str()))
+                    .map(|m| m.path.clone())
+                    .collect()
+            }
+        }
+        ItemKind::Archive | ItemKind::Code => manifest
+            .iter()
+            .filter(|m| {
+                m.secret_match_count > 0
+                    && !is_sensitive_path(&m.path)
+                    && unchecked_set.contains(m.path.as_str())
+            })
+            .map(|m| m.path.clone())
+            .collect(),
+        ItemKind::Image | ItemKind::File => Vec::new(),
+    }
+}
+
+/// Update an item's in-memory manifest to reflect export-time redaction
+/// without decompressing/re-compressing the underlying ZIP archive or clobbering user manual unchecks.
+pub fn apply_redacted_manifest_view(kind: ItemKind, manifest: &mut [ArchiveEntryMeta]) {
     match kind {
         ItemKind::Text => {
             for entry in manifest.iter_mut() {
@@ -791,23 +906,14 @@ pub fn apply_redacted_manifest_view(
                 entry.secret_rules.clear();
                 entry.is_sensitive = false;
             }
-            unchecked_paths.clear();
         }
         ItemKind::Archive | ItemKind::Code => {
-            let mut newly_clean: HashSet<String> = HashSet::new();
             for entry in manifest.iter_mut() {
                 if entry.secret_match_count > 0 {
                     entry.secret_match_count = 0;
                     entry.secret_rules.clear();
-                    let path_sensitive = is_sensitive_path(&entry.path);
-                    entry.is_sensitive = path_sensitive;
-                    if !path_sensitive {
-                        newly_clean.insert(entry.path.clone());
-                    }
+                    entry.is_sensitive = is_sensitive_path(&entry.path);
                 }
-            }
-            if !newly_clean.is_empty() {
-                unchecked_paths.retain(|p| !newly_clean.contains(p));
             }
         }
         ItemKind::Image | ItemKind::File => {}
@@ -828,9 +934,21 @@ pub fn is_plain_text_excluded(meta: &RelayItemMeta) -> bool {
 }
 
 /// Produce an in-memory redacted copy of a loaded relay item (without modifying any files on disk).
-/// Replaces matched secret spans with `[REDACTED:RULE]`, clears content-secret flags in the copy's
-/// manifest, and re-checks entries that were only flagged due to content secrets.
+/// Uses single-pass streaming ZIP rewriting (`raw_copy_file_rename` for non-secret entries) so
+/// large archives (>128 MiB uncompressed) never hit the extraction ceiling or spike memory.
+/// Preserves `item.meta.unchecked_paths` (never overrides user manual unchecks).
 pub fn redact_loaded_item(item: &LoadedRelayItem) -> Result<(LoadedRelayItem, usize), String> {
+    redact_loaded_item_with_options(item, false, None)
+}
+
+/// Cancellable variant of [`redact_loaded_item`] with explicit control over whether content-secret
+/// entries currently in `unchecked_paths` should be auto-rechecked (used for one-shot Native Host
+/// `exportItems { redactSecrets: true }` without GUI overrides; GUI paths pass `false`).
+pub fn redact_loaded_item_with_options(
+    item: &LoadedRelayItem,
+    recheck_content_secret_entries: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<(LoadedRelayItem, usize), String> {
     match item.meta.kind {
         ItemKind::Text => {
             let text = String::from_utf8_lossy(&item.raw_bytes);
@@ -838,9 +956,8 @@ pub fn redact_loaded_item(item: &LoadedRelayItem) -> Result<(LoadedRelayItem, us
             let mut next_meta = item.meta.clone();
             let redacted_bytes = res.redacted_text.into_bytes();
             next_meta.raw_size = redacted_bytes.len();
-            next_meta.estimated_tokens = estimate_tokens(
-                std::str::from_utf8(&redacted_bytes).unwrap_or_default(),
-            );
+            next_meta.estimated_tokens =
+                estimate_tokens(std::str::from_utf8(&redacted_bytes).unwrap_or_default());
             for entry in &mut next_meta.manifest {
                 entry.size = redacted_bytes.len();
                 entry.estimated_tokens = next_meta.estimated_tokens;
@@ -848,7 +965,9 @@ pub fn redact_loaded_item(item: &LoadedRelayItem) -> Result<(LoadedRelayItem, us
                 entry.secret_rules.clear();
                 entry.is_sensitive = false;
             }
-            next_meta.unchecked_paths.clear();
+            if recheck_content_secret_entries {
+                next_meta.unchecked_paths.clear();
+            }
             Ok((
                 LoadedRelayItem {
                     meta: next_meta,
@@ -858,39 +977,66 @@ pub fn redact_loaded_item(item: &LoadedRelayItem) -> Result<(LoadedRelayItem, us
             ))
         }
         ItemKind::Archive | ItemKind::Code => {
-            let entries = extract_all_zip_entries(&item.raw_bytes)?;
-            let mut total_redacted = 0usize;
-            let mut rebuilt: Vec<ZipBuildEntry> = Vec::with_capacity(entries.len());
-            let mut newly_clean_paths: HashSet<String> = HashSet::new();
-
-            for ent in entries {
-                let is_bin = detect_binary(&ent.relative_path, &ent.bytes);
-                if !is_bin {
-                    let text = String::from_utf8_lossy(&ent.bytes);
-                    let res = redact_secrets_in_text(&text);
-                    if res.match_count > 0 {
-                        total_redacted += res.match_count;
-                        if !is_sensitive_path(&ent.relative_path) {
-                            newly_clean_paths.insert(ent.relative_path.clone());
-                        }
-                        rebuilt.push(ZipBuildEntry {
-                            relative_path: ent.relative_path,
-                            bytes: res.redacted_text.into_bytes(),
-                        });
-                        continue;
-                    }
+            let mut effective_unchecked: Vec<String> = item.meta.unchecked_paths.clone();
+            if recheck_content_secret_entries {
+                let to_recheck: HashSet<String> = collect_redaction_auto_recheck_paths(
+                    item.meta.kind,
+                    &item.meta.manifest,
+                    &effective_unchecked,
+                )
+                .into_iter()
+                .collect();
+                if !to_recheck.is_empty() {
+                    effective_unchecked.retain(|p| !to_recheck.contains(p));
                 }
-                rebuilt.push(ent);
             }
 
-            let (new_zip, new_manifest) = build_zip_from_entries(&rebuilt)?;
+            let skip_paths: HashSet<&str> =
+                effective_unchecked.iter().map(String::as_str).collect();
+            let secret_paths: HashSet<&str> = item
+                .meta
+                .manifest
+                .iter()
+                .filter(|m| {
+                    m.secret_match_count > 0
+                        && !m.is_binary
+                        && !skip_paths.contains(m.path.as_str())
+                })
+                .map(|m| m.path.as_str())
+                .collect();
+
+            let (new_zip, updated_stats, total_redacted) = redact_zip_streaming_with_cancel(
+                &item.raw_bytes,
+                &secret_paths,
+                &skip_paths,
+                cancel,
+            )?;
+
             let mut next_meta = item.meta.clone();
             next_meta.raw_size = new_zip.len();
-            next_meta.estimated_tokens = sum_manifest_tokens(&new_manifest);
-            next_meta.manifest = new_manifest;
-            next_meta
-                .unchecked_paths
-                .retain(|p| !newly_clean_paths.contains(p));
+            // Since unchecked entries were already stripped in this single streaming pass,
+            // keep only surviving manifest entries and clear unchecked_paths so downstream
+            // export/save avoids a second ZIP copy pass.
+            let mut next_manifest: Vec<ArchiveEntryMeta> = Vec::with_capacity(item.meta.manifest.len());
+            for mut entry in item.meta.manifest.clone() {
+                if skip_paths.contains(entry.path.as_str()) {
+                    continue;
+                }
+                if let Some(&(new_size, new_tokens, _)) = updated_stats.get(&entry.path) {
+                    entry.size = new_size;
+                    entry.estimated_tokens = new_tokens;
+                    entry.secret_match_count = 0;
+                    entry.secret_rules.clear();
+                    entry.is_sensitive = is_sensitive_path(&entry.path);
+                }
+                next_manifest.push(entry);
+            }
+            next_meta.file_count = next_manifest.len();
+            next_meta.media_count = next_manifest.iter().filter(|m| m.is_media).count();
+            next_meta.estimated_tokens = sum_manifest_tokens(&next_manifest);
+            next_meta.manifest = next_manifest;
+            next_meta.unchecked_paths.clear();
+
             Ok((
                 LoadedRelayItem {
                     meta: next_meta,
@@ -913,9 +1059,23 @@ pub fn redact_loaded_item(item: &LoadedRelayItem) -> Result<(LoadedRelayItem, us
 /// from already-loaded item metadata and raw bytes without Base64/CR-ARCHIVE-V1 envelope encoding.
 /// Runs completely off the database lock.
 pub fn build_raw_export_from_loaded(
-    mut items: Vec<LoadedRelayItem>,
+    items: Vec<LoadedRelayItem>,
     max_archive_mb: usize,
 ) -> Result<RawExportPayload, String> {
+    build_raw_export_from_loaded_with_cancel(items, max_archive_mb, None)
+}
+
+/// Cancellable variant of [`build_raw_export_from_loaded`] that checks `cancel` before and during
+/// archive filtering, extraction, and ZIP repacking so host shutdown never stalls on large archives.
+pub fn build_raw_export_from_loaded_with_cancel(
+    mut items: Vec<LoadedRelayItem>,
+    max_archive_mb: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<RawExportPayload, String> {
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if is_cancelled() {
+        return Err("export cancelled".to_string());
+    }
     if items.is_empty() {
         return Err("请先选中或勾选至少 1 条记录".to_string());
     }
@@ -961,7 +1121,7 @@ pub fn build_raw_export_from_loaded(
             .map(String::as_str)
             .collect();
         let (filtered_zip, kept_files, kept_media) =
-            filter_zip_raw_copy(&raw_zip, &unchecked, &single.meta.manifest)?;
+            filter_zip_raw_copy_with_cancel(&raw_zip, &unchecked, &single.meta.manifest, cancel)?;
         return Ok(RawExportPayload {
             archive_name,
             raw_bytes: filtered_zip,
@@ -982,14 +1142,21 @@ pub fn build_raw_export_from_loaded(
     let mut used_paths: HashSet<String> = HashSet::new();
 
     for loaded in items {
+        if is_cancelled() {
+            return Err("export cancelled".to_string());
+        }
         let item = loaded.meta;
         let raw = loaded.raw_bytes;
         let unchecked: HashSet<&str> = item.unchecked_paths.iter().map(String::as_str).collect();
 
         match item.kind {
             ItemKind::Archive | ItemKind::Code => {
-                let entries = extract_all_zip_entries_filtered(&raw, &unchecked)?;
+                let entries =
+                    extract_all_zip_entries_filtered_with_cancel(&raw, &unchecked, cancel)?;
                 for ent in entries {
+                    if is_cancelled() {
+                        return Err("export cancelled".to_string());
+                    }
                     let unique = make_unique_path(&ent.relative_path, &mut used_paths);
                     combined.push(ZipBuildEntry {
                         relative_path: unique,
@@ -1011,7 +1178,10 @@ pub fn build_raw_export_from_loaded(
             }
             ItemKind::Text => {
                 if is_plain_text_excluded(&item) {
-                    continue;
+                    return Err(format!(
+                        "纯文本「{}」包含敏感密钥且已被默认排除，请先点击「一键脱敏」或取消勾选该条目后再导出",
+                        item.title
+                    ));
                 }
                 let base_name = format!(
                     "notes/{}.txt",
@@ -1026,11 +1196,14 @@ pub fn build_raw_export_from_loaded(
         }
     }
 
+    if is_cancelled() {
+        return Err("export cancelled".to_string());
+    }
     if combined.is_empty() {
         return Err("当前没有勾选任何可导出的文件".to_string());
     }
 
-    let (zip_bytes, manifest) = build_zip_from_entries(&combined)?;
+    let (zip_bytes, manifest) = build_zip_from_entries_with_cancel(&combined, cancel)?;
     let max_export_bytes = max_archive_mb.max(1) * 1024 * 1024;
     if item_count > 1 && zip_bytes.len() > max_export_bytes {
         return Err(format!(

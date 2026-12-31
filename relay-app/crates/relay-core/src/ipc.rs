@@ -28,6 +28,25 @@ pub fn parse_cli_action() -> CliAction {
     parse_cli_action_from(std::env::args())
 }
 
+/// Returns `true` when invoked with `--tray` / `--minimized` / `--hidden` / `--background`
+/// (e.g. silent auto-start triggered by IDE direct-push).
+pub fn should_start_hidden_from<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|arg| {
+        matches!(
+            arg.as_ref().trim().to_ascii_lowercase().as_str(),
+            "--tray" | "--minimized" | "--hidden" | "--background"
+        )
+    })
+}
+
+pub fn should_start_hidden() -> bool {
+    should_start_hidden_from(std::env::args())
+}
+
 #[cfg(windows)]
 mod platform {
     use std::ffi::OsStr;

@@ -91,6 +91,7 @@ pub enum HostToGuiMessage {
     },
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub enum PipeServerEvent {
     ClientsChanged(usize),
@@ -1520,6 +1521,7 @@ mod tests {
                 item_ids: vec!["item-1".to_string(), "item-2".to_string()],
                 unchecked_overrides: overrides,
                 restore_mode: Some("bundle".to_string()),
+                redacted_item_ids: Vec::new(),
             }),
             1
         );

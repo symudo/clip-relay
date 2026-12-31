@@ -23,9 +23,11 @@ import {
 } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
-import { extApi, sendRuntimeMessage } from '../shared/browserApi'
+import { extApi, getCurrentWindowId, sendRuntimeMessage } from '../shared/browserApi'
 import {
+  type ActiveTabStatus,
   type ArchiveTransferIntent,
+  type BgActiveTabInfoResponse,
   type BgNativeExportResponse,
   type BgNativeListResponse,
   type BgPendingArchiveResponse,
@@ -36,7 +38,8 @@ import {
   type NativeBridgeStatus,
   type NativeDbItemSummary,
   type PendingArchiveSummary,
-  type SidepanelEvent
+  type SidepanelEvent,
+  shouldApplyActiveTabStatusEvent
 } from '../shared/messages'
 import {
   getDownloadActionLabel,
@@ -68,6 +71,16 @@ import {
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
+interface WorkbenchItemRedactionBackup {
+  textContent: string
+  bytes: Uint8Array
+  estimatedTokens: number
+  secretMatchCount: number
+  secretRules: string[]
+  isSensitive: boolean
+  wasUnchecked: boolean
+}
+
 interface WorkbenchItem {
   id: string
   relativePath: string
@@ -82,6 +95,7 @@ interface WorkbenchItem {
   estimatedTokens: number
   secretMatchCount?: number
   secretRules?: string[]
+  originalBeforeRedaction?: WorkbenchItemRedactionBackup
 }
 
 const DEMO_ITEMS: WorkbenchItem[] = [
@@ -153,6 +167,8 @@ let libConnected = false
 let libExtensionId = ''
 let libRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let libSearchTimer: ReturnType<typeof setTimeout> | null = null
+let sidepanelWindowId: number | undefined
+let siteStatusRevision = 0
 
 function setStatus(text: string): void {
   $('status-bar').textContent = text
@@ -241,18 +257,30 @@ function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
 }
 
 let plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null = null
+let plainTextBeforeRedaction: string | null = null
 const PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS = 200
 
 function renderPlainTextSecretBanner(text: string): void {
   const secretBanner = document.getElementById('plain-text-secret-banner')
   if (!secretBanner) return
+  const redactBtn = document.getElementById('btn-redact-plain-text')
+  const undoBtn = document.getElementById('btn-undo-redact-plain-text')
+  const secretText = document.getElementById('plain-text-secret-text')
   const scan = scanTextForSecrets(text)
   if (scan.matchCount > 0) {
-    const secretText = document.getElementById('plain-text-secret-text')
     if (secretText) {
       const rulesLabel = scan.rules.slice(0, 3).join(', ')
       secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
     }
+    redactBtn?.classList.remove('hidden')
+    undoBtn?.classList.toggle('hidden', plainTextBeforeRedaction === null)
+    secretBanner.classList.remove('hidden')
+  } else if (plainTextBeforeRedaction !== null) {
+    if (secretText) {
+      secretText.textContent = '已对发送副本一键脱敏（本地原件不受影响）'
+    }
+    redactBtn?.classList.add('hidden')
+    undoBtn?.classList.remove('hidden')
     secretBanner.classList.remove('hidden')
   } else {
     secretBanner.classList.add('hidden')
@@ -824,10 +852,12 @@ function syncWorkbenchSummary(): void {
 
   const sensitiveChecked = checked.filter((it) => it.isSensitive)
   const itemsWithSecrets = items.filter((it) => (it.secretMatchCount ?? 0) > 0)
+  const redactedItems = items.filter((it) => it.originalBeforeRedaction !== undefined)
   const banner = $('sensitive-banner')
   const redactBtn = document.getElementById('btn-redact-sensitive')
+  const undoRedactBtn = document.getElementById('btn-undo-redact-sensitive')
   const excludeBtn = document.getElementById('btn-exclude-sensitive')
-  if (sensitiveChecked.length > 0 || itemsWithSecrets.length > 0) {
+  if (sensitiveChecked.length > 0 || itemsWithSecrets.length > 0 || redactedItems.length > 0) {
     banner.classList.remove('hidden')
     const ruleSet = new Set<string>()
     let totalSecretMatches = 0
@@ -841,11 +871,14 @@ function syncWorkbenchSummary(): void {
         `包含 ${sensitiveChecked.length} 个敏感文件（检测到 ${totalSecretMatches} 处密钥：${rulesSummary}）`
     } else if (sensitiveChecked.length > 0) {
       $('sensitive-text').textContent = `包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
-    } else {
+    } else if (totalSecretMatches > 0) {
       $('sensitive-text').textContent =
         `已拦截 ${itemsWithSecrets.length} 个含密钥文件（${totalSecretMatches} 处：${rulesSummary}），可一键脱敏后发送`
+    } else {
+      $('sensitive-text').textContent = `已对 ${redactedItems.length} 个含密钥文件开启出站脱敏（可随时撤销）`
     }
     redactBtn?.classList.toggle('hidden', totalSecretMatches === 0)
+    undoRedactBtn?.classList.toggle('hidden', redactedItems.length === 0)
     excludeBtn?.classList.toggle('hidden', sensitiveChecked.length === 0)
   } else {
     banner.classList.add('hidden')
@@ -1412,6 +1445,16 @@ function setLibraryTechnicalDetails(lines: string[]): void {
   detailsBody.textContent = lines.filter((line) => line.trim().length > 0).join('\n') || '暂无连接诊断信息'
 }
 
+function updateSiteStatusUi(status: ActiveTabStatus): void {
+  const pill = document.getElementById('site-status')
+  const textEl = document.getElementById('site-status-text')
+  if (!pill || !textEl) return
+  pill.dataset.state = status.state
+  textEl.textContent = status.label
+  pill.title = status.detail
+  pill.setAttribute('aria-label', `${status.label}：${status.detail}`)
+}
+
 function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   libConnected = status.connected
   if (status.extensionId) {
@@ -1561,22 +1604,26 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     const actions = document.createElement('div')
     actions.className = 'lib-item-actions'
 
+    const hasRedactedMarker = item.title.includes('[REDACTED:') || (item.preview_text ?? '').includes('[REDACTED:')
     const injectBtn = document.createElement('button')
     injectBtn.type = 'button'
     injectBtn.className = 'btn btn-primary btn-sm'
-    injectBtn.textContent = '注入'
-    injectBtn.title = '按当前还原模式直接注入当前 AI 对话'
+    injectBtn.dataset.redactSecrets = hasRedactedMarker ? '1' : '0'
+    injectBtn.textContent = hasRedactedMarker ? '脱敏注入' : '注入'
+    injectBtn.title = hasRedactedMarker
+      ? '该条目含疑似密钥：出站自动脱敏后注入当前 AI 对话（不修改本地原件）'
+      : '按当前还原模式直接注入当前 AI 对话'
     injectBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(item, 'inject', injectBtn)
+      void handleLocalLibraryExport(item, 'inject', injectBtn, injectBtn.dataset.redactSecrets === '1')
     })
 
     const loadBtn = document.createElement('button')
     loadBtn.type = 'button'
     loadBtn.className = 'btn btn-secondary btn-sm'
     loadBtn.textContent = '工作台'
-    loadBtn.title = '载入工作台预览与筛选文件'
+    loadBtn.title = '载入工作台预览、筛选文件或一键脱敏'
     loadBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(item, 'workbench', loadBtn)
+      void handleLocalLibraryExport(item, 'workbench', loadBtn, false)
     })
 
     actions.appendChild(injectBtn)
@@ -1656,19 +1703,35 @@ async function refreshLocalLibrary(trigger: LocalLibraryRefreshTrigger = 'tab', 
 async function handleLocalLibraryExport(
   item: NativeDbItemSummary,
   intent: 'inject' | 'workbench',
-  btn: HTMLButtonElement
+  btn: HTMLButtonElement,
+  redactSecrets = false
 ): Promise<void> {
   btn.disabled = true
-  setStatus(intent === 'inject' ? `正在从本地库读取并注入「${item.title}」…` : `正在将「${item.title}」载入工作台…`)
+  setStatus(
+    intent === 'inject'
+      ? redactSecrets
+        ? `正在对「${item.title}」出站脱敏并注入…`
+        : `正在从本地库读取并注入「${item.title}」…`
+      : `正在将「${item.title}」载入工作台…`
+  )
   try {
     const res = await sendRuntimeMessage<BgNativeExportResponse>({
       type: 'bg:nativeExportItems',
       itemIds: [item.id],
       intent,
-      restoreMode: settings.restoreMode
+      restoreMode: settings.restoreMode,
+      ...(redactSecrets ? { redactSecrets: true } : {})
     })
     if (!res?.ok) {
-      setStatus(`❌ 本地库操作失败：${res?.error || '未知错误'}`)
+      const errMsg = res?.error || '未知错误'
+      if (intent === 'inject' && !redactSecrets && (errMsg.includes('敏感密钥') || errMsg.includes('一键脱敏'))) {
+        btn.dataset.redactSecrets = '1'
+        btn.textContent = '脱敏注入'
+        btn.title = '点击出站脱敏后注入（不修改本地原件）'
+        setStatus(`⚠️ ${errMsg} — 可再次点击「脱敏注入」直接脱敏发送，或点击「工作台」预览`)
+        return
+      }
+      setStatus(`❌ 本地库操作失败：${errMsg}`)
       return
     }
 
@@ -1847,6 +1910,7 @@ function bindEvents(): void {
     setTimeout(() => void tryParsePasteBox(), 30)
   })
   pasteInput.addEventListener('input', () => {
+    plainTextBeforeRedaction = null
     updatePlainTextControls({ immediateScan: false })
   })
   $('btn-parse-bc').addEventListener('click', () => {
@@ -1859,15 +1923,26 @@ function bindEvents(): void {
   })
   $('btn-clear-paste').addEventListener('click', () => {
     pasteInput.value = ''
+    plainTextBeforeRedaction = null
     $('plain-text-controls').classList.add('hidden')
   })
   $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
   $('btn-redact-plain-text').addEventListener('click', () => {
     const res = redactSecretsInText(pasteInput.value)
     if (res.matchCount === 0) return
+    if (plainTextBeforeRedaction === null) {
+      plainTextBeforeRedaction = pasteInput.value
+    }
     pasteInput.value = res.redactedText
     updatePlainTextControls()
-    setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，本地文件不受影响）`)
+    setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，可随时撤销）`)
+  })
+  $('btn-undo-redact-plain-text').addEventListener('click', () => {
+    if (plainTextBeforeRedaction === null) return
+    pasteInput.value = plainTextBeforeRedaction
+    plainTextBeforeRedaction = null
+    updatePlainTextControls()
+    setStatus('已撤销纯文本脱敏，恢复原始内容')
   })
   $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(false))
   $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(true))
@@ -1893,6 +1968,18 @@ function bindEvents(): void {
       if (res.matchCount > 0) {
         totalRedacted += res.matchCount
         redactedFiles++
+        const wasUnchecked = uncheckedIds.has(it.id)
+        if (!it.originalBeforeRedaction) {
+          it.originalBeforeRedaction = {
+            textContent: it.textContent,
+            bytes: it.bytes,
+            estimatedTokens: it.estimatedTokens,
+            secretMatchCount: it.secretMatchCount ?? 0,
+            secretRules: [...(it.secretRules ?? [])],
+            isSensitive: it.isSensitive,
+            wasUnchecked
+          }
+        }
         it.textContent = res.redactedText
         it.bytes = encoder.encode(res.redactedText)
         it.estimatedTokens = estimateTokens(res.redactedText)
@@ -1907,7 +1994,30 @@ function bindEvents(): void {
     if (totalRedacted > 0) {
       lastArchiveSource = null
       renderFileList()
-      setStatus(`✅ 已一键脱敏 ${redactedFiles} 个文件中的 ${totalRedacted} 处密钥（仅修改发送副本）`)
+      setStatus(`✅ 已一键脱敏 ${redactedFiles} 个文件中的 ${totalRedacted} 处密钥（仅修改发送副本，可随时撤销）`)
+    }
+  })
+  $('btn-undo-redact-sensitive').addEventListener('click', () => {
+    let restoredFiles = 0
+    for (const it of items) {
+      const backup = it.originalBeforeRedaction
+      if (!backup) continue
+      it.textContent = backup.textContent
+      it.bytes = backup.bytes
+      it.estimatedTokens = backup.estimatedTokens
+      it.secretMatchCount = backup.secretMatchCount
+      it.secretRules = backup.secretRules
+      it.isSensitive = backup.isSensitive
+      if (backup.wasUnchecked) {
+        uncheckedIds.add(it.id)
+      }
+      it.originalBeforeRedaction = undefined
+      restoredFiles++
+    }
+    if (restoredFiles > 0) {
+      lastArchiveSource = null
+      renderFileList()
+      setStatus(`已撤销 ${restoredFiles} 个文件的出站脱敏，恢复原始内容`)
     }
   })
   $('btn-exclude-sensitive').addEventListener('click', () => {
@@ -1939,6 +2049,12 @@ function bindEvents(): void {
         }, 300)
       } else if (msg?.type === 'sp:nativePushResult') {
         setStatus(msg.ok ? `✅ ${msg.summary}` : `❌ ${msg.summary}`)
+      } else if (msg?.type === 'sp:activeTabChanged' && msg.status) {
+        const eventWindowId = msg.windowId ?? msg.status.windowId
+        if (shouldApplyActiveTabStatusEvent(eventWindowId, sidepanelWindowId)) {
+          siteStatusRevision++
+          updateSiteStatusUi(msg.status)
+        }
       }
     })
   }
@@ -2087,14 +2203,47 @@ function bindEvents(): void {
 }
 
 async function boot(): Promise<void> {
+  if (!isDemoMode) {
+    sidepanelWindowId = await getCurrentWindowId()
+  }
   bindEvents()
   await syncSettingsToUi()
   if (isDemoMode) {
+    updateSiteStatusUi({
+      state: 'ready',
+      label: '演示模式 · 就绪',
+      detail: '演示模式：全媒体工作台就绪，不访问浏览器标签页 API'
+    })
     mergeIntoWorkbench(DEMO_ITEMS)
     setStatus('演示模式：全媒体工作台就绪（含代码 + PNG + PDF + 敏感文件）')
   } else {
     renderFileList()
     await syncPendingArchiveFromBackground()
+    const initialStatusRevision = siteStatusRevision
+    void sendRuntimeMessage<BgActiveTabInfoResponse>({
+      type: 'bg:getActiveTabInfo',
+      ...(sidepanelWindowId !== undefined ? { windowId: sidepanelWindowId } : {})
+    })
+      .then((res) => {
+        if (sidepanelWindowId === undefined) {
+          const discovered = res?.tab?.windowId ?? res?.status?.windowId
+          if (typeof discovered === 'number' && discovered >= 0) {
+            sidepanelWindowId = discovered
+          }
+        }
+        if (siteStatusRevision === initialStatusRevision && res?.status) {
+          updateSiteStatusUi(res.status)
+        }
+      })
+      .catch(() => {
+        if (siteStatusRevision === initialStatusRevision) {
+          updateSiteStatusUi({
+            state: 'idle',
+            label: '状态检测暂不可用',
+            detail: '无法与扩展后台通信，请重新打开侧边栏或刷新扩展'
+          })
+        }
+      })
     // Gently probe Native Messaging host in background so clip-relay-reader.exe lights up green when registered
     void sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' })
       .then((res) => {

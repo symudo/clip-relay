@@ -150,4 +150,38 @@ describe('Cross-Language Content Secret Scanner & Redaction', () => {
     assert.equal(pemRes.matchCount, 0)
     assert.ok(elapsedMs < 50, `Expected linear PEM scan < 50ms, took ${elapsedMs.toFixed(2)}ms`)
   })
+
+  it('restoreZipBytesToAttachments preserves zero-decompression fast path for preScanned and clean archives', async () => {
+    const cleanZip = await buildZipArchive(
+      [
+        { relativePath: 'src/index.ts', content: 'export const ok = true;\n' },
+        { relativePath: 'assets/photo.png', content: new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) }
+      ],
+      { deflateRaw: nodeDeflate }
+    )
+
+    // 1. Clean archive with excludeSensitive=true must reuse the exact original zipBytes reference (fast path)
+    const cleanRestored = await restoreZipBytesToAttachments(cleanZip.bytes, 'clean.zip', 'zip', true, '', {
+      zipReadOptions: { inflateRaw: nodeInflate },
+      zipBuildOptions: { deflateRaw: nodeDeflate }
+    })
+    assert.equal(cleanRestored.attachments.length, 1)
+    assert.strictEqual(
+      cleanRestored.attachments[0].bytes,
+      cleanZip.bytes,
+      'clean archive should stay on the zero-decompression fast path'
+    )
+
+    // 2. Native-host preScanned=true archive must stay on the fast path without even invoking inflateRaw
+    const preScannedRestored = await restoreZipBytesToAttachments(cleanZip.bytes, 'clean.zip', 'zip', true, '', {
+      preScanned: true,
+      zipReadOptions: {
+        inflateRaw: () => {
+          throw new Error('inflateRaw must not be called when preScanned=true')
+        }
+      },
+      zipBuildOptions: { deflateRaw: nodeDeflate }
+    })
+    assert.strictEqual(preScannedRestored.attachments[0].bytes, cleanZip.bytes)
+  })
 })

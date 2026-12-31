@@ -16,6 +16,7 @@ import {
 } from '../../../protocol/ts/zipBuilder'
 import {
   type ExtractedZipFile,
+  hasZipContentSecrets,
   readZipArchive,
   readZipManifest,
   type ZipReadOptions
@@ -41,6 +42,12 @@ export interface RestoreAttachmentOptions {
   maxAttachmentBytes?: number
   zipBuildOptions?: ZipBuildOptions
   zipReadOptions?: ZipReadOptions
+  /**
+   * True when the ZIP was already content-scanned and filtered/redacted by the desktop Rust engine
+   * (e.g., Native Messaging export), allowing zero-decompression pass-through when no path-sensitive
+   * entries are present.
+   */
+  preScanned?: boolean
 }
 
 const textEncoder = new TextEncoder()
@@ -659,14 +666,22 @@ export async function restoreZipBytesToAttachments(
 
   if (mode === 'zip' && fitsZipLimit) {
     const manifest = readZipManifest(zipBytes)
+    let canUseFastPath = true
     if (excludeSensitive) {
       const nonPathSensitive = manifest.filter((e) => !e.isSensitive)
       if (nonPathSensitive.length === 0) {
         throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入工作台手动勾选）')
       }
-      // When sensitive protection is enabled, bypass the uninflated fast path so
-      // non-binary entries undergo content secret scanning in readZipArchive.
-    } else {
+      const hasPathSensitive = nonPathSensitive.length < manifest.length
+      if (hasPathSensitive) {
+        canUseFastPath = false
+      } else if (!options.preScanned) {
+        // Selective scan: skips binary/media/>512 KiB entries without inflating them,
+        // preserving the zero-repack fast path for clean archives.
+        canUseFastPath = !(await hasZipContentSecrets(zipBytes, options.zipReadOptions))
+      }
+    }
+    if (canUseFastPath) {
       const { fileName: baseZipName } = inferArchiveFileName(
         manifest.map((e) => e.relativePath),
         '.zip',

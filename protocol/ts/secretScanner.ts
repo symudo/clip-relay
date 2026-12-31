@@ -147,7 +147,7 @@ function collectPatternMatches(
   regex: RegExp,
   opts: {
     groupIndex?: number
-    boundaryMode?: 'alnum' | 'token' | 'none'
+    boundaryMode?: 'alnum' | 'left-alnum' | 'token' | 'none'
     validate?: (matched: string) => boolean
   } = {},
   out: CandidateMatch[]
@@ -165,6 +165,8 @@ function collectPatternMatches(
 
     if (opts.boundaryMode === 'alnum') {
       if (isAsciiAlnum(text[m.index - 1]) || isAsciiAlnum(text[m.index + full.length])) continue
+    } else if (opts.boundaryMode === 'left-alnum') {
+      if (isAsciiAlnum(text[m.index - 1])) continue
     } else if (opts.boundaryMode === 'token') {
       if (isTokenChar(text[m.index - 1]) || isTokenChar(text[m.index + full.length])) continue
     }
@@ -316,16 +318,19 @@ function findNextPemTag(text: string, from: number, prefix: string): [number, nu
 function scanPemBlocks(text: string, out: CandidateMatch[]): void {
   let nextEnd = findNextPemTag(text, 0, '-----END ')
   if (!nextEnd) return
-  let offset = 0
-  while (offset < text.length) {
-    const begin = findNextPemTag(text, offset, '-----BEGIN ')
-    if (!begin) break
-    const [beginStart, beginEnd] = begin
+  let curBegin = findNextPemTag(text, 0, '-----BEGIN ')
+  while (curBegin) {
+    const [beginStart, beginEnd] = curBegin
     while (nextEnd && nextEnd[0] < beginEnd) {
       nextEnd = findNextPemTag(text, nextEnd[0] + '-----END '.length, '-----END ')
     }
     if (!nextEnd) break
     const [endStart, endFinish] = nextEnd
+    const nextBegin = findNextPemTag(text, beginEnd, '-----BEGIN ')
+    if (nextBegin && nextBegin[0] < endStart) {
+      curBegin = nextBegin
+      continue
+    }
     if (endStart > beginEnd && endStart - beginEnd <= 16384) {
       out.push({
         rule: 'PRIVATE_KEY_BLOCK',
@@ -333,10 +338,106 @@ function scanPemBlocks(text: string, out: CandidateMatch[]): void {
         end: endFinish,
         priority: 1
       })
-      offset = endFinish
+      curBegin = nextBegin && nextBegin[0] >= endFinish ? nextBegin : findNextPemTag(text, endFinish, '-----BEGIN ')
     } else {
-      offset = beginEnd
+      curBegin = nextBegin
     }
+  }
+}
+
+function isAsciiAlphaOrUnderscore(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95
+}
+
+function isAsciiWhitespaceCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 11 || code === 12 || code === 13
+}
+
+function scanGenericSecrets(text: string, out: CandidateMatch[]): void {
+  const len = text.length
+  let i = 0
+  while (i < len) {
+    const ch = text.charCodeAt(i)
+    if (ch === 61 || ch === 58) {
+      // Walk left over horizontal whitespace and optional closing quote around identifier
+      let kEnd = i
+      while (kEnd > 0 && (text.charCodeAt(kEnd - 1) === 32 || text.charCodeAt(kEnd - 1) === 9)) {
+        kEnd--
+      }
+      if (kEnd > 0) {
+        const q = text.charCodeAt(kEnd - 1)
+        if (q === 34 || q === 39 || q === 96) {
+          kEnd--
+        }
+      }
+      let kStart = kEnd
+      while (kStart > 0 && isTokenChar(text[kStart - 1])) {
+        kStart--
+      }
+      const identLen = kEnd - kStart
+      if (identLen >= 2 && identLen <= 49 && isAsciiAlphaOrUnderscore(text.charCodeAt(kStart))) {
+        const ident = text.slice(kStart, kEnd)
+        if (isSecretIdentifier(ident)) {
+          let vPos = i + 1
+          while (vPos < len && (text.charCodeAt(vPos) === 32 || text.charCodeAt(vPos) === 9)) {
+            vPos++
+          }
+          if (vPos < len) {
+            const quote = text.charCodeAt(vPos)
+            if (quote === 34 || quote === 39 || quote === 96) {
+              const valStart = vPos + 1
+              let valEnd = valStart
+              let valBytes = 0
+              let valid = true
+              while (valEnd < len && text.charCodeAt(valEnd) !== quote) {
+                const c = text.charCodeAt(valEnd)
+                if (isAsciiWhitespaceCode(c)) {
+                  valid = false
+                  break
+                }
+                if (c < 0x80) {
+                  valBytes += 1
+                  valEnd += 1
+                } else if (c < 0x800) {
+                  valBytes += 2
+                  valEnd += 1
+                } else if (c >= 0xd800 && c <= 0xdbff && valEnd + 1 < len) {
+                  const next = text.charCodeAt(valEnd + 1)
+                  if (next >= 0xdc00 && next <= 0xdfff) {
+                    valBytes += 4
+                    valEnd += 2
+                  } else {
+                    valBytes += 3
+                    valEnd += 1
+                  }
+                } else {
+                  valBytes += 3
+                  valEnd += 1
+                }
+                if (valBytes > 256) {
+                  valid = false
+                  break
+                }
+              }
+              if (valid && valEnd < len && text.charCodeAt(valEnd) === quote && valBytes >= 16 && valBytes <= 256) {
+                const val = text.slice(valStart, valEnd)
+                if (isHighEntropyGenericSecret(val)) {
+                  out.push({
+                    rule: 'GENERIC_SECRET',
+                    start: valStart,
+                    end: valEnd,
+                    priority: 20
+                  })
+                  i = valEnd + 1
+                  continue
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i++
   }
 }
 
@@ -464,7 +565,7 @@ export function scanTextForSecrets(text: string): SecretScanResult {
     10,
     /(?:postgres|postgresql|mysql|mongodb\+srv|mongodb|redis|rediss|amqp|amqps):\/\/[^:\s/@"'`<>]+:([^@\s"'`/<>]+)@[^\s"'`<>]+/gi,
     {
-      boundaryMode: 'none',
+      boundaryMode: 'left-alnum',
       validate: (fullUrl) => {
         const schemeEnd = fullUrl.indexOf('://')
         const atIdx = fullUrl.indexOf('@', schemeEnd + 3)
@@ -499,21 +600,7 @@ export function scanTextForSecrets(text: string): SecretScanResult {
   )
 
   // 12. Generic high-entropy quoted secrets next to secret keywords
-  const genericRe = /["'`]?([A-Za-z_][A-Za-z0-9_-]{1,48})["'`]?[ \t]*[:=][ \t]*(["'`])([^"'`\r\n\s]{16,256})\2/g
-  for (let gm = genericRe.exec(text); gm !== null; gm = genericRe.exec(text)) {
-    const keyName = gm[1]
-    const val = gm[3]
-    if (!isSecretIdentifier(keyName)) continue
-    if (!isHighEntropyGenericSecret(val)) continue
-    const valStart = gm.index + gm[0].lastIndexOf(val)
-    const valEnd = valStart + val.length
-    candidates.push({
-      rule: 'GENERIC_SECRET',
-      start: valStart,
-      end: valEnd,
-      priority: 20
-    })
-  }
+  scanGenericSecrets(text, candidates)
 
   const matches = resolveOverlaps(candidates)
   const rules: string[] = []

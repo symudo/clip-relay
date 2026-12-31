@@ -4,20 +4,23 @@ use relay_core::clipboard::{
     write_clipboard_text, ClipboardPayload,
 };
 use relay_core::ingest::{
-    apply_redacted_manifest_view, build_outbound_payload_from_loaded, commit_prepared_item,
-    is_plain_text_excluded, load_entry_preview_from_bytes, prepare_clipboard_image_ingest,
-    prepare_paths_ingest, prepare_text_ingest, redact_loaded_item, save_item_bytes_to_disk,
-    LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
+    apply_redacted_manifest_view, build_outbound_payload_from_loaded,
+    collect_redaction_auto_recheck_paths, commit_prepared_item, is_plain_text_excluded,
+    load_entry_preview_from_bytes, prepare_clipboard_image_ingest, prepare_entries_ingest,
+    prepare_paths_ingest, prepare_paths_ingest_with_overrides, prepare_text_ingest,
+    redact_loaded_item, save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest,
+    MAX_TEXT_PREVIEW_BYTES,
 };
+use relay_core::ingest_pipe::{decode_pipe_entries, IngestPipeRequest, IngestPipeResponse};
 use relay_core::protocol::{
-    format_bytes, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
+    format_bytes, format_tokens, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
 };
 use relay_core::secret_scanner::redact_secrets_in_text;
 use relay_core::storage::{
     ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
 use relay_ui_common::decode_bitmap_from_bytes;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
@@ -34,6 +37,9 @@ pub struct SharedCore {
     pub shutting_down: AtomicBool,
     /// Export-time opt-in redaction flags by item ID (zero blob memory overhead).
     pub redacted_items: Mutex<HashSet<String>>,
+    /// Paths that were auto-rechecked specifically when enabling redaction for an item,
+    /// so disabling redaction restores only those paths without clobbering manual unchecks.
+    pub auto_rechecked_by_redaction: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl SharedCore {
@@ -47,6 +53,7 @@ impl SharedCore {
             auto_capture: AtomicBool::new(initial_auto_capture),
             shutting_down: AtomicBool::new(false),
             redacted_items: Mutex::new(HashSet::new()),
+            auto_rechecked_by_redaction: Mutex::new(HashMap::new()),
         })
     }
 
@@ -72,11 +79,50 @@ impl SharedCore {
         if let Ok(mut set) = self.redacted_items.lock() {
             set.remove(item_id);
         }
+        if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
+            map.remove(item_id);
+        }
     }
 
-    pub fn clear_redacted_items(&self) {
+    pub fn retain_redacted_items(&self, valid_ids: &HashSet<String>) {
         if let Ok(mut set) = self.redacted_items.lock() {
-            set.clear();
+            set.retain(|id| valid_ids.contains(id));
+        }
+        if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
+            map.retain(|id, _| valid_ids.contains(id));
+        }
+    }
+
+    pub fn record_auto_rechecked_paths(&self, item_id: &str, paths: Vec<String>) {
+        if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
+            if paths.is_empty() {
+                map.remove(item_id);
+            } else {
+                map.insert(item_id.to_string(), paths);
+            }
+        }
+    }
+
+    pub fn take_auto_rechecked_paths(&self, item_id: &str) -> Vec<String> {
+        self.auto_rechecked_by_redaction
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(item_id))
+            .unwrap_or_default()
+    }
+
+    pub fn prune_auto_rechecked_paths(&self, item_id: &str, manually_unchecked: &[String]) {
+        if manually_unchecked.is_empty() {
+            return;
+        }
+        let unchecked_set: HashSet<&str> = manually_unchecked.iter().map(String::as_str).collect();
+        if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
+            if let Some(paths) = map.get_mut(item_id) {
+                paths.retain(|p| !unchecked_set.contains(p.as_str()));
+                if paths.is_empty() {
+                    map.remove(item_id);
+                }
+            }
         }
     }
 
@@ -774,11 +820,7 @@ pub fn spawn_load_item_detail(
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
             if core.is_item_redacted(&item_id) {
-                apply_redacted_manifest_view(
-                    meta.kind,
-                    &mut meta.manifest,
-                    &mut meta.unchecked_paths,
-                );
+                apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
             }
             Ok(ItemDetailLoaded {
                 seq,
@@ -820,11 +862,35 @@ pub fn spawn_set_item_redacted(
             let secret_count: usize = meta.manifest.iter().map(|m| m.secret_match_count).sum();
             core.set_item_redacted(&item_id, enabled);
             if enabled {
-                apply_redacted_manifest_view(
+                let recheck = collect_redaction_auto_recheck_paths(
                     meta.kind,
-                    &mut meta.manifest,
-                    &mut meta.unchecked_paths,
+                    &meta.manifest,
+                    &meta.unchecked_paths,
                 );
+                if !recheck.is_empty() {
+                    let recheck_set: HashSet<&str> = recheck.iter().map(String::as_str).collect();
+                    meta.unchecked_paths
+                        .retain(|p| !recheck_set.contains(p.as_str()));
+                    db.set_unchecked_paths(&item_id, &meta.unchecked_paths)?;
+                }
+                core.record_auto_rechecked_paths(&item_id, recheck);
+                apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
+            } else {
+                let prev_rechecked = core.take_auto_rechecked_paths(&item_id);
+                if !prev_rechecked.is_empty() {
+                    let mut existing: HashSet<String> =
+                        meta.unchecked_paths.iter().cloned().collect();
+                    let mut changed = false;
+                    for p in prev_rechecked {
+                        if existing.insert(p.clone()) {
+                            meta.unchecked_paths.push(p);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        db.set_unchecked_paths(&item_id, &meta.unchecked_paths)?;
+                    }
+                }
             }
             Ok((
                 ItemDetail {
@@ -1026,16 +1092,19 @@ pub fn spawn_delete_item(
 
 pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
     std::thread::spawn(move || {
-        core.clear_redacted_items();
         let res = core.with_db(|db| {
             let n = db.clear_unpinned()?;
-            build_snapshot(
+            let snap = build_snapshot(
                 db,
                 None,
                 Some(format!("已清空 {n} 条未置顶记录（已保留所有置顶项）")),
                 false,
                 true,
-            )
+            )?;
+            let remaining_ids: HashSet<String> =
+                snap.items.iter().map(|it| it.id.clone()).collect();
+            core.retain_redacted_items(&remaining_ids);
+            Ok(snap)
         });
         match res {
             Ok(snap) => send_event(
@@ -1170,7 +1239,10 @@ pub fn persist_unchecked_async(
 ) {
     std::thread::spawn(move || {
         let res = core.with_db(|db| match db.set_unchecked_paths(&item_id, &unchecked) {
-            Ok(()) => Ok(None),
+            Ok(()) => {
+                core.prune_auto_rechecked_paths(&item_id, &unchecked);
+                Ok(None)
+            }
             Err(err) => {
                 let msg = format!("保存文件勾选状态失败: {err}");
                 let authoritative = db
@@ -1206,6 +1278,126 @@ pub fn persist_unchecked_async(
             ),
         }
     });
+}
+
+/// Handle an IDE direct-push request over the per-user Windows Named Pipe without touching the clipboard.
+pub fn handle_ingest_pipe_request(
+    core: &Arc<SharedCore>,
+    req: IngestPipeRequest,
+    tx: &Sender<AppEvent>,
+    shared_waker: &Arc<Mutex<Option<Waker>>>,
+) -> IngestPipeResponse {
+    if core.shutting_down.load(Ordering::SeqCst) {
+        return IngestPipeResponse::err("ClipRelay 正在退出");
+    }
+
+    let settings = match core.with_db(|db| Ok(db.load_settings())) {
+        Ok(s) => s,
+        Err(e) => return IngestPipeResponse::err(e),
+    };
+
+    let (input, source_tag, skipped) = match req {
+        IngestPipeRequest::Ping => return IngestPipeResponse::pong(),
+        IngestPipeRequest::IngestPaths {
+            paths,
+            dirty_overrides,
+            title,
+            source,
+        } => {
+            let path_bufs: Vec<PathBuf> = paths
+                .into_iter()
+                .map(|p| PathBuf::from(p.trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            if path_bufs.is_empty() {
+                return IngestPipeResponse::err("直推路径列表为空");
+            }
+            match prepare_paths_ingest_with_overrides(
+                &path_bufs,
+                &dirty_overrides,
+                title.as_deref(),
+                &settings,
+            ) {
+                Ok((inp, skip)) => (inp, source.unwrap_or_else(|| "IDE".to_string()), skip),
+                Err(e) => return IngestPipeResponse::err(e),
+            }
+        }
+        IngestPipeRequest::IngestText {
+            text,
+            title,
+            source,
+        } => {
+            let mut local_ra = ArchiveReassembler::default();
+            match prepare_text_ingest(&mut local_ra, text, &settings) {
+                Ok(PreparedTextIngest::Ready(mut inp)) => {
+                    if let Some(custom_title) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        inp.title = custom_title.to_string();
+                    }
+                    (inp, source.unwrap_or_else(|| "IDE".to_string()), 0)
+                }
+                Ok(PreparedTextIngest::PartialPart { .. }) => {
+                    return IngestPipeResponse::err("直推文本不应为不完整分片")
+                }
+                Err(e) => return IngestPipeResponse::err(e),
+            }
+        }
+        IngestPipeRequest::IngestEntries {
+            title,
+            entries,
+            source,
+        } => {
+            let decoded = match decode_pipe_entries(entries) {
+                Ok(v) => v,
+                Err(e) => return IngestPipeResponse::err(e),
+            };
+            match prepare_entries_ingest(&title, decoded, &settings) {
+                Ok(inp) => (inp, source.unwrap_or_else(|| "IDE".to_string()), 0),
+                Err(e) => return IngestPipeResponse::err(e),
+            }
+        }
+    };
+
+    let commit_res = core.with_db(|db| {
+        let latest = db.load_settings();
+        let item = commit_prepared_item(db, input, &latest)?;
+        let msg = format!(
+            "已接收 {} 直推：{} ({} 文件 · {} · ~{} tokens){}",
+            source_tag,
+            item.title,
+            item.file_count,
+            format_bytes(item.raw_size),
+            format_tokens(item.estimated_tokens),
+            if skipped > 0 {
+                format!(" · 跳过 {skipped} 个不可读项")
+            } else {
+                String::new()
+            }
+        );
+        let snap = build_snapshot(db, Some(item.id.clone()), Some(msg), false, true)?;
+        Ok((item, snap))
+    });
+
+    match commit_res {
+        Ok((item, snap)) => {
+            let _ = tx.send(AppEvent::Snapshot {
+                payload: snap,
+                clears_busy: false,
+            });
+            if let Ok(slot) = shared_waker.lock() {
+                if let Some(w) = slot.as_ref() {
+                    w.wake();
+                }
+            }
+            IngestPipeResponse::stored(
+                item.id,
+                item.title,
+                item.file_count,
+                item.raw_size,
+                item.estimated_tokens,
+            )
+        }
+        Err(e) => IngestPipeResponse::err(e),
+    }
 }
 
 #[cfg(test)]
@@ -1462,5 +1654,61 @@ mod tests {
             .with_db(|db| db.get_item_bytes(&item_id))
             .expect("db bytes");
         assert_eq!(String::from_utf8(db_raw).unwrap(), secret_text);
+    }
+
+    #[test]
+    fn clear_unpinned_retains_redacted_state_for_pinned_items() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_clear_unpinned_redact.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let pinned_snap = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(format!("PINNED_KEY={aws_key}\n")),
+            false,
+        )
+        .expect("ingest pinned");
+        let pinned_id = pinned_snap.select_id.expect("pinned id");
+        core.with_db(|db| db.set_pinned(&pinned_id, true))
+            .expect("pin item");
+
+        let unpinned_snap = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(format!("UNPINNED_KEY={aws_key}\n")),
+            false,
+        )
+        .expect("ingest unpinned");
+        let unpinned_id = unpinned_snap.select_id.expect("unpinned id");
+
+        let (tx, rx) = mpsc::channel();
+        spawn_set_item_redacted(Arc::clone(&core), pinned_id.clone(), true, tx.clone(), None);
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("pinned redact");
+        spawn_set_item_redacted(Arc::clone(&core), unpinned_id.clone(), true, tx.clone(), None);
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("unpinned redact");
+
+        assert!(core.is_item_redacted(&pinned_id));
+        assert!(core.is_item_redacted(&unpinned_id));
+
+        spawn_clear_unpinned(Arc::clone(&core), tx, None);
+        let mut saw_snap = false;
+        for _ in 0..4 {
+            if let Ok(AppEvent::Snapshot { payload, .. }) = rx.recv_timeout(Duration::from_secs(5)) {
+                assert_eq!(payload.items.len(), 1);
+                assert_eq!(payload.items[0].id, pinned_id);
+                saw_snap = true;
+                break;
+            }
+        }
+        assert!(saw_snap, "expected Snapshot after clear_unpinned");
+        assert!(
+            core.is_item_redacted(&pinned_id),
+            "pinned item must retain its redaction state after clear_unpinned"
+        );
+        assert!(
+            !core.is_item_redacted(&unpinned_id),
+            "cleared unpinned item must be dropped from redaction state"
+        );
     }
 }

@@ -465,7 +465,8 @@ export class NativeReaderBridge {
 
   async exportItems(
     itemIds: string[],
-    restoreMode?: RestoreMode
+    restoreMode?: RestoreMode,
+    options: { redactSecrets?: boolean; allowExcludedPlainText?: boolean } = {}
   ): Promise<{ header: NativeExportHeader; bytes: Uint8Array }> {
     const requestId = this.nextRequestId()
     const active: ActiveExportTransfer = {
@@ -475,7 +476,10 @@ export class NativeReaderBridge {
     }
     this.activeExports.set(requestId, active)
     try {
-      const res = await this.sendRequest('exportItems', { itemIds, restoreMode }, 60_000, requestId)
+      const payload: Record<string, unknown> = { itemIds, restoreMode }
+      if (options.redactSecrets) payload.redactSecrets = true
+      if (options.allowExcludedPlainText) payload.allowExcludedPlainText = true
+      const res = await this.sendRequest('exportItems', payload, 60_000, requestId)
       if (active.settled) {
         if (!active.settled.ok) {
           throw active.settled.error

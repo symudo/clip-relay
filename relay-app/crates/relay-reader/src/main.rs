@@ -13,6 +13,7 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Options, Shortcut, Style, Ui,
     Waker, Window,
 };
+use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use pipe::{pipe_name, GuiToHostMessage, PipeServer, PipeServerEvent};
 use register::{
     inspect_registration_status, register_native_host, unregister_native_host, RegistrationStatus,
@@ -20,8 +21,9 @@ use register::{
 };
 use relay_core::clipboard::{write_clipboard_png_as_image, write_clipboard_text};
 use relay_core::ingest::{
-    apply_redacted_manifest_view, build_outbound_payload_from_loaded, is_plain_text_excluded,
-    load_entry_preview_from_bytes, redact_loaded_item, save_item_bytes_to_disk, LoadedRelayItem,
+    apply_redacted_manifest_view, build_outbound_payload_from_loaded,
+    collect_redaction_auto_recheck_paths, is_plain_text_excluded, load_entry_preview_from_bytes,
+    redact_loaded_item, save_item_bytes_to_disk, LoadedRelayItem,
 };
 use relay_core::secret_scanner::redact_secrets_in_text;
 use relay_core::ipc::{
@@ -29,7 +31,7 @@ use relay_core::ipc::{
     QuitSignalGuard,
 };
 use relay_core::protocol::{
-    format_bytes, is_image_path, sanitize_suggested_filename, ArchiveEntryMeta,
+    format_bytes, format_tokens, is_image_path, sanitize_suggested_filename, ArchiveEntryMeta,
 };
 use relay_core::storage::{default_db_path, ItemKind, RelayDb, RelayItemSummary, StorageStats};
 use std::collections::{HashMap, HashSet};
@@ -42,11 +44,15 @@ use theme::{appearance_from_mode, macos_dark_for, macos_light_for, FontScalePres
 use relay_ui_common::tree::{
     build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
 };
-use relay_ui_common::{app_locale, decode_bitmap_from_bytes, format_short_time};
+use relay_ui_common::{
+    app_locale, decode_bitmap_from_bytes, format_short_time, SearchDebounceTimer,
+};
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/reader-icon-256.png");
 const READER_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_ReaderQuit_v1";
+const READER_TRAY_APP_ID: &str = "io.cliprelay.reader";
+const READER_SINGLE_INSTANCE_ID: &str = "io.cliprelay.reader.instance";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReaderLaunchMode {
@@ -130,6 +136,37 @@ impl NavSection {
             Self::TextPinned => "文本与置顶",
             Self::Bridge => "浏览器连接",
             Self::Preferences => "偏好设置",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiniFilter {
+    All,
+    Pinned,
+    Code,
+    Media,
+    Text,
+}
+
+impl MiniFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Pinned => "置顶",
+            Self::Code => "归档",
+            Self::Media => "图片",
+            Self::Text => "文本",
+        }
+    }
+
+    fn matches(self, item: &RelayItemSummary) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pinned => item.pinned,
+            Self::Code => matches!(item.kind, ItemKind::Archive | ItemKind::Code),
+            Self::Media => matches!(item.kind, ItemKind::Image | ItemKind::File),
+            Self::Text => item.kind == ItemKind::Text,
         }
     }
 }
@@ -279,18 +316,32 @@ struct ClipRelayReaderApp {
 
     // Navigation & Theme
     nav: NavSection,
+    mini_mode: bool,
+    mini_filter: MiniFilter,
     theme_choice: ThemeChoice,
     font_scale: FontScalePreset,
     pending_appearance: Option<Appearance>,
     pending_font_scale: Option<FontScalePreset>,
+    pending_always_on_top: Option<bool>,
+    pending_window_size: Option<(f32, f32)>,
+    pending_unmaximize_for_mini: bool,
+    pending_hide_to_tray: bool,
+    single_instance: Option<SingleInstance>,
+    tray: Option<Tray>,
+    tray_init_attempted: bool,
+    tray_menu_dirty: bool,
     app_logo: Option<Bitmap>,
     latest_normal_size: Option<(f32, f32)>,
+    latest_mini_size: Option<(f32, f32)>,
 
     // Item browsing, temporary filter & preview
     selected_id: Option<String>,
     checked_ids: HashSet<String>,
     search_query: String,
     last_dispatched_search: String,
+    pending_search_query: Option<String>,
+    pending_search_deadline: Option<Instant>,
+    search_debounce_timer: SearchDebounceTimer,
     search_seq: u64,
     search_match_ids: Option<HashSet<String>>,
     detail_cache: HashMap<String, ItemDetail>,
@@ -299,6 +350,7 @@ struct ClipRelayReaderApp {
     // Session-only temporary unchecked overrides & export-time redaction flags (NEVER persisted to relay.db)
     temp_unchecked_overrides: HashMap<String, Vec<String>>,
     redacted_items: HashSet<String>,
+    redaction_auto_rechecked: HashMap<String, Vec<String>>,
     tree_filter: String,
     collapsed_dirs: HashSet<String>,
     tree_cache_sig: (String, String, u64),
@@ -352,6 +404,7 @@ impl ClipRelayReaderApp {
             };
 
         let selected_id = items.first().map(|it| it.id.clone());
+        let mini_mode = config.mini_mode;
         let theme_choice = ThemeChoice::from_str(&config.theme_mode);
         let font_scale = FontScalePreset::from_str(&config.font_scale_preset);
         let chrome_ids_input = config.chrome_extension_ids.join("\n");
@@ -382,16 +435,30 @@ impl ClipRelayReaderApp {
             last_refresh_at,
             last_focus_check: Instant::now(),
             nav: NavSection::Overview,
+            mini_mode,
+            mini_filter: MiniFilter::All,
             theme_choice,
             font_scale,
             pending_appearance: None,
             pending_font_scale: None,
+            pending_always_on_top: None,
+            pending_window_size: None,
+            pending_unmaximize_for_mini: false,
+            pending_hide_to_tray: false,
+            single_instance: None,
+            tray: None,
+            tray_init_attempted: false,
+            tray_menu_dirty: false,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
             latest_normal_size: None,
+            latest_mini_size: None,
             selected_id,
             checked_ids: HashSet::new(),
             search_query: String::new(),
             last_dispatched_search: String::new(),
+            pending_search_query: None,
+            pending_search_deadline: None,
+            search_debounce_timer: SearchDebounceTimer::new(),
             search_seq: 0,
             search_match_ids: None,
             detail_cache: HashMap::new(),
@@ -399,6 +466,7 @@ impl ClipRelayReaderApp {
             detail_loading_id: None,
             temp_unchecked_overrides: HashMap::new(),
             redacted_items: HashSet::new(),
+            redaction_auto_rechecked: HashMap::new(),
             tree_filter: String::new(),
             collapsed_dirs: HashSet::new(),
             tree_cache_sig: (String::new(), String::new(), 0),
@@ -496,11 +564,72 @@ impl ClipRelayReaderApp {
         self.config.auto_refresh = self.auto_refresh_flag.load(Ordering::Relaxed);
         self.config.chunk_size_mb = self.chunk_size_mb_input.min(5000) as usize;
         self.config.preview_word_wrap = self.preview_word_wrap;
+        self.config.mini_mode = self.mini_mode;
         if let Some((w, h)) = self.latest_normal_size {
             self.config.window_width = w;
             self.config.window_height = h;
         }
+        if let Some((w, h)) = self.latest_mini_size {
+            self.config.mini_window_width = w;
+            self.config.mini_window_height = h;
+        }
         let _ = self.config.save();
+    }
+
+    fn set_mini_mode(&mut self, enable: bool) {
+        if self.mini_mode == enable {
+            return;
+        }
+        self.mini_mode = enable;
+        self.config.mini_mode = enable;
+        if enable {
+            self.pending_unmaximize_for_mini = true;
+            let mw = self.config.mini_window_width.clamp(320.0, 720.0);
+            let mh = self.config.mini_window_height.clamp(420.0, 1200.0);
+            self.pending_window_size = Some((mw, mh));
+        } else {
+            let fw = self.config.window_width.clamp(780.0, 2400.0);
+            let fh = self.config.window_height.clamp(500.0, 1600.0);
+            self.pending_window_size = Some((fw, fh));
+        }
+        self.tray_menu_dirty = true;
+        self.save_config();
+    }
+
+    fn toggle_always_on_top(&mut self) {
+        self.config.always_on_top = !self.config.always_on_top;
+        self.pending_always_on_top = Some(self.config.always_on_top);
+        self.tray_menu_dirty = true;
+        self.save_config();
+    }
+
+    fn build_tray_menu(&self) -> TrayMenu {
+        TrayMenu::new()
+            .item(TrayItem::new("show", "显示只读伴侣"))
+            .item(TrayItem::new("toggle", "显示 / 隐藏窗口"))
+            .separator()
+            .item(TrayItem::new("mini", "简约小窗模式").checked(self.mini_mode))
+            .item(TrayItem::new("pin", "窗口始终置顶").checked(self.config.always_on_top))
+            .separator()
+            .item(TrayItem::new("refresh", "立即刷新数据库"))
+            .separator()
+            .item(TrayItem::new("quit", "退出 ClipRelay Reader"))
+    }
+
+    fn sync_tray_menu(&mut self) {
+        if let Some(tray) = &self.tray {
+            tray.set_menu(&self.build_tray_menu());
+            self.tray_menu_dirty = false;
+        }
+    }
+
+    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.tray.take();
+        self.single_instance.take();
+        self.pipe_server.take();
+        self._watcher_guard.take();
+        self.save_config();
+        app.quit();
     }
 
     fn switch_db_path(&mut self, next_path: PathBuf, persist_custom: bool) {
@@ -516,11 +645,16 @@ impl ClipRelayReaderApp {
         self.save_config();
         self.detail_cache.clear();
         self.temp_unchecked_overrides.clear();
+        self.redacted_items.clear();
+        self.redaction_auto_rechecked.clear();
         self.checked_ids.clear();
         self.active_preview = None;
         self.selected_id = None;
         self.search_match_ids = None;
         self.last_dispatched_search.clear();
+        self.pending_search_query = None;
+        self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
         self.trigger_refresh(false);
     }
 
@@ -593,11 +727,7 @@ impl ClipRelayReaderApp {
             match res {
                 Ok(Some(mut meta)) => {
                     if is_redacted {
-                        apply_redacted_manifest_view(
-                            meta.kind,
-                            &mut meta.manifest,
-                            &mut meta.unchecked_paths,
-                        );
+                        apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
                     }
                     let detail = ItemDetail {
                         manifest: meta.manifest,
@@ -711,16 +841,18 @@ impl ClipRelayReaderApp {
         });
     }
 
-    fn sync_search_query(&mut self) {
+    const SEARCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(175);
+
+    fn dispatch_search_query(&mut self) {
         let q = self.search_query.trim().to_string();
-        if q == self.last_dispatched_search {
-            return;
-        }
+        self.pending_search_query = None;
+        self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
         self.last_dispatched_search = q.clone();
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
+        self.search_match_ids = None;
         if q.is_empty() {
-            self.search_match_ids = None;
             return;
         }
         let db_path = self.db_path.clone();
@@ -741,6 +873,56 @@ impl ClipRelayReaderApp {
         });
     }
 
+    fn sync_search_query(&mut self) {
+        self.sync_search_query_at(Instant::now());
+    }
+
+    fn sync_search_query_at(&mut self, now: Instant) -> bool {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
+            if !self.last_dispatched_search.is_empty() || self.search_match_ids.is_some() {
+                self.last_dispatched_search.clear();
+                self.search_seq = self.search_seq.wrapping_add(1);
+                self.search_match_ids = None;
+            }
+            return false;
+        }
+        if q == self.last_dispatched_search {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
+            return false;
+        }
+        if self.pending_search_query.as_deref() != Some(q.as_str()) {
+            let deadline = now + Self::SEARCH_DEBOUNCE_WINDOW;
+            self.pending_search_query = Some(q);
+            self.pending_search_deadline = Some(deadline);
+            self.search_match_ids = None;
+            if let Some(waker) = self.waker.clone() {
+                self.search_debounce_timer.schedule(deadline, waker);
+            }
+            return false;
+        }
+        if self
+            .pending_search_deadline
+            .map(|deadline| now >= deadline)
+            .unwrap_or(false)
+        {
+            self.dispatch_search_query();
+            return true;
+        }
+        false
+    }
+
+    fn flush_debounced_search_if_due(&mut self) {
+        if self.pending_search_deadline.is_some() {
+            self.sync_search_query();
+        }
+    }
+
     fn target_item_ids(&self) -> Vec<String> {
         if !self.checked_ids.is_empty() {
             return self
@@ -755,6 +937,10 @@ impl ClipRelayReaderApp {
 
     fn trigger_send_to_browser(&mut self) {
         let ids = self.target_item_ids();
+        self.trigger_send_to_browser_ids(ids);
+    }
+
+    fn trigger_send_to_browser_ids(&mut self, ids: Vec<String>) {
         if ids.is_empty() {
             self.push_toast("请先选中或勾选至少 1 条记录", true);
             return;
@@ -794,9 +980,14 @@ impl ClipRelayReaderApp {
                 "尚未检测到浏览器扩展在线：请先在「浏览器连接」完成配对，并打开浏览器扩展侧边栏",
                 true,
             );
-            self.nav = NavSection::Bridge;
+            if !self.mini_mode {
+                self.nav = NavSection::Bridge;
+            }
         } else {
-            self.status_text = format!("已向浏览器扩展发送 {} 条记录，正在 512 KB 分片直注当前 AI 对话…", ids.len());
+            self.status_text = format!(
+                "已向浏览器扩展发送 {} 条记录，正在 512 KB 分片直注当前 AI 对话…",
+                ids.len()
+            );
             self.status_is_error = false;
             self.push_toast("已发送至浏览器扩展，正在注入当前 AI 页面…", false);
         }
@@ -804,6 +995,10 @@ impl ClipRelayReaderApp {
 
     fn trigger_copy_for_ai(&mut self) {
         let ids = self.target_item_ids();
+        self.trigger_copy_for_ai_ids(ids);
+    }
+
+    fn trigger_copy_for_ai_ids(&mut self, ids: Vec<String>) {
         if ids.is_empty() {
             self.push_toast("请先选中或勾选至少 1 条记录", true);
             return;
@@ -1089,6 +1284,7 @@ impl ClipRelayReaderApp {
     }
 
     fn drain_events(&mut self) {
+        self.flush_debounced_search_if_due();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 ReaderEvent::SnapshotLoaded {
@@ -1121,6 +1317,8 @@ impl ClipRelayReaderApp {
                         .retain(|id, _| valid_ids.contains(id.as_str()));
                     self.redacted_items
                         .retain(|id| valid_ids.contains(id.as_str()));
+                    self.redaction_auto_rechecked
+                        .retain(|id, _| valid_ids.contains(id.as_str()));
 
                     if self
                         .selected_id
@@ -1135,8 +1333,7 @@ impl ClipRelayReaderApp {
                     }
 
                     if !self.search_query.trim().is_empty() {
-                        self.last_dispatched_search.clear();
-                        self.sync_search_query();
+                        self.dispatch_search_query();
                     }
 
                     if broadcast_to_browser {
@@ -1397,6 +1594,38 @@ impl ClipRelayReaderApp {
                     self.trigger_refresh(false);
                 }
 
+                let pin_on = self.config.always_on_top;
+                let pin_btn = if pin_on {
+                    ui.button("取消置顶")
+                        .icon(IconName::Pin)
+                        .icon_only()
+                        .primary()
+                        .small()
+                        .tooltip("已开启窗口始终置顶（点击取消）")
+                } else {
+                    ui.button("窗口始终置顶")
+                        .icon(IconName::Pin)
+                        .icon_only()
+                        .outline()
+                        .small()
+                        .tooltip("窗口始终置顶")
+                };
+                if pin_btn.clicked() {
+                    self.toggle_always_on_top();
+                }
+
+                if ui
+                    .button("小窗模式")
+                    .icon(IconName::FloatingWindow)
+                    .icon_only()
+                    .outline()
+                    .small()
+                    .tooltip("切换为简约小窗模式，快速复制或直注对话 (Ctrl+Shift+M)")
+                    .clicked()
+                {
+                    self.set_mini_mode(true);
+                }
+
                 let theme_icon = if is_dark {
                     IconName::Sun
                 } else {
@@ -1472,6 +1701,14 @@ impl ClipRelayReaderApp {
                                 .size(14)
                                 .text_color(pal.pill_danger_fg);
                         });
+                    ui.tooltip(
+                        &close_resp,
+                        if self.config.minimize_to_tray && self.tray.is_some() {
+                            "最小化到系统托盘（托盘右键可退出）"
+                        } else {
+                            "关闭（彻底退出）"
+                        },
+                    );
                     if close_resp.clicked() {
                         do_close = true;
                     }
@@ -1483,6 +1720,562 @@ impl ClipRelayReaderApp {
             ui.minimize_window();
         } else if do_max {
             ui.set_window_maximized(!maximized);
+        } else if do_close {
+            ui.request_close();
+        }
+    }
+
+    fn filtered_mini_items(&self) -> Vec<RelayItemSummary> {
+        let q_lower = self.search_query.trim().to_lowercase();
+        self.items
+            .iter()
+            .filter(|it| self.mini_filter.matches(it))
+            .filter(|it| {
+                if q_lower.is_empty() {
+                    return true;
+                }
+                if let Some(ref ids) = self.search_match_ids {
+                    if ids.contains(&it.id) {
+                        return true;
+                    }
+                }
+                it.title.to_lowercase().contains(&q_lower)
+                    || it.preview_text.to_lowercase().contains(&q_lower)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// 简约小窗模式：极简顶栏 + 搜索筛选 + 单栏高频列表（每行一键复制 / 注入对话）+ 底部状态条
+    fn render_mini_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let is_dark = t.is_dark();
+        let pin_on = self.config.always_on_top;
+        let connected = self.bridge_clients > 0;
+
+        let mut do_min = false;
+        let mut do_close = false;
+        let mut do_expand = false;
+        let mut do_expand_bridge = false;
+        let mut do_refresh = false;
+        let mut do_toggle_pin = false;
+        let mut do_toggle_theme = false;
+        let mut copy_ai_ids: Option<Vec<String>> = None;
+        let mut copy_native_id: Option<String> = None;
+        let mut send_browser_ids: Option<Vec<String>> = None;
+        let mut toggle_check_id: Option<String> = None;
+        let mut select_and_expand_id: Option<String> = None;
+        let mut clear_checked = false;
+
+        // 1. Compact draggable titlebar (40px)
+        ui.row()
+            .w_fill()
+            .h(40)
+            .px(10)
+            .gap(6)
+            .items_center()
+            .bg(pal.canvas_bg)
+            .drag_window()
+            .children(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    if let Some(logo) = &self.app_logo {
+                        ui.image(logo).size(18, 18);
+                    }
+                    ui.text("Reader").font_semibold();
+                    let dot_color = if connected {
+                        pal.pill_ok_dot
+                    } else {
+                        t.muted_foreground
+                    };
+                    let (_, dot_resp) = ui
+                        .row()
+                        .px(6)
+                        .py(2)
+                        .gap(4)
+                        .items_center()
+                        .rounded_lg()
+                        .bg(if connected {
+                            pal.pill_ok_bg
+                        } else {
+                            pal.pill_idle_bg
+                        })
+                        .border(
+                            1,
+                            if connected {
+                                pal.pill_ok_border
+                            } else {
+                                pal.pill_idle_border
+                            },
+                        )
+                        .children_with_response(|ui| {
+                            ui.row().size(6, 6).rounded_lg().bg(dot_color).children(|_| {});
+                            ui.text(if connected { "已连" } else { "未连" })
+                                .text_sm()
+                                .text_color(if connected {
+                                    pal.pill_ok_fg
+                                } else {
+                                    pal.pill_idle_fg
+                                });
+                        });
+                    ui.tooltip(
+                        &dot_resp,
+                        if connected {
+                            "浏览器扩展已桥接（点击展开查看详情）"
+                        } else {
+                            "未检测到浏览器扩展（点击展开前往配对）"
+                        },
+                    );
+                    if dot_resp.clicked() {
+                        do_expand_bridge = true;
+                    }
+                });
+
+                ui.spacer();
+
+                let pin_btn = if pin_on {
+                    ui.button("取消置顶")
+                        .icon(IconName::Pin)
+                        .icon_only()
+                        .primary()
+                        .small()
+                        .tooltip("已始终置顶（点击取消）")
+                } else {
+                    ui.button("始终置顶")
+                        .icon(IconName::Pin)
+                        .icon_only()
+                        .outline()
+                        .small()
+                        .tooltip("窗口始终置顶")
+                };
+                if pin_btn.clicked() {
+                    do_toggle_pin = true;
+                }
+
+                if ui
+                    .button("展开主窗")
+                    .icon(IconName::Expand)
+                    .icon_only()
+                    .outline()
+                    .small()
+                    .tooltip("展开完整视图查看文件树与预览 (Ctrl+Shift+M)")
+                    .clicked()
+                {
+                    do_expand = true;
+                }
+
+                let (_, min_resp) = ui
+                    .row()
+                    .size(28, 26)
+                    .center()
+                    .bg(t.muted.alpha(0.0))
+                    .rounded_sm()
+                    .hover(|s| s.bg(t.muted))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Minus)
+                            .size(13)
+                            .text_color(t.muted_foreground);
+                    });
+                ui.tooltip(&min_resp, "最小化");
+                if min_resp.clicked() {
+                    do_min = true;
+                }
+
+                let (_, close_resp) = ui
+                    .row()
+                    .size(28, 26)
+                    .center()
+                    .bg(pal.pill_danger_bg.alpha(0.0))
+                    .rounded_sm()
+                    .hover(|s| s.bg(pal.pill_danger_bg))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Close)
+                            .size(13)
+                            .text_color(pal.pill_danger_fg);
+                    });
+                ui.tooltip(
+                    &close_resp,
+                    if self.config.minimize_to_tray && self.tray.is_some() {
+                        "最小化到托盘"
+                    } else {
+                        "关闭"
+                    },
+                );
+                if close_resp.clicked() {
+                    do_close = true;
+                }
+            });
+        ui.separator();
+
+        // 2. Compact search + refresh + category filter pills
+        ui.column()
+            .w_fill()
+            .px(10)
+            .py(8)
+            .gap(6)
+            .bg(pal.card_bg)
+            .children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let search_resp = ui
+                        .text_input(&mut self.search_query)
+                        .placeholder("搜索标题、正文或路径… (Ctrl+F)")
+                        .icon(IconName::Search)
+                        .clearable()
+                        .small()
+                        .w_fill()
+                        .response();
+                    if search_resp.focused() {
+                        *any_input_focused = true;
+                    }
+                    if self.focus_search_requested {
+                        self.focus_search_requested = false;
+                        ui.focus(&search_resp);
+                    }
+                    self.sync_search_query();
+
+                    if ui
+                        .button("刷新")
+                        .icon(IconName::Zap)
+                        .icon_only()
+                        .outline()
+                        .small()
+                        .tooltip("刷新本地资料库 (Ctrl+R)")
+                        .clicked()
+                    {
+                        do_refresh = true;
+                    }
+                });
+
+                ui.row().w_fill().gap(4).items_center().children(|ui| {
+                    for f in [
+                        MiniFilter::All,
+                        MiniFilter::Pinned,
+                        MiniFilter::Code,
+                        MiniFilter::Media,
+                        MiniFilter::Text,
+                    ] {
+                        let active = self.mini_filter == f;
+                        let (_, pill_r) = ui
+                            .row()
+                            .px(8)
+                            .py(3)
+                            .rounded_sm()
+                            .bg(if active { t.accent } else { pal.tile_gray_bg })
+                            .children_with_response(|ui| {
+                                ui.text(f.label()).text_sm().font_medium().text_color(
+                                    if active {
+                                        t.accent_foreground
+                                    } else {
+                                        pal.tile_gray_fg
+                                    },
+                                );
+                            });
+                        if pill_r.clicked() {
+                            self.mini_filter = f;
+                        }
+                    }
+                });
+            });
+        ui.separator();
+
+        // 3. Multi-select quick action bar (only shown when >= 1 checked)
+        if !self.checked_ids.is_empty() {
+            let cnt = self.checked_ids.len();
+            ui.row()
+                .w_fill()
+                .px(10)
+                .py(6)
+                .gap(6)
+                .items_center()
+                .bg(pal.pill_ok_bg)
+                .children(|ui| {
+                    ui.text(format!("已勾选 {cnt} 项"))
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(pal.pill_ok_fg);
+                    ui.spacer();
+                    if ui
+                        .button("合并复制")
+                        .icon(IconName::Copy)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        copy_ai_ids = Some(self.target_item_ids());
+                    }
+                    if ui
+                        .button("合并注入")
+                        .icon(IconName::Send)
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        send_browser_ids = Some(self.target_item_ids());
+                    }
+                    if ui.button("清除").ghost().small().clicked() {
+                        clear_checked = true;
+                    }
+                });
+            ui.separator();
+        }
+
+        // 4. Compact single-column high-frequency item list
+        let filtered = self.filtered_mini_items();
+        if let Some(err) = &self.db_error {
+            ui.column().fill().center().p(16).gap(6).children(|ui| {
+                ui.text("无法读取资料库").font_semibold();
+                ui.text(err).text_sm().muted().w_fill();
+            });
+        } else if filtered.is_empty() {
+            ui.column().fill().center().p(16).gap(4).children(|ui| {
+                ui.text("暂无匹配条目").font_medium().muted();
+                ui.text("在主软件复制或从 IDE 直推后会自动同步")
+                    .text_sm()
+                    .muted();
+            });
+        } else {
+            ui.list(filtered.len())
+                .row_height(60.0)
+                .fill()
+                .show(|ui, idx| {
+                    let item = &filtered[idx];
+                    let is_sel = self.selected_id.as_deref() == Some(item.id.as_str());
+                    let is_chk = self.checked_ids.contains(&item.id);
+                    let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
+                    let meta_str = if item.estimated_tokens > 0 {
+                        format!(
+                            "{} · ~{} tok · {}",
+                            format_bytes(item.raw_size),
+                            format_tokens(item.estimated_tokens),
+                            format_short_time(item.updated_at)
+                        )
+                    } else {
+                        format!(
+                            "{} · {} 文件 · {}",
+                            format_bytes(item.raw_size),
+                            item.file_count,
+                            format_short_time(item.updated_at)
+                        )
+                    };
+
+                    ui.key(&item.id, |ui| {
+                        ui.column().w_fill().px(8).py(3).children(|ui| {
+                            let (_, row_resp) = ui
+                                .row()
+                                .w_fill()
+                                .h(54)
+                                .px(8)
+                                .gap(7)
+                                .items_center()
+                                .rounded_md()
+                                .bg(if is_sel { pal.nav_active_bg } else { pal.card_bg })
+                                .border(
+                                    1,
+                                    if is_sel {
+                                        t.accent.alpha(0.45)
+                                    } else {
+                                        pal.card_border
+                                    },
+                                )
+                                .hover(|s| s.bg(t.muted))
+                                .children_with_response(|ui| {
+                                    let mut chk = is_chk;
+                                    if ui.checkbox(&mut chk, "").changed() {
+                                        toggle_check_id = Some(item.id.clone());
+                                    }
+
+                                    tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
+
+                                    ui.column().w_fill().gap(2).children(|ui| {
+                                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                            if item.pinned {
+                                                ui.icon(IconName::Star)
+                                                    .size(11)
+                                                    .text_color(pal.tile_amber_fg);
+                                            }
+                                            ui.text(&item.title)
+                                                .font_semibold()
+                                                .truncate_middle()
+                                                .w_fill();
+                                        });
+                                        ui.text(meta_str)
+                                            .text_sm()
+                                            .muted()
+                                            .tabular_nums(true)
+                                            .truncate()
+                                            .w_fill();
+                                    });
+
+                                    // Fast Copy & Inject buttons
+                                    ui.row().gap(4).items_center().children(|ui| {
+                                        let is_plain_native =
+                                            matches!(item.kind, ItemKind::Text | ItemKind::Image);
+                                        let (_, cp_resp) = ui
+                                            .row()
+                                            .size(28, 28)
+                                            .center()
+                                            .rounded_sm()
+                                            .bg(pal.canvas_bg)
+                                            .border(1, pal.card_border)
+                                            .hover(|s| s.bg(t.muted))
+                                            .children_with_response(|ui| {
+                                                ui.icon(IconName::Copy)
+                                                    .size(13)
+                                                    .text_color(t.foreground);
+                                            });
+                                        ui.tooltip(
+                                            &cp_resp,
+                                            if is_plain_native {
+                                                "一键原生复制（双击行可复制为 AI 归档）"
+                                            } else {
+                                                "一键复制送入 AI (CR-ARCHIVE)"
+                                            },
+                                        );
+                                        if cp_resp.clicked() {
+                                            if is_plain_native {
+                                                copy_native_id = Some(item.id.clone());
+                                            } else {
+                                                copy_ai_ids = Some(vec![item.id.clone()]);
+                                            }
+                                        }
+
+                                        let (_, send_resp) = ui
+                                            .row()
+                                            .size(28, 28)
+                                            .center()
+                                            .rounded_sm()
+                                            .bg(if connected {
+                                                t.accent
+                                            } else {
+                                                pal.tile_gray_bg
+                                            })
+                                            .hover(|s| {
+                                                s.bg(if connected {
+                                                    t.accent_hover
+                                                } else {
+                                                    t.muted
+                                                })
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.icon(IconName::Send).size(13).text_color(
+                                                    if connected {
+                                                        t.accent_foreground
+                                                    } else {
+                                                        pal.tile_gray_fg
+                                                    },
+                                                );
+                                            });
+                                        ui.tooltip(
+                                            &send_resp,
+                                            if connected {
+                                                "一键注入当前浏览器 AI 对话"
+                                            } else {
+                                                "未检测到浏览器扩展（点击去配对）"
+                                            },
+                                        );
+                                        if send_resp.clicked() {
+                                            if connected {
+                                                send_browser_ids = Some(vec![item.id.clone()]);
+                                            } else {
+                                                do_expand_bridge = true;
+                                            }
+                                        }
+                                    });
+                                });
+
+                            if row_resp.double_clicked() {
+                                copy_ai_ids = Some(vec![item.id.clone()]);
+                            } else if row_resp.clicked() {
+                                select_and_expand_id = Some(item.id.clone());
+                            }
+                        });
+                    });
+                });
+        }
+
+        // 5. Minimal footer bar
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .h(26)
+            .px(10)
+            .gap(6)
+            .items_center()
+            .bg(pal.canvas_bg)
+            .children(|ui| {
+                ui.text(&self.status_text)
+                    .text_sm()
+                    .truncate()
+                    .w_fill()
+                    .text_color(if self.status_is_error {
+                        pal.pill_danger_fg
+                    } else {
+                        t.muted_foreground
+                    });
+                ui.text(format!("{} 条", filtered.len()))
+                    .text_sm()
+                    .muted()
+                    .tabular_nums(true);
+                let (_, th_r) = ui
+                    .row()
+                    .size(22, 20)
+                    .center()
+                    .rounded_sm()
+                    .hover(|s| s.bg(t.muted))
+                    .children_with_response(|ui| {
+                        ui.icon(if is_dark { IconName::Sun } else { IconName::Moon })
+                            .size(12)
+                            .text_color(t.muted_foreground);
+                    });
+                ui.tooltip(&th_r, "切换深色 / 浅色外观");
+                if th_r.clicked() {
+                    do_toggle_theme = true;
+                }
+            });
+
+        if let Some(id) = toggle_check_id {
+            if !self.checked_ids.remove(&id) {
+                self.checked_ids.insert(id);
+            }
+        }
+        if let Some(id) = select_and_expand_id {
+            self.selected_id = Some(id);
+        }
+        if clear_checked {
+            self.checked_ids.clear();
+        }
+        if let Some(ids) = copy_ai_ids {
+            self.trigger_copy_for_ai_ids(ids);
+        }
+        if let Some(id) = copy_native_id {
+            self.trigger_copy_native(id);
+        }
+        if let Some(ids) = send_browser_ids {
+            self.trigger_send_to_browser_ids(ids);
+        }
+        if do_toggle_pin {
+            self.toggle_always_on_top();
+        }
+        if do_toggle_theme {
+            self.theme_choice = if is_dark {
+                ThemeChoice::Light
+            } else {
+                ThemeChoice::Dark
+            };
+            self.pending_appearance = Some(self.theme_choice.to_appearance());
+            self.save_config();
+        }
+        if do_refresh {
+            self.trigger_refresh(false);
+        }
+        if do_expand {
+            self.set_mini_mode(false);
+        } else if do_expand_bridge {
+            self.nav = NavSection::Bridge;
+            self.set_mini_mode(false);
+        }
+        if do_min {
+            ui.minimize_window();
         } else if do_close {
             ui.request_close();
         }
@@ -2726,20 +3519,59 @@ impl ClipRelayReaderApp {
             self.tree_version = self.tree_version.wrapping_add(1);
         }
         if let Some(nu) = next_unchecked {
+            if let Some(auto_rechecked) = self.redaction_auto_rechecked.get_mut(&item.id) {
+                let nu_set: HashSet<&str> = nu.iter().map(String::as_str).collect();
+                auto_rechecked.retain(|p| !nu_set.contains(p.as_str()));
+                if auto_rechecked.is_empty() {
+                    self.redaction_auto_rechecked.remove(&item.id);
+                }
+            }
             self.temp_unchecked_overrides.insert(item.id.clone(), nu);
             self.tree_version = self.tree_version.wrapping_add(1);
         }
         if let Some(enable_redact) = toggle_redact_to {
+            let mut current_unchecked = self.effective_unchecked_for(&item.id);
             if enable_redact {
+                let to_recheck = self
+                    .detail_cache
+                    .get(&item.id)
+                    .map(|detail| {
+                        collect_redaction_auto_recheck_paths(
+                            item.kind,
+                            &detail.manifest,
+                            &current_unchecked,
+                        )
+                    })
+                    .unwrap_or_default();
+                if !to_recheck.is_empty() {
+                    let recheck_set: HashSet<&str> =
+                        to_recheck.iter().map(String::as_str).collect();
+                    current_unchecked.retain(|p| !recheck_set.contains(p.as_str()));
+                    self.temp_unchecked_overrides
+                        .insert(item.id.clone(), current_unchecked);
+                    self.redaction_auto_rechecked
+                        .insert(item.id.clone(), to_recheck);
+                }
                 self.redacted_items.insert(item.id.clone());
-                self.temp_unchecked_overrides.remove(&item.id);
                 self.push_toast(
                     "已开启出站脱敏（仅作用于预览与导出，不修改本地数据库）",
                     false,
                 );
             } else {
                 self.redacted_items.remove(&item.id);
-                self.temp_unchecked_overrides.remove(&item.id);
+                if let Some(prev_rechecked) = self.redaction_auto_rechecked.remove(&item.id) {
+                    if !prev_rechecked.is_empty() {
+                        let mut existing: HashSet<String> =
+                            current_unchecked.iter().cloned().collect();
+                        for p in prev_rechecked {
+                            if existing.insert(p.clone()) {
+                                current_unchecked.push(p);
+                            }
+                        }
+                        self.temp_unchecked_overrides
+                            .insert(item.id.clone(), current_unchecked);
+                    }
+                }
                 self.push_toast("已撤销脱敏，恢复原始内容", false);
             }
             self.load_item_detail_async(item.id.clone());
@@ -3152,6 +3984,18 @@ impl ClipRelayReaderApp {
                             ui.separator();
                             ui.row().w_fill().px(16).py(12).children(|ui| {
                                 if ui
+                                    .switch(
+                                        &mut self.config.minimize_to_tray,
+                                        "点击关闭按钮 (×) 时最小化到系统托盘常驻（托盘右键可退出）",
+                                    )
+                                    .changed()
+                                {
+                                    save_needed = true;
+                                }
+                            });
+                            ui.separator();
+                            ui.row().w_fill().px(16).py(12).children(|ui| {
+                                if ui
                                     .switch(&mut self.preview_word_wrap, "代码与文本预览默认开启自动换行")
                                     .changed()
                                 {
@@ -3253,16 +4097,104 @@ impl ClipRelayReaderApp {
 impl App for ClipRelayReaderApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
-            self.save_config();
-            app.quit();
+            self.perform_clean_shutdown(app);
             return;
         }
         self.register_waker(app.waker());
+        if !self.tray_init_attempted {
+            self.tray_init_attempted = true;
+            if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
+                if let Ok(tray) = Tray::new(READER_TRAY_APP_ID, &icon_bmp) {
+                    tray.wake_with(app.waker());
+                    tray.set_tooltip("ClipRelay Reader — 只读数据库与浏览器伴侣");
+                    tray.set_menu(&self.build_tray_menu());
+                    self.tray = Some(tray);
+                }
+            }
+        }
+        if let Some(inst) = &self.single_instance {
+            inst.wake_with(app.waker());
+            let activations: Vec<_> = inst.activations().collect();
+            for act in activations {
+                let args: Vec<String> = std::iter::once("clip-relay-reader".to_string())
+                    .chain(act.args().iter().map(|s| s.to_string_lossy().into_owned()))
+                    .collect();
+                if let ReaderLaunchMode::Gui(Some(next_db)) = parse_launch_mode_from(&args) {
+                    self.switch_db_path(next_db, true);
+                }
+                app.focus_window_with_token(Window::MAIN, act.activation_token());
+            }
+        }
         self.ensure_background_services();
+
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            app.hide_window(Window::MAIN);
+        }
+
+        if let Some(tray) = &self.tray {
+            let events: Vec<TrayEvent> = tray.events().collect();
+            for event in events {
+                match event {
+                    TrayEvent::Clicked => {
+                        if app.is_window_visible(Window::MAIN)
+                            && !app.is_window_minimized(Window::MAIN)
+                        {
+                            app.hide_window(Window::MAIN);
+                        } else {
+                            app.focus_window(Window::MAIN);
+                        }
+                    }
+                    TrayEvent::Menu(id) => match id.as_str() {
+                        "show" => {
+                            app.focus_window(Window::MAIN);
+                        }
+                        "toggle" => {
+                            if app.is_window_visible(Window::MAIN)
+                                && !app.is_window_minimized(Window::MAIN)
+                            {
+                                app.hide_window(Window::MAIN);
+                            } else {
+                                app.focus_window(Window::MAIN);
+                            }
+                        }
+                        "mini" => {
+                            let next = !self.mini_mode;
+                            self.set_mini_mode(next);
+                            app.focus_window(Window::MAIN);
+                        }
+                        "pin" => {
+                            self.toggle_always_on_top();
+                        }
+                        "refresh" => {
+                            self.trigger_refresh(false);
+                        }
+                        "quit" => {
+                            self.quit_requested.store(true, Ordering::SeqCst);
+                            self.perform_clean_shutdown(app);
+                            return;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        if self.tray_menu_dirty {
+            self.sync_tray_menu();
+        }
+
         self.drain_events();
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        if !self.quit_requested.load(Ordering::SeqCst)
+            && self.config.minimize_to_tray
+            && self.tray.is_some()
+        {
+            self.pending_hide_to_tray = true;
+            return false;
+        }
         self.save_config();
         true
     }
@@ -3285,9 +4217,26 @@ impl App for ClipRelayReaderApp {
             }
         }
 
+        if self.pending_unmaximize_for_mini {
+            self.pending_unmaximize_for_mini = false;
+            if ui.window_maximized() {
+                ui.set_window_maximized(false);
+            }
+        }
+        if let Some((tw, th)) = self.pending_window_size.take() {
+            ui.set_window_size(tw, th);
+        }
+        if let Some(on_top) = self.pending_always_on_top.take() {
+            ui.set_always_on_top(on_top);
+        }
+
         if !ui.window_maximized() {
             let (w, h) = ui.window_size();
-            if w >= 720.0 && h >= 460.0 {
+            if self.mini_mode {
+                if w >= 300.0 && h >= 380.0 && w <= 760.0 {
+                    self.latest_mini_size = Some((w, h));
+                }
+            } else if w >= 720.0 && h >= 460.0 {
                 self.latest_normal_size = Some((w, h));
             }
         }
@@ -3341,48 +4290,54 @@ impl App for ClipRelayReaderApp {
             .bg(pal.canvas_bg)
             .border(1, outer_border)
             .children(|ui| {
-                self.render_title_bar(ui);
+                if self.mini_mode {
+                    self.render_mini_view(ui, &mut any_input_focused);
+                } else {
+                    self.render_title_bar(ui);
 
-                if ui.files_hovering() {
-                    ui.row()
-                        .w_fill()
-                        .px(16)
-                        .py(8)
-                        .gap(8)
-                        .items_center()
-                        .bg(t.accent)
-                        .children(|ui| {
-                            ui.icon(IconName::FolderOpen)
-                                .size(16)
-                                .text_color(t.accent_foreground);
-                            ui.text("松开鼠标，立即以只读模式打开此资料库文件")
-                                .font_medium()
-                                .text_color(t.accent_foreground);
+                    if ui.files_hovering() {
+                        ui.row()
+                            .w_fill()
+                            .px(16)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(t.accent)
+                            .children(|ui| {
+                                ui.icon(IconName::FolderOpen)
+                                    .size(16)
+                                    .text_color(t.accent_foreground);
+                                ui.text("松开鼠标，立即以只读模式打开此资料库文件")
+                                    .font_medium()
+                                    .text_color(t.accent_foreground);
+                            });
+                    }
+
+                    ui.container(Style::row().fill()).children(|ui| {
+                        self.render_nav_sidebar(ui);
+                        ui.column().fill().bg(pal.canvas_bg).children(|ui| match self.nav {
+                            NavSection::Overview => self.render_overview_view(ui),
+                            NavSection::AllItems
+                            | NavSection::Archives
+                            | NavSection::MediaFiles
+                            | NavSection::TextPinned => {
+                                self.render_items_view(ui, &mut any_input_focused);
+                            }
+                            NavSection::Bridge => self.render_bridge_view(ui, &mut any_input_focused),
+                            NavSection::Preferences => {
+                                self.render_preferences_view(ui, &mut any_input_focused);
+                            }
                         });
-                }
-
-                ui.container(Style::row().fill()).children(|ui| {
-                    self.render_nav_sidebar(ui);
-                    ui.column().fill().bg(pal.canvas_bg).children(|ui| match self.nav {
-                        NavSection::Overview => self.render_overview_view(ui),
-                        NavSection::AllItems
-                        | NavSection::Archives
-                        | NavSection::MediaFiles
-                        | NavSection::TextPinned => {
-                            self.render_items_view(ui, &mut any_input_focused);
-                        }
-                        NavSection::Bridge => self.render_bridge_view(ui, &mut any_input_focused),
-                        NavSection::Preferences => {
-                            self.render_preferences_view(ui, &mut any_input_focused);
-                        }
                     });
-                });
 
-                self.render_status_bar(ui);
+                    self.render_status_bar(ui);
+                }
             });
 
-        if ui.shortcut_pressed(Shortcut::command('f')) {
-            if !self.nav.is_item_view() {
+        if ui.shortcut_pressed(Shortcut::command('m').shift()) {
+            self.set_mini_mode(!self.mini_mode);
+        } else if ui.shortcut_pressed(Shortcut::command('f')) {
+            if !self.mini_mode && !self.nav.is_item_view() {
                 self.nav = NavSection::AllItems;
             }
             self.focus_search_requested = true;
@@ -3561,17 +4516,35 @@ fn main() -> Result<(), cpui::Error> {
             std::process::exit(code);
         }
         ReaderLaunchMode::Gui(override_db) => {
+            let single_instance = match SingleInstance::acquire(READER_SINGLE_INSTANCE_ID) {
+                Ok(Acquired::Held(inst)) => Some(inst),
+                Ok(Acquired::Forwarded) => return Ok(()),
+                Err(_) => None,
+            };
+
             let cfg = ReaderConfig::load();
-            let w = cfg.window_width.clamp(780.0, 2400.0);
-            let h = cfg.window_height.clamp(500.0, 1600.0);
+            let (w, h) = if cfg.mini_mode {
+                (
+                    cfg.mini_window_width.clamp(320.0, 720.0),
+                    cfg.mini_window_height.clamp(420.0, 1200.0),
+                )
+            } else {
+                (
+                    cfg.window_width.clamp(780.0, 2400.0),
+                    cfg.window_height.clamp(500.0, 1600.0),
+                )
+            };
             let appearance = appearance_from_mode(&cfg.theme_mode);
             let font_scale = FontScalePreset::from_str(&cfg.font_scale_preset);
 
             let mut opts = Options::new("ClipRelay Reader — 只读数据库与浏览器桥接助手")
                 .size(w, h)
-                .min_size(780.0, 500.0)
+                .min_size(320.0, 420.0)
                 .centered()
                 .decorations(false)
+                .always_on_top(cfg.always_on_top)
+                .popups_outside(true)
+                .pause_loading_when_unfocused(true)
                 .themes(macos_light_for(font_scale), macos_dark_for(font_scale))
                 .appearance(appearance)
                 .locale(app_locale());
@@ -3581,6 +4554,7 @@ fn main() -> Result<(), cpui::Error> {
             }
 
             let mut app = ClipRelayReaderApp::new(cfg, override_db);
+            app.single_instance = single_instance;
             let quit_flag = Arc::clone(&app.quit_requested);
             let quit_waker = Arc::clone(&app.shared_waker);
             app._quit_guard = spawn_quit_listener_named(READER_QUIT_EVENT_NAME, move || {
@@ -3664,5 +4638,76 @@ mod tests {
             ctx_light.frame(&mut target, &mut app);
             ctx_dark.frame(&mut target, &mut app);
         }
+    }
+
+    #[test]
+    fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_search_debounce.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let archive = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/reader_target_mod.rs\n```rust\npub fn ok() -> bool { true }\n```\n"
+                .to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let _ = ingest_text(&mut db, &mut ra, "Unrelated note".to_string(), &settings).unwrap();
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        let t0 = Instant::now();
+
+        for (idx, partial) in ["r", "re", "rea", "reader_target_mod.rs"]
+            .into_iter()
+            .enumerate()
+        {
+            app.search_query = partial.to_string();
+            let dispatched = app.sync_search_query_at(t0 + Duration::from_millis((idx as u64) * 35));
+            assert!(!dispatched, "should not dispatch during rapid typing at step {idx}");
+            assert_eq!(app.search_seq, 0);
+        }
+
+        // Before 175ms elapsed from last keystroke (t0 + 105ms + 175ms = t0 + 280ms)
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(240)));
+        assert_eq!(app.search_seq, 0);
+
+        // After debounce window elapses, exactly one search is dispatched
+        assert!(app.sync_search_query_at(t0 + Duration::from_millis(290)));
+        assert_eq!(app.search_seq, 1);
+        assert_eq!(app.last_dispatched_search, "reader_target_mod.rs");
+
+        // Wait for async read-only search result
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app
+            .search_match_ids
+            .as_ref()
+            .map(|ids| ids.contains(&archive.id) && ids.len() == 1)
+            .unwrap_or(false));
+
+        // Clearing query immediately resets search results without debounce
+        app.search_query.clear();
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(300)));
+        assert!(app.search_match_ids.is_none());
+        assert!(app.last_dispatched_search.is_empty());
+        assert!(app.pending_search_query.is_none());
+        assert!(app.pending_search_deadline.is_none());
     }
 }

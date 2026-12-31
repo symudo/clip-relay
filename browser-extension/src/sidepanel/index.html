@@ -22,9 +22,16 @@
             </span>
             <div class="brand-text">
               <h1 class="brand-title">ClipRelay</h1>
-              <div id="site-status" class="status-pill" data-state="ready">
+              <div
+                id="site-status"
+                class="status-pill"
+                data-state="idle"
+                role="status"
+                aria-live="polite"
+                title="正在检测当前活动标签页状态..."
+              >
                 <span class="status-dot" aria-hidden="true"></span>
-                <span>内存无损还原 · 就绪</span>
+                <span id="site-status-text">正在检测当前标签页...</span>
               </div>
             </div>
           </div>
@@ -196,9 +203,18 @@
                         </svg>
                         <span id="plain-text-secret-text" class="truncate">检测到疑似密钥</span>
                       </div>
-                      <button id="btn-redact-plain-text" class="btn btn-secondary btn-sm flex-none" type="button">
-                        一键脱敏
-                      </button>
+                      <div class="row gap-xs flex-none">
+                        <button id="btn-redact-plain-text" class="btn btn-secondary btn-sm flex-none" type="button">
+                          一键脱敏
+                        </button>
+                        <button
+                          id="btn-undo-redact-plain-text"
+                          class="btn btn-secondary btn-sm flex-none hidden"
+                          type="button"
+                        >
+                          撤销脱敏
+                        </button>
+                      </div>
                     </div>
                   </div>
                   <div class="row gap-sm">
@@ -261,6 +277,9 @@
                 <div class="row gap-xs flex-none">
                   <button id="btn-redact-sensitive" class="btn btn-secondary btn-sm hidden" type="button">
                     一键脱敏
+                  </button>
+                  <button id="btn-undo-redact-sensitive" class="btn btn-secondary btn-sm hidden" type="button">
+                    撤销脱敏
                   </button>
                   <button id="btn-exclude-sensitive" class="btn btn-danger btn-sm" type="button">
                     一键取消勾选

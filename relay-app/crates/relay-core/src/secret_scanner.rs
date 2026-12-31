@@ -282,9 +282,7 @@ fn find_next_pem_tag(text: &str, from: usize, prefix: &str) -> Option<(usize, us
     const SUFFIX: &str = "PRIVATE KEY-----";
     let mut offset = from;
     while offset < text.len() {
-        let Some(rel) = text[offset..].find(prefix) else {
-            return None;
-        };
+        let rel = text[offset..].find(prefix)?;
         let start = offset + rel;
         let after_prefix = start + prefix.len();
         let mut search_end = (after_prefix + 32 + SUFFIX.len()).min(text.len());
@@ -312,8 +310,8 @@ fn scan_pem_blocks(text: &str, out: &mut Vec<CandidateMatch>) {
     if next_end.is_none() {
         return;
     }
-    let mut offset = 0usize;
-    while let Some((begin_start, begin_end)) = find_next_pem_tag(text, offset, "-----BEGIN ") {
+    let mut cur_begin = find_next_pem_tag(text, 0, "-----BEGIN ");
+    while let Some((begin_start, begin_end)) = cur_begin {
         while let Some((es, _)) = next_end {
             if es >= begin_end {
                 break;
@@ -323,6 +321,13 @@ fn scan_pem_blocks(text: &str, out: &mut Vec<CandidateMatch>) {
         let Some((end_start, end_finish)) = next_end else {
             break;
         };
+        let next_begin = find_next_pem_tag(text, begin_end, "-----BEGIN ");
+        if let Some((nb_start, nb_end)) = next_begin {
+            if nb_start < end_start {
+                cur_begin = Some((nb_start, nb_end));
+                continue;
+            }
+        }
         if end_start > begin_end && end_start - begin_end <= 16384 {
             out.push(CandidateMatch {
                 rule: "PRIVATE_KEY_BLOCK",
@@ -330,9 +335,12 @@ fn scan_pem_blocks(text: &str, out: &mut Vec<CandidateMatch>) {
                 end: end_finish,
                 priority: 1,
             });
-            offset = end_finish;
+            cur_begin = match next_begin {
+                Some((nb_start, nb_end)) if nb_start >= end_finish => Some((nb_start, nb_end)),
+                _ => find_next_pem_tag(text, end_finish, "-----BEGIN "),
+            };
         } else {
-            offset = begin_end;
+            cur_begin = next_begin;
         }
     }
 }
