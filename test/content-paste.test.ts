@@ -1,0 +1,662 @@
+import * as assert from 'node:assert/strict'
+import { afterEach, beforeEach, describe, it } from 'node:test'
+import {
+  ArchiveReassemblyStore,
+  MemoryReassemblyBackend
+} from '../browser-extension/src/background/archiveReassemblyStore'
+import { OVERLAY_HOST_ID } from '../browser-extension/src/content/delivery'
+import { initContentScript } from '../browser-extension/src/content/index'
+import {
+  DEFAULT_SETTINGS,
+  type ExtensionSettings,
+  SETTINGS_STORAGE_KEY
+} from '../browser-extension/src/shared/settings'
+import { encodeArchiveParts } from '../protocol/ts/archiveEnvelope'
+
+class FakeDataTransfer {
+  private fileList: File[] = []
+
+  public readonly items = {
+    add: (file: File) => {
+      this.fileList.push(file)
+    },
+    clear: () => {
+      this.fileList = []
+    }
+  }
+
+  public get files(): File[] {
+    return this.fileList
+  }
+
+  public clearData(): void {
+    this.fileList = []
+  }
+}
+
+class FakeClipboardEvent extends Event {
+  public readonly clipboardData: FakeDataTransfer | null
+
+  constructor(
+    type: string,
+    init: { bubbles?: boolean; cancelable?: boolean; composed?: boolean; clipboardData?: FakeDataTransfer | null } = {}
+  ) {
+    super(type, init)
+    this.clipboardData = init.clipboardData ?? null
+  }
+}
+
+class FakeElement {
+  public readonly nodeType = 1
+  public readonly tagName: string
+  public id = ''
+  public className = ''
+  public type = ''
+  public value = ''
+  public textContent = ''
+  public innerText = ''
+  public disabled = false
+  public multiple = true
+  public accept = ''
+  public webkitdirectory = false
+  public files: File[] = []
+  public parentNode: FakeElement | null = null
+  public parentElement: FakeElement | null = null
+  public children: FakeElement[] = []
+  public ownerDocument!: FakeDocument
+  public shadowRootRef: FakeShadowRoot | null = null
+  public readonly style: Record<string, string> = {}
+  private readonly attrs = new Map<string, string>()
+  private readonly listeners = new Map<string, Array<(evt: any) => void>>()
+
+  constructor(tag: string, ownerDocument: FakeDocument) {
+    this.tagName = tag.toUpperCase()
+    this.ownerDocument = ownerDocument
+  }
+
+  public get isConnected(): boolean {
+    let cur: FakeElement | null = this
+    while (cur) {
+      if (cur === this.ownerDocument.documentElement || cur === this.ownerDocument.body) return true
+      cur = cur.parentNode
+    }
+    return false
+  }
+
+  public get firstChild(): FakeElement | null {
+    return this.children[0] ?? null
+  }
+
+  public get nextSibling(): FakeElement | null {
+    if (!this.parentNode) return null
+    const idx = this.parentNode.children.indexOf(this)
+    return idx >= 0 ? (this.parentNode.children[idx + 1] ?? null) : null
+  }
+
+  public setAttribute(name: string, value: string): void {
+    if (name === 'id') this.id = value
+    if (name === 'class') this.className = value
+    if (name === 'type') this.type = value
+    this.attrs.set(name, value)
+  }
+
+  public getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null
+  }
+
+  public hasAttribute(name: string): boolean {
+    return this.attrs.has(name)
+  }
+
+  public focus(): void {
+    this.ownerDocument.activeElement = this
+  }
+
+  public appendChild(child: FakeElement): FakeElement {
+    if (child.parentNode) child.remove()
+    child.parentNode = this
+    child.parentElement = this
+    child.ownerDocument = this.ownerDocument
+    this.children.push(child)
+    return child
+  }
+
+  public remove(): void {
+    if (!this.parentNode) return
+    const idx = this.parentNode.children.indexOf(this)
+    if (idx >= 0) this.parentNode.children.splice(idx, 1)
+    this.parentNode = null
+    this.parentElement = null
+  }
+
+  public attachShadow(): FakeShadowRoot {
+    this.shadowRootRef = new FakeShadowRoot(this.ownerDocument)
+    return this.shadowRootRef
+  }
+
+  public getBoundingClientRect(): DOMRect {
+    return {
+      x: 0,
+      y: 0,
+      top: 0,
+      left: 0,
+      right: 400,
+      bottom: 80,
+      width: 400,
+      height: 80,
+      toJSON: () => ({})
+    } as DOMRect
+  }
+
+  public contains(node: FakeElement | null): boolean {
+    let cur: FakeElement | null = node
+    while (cur) {
+      if (cur === this) return true
+      cur = cur.parentNode
+    }
+    return false
+  }
+
+  public closest(selector: string): FakeElement | null {
+    let cur: FakeElement | null = this
+    while (cur) {
+      if (cur.matches(selector)) return cur
+      cur = cur.parentElement
+    }
+    return null
+  }
+
+  public matches(selector: string): boolean {
+    const parts = selector
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    return parts.some((part) => {
+      if (part === 'textarea') return this.tagName === 'TEXTAREA'
+      if (part === 'form') return this.tagName === 'FORM'
+      if (part === 'form textarea') return this.tagName === 'TEXTAREA' && Boolean(this.parentElement?.matches('form'))
+      if (part === 'input[type="file"]') return this.tagName === 'INPUT' && this.type === 'file'
+      if (part === '[data-testid*="attachment"]') return (this.getAttribute('data-testid') ?? '').includes('attachment')
+      if (part === `[id="${this.id}"]`) return Boolean(this.id)
+      return false
+    })
+  }
+
+  public querySelectorAll(selector: string): FakeElement[] {
+    const out: FakeElement[] = []
+    const visit = (node: FakeElement) => {
+      for (const child of node.children) {
+        if (child.matches(selector)) out.push(child)
+        visit(child)
+      }
+    }
+    visit(this)
+    return out
+  }
+
+  public querySelector(selector: string): FakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+
+  public addEventListener(type: string, fn: (evt: any) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(fn)
+    this.listeners.set(type, list)
+  }
+
+  public removeEventListener(type: string, fn: (evt: any) => void): void {
+    const list = this.listeners.get(type) ?? []
+    const idx = list.indexOf(fn)
+    if (idx >= 0) list.splice(idx, 1)
+  }
+
+  public dispatchEvent(evt: any): boolean {
+    const list = [...(this.listeners.get(evt.type) ?? [])]
+    for (const fn of list) fn(evt)
+    return !evt.defaultPrevented
+  }
+}
+
+class FakeShadowRoot {
+  public children: FakeElement[] = []
+  constructor(private readonly ownerDocument: FakeDocument) {}
+
+  public appendChild(child: FakeElement): FakeElement {
+    child.ownerDocument = this.ownerDocument
+    this.children.push(child)
+    return child
+  }
+}
+
+class FakeDocument {
+  public readonly documentElement: FakeElement
+  public readonly body: FakeElement
+  public activeElement: FakeElement | null = null
+
+  constructor() {
+    this.documentElement = new FakeElement('html', this)
+    this.body = new FakeElement('body', this)
+    this.documentElement.appendChild(this.body)
+  }
+
+  public createElement(tag: string): FakeElement {
+    return new FakeElement(tag, this)
+  }
+
+  public getElementById(id: string): FakeElement | null {
+    const visit = (node: FakeElement): FakeElement | null => {
+      if (node.id === id) return node
+      for (const child of node.children) {
+        const hit = visit(child)
+        if (hit) return hit
+      }
+      return null
+    }
+    return visit(this.documentElement)
+  }
+
+  public querySelectorAll(selector: string): FakeElement[] {
+    return this.documentElement.querySelectorAll(selector)
+  }
+
+  public querySelector(selector: string): FakeElement | null {
+    return this.querySelectorAll(selector)[0] ?? null
+  }
+
+  public createTreeWalker(): { nextNode: () => null } {
+    return { nextNode: () => null }
+  }
+}
+
+interface SyntheticPasteEvent {
+  type: 'paste'
+  isTrusted: boolean
+  target: FakeElement
+  clipboardData: {
+    items: Array<{ kind: string }>
+    getData: (mime: string) => string
+  }
+  defaultPrevented: boolean
+  propagationStopped: boolean
+  immediatePropagationStopped: boolean
+  preventDefault: () => void
+  stopPropagation: () => void
+  stopImmediatePropagation: () => void
+}
+
+function makePasteEvent(text: string, target: FakeElement, isTrusted: boolean): SyntheticPasteEvent {
+  const ev: SyntheticPasteEvent = {
+    type: 'paste',
+    isTrusted,
+    target,
+    clipboardData: {
+      items: [{ kind: 'string' }],
+      getData: (mime: string) => (mime === 'text/plain' ? text : '')
+    },
+    defaultPrevented: false,
+    propagationStopped: false,
+    immediatePropagationStopped: false,
+    preventDefault() {
+      ev.defaultPrevented = true
+    },
+    stopPropagation() {
+      ev.propagationStopped = true
+    },
+    stopImmediatePropagation() {
+      ev.immediatePropagationStopped = true
+    }
+  }
+  return ev
+}
+
+async function makeArchiveEnvelopeText(transferId: string, totalParts = 2): Promise<string> {
+  const raw = new Uint8Array(totalParts > 1 ? 70 * 1024 : 256)
+  raw.fill(transferId.charCodeAt(0) & 0xff)
+  const { parts } = await encodeArchiveParts(raw, {
+    name: `${transferId}.zip`,
+    transferId,
+    partRawBytes: totalParts > 1 ? 64 * 1024 : 0,
+    files: 1
+  })
+  assert.equal(parts.length, totalParts)
+  return parts[0]
+}
+
+const SAMPLE_BLOCKCLIP = [
+  'File: src/a.ts',
+  '```ts',
+  'export const a = 1',
+  '```',
+  '',
+  'File: src/b.ts',
+  '```ts',
+  'export const b = 2',
+  '```'
+].join('\n')
+
+async function flushAsync(ms = 25): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+interface ContentTestHarness {
+  doc: FakeDocument
+  editor: FakeElement
+  fileInput: FakeElement
+  pasteListeners: Array<(e: any) => void>
+  sentMessages: any[]
+  deliveredFiles: File[][]
+  dispatchPaste: (ev: SyntheticPasteEvent) => void
+  cleanup: () => void
+}
+
+function setupContentHarness(options: {
+  settings?: Partial<ExtensionSettings>
+  onRuntimeMessage?: (msg: any) => Promise<any>
+}): ContentTestHarness {
+  const prevGlobals = {
+    window: (globalThis as any).window,
+    document: (globalThis as any).document,
+    location: (globalThis as any).location,
+    chrome: (globalThis as any).chrome,
+    browser: (globalThis as any).browser,
+    getComputedStyle: (globalThis as any).getComputedStyle,
+    DataTransfer: (globalThis as any).DataTransfer,
+    ClipboardEvent: (globalThis as any).ClipboardEvent,
+    HTMLInputElement: (globalThis as any).HTMLInputElement,
+    HTMLTextAreaElement: (globalThis as any).HTMLTextAreaElement,
+    MutationObserver: (globalThis as any).MutationObserver,
+    NodeFilter: (globalThis as any).NodeFilter
+  }
+
+  const doc = new FakeDocument()
+  const form = doc.createElement('form')
+  const editor = doc.createElement('textarea')
+  const fileInput = doc.createElement('input')
+  fileInput.setAttribute('type', 'file')
+  form.appendChild(editor)
+  form.appendChild(fileInput)
+  doc.body.appendChild(form)
+  editor.focus()
+
+  const observers = new Set<{ target: FakeElement | null; cb: (records: MutationRecord[]) => void }>()
+  const deliveredFiles: File[][] = []
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files.length > 0) {
+      deliveredFiles.push([...fileInput.files])
+      for (const file of fileInput.files) {
+        const chip = doc.createElement('div')
+        chip.setAttribute('data-testid', 'attachment-chip')
+        chip.textContent = file.name
+        form.appendChild(chip)
+        for (const obs of observers) {
+          if (obs.target?.contains(form)) {
+            obs.cb([
+              {
+                type: 'childList',
+                target: form,
+                addedNodes: [chip],
+                removedNodes: [],
+                attributeName: null
+              } as unknown as MutationRecord
+            ])
+          }
+        }
+      }
+    }
+  })
+
+  const pasteListeners: Array<(e: any) => void> = []
+  const sentMessages: any[] = []
+  const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, ...options.settings }
+  const storageData: Record<string, unknown> = {
+    [SETTINGS_STORAGE_KEY]: settings
+  }
+
+  const fakeWindow: Record<string, any> = {
+    __clipRelayContentLoaded: false,
+    addEventListener(type: string, fn: (e: any) => void) {
+      if (type === 'paste') pasteListeners.push(fn)
+    },
+    removeEventListener(type: string, fn: (e: any) => void) {
+      if (type === 'paste') {
+        const idx = pasteListeners.indexOf(fn)
+        if (idx >= 0) pasteListeners.splice(idx, 1)
+      }
+    },
+    getComputedStyle() {
+      return { display: 'block', visibility: 'visible', opacity: '1' }
+    }
+  }
+
+  const fakeChrome = {
+    runtime: {
+      id: 'clip-relay-test-ext-id',
+      async sendMessage(msg: any) {
+        sentMessages.push(msg)
+        if (options.onRuntimeMessage) return options.onRuntimeMessage(msg)
+        if (msg?.type === 'bg:pushArchivePart') {
+          return { ok: true, complete: false, progress: { receivedParts: [1], total: 2, name: 'test.zip' } }
+        }
+        return { ok: true }
+      },
+      onMessage: {
+        addListener() {}
+      }
+    },
+    storage: {
+      local: {
+        async get(key: string) {
+          return { [key]: storageData[key] }
+        },
+        async set(items: Record<string, unknown>) {
+          Object.assign(storageData, items)
+        }
+      },
+      onChanged: {
+        addListener() {}
+      }
+    }
+  }
+
+  ;(globalThis as any).window = fakeWindow
+  ;(globalThis as any).document = doc
+  ;(globalThis as any).location = { hostname: 'example.com' }
+  ;(globalThis as any).chrome = fakeChrome
+  delete (globalThis as any).browser
+  ;(globalThis as any).getComputedStyle = fakeWindow.getComputedStyle
+  ;(globalThis as any).DataTransfer = FakeDataTransfer
+  ;(globalThis as any).ClipboardEvent = FakeClipboardEvent
+  ;(globalThis as any).HTMLInputElement = FakeElement
+  ;(globalThis as any).HTMLTextAreaElement = FakeElement
+  ;(globalThis as any).MutationObserver = class {
+    private readonly entry: { target: FakeElement | null; cb: (records: MutationRecord[]) => void }
+    constructor(cb: (records: MutationRecord[]) => void) {
+      this.entry = { target: null, cb }
+    }
+    observe(target: FakeElement) {
+      this.entry.target = target
+      observers.add(this.entry)
+    }
+    disconnect() {
+      this.entry.target = null
+      observers.delete(this.entry)
+    }
+  }
+  ;(globalThis as any).NodeFilter = { SHOW_TEXT: 4 }
+
+  initContentScript()
+
+  return {
+    doc,
+    editor,
+    fileInput,
+    pasteListeners,
+    sentMessages,
+    deliveredFiles,
+    dispatchPaste(ev: SyntheticPasteEvent) {
+      for (const fn of [...pasteListeners]) fn(ev)
+    },
+    cleanup() {
+      for (const [key, val] of Object.entries(prevGlobals)) {
+        if (val === undefined) {
+          delete (globalThis as any)[key]
+        } else {
+          ;(globalThis as any)[key] = val
+        }
+      }
+    }
+  }
+}
+
+describe('Content script onPaste trusted event guard', () => {
+  let harness: ContentTestHarness | null = null
+
+  beforeEach(() => {
+    harness = null
+  })
+
+  afterEach(() => {
+    harness?.cleanup()
+    harness = null
+  })
+
+  it('ignores untrusted CR-ARCHIVE-V1 paste events and still handles subsequent trusted pastes', async () => {
+    harness = setupContentHarness({})
+    await flushAsync()
+
+    const archiveText = await makeArchiveEnvelopeText('archive-trusted-check', 2)
+    const untrusted = makePasteEvent(archiveText, harness.editor, false)
+    harness.dispatchPaste(untrusted)
+    await flushAsync()
+
+    assert.equal(untrusted.defaultPrevented, false)
+    assert.equal(untrusted.propagationStopped, false)
+    assert.equal(harness.sentMessages.filter((m) => m?.type === 'bg:pushArchivePart').length, 0)
+    assert.equal(harness.pasteListeners.length, 1, 'untrusted paste must not detach the paste listener')
+
+    const trusted = makePasteEvent(archiveText, harness.editor, true)
+    harness.dispatchPaste(trusted)
+    await flushAsync()
+
+    assert.equal(trusted.defaultPrevented, true)
+    assert.equal(trusted.propagationStopped, true)
+    assert.equal(trusted.immediatePropagationStopped, true)
+    const pushMsgs = harness.sentMessages.filter((m) => m?.type === 'bg:pushArchivePart')
+    assert.equal(pushMsgs.length, 1)
+    assert.equal(pushMsgs[0].rawText, archiveText)
+  })
+
+  it('ignores untrusted BlockClip paste events (auto-intercept off) and shows action pill for trusted paste', async () => {
+    harness = setupContentHarness({
+      settings: { autoInterceptBlockClip: false }
+    })
+    await flushAsync()
+
+    const untrusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, false)
+    harness.dispatchPaste(untrusted)
+    await flushAsync()
+
+    assert.equal(untrusted.defaultPrevented, false)
+    assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null)
+    assert.equal(harness.deliveredFiles.length, 0)
+
+    const trusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, true)
+    harness.dispatchPaste(trusted)
+    await flushAsync()
+
+    assert.equal(trusted.defaultPrevented, false, 'manual BlockClip mode shows action pill without preventing default')
+    assert.ok(harness.doc.getElementById(OVERLAY_HOST_ID), 'trusted BlockClip paste should mount overlay action pill')
+  })
+
+  it('ignores untrusted BlockClip paste events (auto-intercept on) and delivers for trusted paste', async () => {
+    harness = setupContentHarness({
+      settings: { autoInterceptBlockClip: true, restoreMode: 'zip' }
+    })
+    await flushAsync()
+
+    const untrusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, false)
+    harness.dispatchPaste(untrusted)
+    await flushAsync()
+
+    assert.equal(untrusted.defaultPrevented, false)
+    assert.equal(harness.deliveredFiles.length, 0)
+
+    const trusted = makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, true)
+    harness.dispatchPaste(trusted)
+    await flushAsync(80)
+
+    assert.equal(trusted.defaultPrevented, true)
+    assert.equal(harness.deliveredFiles.length, 1)
+    assert.equal(harness.deliveredFiles[0].length, 1)
+    assert.ok(harness.deliveredFiles[0][0].name.endsWith('.zip'))
+  })
+
+  it('ignores untrusted long plain text paste events and converts trusted long text into a file', async () => {
+    harness = setupContentHarness({
+      settings: { autoInterceptLongText: true, longTextThreshold: 100 }
+    })
+    await flushAsync()
+
+    const longText = 'Lorem ipsum dolor sit amet. '.repeat(20)
+    const untrusted = makePasteEvent(longText, harness.editor, false)
+    harness.dispatchPaste(untrusted)
+    await flushAsync()
+
+    assert.equal(untrusted.defaultPrevented, false)
+    assert.equal(harness.deliveredFiles.length, 0)
+
+    const trusted = makePasteEvent(longText, harness.editor, true)
+    harness.dispatchPaste(trusted)
+    await flushAsync(80)
+
+    assert.equal(trusted.defaultPrevented, true)
+    assert.equal(harness.deliveredFiles.length, 1)
+    assert.equal(harness.deliveredFiles[0].length, 1)
+  })
+
+  it('prevents untrusted paste events on Tab 2 from evicting a pending Tab 1 transfer in ArchiveReassemblyStore', async () => {
+    const store = new ArchiveReassemblyStore(new MemoryReassemblyBackend())
+    const legitPart1 = await makeArchiveEnvelopeText('legit-transfer-1', 2)
+    await store.pushText(legitPart1, { intent: 'quick_inject', tabId: 1 })
+
+    harness = setupContentHarness({
+      onRuntimeMessage: async (msg) => {
+        if (msg?.type === 'bg:pushArchivePart') {
+          const result = await store.pushText(msg.rawText, {
+            intent: msg.intent,
+            restoreMode: msg.restoreMode,
+            tabId: 2
+          })
+          return {
+            ok: true,
+            complete: result.complete,
+            progress: result.summary
+          }
+        }
+        return { ok: true }
+      }
+    })
+    await flushAsync()
+
+    // Dispatch 4 untrusted paste events on Tab 2 attempting to exceed MAX_PENDING_TRANSFERS (4)
+    for (let i = 1; i <= 4; i++) {
+      const ev = makePasteEvent(await makeArchiveEnvelopeText(`evict-${i}`, 2), harness.editor, false)
+      harness.dispatchPaste(ev)
+    }
+    await flushAsync()
+
+    assert.equal(harness.sentMessages.filter((m) => m?.type === 'bg:pushArchivePart').length, 0)
+    const pendingAfterUntrusted = await store.getPending()
+    assert.equal(pendingAfterUntrusted?.id, 'legit-transfer-1')
+
+    // Control: a trusted paste event still reaches bg:pushArchivePart
+    const controlEv = makePasteEvent(await makeArchiveEnvelopeText('trusted-control', 2), harness.editor, true)
+    harness.dispatchPaste(controlEv)
+    await flushAsync()
+
+    const pushMsgs = harness.sentMessages.filter((m) => m?.type === 'bg:pushArchivePart')
+    assert.equal(pushMsgs.length, 1)
+    const pendingAfterTrusted = await store.getPending()
+    assert.equal(pendingAfterTrusted?.id, 'trusted-control')
+  })
+})
