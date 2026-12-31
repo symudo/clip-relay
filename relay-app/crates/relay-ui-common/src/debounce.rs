@@ -120,6 +120,7 @@ impl Drop for SearchDebounceTimer {
         };
         guard.shutdown = true;
         guard.deadline = None;
+        guard.on_wake = None;
         cvar.notify_one();
     }
 }

@@ -1979,6 +1979,9 @@ function bindEvents(): void {
 }
 
 async function boot(): Promise<void> {
+  if (!isDemoMode) {
+    sidepanelWindowId = await getCurrentWindowId()
+  }
   bindEvents()
   await syncSettingsToUi()
   if (isDemoMode) {
@@ -1992,7 +1995,6 @@ async function boot(): Promise<void> {
   } else {
     renderFileList()
     await syncPendingArchiveFromBackground()
-    sidepanelWindowId = await getCurrentWindowId()
     const initialStatusRevision = siteStatusRevision
     void sendRuntimeMessage<BgActiveTabInfoResponse>({
       type: 'bg:getActiveTabInfo',
