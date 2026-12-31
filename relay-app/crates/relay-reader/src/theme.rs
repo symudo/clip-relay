@@ -1,44 +1,12 @@
 use cpui::{Appearance, Color, Theme};
-
-/// 界面字号档位（对齐 Windows 100%/125%/150% 整像素清晰渲染）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontScalePreset {
-    Compact,
-    Standard,
-    Comfort,
-}
-
-impl FontScalePreset {
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "compact" => Self::Compact,
-            "comfort" => Self::Comfort,
-            _ => Self::Standard,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Compact => "compact",
-            Self::Standard => "standard",
-            Self::Comfort => "comfort",
-        }
-    }
-
-    fn metrics(self) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
-        match self {
-            Self::Compact => (13.0, 12.0, 16.0, 18.0, 26.0, 32.0, 36.0, 28.0),
-            Self::Standard => (14.0, 12.0, 16.0, 20.0, 28.0, 34.0, 38.0, 30.0),
-            Self::Comfort => (16.0, 12.0, 18.0, 20.0, 30.0, 36.0, 40.0, 32.0),
-        }
-    }
-}
+pub use relay_ui_common::FontScalePreset;
 
 /// macOS System Settings 亮色主题（严格对齐 ui.nite07.com/cases/macos-light：
 /// #F5F5F7 画布、#FFFFFF 分组白卡、1px hairline 细边、#1D1D1F 主字、#007AFF 克制单蓝）
 pub fn macos_light_for(preset: FontScalePreset) -> Theme {
     let base = Theme::light();
-    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) = preset.metrics();
+    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) =
+        preset.metrics_with_row_heights(28.0, 30.0, 32.0);
     Theme {
         background: Color::hex(0xf5f5f7),
         foreground: Color::hex(0x1d1d1f),
@@ -84,7 +52,8 @@ pub fn macos_light_for(preset: FontScalePreset) -> Theme {
 /// #1C1C1E 画布、#2C2C2E 抬升分组卡片、#3A3A3C 三级填充、#F5F5F7 主字、#0A84FF 单蓝）
 pub fn macos_dark_for(preset: FontScalePreset) -> Theme {
     let base = Theme::dark();
-    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) = preset.metrics();
+    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) =
+        preset.metrics_with_row_heights(28.0, 30.0, 32.0);
     Theme {
         background: Color::hex(0x1c1c1e),
         foreground: Color::hex(0xf5f5f7),
