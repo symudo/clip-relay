@@ -664,11 +664,6 @@ pub fn extract_zip_entry_limited(
     Err(format!("entry not found in archive: {want}"))
 }
 
-pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, String> {
-    let empty: HashSet<&str> = HashSet::new();
-    extract_all_zip_entries_filtered(zip_bytes, &empty)
-}
-
 pub fn extract_all_zip_entries_filtered(
     zip_bytes: &[u8],
     skip_paths: &HashSet<&str>,
@@ -882,31 +877,6 @@ pub fn parse_archive_part(text: &str) -> Result<ParsedArchivePart, String> {
         header,
         chunk_bytes,
     })
-}
-
-pub fn decode_single_part_archive(text: &str) -> Result<(ArchiveEnvelopeHeader, Vec<u8>), String> {
-    let parsed = parse_archive_part(text)?;
-    if parsed.header.total != 1 || parsed.header.part != 1 {
-        return Err(format!(
-            "Expected single-part archive, got {}/{}",
-            parsed.header.part, parsed.header.total
-        ));
-    }
-    if parsed.chunk_bytes.len() != parsed.header.raw_size {
-        return Err(format!(
-            "Size mismatch: expected {}, got {}",
-            parsed.header.raw_size,
-            parsed.chunk_bytes.len()
-        ));
-    }
-    let actual = sha256_hex(&parsed.chunk_bytes);
-    if actual != parsed.header.sha256 {
-        return Err(format!(
-            "SHA-256 mismatch: expected {}, got {actual}",
-            parsed.header.sha256
-        ));
-    }
-    Ok((parsed.header, parsed.chunk_bytes))
 }
 
 #[derive(Default)]

@@ -357,7 +357,6 @@ pub fn run_native_host() -> i32 {
                 }
             });
         }
-        GuiToHostMessage::Pong => {}
     });
 
     let stdin = io::stdin();
@@ -723,12 +722,18 @@ mod tests {
         let mut db = RelayDb::open_path(path).expect("open test db");
         let mut ra = relay_core::protocol::ArchiveReassembler::default();
         let settings = relay_core::storage::RelaySettings::default();
-        let _ = relay_core::ingest::ingest_text(&mut db, &mut ra, text.to_string(), &settings)
-            .expect("ingest text");
-        let items = db.list_item_summaries().expect("list items");
-        let id = items.first().expect("inserted item").id.clone();
+        let input = match relay_core::ingest::prepare_text_ingest(&mut ra, text.to_string(), &settings)
+            .expect("prepare text")
+        {
+            relay_core::ingest::PreparedTextIngest::Ready(input) => input,
+            relay_core::ingest::PreparedTextIngest::PartialPart { .. } => {
+                panic!("expected ready text ingest")
+            }
+        };
+        let item = relay_core::ingest::commit_prepared_item(&mut db, input, &settings)
+            .expect("commit text");
         db.prepare_clean_close();
-        id
+        item.id
     }
 
     #[test]
@@ -968,7 +973,7 @@ mod tests {
 
     #[test]
     fn prepare_export_bytes_skips_encode_archive_parts() {
-        use relay_core::ingest::ingest_paths;
+        use relay_core::ingest::{commit_prepared_item, prepare_paths_ingest};
         use relay_core::protocol::encode_archive_parts_call_count;
         use relay_core::storage::RelaySettings;
 
@@ -981,7 +986,8 @@ mod tests {
         let item_id = {
             let mut db = RelayDb::open_path(&db_path).expect("open db");
             let settings = RelaySettings::default();
-            let (item, _) = ingest_paths(&mut db, &[folder], &settings).expect("ingest");
+            let (input, _) = prepare_paths_ingest(&[folder], &settings).expect("prepare");
+            let item = commit_prepared_item(&mut db, input, &settings).expect("commit");
             item.id
         };
 

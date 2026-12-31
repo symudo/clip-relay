@@ -452,26 +452,6 @@ pub fn prepare_paths_ingest(
     ))
 }
 
-pub fn ingest_paths(
-    db: &mut RelayDb,
-    paths: &[PathBuf],
-    settings: &RelaySettings,
-) -> Result<(RelayItemMeta, usize), String> {
-    let (input, skipped) = prepare_paths_ingest(paths, settings)?;
-    let item = commit_prepared_item(db, input, settings)?;
-    Ok((item, skipped))
-}
-
-#[derive(Debug)]
-pub enum TextIngestOutcome {
-    Stored(RelayItemMeta),
-    PartialPart {
-        name: String,
-        received: usize,
-        total: usize,
-    },
-}
-
 #[derive(Debug)]
 pub enum PreparedTextIngest {
     Ready(NewItemInput),
@@ -610,29 +590,6 @@ pub fn prepare_text_ingest(
     }))
 }
 
-pub fn ingest_text(
-    db: &mut RelayDb,
-    reassembler: &mut ArchiveReassembler,
-    raw_text: String,
-    settings: &RelaySettings,
-) -> Result<TextIngestOutcome, String> {
-    match prepare_text_ingest(reassembler, raw_text, settings)? {
-        PreparedTextIngest::Ready(input) => {
-            let item = commit_prepared_item(db, input, settings)?;
-            Ok(TextIngestOutcome::Stored(item))
-        }
-        PreparedTextIngest::PartialPart {
-            name,
-            received,
-            total,
-        } => Ok(TextIngestOutcome::PartialPart {
-            name,
-            received,
-            total,
-        }),
-    }
-}
-
 pub fn prepare_clipboard_image_ingest(
     width: usize,
     height: usize,
@@ -673,17 +630,6 @@ pub fn prepare_clipboard_image_ingest(
         manifest: vec![entry],
         unchecked_paths: Vec::new(),
     })
-}
-
-pub fn ingest_clipboard_image(
-    db: &mut RelayDb,
-    width: usize,
-    height: usize,
-    rgba: Vec<u8>,
-    settings: &RelaySettings,
-) -> Result<RelayItemMeta, String> {
-    let input = prepare_clipboard_image_ingest(width, height, rgba, settings)?;
-    commit_prepared_item(db, input, settings)
 }
 
 fn infer_code_bundle_title(manifest: &[ArchiveEntryMeta]) -> String {
@@ -919,29 +865,6 @@ pub fn build_outbound_payload_from_loaded(
     })
 }
 
-/// Build the outbound plain-text clipboard payload for 1 item OR a multi-item combo.
-/// - Single plain text item -> raw text directly (zero overhead!)
-/// - Single archive/code/image/file OR multiple checked items -> lossless ZIP wrapped in CR-ARCHIVE-V1 (auto-split into parts if > chunk_size_bytes)
-pub fn build_outbound_payload(
-    db: &RelayDb,
-    items: &[RelayItemMeta],
-    chunk_size_bytes: usize,
-) -> Result<OutboundRelayPayload, String> {
-    if items.is_empty() {
-        return Err("请先选中或勾选至少 1 条记录".to_string());
-    }
-    let max_archive_mb = db.load_settings().max_archive_mb;
-    let mut loaded = Vec::with_capacity(items.len());
-    for item in items {
-        let raw_bytes = db.get_item_bytes(&item.id)?;
-        loaded.push(LoadedRelayItem {
-            meta: item.clone(),
-            raw_bytes,
-        });
-    }
-    build_outbound_payload_from_loaded(loaded, chunk_size_bytes, max_archive_mb)
-}
-
 fn make_unique_path(path: &str, used: &mut HashSet<String>) -> String {
     let clean = normalize_rel_path(path);
     if used.insert(clean.clone()) {
@@ -1009,11 +932,6 @@ pub fn save_item_bytes_to_disk(
     Ok(bytes.len())
 }
 
-pub fn save_item_to_disk(db: &RelayDb, item: &RelayItemMeta, target: &Path) -> Result<usize, String> {
-    let raw = db.get_item_bytes(&item.id)?;
-    save_item_bytes_to_disk(item, raw, target)
-}
-
 pub struct EntryPreviewData {
     pub bytes: Vec<u8>,
     pub is_image: bool,
@@ -1069,13 +987,4 @@ pub fn load_entry_preview_from_bytes(
         lang,
         mime,
     })
-}
-
-pub fn load_entry_preview(
-    db: &RelayDb,
-    item: &RelayItemMeta,
-    entry_path: &str,
-) -> Result<EntryPreviewData, String> {
-    let raw = db.get_item_bytes(&item.id)?;
-    load_entry_preview_from_bytes(item, raw, entry_path)
 }

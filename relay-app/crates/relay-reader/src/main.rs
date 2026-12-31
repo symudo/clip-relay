@@ -3368,9 +3368,22 @@ fn main() -> Result<(), cpui::Error> {
 mod tests {
     use super::*;
     use cpui::{Context, Offscreen};
-    use relay_core::ingest::ingest_text;
+    use relay_core::ingest::{commit_prepared_item, prepare_text_ingest, PreparedTextIngest};
     use relay_core::protocol::ArchiveReassembler;
     use relay_core::storage::RelaySettings;
+
+    fn store_text(
+        db: &mut RelayDb,
+        ra: &mut ArchiveReassembler,
+        text: impl Into<String>,
+        settings: &RelaySettings,
+    ) {
+        let input = match prepare_text_ingest(ra, text.into(), settings).expect("prepare text") {
+            PreparedTextIngest::Ready(input) => input,
+            PreparedTextIngest::PartialPart { .. } => panic!("expected ready text ingest"),
+        };
+        commit_prepared_item(db, input, settings).expect("commit text");
+    }
 
     #[test]
     fn parses_quit_native_host_and_external_db_cli_modes() {
@@ -3408,9 +3421,8 @@ mod tests {
         let settings = RelaySettings::default();
 
         let bc = "File: src/app.rs\n```rust\npub fn demo() -> u32 { 7 }\n```\n\nFile: .env\n```dotenv\nTOKEN=secret\n```\n";
-        let _ = ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code");
-        let _ = ingest_text(&mut db, &mut ra, "只读模式纯文本条目".to_string(), &settings)
-            .expect("ingest text");
+        store_text(&mut db, &mut ra, bc, &settings);
+        store_text(&mut db, &mut ra, "只读模式纯文本条目", &settings);
         db.prepare_clean_close();
         drop(db);
 

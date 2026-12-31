@@ -3553,8 +3553,22 @@ fn main() -> Result<(), cpui::Error> {
 mod tests {
     use super::*;
     use cpui::{Context, Offscreen};
-    use relay_core::ingest::ingest_text;
+    use relay_core::ingest::{commit_prepared_item, prepare_text_ingest, PreparedTextIngest};
     use relay_core::protocol::ArchiveReassembler;
+    use relay_core::storage::RelayItemMeta;
+
+    fn store_text(
+        db: &mut RelayDb,
+        ra: &mut ArchiveReassembler,
+        text: impl Into<String>,
+        settings: &RelaySettings,
+    ) -> RelayItemMeta {
+        let input = match prepare_text_ingest(ra, text.into(), settings).expect("prepare text") {
+            PreparedTextIngest::Ready(input) => input,
+            PreparedTextIngest::PartialPart { .. } => panic!("expected stored"),
+        };
+        commit_prepared_item(db, input, settings).expect("commit text")
+    }
 
     #[test]
     fn filters_all_six_categories_and_renders_centered_dialog_offscreen() {
@@ -3566,13 +3580,8 @@ mod tests {
 
         // Populate sample code archive + plain text, pin the text item
         let bc = "File: src/app.rs\n```rust\n#[derive(Debug)]\npub struct Demo { pub id: u32 }\n```\n\nFile: src/.env\n```dotenv\nSECRET=123\n```\n";
-        let _ = ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code");
-        let text_item = match ingest_text(&mut db, &mut ra, "测试普通文本条目".to_string(), &settings)
-            .expect("ingest text")
-        {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored"),
-        };
+        let _ = store_text(&mut db, &mut ra, bc, &settings);
+        let text_item = store_text(&mut db, &mut ra, "测试普通文本条目", &settings);
         db.set_pinned(&text_item.id, true).expect("pin");
 
         let core = SharedCore::new(db_path.clone(), db, false);
@@ -3686,17 +3695,11 @@ mod tests {
         let settings = RelaySettings::default();
 
         let bc1 = "File: crates/billing/src/invoice_calc.rs\n```rust\npub fn total() -> u32 { 42 }\n```\n\nFile: crates/billing/.env\n```dotenv\nKEY=secret\n```\n";
-        let archive1 = match ingest_text(&mut db, &mut ra, bc1.to_string(), &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored"),
-        };
+        let archive1 = store_text(&mut db, &mut ra, bc1, &settings);
 
         std::thread::sleep(Duration::from_millis(5));
         let bc2 = "File: frontend/widgets/chart_view.ts\n```ts\nexport const chart = true\n```\n";
-        let archive2 = match ingest_text(&mut db, &mut ra, bc2.to_string(), &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored"),
-        };
+        let archive2 = store_text(&mut db, &mut ra, bc2, &settings);
 
         let core = SharedCore::new(db_path, db, false);
         let mut app = ClipRelayApp::new(core, settings);
@@ -3799,21 +3802,10 @@ mod tests {
         let mut ra = ArchiveReassembler::default();
         let settings = RelaySettings::default();
 
-        let pinned_item = match ingest_text(&mut db, &mut ra, "置顶保护内容".to_string(), &settings)
-            .expect("ingest pinned")
-        {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored"),
-        };
+        let pinned_item = store_text(&mut db, &mut ra, "置顶保护内容", &settings);
         db.set_pinned(&pinned_item.id, true).expect("pin");
 
-        let unpinned_item =
-            match ingest_text(&mut db, &mut ra, "待删除普通内容".to_string(), &settings)
-                .expect("ingest unpinned")
-            {
-                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
-                _ => panic!("expected stored"),
-            };
+        let unpinned_item = store_text(&mut db, &mut ra, "待删除普通内容", &settings);
 
         let core = SharedCore::new(db_path.clone(), db, false);
         let mut app = ClipRelayApp::new(core, settings);
@@ -3870,19 +3862,9 @@ mod tests {
         let settings = RelaySettings::default();
 
         let bc = "File: src/app.rs\n```rust\npub fn hi() {}\n```\n\nFile: src/lib.rs\n```rust\npub fn lib() {}\n```\n";
-        let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings)
-            .expect("ingest code")
-        {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored archive"),
-        };
+        let archive_item = store_text(&mut db, &mut ra, bc, &settings);
         std::thread::sleep(Duration::from_millis(5));
-        let text_item = match ingest_text(&mut db, &mut ra, "第二条文本".to_string(), &settings)
-            .expect("ingest text")
-        {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored text"),
-        };
+        let text_item = store_text(&mut db, &mut ra, "第二条文本", &settings);
         let archive_id = archive_item.id.clone();
         let text_id = text_item.id.clone();
 

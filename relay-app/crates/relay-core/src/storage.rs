@@ -968,36 +968,6 @@ impl RelayDb {
         })
     }
 
-    pub fn list_items(&self) -> Result<Vec<RelayItemMeta>, String> {
-        let sql = if self.has_estimated_tokens_col {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, thumb_png,
-                    blob_sha256, manifest_json, unchecked_json, estimated_tokens
-             FROM items
-             ORDER BY pinned DESC, updated_at DESC"
-        } else {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, thumb_png,
-                    blob_sha256, manifest_json, unchecked_json, 0 AS estimated_tokens
-             FROM items
-             ORDER BY pinned DESC, updated_at DESC"
-        };
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|e| format!("Prepare list_items failed: {e}"))?;
-
-        let rows = stmt
-            .query_map([], Self::map_meta_row)
-            .map_err(|e| format!("Query list_items failed: {e}"))?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("Read item row failed: {e}"))?);
-        }
-        Ok(out)
-    }
-
     fn map_meta_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayItemMeta> {
         let kind_str: String = row.get(1)?;
         let manifest_json: String = row.get(13)?;

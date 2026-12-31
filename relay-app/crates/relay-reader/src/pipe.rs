@@ -71,17 +71,14 @@ pub enum GuiToHostMessage {
         unchecked_overrides: HashMap<String, Vec<String>>,
         restore_mode: Option<String>,
     },
-    Pong,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostToGuiMessage {
     Hello {
         client: String,
     },
-    Ping,
     PushAck {
         transfer_id: String,
         ok: bool,
@@ -1037,14 +1034,6 @@ mod win_server {
                                     {
                                         match msg {
                                             HostToGuiMessage::Hello { .. } => {}
-                                            HostToGuiMessage::Ping => {
-                                                if let Ok(mut pong) =
-                                                    serde_json::to_string(&GuiToHostMessage::Pong)
-                                                {
-                                                    pong.push('\n');
-                                                    let _ = tx_c.send(pong);
-                                                }
-                                            }
                                             HostToGuiMessage::PushAck {
                                                 transfer_id,
                                                 ok,
@@ -1510,7 +1499,6 @@ mod tests {
             }),
             1
         );
-        client.send(&HostToGuiMessage::Ping);
         assert_eq!(
             server.broadcast(&GuiToHostMessage::PushToBrowser {
                 transfer_id: "tx-duplex-1".to_string(),
@@ -1530,12 +1518,11 @@ mod tests {
         let deadline = start + Duration::from_secs(2);
         let mut got_db_changed = false;
         let mut got_push_to_browser = false;
-        let mut got_pong = false;
-        while !(got_db_changed && got_push_to_browser && got_pong) {
+        while !(got_db_changed && got_push_to_browser) {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(
                 !remaining.is_zero(),
-                "timed out waiting for GuiToHostMessage: db_changed={got_db_changed}, push={got_push_to_browser}, pong={got_pong}"
+                "timed out waiting for GuiToHostMessage: db_changed={got_db_changed}, push={got_push_to_browser}"
             );
             match client_msg_rx.recv_timeout(remaining) {
                 Ok(GuiToHostMessage::DbChanged { db_path, revision }) => {
@@ -1553,9 +1540,6 @@ mod tests {
                     assert_eq!(item_ids, vec!["item-1", "item-2"]);
                     assert_eq!(restore_mode.as_deref(), Some("bundle"));
                     got_push_to_browser = true;
-                }
-                Ok(GuiToHostMessage::Pong) => {
-                    got_pong = true;
                 }
                 Err(err) => panic!("error receiving GuiToHostMessage: {err}"),
             }

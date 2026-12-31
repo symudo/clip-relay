@@ -1,14 +1,90 @@
 use relay_core::ingest::{
-    build_outbound_payload, encode_rgba_to_png, ingest_clipboard_image, ingest_paths, ingest_text,
-    TextIngestOutcome,
+    build_outbound_payload_from_loaded, commit_prepared_item, encode_rgba_to_png,
+    prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest,
+    save_item_bytes_to_disk, LoadedRelayItem, OutboundRelayPayload, PreparedTextIngest,
 };
 use relay_core::protocol::{
-    build_zip_from_entries, decode_single_part_archive, encode_archive_parts,
-    extract_all_zip_entries, infer_mime, inspect_zip_bytes, is_sensitive_path,
-    parse_blockclip_text, sha256_hex, ArchiveReassembler, ZipBuildEntry,
+    build_zip_from_entries, encode_archive_parts, extract_all_zip_entries_filtered, infer_mime,
+    inspect_zip_bytes, is_sensitive_path, parse_blockclip_text, sha256_hex, ArchiveReassembler,
+    ReassemblyProgress, ZipBuildEntry,
 };
-use relay_core::storage::{ItemKind, RelayDb, RelaySettings};
+use relay_core::storage::{ItemKind, RelayDb, RelayItemMeta, RelaySettings};
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::time::Instant;
+
+fn store_paths(
+    db: &mut RelayDb,
+    paths: &[PathBuf],
+    settings: &RelaySettings,
+) -> Result<(RelayItemMeta, usize), String> {
+    let (input, skipped) = prepare_paths_ingest(paths, settings)?;
+    let item = commit_prepared_item(db, input, settings)?;
+    Ok((item, skipped))
+}
+
+fn store_text(
+    db: &mut RelayDb,
+    reassembler: &mut ArchiveReassembler,
+    raw_text: String,
+    settings: &RelaySettings,
+) -> Result<RelayItemMeta, String> {
+    match prepare_text_ingest(reassembler, raw_text, settings)? {
+        PreparedTextIngest::Ready(input) => commit_prepared_item(db, input, settings),
+        PreparedTextIngest::PartialPart { .. } => {
+            Err("unexpected partial part in test store_text".to_string())
+        }
+    }
+}
+
+fn store_image(
+    db: &mut RelayDb,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+    settings: &RelaySettings,
+) -> Result<RelayItemMeta, String> {
+    let input = prepare_clipboard_image_ingest(width, height, rgba, settings)?;
+    commit_prepared_item(db, input, settings)
+}
+
+fn export_loaded_items(
+    db: &RelayDb,
+    items: &[RelayItemMeta],
+    chunk_size_bytes: usize,
+) -> Result<OutboundRelayPayload, String> {
+    let max_archive_mb = db.load_settings().max_archive_mb;
+    let mut loaded = Vec::with_capacity(items.len());
+    for item in items {
+        let raw_bytes = db.get_item_bytes(&item.id)?;
+        loaded.push(LoadedRelayItem {
+            meta: item.clone(),
+            raw_bytes,
+        });
+    }
+    build_outbound_payload_from_loaded(loaded, chunk_size_bytes, max_archive_mb)
+}
+
+fn extract_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, String> {
+    extract_all_zip_entries_filtered(zip_bytes, &HashSet::new())
+}
+
+fn reassemble_single_part(text: &str) -> Result<(ReassemblyProgress, Vec<u8>), String> {
+    let mut ra = ArchiveReassembler::default();
+    let progress = ra.push_text(text)?;
+    if progress.total != 1 || !progress.complete {
+        return Err(format!(
+            "expected complete single-part archive, got {}/{}",
+            progress.received_parts.len(),
+            progress.total
+        ));
+    }
+    let bytes = progress
+        .zip_bytes
+        .clone()
+        .ok_or_else(|| "missing reassembled zip bytes".to_string())?;
+    Ok((progress, bytes))
+}
 
 fn sample_png_bytes() -> Vec<u8> {
     // 4x4 RGBA solid-blue test PNG
@@ -45,7 +121,7 @@ fn archive_envelope_single_and_multipart_roundtrip_with_integrity_checks() {
     // Single-part roundtrip
     let parts = encode_archive_parts(&zip_bytes, "demo_project.zip", Some(3), Some(2), 1024 * 1024);
     assert_eq!(parts.len(), 1);
-    let (hdr, decoded) = decode_single_part_archive(&parts[0]).expect("decode single");
+    let (hdr, decoded) = reassemble_single_part(&parts[0]).expect("decode single");
     assert_eq!(hdr.name, "demo_project.zip");
     assert_eq!(decoded, zip_bytes);
 
@@ -78,7 +154,7 @@ fn archive_envelope_single_and_multipart_roundtrip_with_integrity_checks() {
     let restored_zip = p1.zip_bytes.expect("restored zip");
     assert_eq!(sha256_hex(&restored_zip), sha256_hex(&big_zip));
 
-    let extracted = extract_all_zip_entries(&restored_zip).expect("extract");
+    let extracted = extract_zip_entries(&restored_zip).expect("extract");
     assert_eq!(extracted.len(), 1);
     assert_eq!(extracted[0].relative_path, "data/weights.bin");
     assert_eq!(extracted[0].bytes, big_bin);
@@ -106,7 +182,7 @@ fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
     let mut db = RelayDb::open_path(&db_file).expect("open db");
     let settings = RelaySettings::default();
 
-    let (item, _skipped) = ingest_paths(&mut db, &[proj.clone()], &settings).expect("ingest folder");
+    let (item, _skipped) = store_paths(&mut db, &[proj.clone()], &settings).expect("ingest folder");
     assert_eq!(item.kind, ItemKind::Archive);
     assert_eq!(item.title, "my-app.zip");
 
@@ -125,9 +201,9 @@ fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
     assert!(item.thumb_png.is_some());
 
     // Outbound export should exclude unchecked `.env.local` while preserving hierarchy + PNG + PDF!
-    let outbound = build_outbound_payload(&db, &[item.clone()], 6 * 1024 * 1024).expect("export");
+    let outbound = export_loaded_items(&db, &[item.clone()], 6 * 1024 * 1024).expect("export");
     assert!(!outbound.is_plain_text);
-    let (_hdr, zip_bytes) = decode_single_part_archive(&outbound.parts[0]).expect("decode");
+    let (_hdr, zip_bytes) = reassemble_single_part(&outbound.parts[0]).expect("decode");
     let out_entries = inspect_zip_bytes(&zip_bytes).expect("inspect out");
     let out_paths: Vec<&str> = out_entries.iter().map(|m| m.path.as_str()).collect();
     assert!(out_paths.contains(&"my-app/src/utils/math.ts"));
@@ -148,21 +224,17 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
 
         // 1. Ingest BlockClip code
         let bc = "File: src/index.ts\n```ts\nexport const ok = 1\n```\n";
-        let code_item = match ingest_text(&mut db, &mut reassembler, bc.to_string(), &settings).unwrap() {
-            TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored"),
-        };
+        let code_item = store_text(&mut db, &mut reassembler, bc.to_string(), &settings).unwrap();
         assert_eq!(code_item.kind, ItemKind::Code);
 
         // 2. Ingest clipboard screenshot
-        let img_item = ingest_clipboard_image(&mut db, 2, 2, vec![255; 16], &settings).unwrap();
+        let img_item = store_image(&mut db, 2, 2, vec![255; 16], &settings).unwrap();
         assert_eq!(img_item.kind, ItemKind::Image);
 
         // 3. Ingest plain text note
-        let text_item = match ingest_text(&mut db, &mut reassembler, "Bug reproduction note".to_string(), &settings).unwrap() {
-            TextIngestOutcome::Stored(it) => it,
-            _ => panic!("expected stored"),
-        };
+        let text_item =
+            store_text(&mut db, &mut reassembler, "Bug reproduction note".to_string(), &settings)
+                .unwrap();
         assert_eq!(text_item.kind, ItemKind::Text);
 
         // Pin code item and save custom settings
@@ -177,14 +249,18 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
     // Reopen DB (simulating close & reopen app!) -> everything must persist identically!
     let mut db = RelayDb::open_path(&db_file).expect("reopen db");
     assert_eq!(db.load_settings().chunk_size_mb, 4);
-    let listed = db.list_items().unwrap();
+    let listed = db.list_item_summaries().unwrap();
     assert_eq!(listed.len(), 3);
     assert!(listed[0].pinned && listed[0].id == code_id);
 
     // Combine all 3 items into 1 outbound CR-ARCHIVE-V1
-    let combo = build_outbound_payload(&db, &listed, 6 * 1024 * 1024).unwrap();
+    let listed_metas: Vec<RelayItemMeta> = listed
+        .iter()
+        .map(|s| db.get_item_meta(&s.id).unwrap().unwrap())
+        .collect();
+    let combo = export_loaded_items(&db, &listed_metas, 6 * 1024 * 1024).unwrap();
     assert_eq!(combo.file_count, 3);
-    let (_hdr, zip_bytes) = decode_single_part_archive(&combo.parts[0]).unwrap();
+    let (_hdr, zip_bytes) = reassemble_single_part(&combo.parts[0]).unwrap();
     let entries = inspect_zip_bytes(&zip_bytes).unwrap();
     let paths: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     assert!(paths.contains(&"src/index.ts"));
@@ -194,7 +270,7 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
     // Retention test: keep max 2 items -> oldest unpinned evicted, pinned item preserved!
     let evicted = db.enforce_retention(2, 500).unwrap();
     assert_eq!(evicted, 1);
-    let remaining = db.list_items().unwrap();
+    let remaining = db.list_item_summaries().unwrap();
     assert_eq!(remaining.len(), 2);
     assert!(remaining.iter().any(|i| i.id == code_id));
     assert!(remaining.iter().any(|i| i.id == text_id) || remaining.iter().any(|i| i.id == img_id));
@@ -215,20 +291,20 @@ fn performance_and_dedup_stress_test() {
     let t0 = Instant::now();
     for i in 0..220 {
         let content = format!("Log entry #{i}\n{}", "x".repeat(2048));
-        let _ = ingest_text(&mut db, &mut reassembler, content, &settings).unwrap();
+        let _ = store_text(&mut db, &mut reassembler, content, &settings).unwrap();
     }
     let ingest_elapsed = t0.elapsed();
 
     let t1 = Instant::now();
-    let items = db.list_items().unwrap();
+    let items = db.list_item_summaries().unwrap();
     let list_elapsed = t1.elapsed();
 
     assert_eq!(items.len(), 200, "retention cap should keep exactly 200 items");
     assert!(
         list_elapsed.as_millis() < 150,
-        "list_items(200) took too long: {list_elapsed:?}"
+        "list_item_summaries(200) took too long: {list_elapsed:?}"
     );
-    println!("Perf: 220 ingests in {ingest_elapsed:?}, list_items(200) in {list_elapsed:?}");
+    println!("Perf: 220 ingests in {ingest_elapsed:?}, list_item_summaries(200) in {list_elapsed:?}");
 
     // Verify BlockClip parser handles nested fences cleanly
     let nested = "File: README.md\n````md\n```ts\nconst x = 1\n```\n````\n";
@@ -273,11 +349,11 @@ fn verifies_cross_language_golden_archive_vector() {
     }
 
     let raw = std::fs::read_to_string(&vector_path).expect("read golden vector");
-    let (hdr, zip_bytes) = decode_single_part_archive(&raw).expect("decode golden vector");
+    let (hdr, zip_bytes) = reassemble_single_part(&raw).expect("decode golden vector");
     assert_eq!(hdr.name, "golden_project.zip");
     assert_eq!(hdr.files, Some(4));
     assert_eq!(hdr.media_count, Some(2));
-    let entries = extract_all_zip_entries(&zip_bytes).expect("extract golden zip");
+    let entries = extract_zip_entries(&zip_bytes).expect("extract golden zip");
     assert_eq!(entries.len(), 4);
     assert!(entries.iter().any(|e| e.relative_path == "中文目录/说明.md"));
     assert!(entries.iter().any(|e| e.relative_path == "assets/dot.png" && e.bytes.starts_with(&[0x89, 0x50, 0x4e, 0x47])));
@@ -321,7 +397,7 @@ fn guards_against_spoofed_raw_size_extensionless_mime_and_prose_markdown() {
         "prose-dominated note with one File block should remain plain text"
     );
 
-    // 4. Archive exceeding max_archive_mb must be rejected on ingest_text
+    // 4. Archive exceeding max_archive_mb must be rejected on prepare_text_ingest
     let tmp = tempfile::tempdir().expect("tempdir");
     let mut db = RelayDb::open_path(&tmp.path().join("limit.db")).expect("open db");
     let mut ra = ArchiveReassembler::default();
@@ -352,7 +428,7 @@ fn guards_against_spoofed_raw_size_extensionless_mime_and_prose_markdown() {
         max_archive_mb: 1,
         ..RelaySettings::default()
     };
-    let limit_err = ingest_text(&mut db, &mut ra, parts[0].clone(), &tight_settings).unwrap_err();
+    let limit_err = store_text(&mut db, &mut ra, parts[0].clone(), &tight_settings).unwrap_err();
     assert!(
         limit_err.contains("超过上限"),
         "expected size limit error, got: {limit_err}"
@@ -386,7 +462,7 @@ fn compacts_wal_on_clear_and_leaves_single_compact_db_file_on_clean_close() {
         let mut db = RelayDb::open_path(&db_file).expect("open db");
         let mut ra = ArchiveReassembler::default();
         let settings = RelaySettings::default();
-        let _ = ingest_text(&mut db, &mut ra, parts[0].clone(), &settings).expect("ingest big");
+        let _ = store_text(&mut db, &mut ra, parts[0].clone(), &settings).expect("ingest big");
 
         // Clear all unpinned items -> WAL should be truncated and DB shrunk
         let cleared = db.clear_unpinned().expect("clear");
@@ -421,21 +497,13 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     let mut settings = RelaySettings::default();
     settings.max_items = 1; // Tight cap: 1 pinned item already fills max_items
 
-    let pinned_item = match ingest_text(&mut db, &mut ra, "pinned-content".to_string(), &settings)
-        .expect("ingest pinned")
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let pinned_item = store_text(&mut db, &mut ra, "pinned-content".to_string(), &settings)
+        .expect("ingest pinned");
     db.set_pinned(&pinned_item.id, true).expect("pin");
 
     // Ingesting a fresh item when pinned items already reach max_items must NOT immediately evict it
-    let fresh = match ingest_text(&mut db, &mut ra, "brand-new-content".to_string(), &settings)
-        .expect("ingest fresh")
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let fresh = store_text(&mut db, &mut ra, "brand-new-content".to_string(), &settings)
+        .expect("ingest fresh");
     assert!(
         db.get_item_meta(&fresh.id).expect("query").is_some(),
         "newly ingested item must survive immediate enforce_retention"
@@ -482,7 +550,7 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
         max_archive_mb: 1,
         ..RelaySettings::default()
     };
-    let (ingested, _) = ingest_paths(&mut db, &[proj_dir], &tight)
+    let (ingested, _) = store_paths(&mut db, &[proj_dir], &tight)
         .expect("ignored huge files must be excluded before size limit check");
     assert!(ingested.manifest.iter().any(|m| m.path.ends_with("main.rs")));
     assert!(!ingested.manifest.iter().any(|m| m.path.contains("huge.bin")));
@@ -491,7 +559,6 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
 
 #[test]
 fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
-    use relay_core::ingest::save_item_to_disk;
     use relay_core::protocol::parse_blockclip_text;
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -513,22 +580,20 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     ])
     .unwrap();
     let parts = encode_archive_parts(&zip_bytes, "DEMO.ZIP", Some(2), Some(0), 6 * 1024 * 1024);
-    let stored = match ingest_text(&mut db, &mut ra, parts[0].clone(), &settings).expect("ingest") {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let stored = store_text(&mut db, &mut ra, parts[0].clone(), &settings).expect("ingest");
     assert!(stored.unchecked_paths.contains(&".env".to_string()));
 
-    let outbound = build_outbound_payload(&db, &[stored.clone()], 6 * 1024 * 1024).expect("export");
+    let outbound = export_loaded_items(&db, &[stored.clone()], 6 * 1024 * 1024).expect("export");
     assert_eq!(outbound.archive_name, "DEMO.zip");
-    let exported_entries = extract_all_zip_entries(outbound.raw_zip_bytes.as_ref().unwrap()).unwrap();
+    let exported_entries = extract_zip_entries(outbound.raw_zip_bytes.as_ref().unwrap()).unwrap();
     assert_eq!(exported_entries.len(), 1);
     assert_eq!(exported_entries[0].relative_path, "src/app.rs");
 
     let saved_path = tmp.path().join("saved_filtered.zip");
-    save_item_to_disk(&db, &stored, &saved_path).expect("save filtered zip");
+    let stored_bytes = db.get_item_bytes(&stored.id).expect("read stored bytes");
+    save_item_bytes_to_disk(&stored, stored_bytes, &saved_path).expect("save filtered zip");
     let saved_bytes = std::fs::read(&saved_path).unwrap();
-    let saved_entries = extract_all_zip_entries(&saved_bytes).unwrap();
+    let saved_entries = extract_zip_entries(&saved_bytes).unwrap();
     assert_eq!(saved_entries.len(), 1);
     assert_eq!(saved_entries[0].relative_path, "src/app.rs");
 
@@ -641,7 +706,7 @@ fn two_phase_prepare_commit_and_read_process_helpers_preserve_behavior() {
     let written = save_item_bytes_to_disk(&dir_item, dir_bytes.clone(), &save_path)
         .expect("save bytes to disk");
     assert!(written > 0);
-    let saved_entries = extract_all_zip_entries(&std::fs::read(&save_path).unwrap()).unwrap();
+    let saved_entries = extract_zip_entries(&std::fs::read(&save_path).unwrap()).unwrap();
     assert!(!saved_entries.iter().any(|e| e.relative_path.ends_with(".env")));
 
     let text_preview =
@@ -700,8 +765,8 @@ fn concurrency_and_mutex_hold_time_benchmark_for_split_ingest_and_export() {
         let mut guard = db_before.lock().unwrap();
         let db = guard.as_mut().unwrap();
         let s = db.load_settings();
-        let (item, _) = ingest_paths(db, &[big_dir.clone()], &s).expect("before ingest");
-        item
+        let (input, _) = prepare_paths_ingest(&[big_dir.clone()], &s).expect("before prepare");
+        commit_prepared_item(db, input, &s).expect("before commit")
     };
     let before_ingest_hold = t_before_ingest.elapsed();
 
@@ -709,8 +774,15 @@ fn concurrency_and_mutex_hold_time_benchmark_for_split_ingest_and_export() {
     let _before_outbound = {
         let mut guard = db_before.lock().unwrap();
         let db = guard.as_mut().unwrap();
+        let max_archive_mb = db.load_settings().max_archive_mb;
         let meta = db.get_item_meta(&before_item.id).unwrap().unwrap();
-        build_outbound_payload(db, &[meta], 6 * 1024 * 1024).expect("before export")
+        let raw_bytes = db.get_item_bytes(&meta.id).unwrap();
+        build_outbound_payload_from_loaded(
+            vec![LoadedRelayItem { meta, raw_bytes }],
+            6 * 1024 * 1024,
+            max_archive_mb,
+        )
+        .expect("before export")
     };
     let before_export_hold = t_before_export.elapsed();
 
@@ -725,10 +797,9 @@ fn concurrency_and_mutex_hold_time_benchmark_for_split_ingest_and_export() {
         let mut guard = db_after.lock().unwrap();
         let db = guard.as_mut().unwrap();
         let mut ra = ArchiveReassembler::default();
-        match ingest_text(db, &mut ra, "existing item".to_string(), &settings).unwrap() {
-            TextIngestOutcome::Stored(it) => it.id,
-            _ => panic!("expected stored"),
-        }
+        store_text(db, &mut ra, "existing item".to_string(), &settings)
+            .unwrap()
+            .id
     };
 
     let done = Arc::new(AtomicBool::new(false));
@@ -841,36 +912,35 @@ fn list_item_summaries_and_search_item_ids_exclude_heavy_blobs_and_match_manifes
         "File: 中文目录/说明文档.md\n```md\n# 文档\n```\n\n",
         "File: docs/Éclair_Guide.txt\n```txt\nhello\n```\n"
     );
-    let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let archive_item = store_text(&mut db, &mut ra, bc.to_string(), &settings).unwrap();
 
     // 2. Image item with thumbnail (sleep briefly so Windows ms clock strictly orders updated_at)
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let img_item = ingest_clipboard_image(&mut db, 4, 4, vec![120; 64], &settings).unwrap();
+    let img_item = store_image(&mut db, 4, 4, vec![120; 64], &settings).unwrap();
     assert!(img_item.thumb_png.is_some());
 
     // 3. Plain text item matching by preview_text (and pinned so it sorts first)
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let text_item = match ingest_text(
+    let text_item = store_text(
         &mut db,
         &mut ra,
         "Release checklist 100% ready for Q4".to_string(),
         &settings,
     )
-    .unwrap()
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    .unwrap();
     db.set_pinned(&text_item.id, true).unwrap();
 
     // list_item_summaries preserves exact order and scalar fields while excluding heavy columns
-    let full = db.list_items().unwrap();
     let summaries = db.list_item_summaries().unwrap();
-    assert_eq!(summaries.len(), full.len());
-    for (s, f) in summaries.iter().zip(full.iter()) {
+    let expected_ids = vec![
+        text_item.id.clone(),
+        img_item.id.clone(),
+        archive_item.id.clone(),
+    ];
+    let actual_ids: Vec<String> = summaries.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(actual_ids, expected_ids);
+    for s in &summaries {
+        let f = db.get_item_meta(&s.id).unwrap().unwrap();
         assert_eq!(s.id, f.id);
         assert_eq!(s.kind, f.kind);
         assert_eq!(s.title, f.title);
@@ -926,10 +996,7 @@ fn delete_item_blocks_pinned_and_preserves_blob_until_unpinned() {
     let settings = RelaySettings::default();
 
     let payload = "important pinned payload for blob preservation check".to_string();
-    let item = match ingest_text(&mut db, &mut ra, payload.clone(), &settings).expect("ingest") {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let item = store_text(&mut db, &mut ra, payload.clone(), &settings).expect("ingest");
 
     // Pin item and verify delete_item rejects it while keeping both row and blob intact
     db.set_pinned(&item.id, true).expect("pin item");
@@ -976,17 +1043,13 @@ fn read_only_short_connection_reads_live_wal_rejects_writes_and_unblocks_clean_c
     let mut writer = RelayDb::open_path(&db_file).expect("open writer");
     let mut ra = ArchiveReassembler::default();
     let settings = RelaySettings::default();
-    let stored = match ingest_text(
+    let stored = store_text(
         &mut writer,
         &mut ra,
         "Read-only reader visibility check".to_string(),
         &settings,
     )
-    .expect("ingest")
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    .expect("ingest");
 
     // Short-lived read-only connection sees uncommitted-checkpoint WAL data immediately
     let (summaries, stats, bytes) = RelayDb::with_read_only_retry(&db_file, |ro| {
@@ -1035,40 +1098,29 @@ fn fts5_full_text_search_matches_beyond_preview_and_handles_special_queries() {
         "Line 6: Non-ASCII cased token: ÉclairException during request parsing\n",
         "Line 7: Punctuation & operators: 100%_quoted \"AND OR NOT\" foo*bar (baz:qux)\n",
     );
-    let long_item = match ingest_text(&mut db, &mut ra, long_log.to_string(), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let long_item = store_text(&mut db, &mut ra, long_log.to_string(), &settings).unwrap();
     assert!(!long_item.preview_text.contains("FatalConnectionTimeoutError"));
     assert!(!long_item.preview_text.contains("数据库连接超时追踪"));
     assert!(!long_item.preview_text.contains("ÉclairException"));
 
     // Second matching item (newer) and third pinned matching item to verify ordering & deduplication
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let newer_item = match ingest_text(
+    let newer_item = store_text(
         &mut db,
         &mut ra,
         "Short note mentioning FatalConnectionTimeoutError in title".to_string(),
         &settings,
     )
-    .unwrap()
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    .unwrap();
 
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let pinned_item = match ingest_text(
+    let pinned_item = store_text(
         &mut db,
         &mut ra,
         "Line 1\nLine 2\nLine 3\nLine 4: pinned FatalConnectionTimeoutError body".to_string(),
         &settings,
     )
-    .unwrap()
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    .unwrap();
     db.set_pinned(&pinned_item.id, true).unwrap();
 
     // Matches beyond line 3 / char 140, preserving pinned DESC, updated_at DESC, deduplicated
@@ -1154,21 +1206,12 @@ fn fts5_deletions_cleanup_index_on_delete_clear_and_retention() {
         )
     };
 
-    let item_delete = match ingest_text(&mut db, &mut ra, mk_long("TOK_DELETE_ONE"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let item_delete = store_text(&mut db, &mut ra, mk_long("TOK_DELETE_ONE"), &settings).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let item_pinned = match ingest_text(&mut db, &mut ra, mk_long("TOK_PINNED_KEEP"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let item_pinned = store_text(&mut db, &mut ra, mk_long("TOK_PINNED_KEEP"), &settings).unwrap();
     db.set_pinned(&item_pinned.id, true).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let _item_clear = match ingest_text(&mut db, &mut ra, mk_long("TOK_CLEAR_UNPIN"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let _item_clear = store_text(&mut db, &mut ra, mk_long("TOK_CLEAR_UNPIN"), &settings).unwrap();
 
     // 1. delete_item cleans up item_text_fts
     assert_eq!(
@@ -1188,15 +1231,10 @@ fn fts5_deletions_cleanup_index_on_delete_clear_and_retention() {
 
     // 3. enforce_retention_protecting cleans up evicted item_text_fts rows
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let _evict_me = match ingest_text(&mut db, &mut ra, mk_long("TOK_RETENTION_EVICT"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let _evict_me =
+        store_text(&mut db, &mut ra, mk_long("TOK_RETENTION_EVICT"), &settings).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    let keep_me = match ingest_text(&mut db, &mut ra, mk_long("TOK_RETENTION_KEEP"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let keep_me = store_text(&mut db, &mut ra, mk_long("TOK_RETENTION_KEEP"), &settings).unwrap();
 
     // max_items = 2 keeps pinned + keep_me, evicting _evict_me
     let evicted = db
@@ -1372,10 +1410,7 @@ fn fts5_caps_indexed_text_at_one_mib_utf8_boundary() {
     huge.push('中');
     huge.push_str("\nBeyondOneMibSentinelToken");
 
-    let item = match ingest_text(&mut db, &mut ra, huge, &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let item = store_text(&mut db, &mut ra, huge, &settings).unwrap();
 
     assert_eq!(
         db.search_item_ids("IndexedKeywordWithinLimit").unwrap(),
@@ -1428,19 +1463,15 @@ fn build_raw_export_from_loaded_matches_outbound_across_all_paths() {
     let settings = RelaySettings::default();
     let mut reassembler = ArchiveReassembler::default();
 
-    let (arch_meta, _) = ingest_paths(&mut db, &[proj], &settings).expect("ingest folder");
+    let (arch_meta, _) = store_paths(&mut db, &[proj], &settings).expect("ingest folder");
     let arch_bytes = db.get_item_bytes(&arch_meta.id).expect("arch bytes");
 
     let img_meta =
-        ingest_clipboard_image(&mut db, 2, 2, vec![128; 16], &settings).expect("ingest image");
+        store_image(&mut db, 2, 2, vec![128; 16], &settings).expect("ingest image");
     let img_bytes = db.get_item_bytes(&img_meta.id).expect("img bytes");
 
-    let text_meta = match ingest_text(&mut db, &mut reassembler, "hello note".to_string(), &settings)
-        .expect("ingest text")
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored text"),
-    };
+    let text_meta = store_text(&mut db, &mut reassembler, "hello note".to_string(), &settings)
+        .expect("ingest text");
 
     // 2. Single plain text (with invalid UTF-8 bytes to verify lossy conversion parity)
     let invalid_utf8 = vec![b'h', b'i', 0xFF, 0xFE, b'!'];
@@ -1663,7 +1694,7 @@ fn verifies_cross_language_token_vectors_and_ingest_persistence() {
     std::fs::write(proj_dir.join("README.md"), cjk_text).unwrap();
     std::fs::write(proj_dir.join("logo.png"), &png_bytes).unwrap();
 
-    let (folder_item, _) = ingest_paths(&mut db, &[proj_dir], &settings).expect("folder ingest");
+    let (folder_item, _) = store_paths(&mut db, &[proj_dir], &settings).expect("folder ingest");
     let code_entry = folder_item
         .manifest
         .iter()
@@ -1692,27 +1723,21 @@ fn verifies_cross_language_token_vectors_and_ingest_persistence() {
     let zip_bytes = db.get_item_bytes(&folder_item.id).unwrap();
     let zip_file = tmp.path().join("reingested.zip");
     std::fs::write(&zip_file, &zip_bytes).unwrap();
-    let (zip_item, _) = ingest_paths(&mut db, &[zip_file], &settings).expect("zip ingest");
+    let (zip_item, _) = store_paths(&mut db, &[zip_file], &settings).expect("zip ingest");
     assert_eq!(zip_item.estimated_tokens, folder_item.estimated_tokens);
 
     // BlockClip code bundle ingest
     let bc = format!("File: src/app.ts\n```ts\n{code_text}```\n");
-    let bc_item = match ingest_text(&mut db, &mut ra, bc, &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let bc_item = store_text(&mut db, &mut ra, bc, &settings).unwrap();
     assert!(bc_item.estimated_tokens > 0);
     assert_eq!(bc_item.manifest[0].estimated_tokens, bc_item.estimated_tokens);
 
     // Plain text ingest
-    let plain_item = match ingest_text(&mut db, &mut ra, cjk_text.to_string(), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let plain_item = store_text(&mut db, &mut ra, cjk_text.to_string(), &settings).unwrap();
     assert_eq!(plain_item.estimated_tokens, estimate_tokens(cjk_text));
 
     // Image ingest -> 0 text tokens
-    let img_item = ingest_clipboard_image(&mut db, 2, 2, vec![255; 16], &settings).unwrap();
+    let img_item = store_image(&mut db, 2, 2, vec![255; 16], &settings).unwrap();
     assert_eq!(img_item.estimated_tokens, 0);
 
     // RelayItemSummary reflects persisted estimated_tokens
@@ -1800,12 +1825,8 @@ fn legacy_sqlite_db_without_estimated_tokens_column_opens_in_read_only_and_read_
     // 3. New inserts after migration persist non-zero estimated_tokens
     let mut ra = ArchiveReassembler::default();
     let settings = RelaySettings::default();
-    let new_item = match ingest_text(&mut rw, &mut ra, "你好 ClipRelay!".to_string(), &settings)
-        .expect("insert after migration")
-    {
-        TextIngestOutcome::Stored(it) => it,
-        _ => panic!("expected stored"),
-    };
+    let new_item = store_text(&mut rw, &mut ra, "你好 ClipRelay!".to_string(), &settings)
+        .expect("insert after migration");
     assert!(new_item.estimated_tokens > 0);
     drop(rw);
 
