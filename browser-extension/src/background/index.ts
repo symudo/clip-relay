@@ -14,6 +14,7 @@ import {
   sendTabMessage
 } from '../shared/browserApi'
 import {
+  type BgActiveTabInfoResponse,
   type BgArchiveInjectResult,
   type BgNativeExportResponse,
   type BgNativeListResponse,
@@ -31,6 +32,7 @@ import {
 import { type ExtensionSettings, loadSettings, type RestoreMode, saveSettings } from '../shared/settings'
 import { ArchiveReassemblyStore } from './archiveReassemblyStore'
 import { type NativeExportHeader, NativeReaderBridge } from './nativeBridge'
+import { classifyActiveTab, describeRestrictedPage, type TabLike } from './tabStatus'
 
 const archiveStore = new ArchiveReassemblyStore()
 
@@ -172,31 +174,6 @@ const nativeBridge = new NativeReaderBridge({
     }
   }
 })
-
-function describeRestrictedPage(url?: string): string | null {
-  if (!url) return null
-  const lower = url.toLowerCase()
-  if (
-    lower.startsWith('chrome://') ||
-    lower.startsWith('edge://') ||
-    lower.startsWith('about:') ||
-    lower.startsWith('chrome-extension://') ||
-    lower.startsWith('moz-extension://') ||
-    lower.startsWith('devtools://') ||
-    lower.startsWith('view-source:')
-  ) {
-    return '当前标签页为浏览器内置受保护页面，无法注入文件；请先切换到 AI 对话网页后再重试'
-  }
-  if (
-    lower.startsWith('https://chrome.google.com/webstore') ||
-    lower.startsWith('https://chromewebstore.google.com') ||
-    lower.startsWith('https://microsoftedge.microsoft.com/addons') ||
-    lower.startsWith('https://addons.mozilla.org')
-  ) {
-    return '浏览器限制扩展向扩展商店页面注入内容；请切换到 AI 对话网页后再重试'
-  }
-  return null
-}
 
 async function ensureContentScriptOnTab(tabId: number, tabUrl?: string): Promise<void> {
   try {
@@ -689,7 +666,9 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
 
     case 'bg:getActiveTabInfo': {
       const tab = await queryActiveTab()
-      return { ok: true, tab }
+      const status = classifyActiveTab(tab)
+      const out: BgActiveTabInfoResponse = { ok: true, status, tab }
+      return out
     }
 
     default:
@@ -800,6 +779,56 @@ extApi.commands?.onCommand?.addListener(async (command: string) => {
   } catch (err) {
     flashActionErrorBadge(tabId, err)
   }
+})
+
+function broadcastActiveTabStatus(tab: TabLike | null | undefined): void {
+  broadcastSidepanelEvent({
+    type: 'sp:activeTabChanged',
+    status: classifyActiveTab(tab)
+  })
+}
+
+async function queryActiveTabForWindow(windowId?: number): Promise<TabLike | null> {
+  if (typeof windowId === 'number' && windowId >= 0) {
+    try {
+      const tabs = await extApi.tabs?.query?.({ active: true, windowId })
+      if (tabs?.[0]) return tabs[0]
+    } catch {}
+  }
+  return queryActiveTab()
+}
+
+// Live active tab readiness updates pushed passively to the sidepanel
+extApi.tabs?.onActivated?.addListener((activeInfo: { tabId?: number; windowId?: number }) => {
+  void (async () => {
+    const tab =
+      typeof activeInfo?.tabId === 'number'
+        ? ((await getTabById(activeInfo.tabId)) ?? (await queryActiveTabForWindow(activeInfo.windowId)))
+        : await queryActiveTabForWindow(activeInfo?.windowId)
+    broadcastActiveTabStatus(tab)
+  })()
+})
+
+extApi.tabs?.onUpdated?.addListener(
+  (tabId: number, changeInfo: { url?: string; status?: string }, tab?: TabLike & { active?: boolean }) => {
+    if (!tab?.active) return
+    if (changeInfo?.url === undefined && changeInfo?.status !== 'loading' && changeInfo?.status !== 'complete') {
+      return
+    }
+    broadcastActiveTabStatus({
+      id: tab.id ?? tabId,
+      url: changeInfo.url ?? tab.url,
+      title: tab.title
+    })
+  }
+)
+
+extApi.windows?.onFocusChanged?.addListener((windowId: number) => {
+  const noneId = typeof extApi.windows?.WINDOW_ID_NONE === 'number' ? extApi.windows.WINDOW_ID_NONE : -1
+  if (windowId === noneId) return
+  void queryActiveTabForWindow(windowId).then((tab) => {
+    broadcastActiveTabStatus(tab)
+  })
 })
 
 extApi.runtime?.onMessage?.addListener((msg: BgRequest, sender: any, sendResponse: (res: any) => void) => {

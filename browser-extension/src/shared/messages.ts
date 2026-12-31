@@ -176,6 +176,22 @@ export interface BgReadCompletedArchiveChunkResponse {
   error?: string
 }
 
+export type ActiveTabStatusState = 'ready' | 'warning' | 'restricted' | 'idle'
+
+export interface ActiveTabStatus {
+  state: ActiveTabStatusState
+  label: string
+  detail: string
+  siteId?: string
+  tabId?: number
+}
+
+export interface BgActiveTabInfoResponse {
+  ok: boolean
+  status: ActiveTabStatus
+  tab?: { id?: number; url?: string; title?: string } | null
+}
+
 export type SidepanelEvent =
   | {
       type: 'sp:pendingArchiveUpdated'
@@ -190,6 +206,10 @@ export type SidepanelEvent =
       type: 'sp:nativePushResult'
       ok: boolean
       summary: string
+    }
+  | {
+      type: 'sp:activeTabChanged'
+      status: ActiveTabStatus
     }
 
 export type ContentRequest =

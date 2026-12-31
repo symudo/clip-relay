@@ -24,7 +24,9 @@ import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/arc
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import {
+  type ActiveTabStatus,
   type ArchiveTransferIntent,
+  type BgActiveTabInfoResponse,
   type BgNativeExportResponse,
   type BgNativeListResponse,
   type BgPendingArchiveResponse,
@@ -1250,6 +1252,16 @@ function setLibraryTechnicalDetails(lines: string[]): void {
   detailsBody.textContent = lines.filter((line) => line.trim().length > 0).join('\n') || '暂无连接诊断信息'
 }
 
+function updateSiteStatusUi(status: ActiveTabStatus): void {
+  const pill = document.getElementById('site-status')
+  const textEl = document.getElementById('site-status-text')
+  if (!pill || !textEl) return
+  pill.dataset.state = status.state
+  textEl.textContent = status.label
+  pill.title = status.detail
+  pill.setAttribute('aria-label', `${status.label}：${status.detail}`)
+}
+
 function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   libConnected = status.connected
   if (status.extensionId) {
@@ -1678,6 +1690,8 @@ function bindEvents(): void {
         }, 300)
       } else if (msg?.type === 'sp:nativePushResult') {
         setStatus(msg.ok ? `✅ ${msg.summary}` : `❌ ${msg.summary}`)
+      } else if (msg?.type === 'sp:activeTabChanged' && msg.status) {
+        updateSiteStatusUi(msg.status)
       }
     })
   }
@@ -1829,11 +1843,27 @@ async function boot(): Promise<void> {
   bindEvents()
   await syncSettingsToUi()
   if (isDemoMode) {
+    updateSiteStatusUi({
+      state: 'ready',
+      label: '演示模式 · 就绪',
+      detail: '演示模式：全媒体工作台就绪，不访问浏览器标签页 API'
+    })
     mergeIntoWorkbench(DEMO_ITEMS)
     setStatus('演示模式：全媒体工作台就绪（含代码 + PNG + PDF + 敏感文件）')
   } else {
     renderFileList()
     await syncPendingArchiveFromBackground()
+    void sendRuntimeMessage<BgActiveTabInfoResponse>({ type: 'bg:getActiveTabInfo' })
+      .then((res) => {
+        if (res?.status) updateSiteStatusUi(res.status)
+      })
+      .catch(() => {
+        updateSiteStatusUi({
+          state: 'idle',
+          label: '状态检测暂不可用',
+          detail: '无法与扩展后台通信，请重新打开侧边栏或刷新扩展'
+        })
+      })
     // Gently probe Native Messaging host in background so clip-relay-reader.exe lights up green when registered
     void sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' })
       .then((res) => {
