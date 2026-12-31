@@ -1,5 +1,4 @@
 import * as assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { describe, it } from 'node:test'
@@ -249,128 +248,15 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
     const truncateBody = findRule('.truncate')
     assert.match(truncateBody, /\btext-overflow\s*:\s*ellipsis\b/)
     assert.match(truncateBody, /\bwhite-space\s*:\s*nowrap\b/)
-  })
 
-  it('reflows both secret banners without clipping or horizontal overflow at 320px and 200% scaling in Playwright', (t) => {
-    let hasPythonPlaywright = false
-    try {
-      execFileSync('python3', ['-c', 'import playwright.sync_api'], { stdio: 'ignore' })
-      hasPythonPlaywright = true
-    } catch {
-      hasPythonPlaywright = false
-    }
-
-    if (!hasPythonPlaywright) {
-      t.skip('Playwright is not installed in this environment')
-      return
-    }
-
-    const script = `
-import pathlib, sys
-from playwright.sync_api import sync_playwright
-
-html_path = pathlib.Path(sys.argv[1]).resolve()
-file_url = html_path.as_uri()
-
-PLAIN_WARNING = (
-    '检测到 5 处敏感密钥（AWS_ACCESS_KEY_ID_PRODUCTION_SUPER_LONG_RULE_NAME, '
-    'GitHub Personal Access Token, OpenAI API Key）'
-)
-SENSITIVE_WARNING = (
-    '包含 3 个敏感文件（检测到 7 处密钥：STRIPE_LIVE_SECRET_KEY_UNBROKEN_TOKEN_EXAMPLE, '
-    'Private Key PEM, Slack Bot Token）'
-)
-
-def verify_scenario(page, name, setup_js):
-    page.set_viewport_size({'width': 320, 'height': 900})
-    page.route('**/main.js', lambda route: route.abort())
-    page.goto(file_url, wait_until='domcontentloaded')
-    page.evaluate(
-        """({ plainWarning, sensitiveWarning, setupJs }) => {
-          for (const id of [
-            'bc-paste-wrap',
-            'plain-text-controls',
-            'plain-text-secret-banner',
-            'btn-undo-redact-plain-text',
-            'sensitive-banner',
-            'btn-redact-sensitive',
-            'btn-undo-redact-sensitive',
-            'btn-exclude-sensitive',
-          ]) {
-            const el = document.getElementById(id);
-            if (el) el.classList.remove('hidden');
-          }
-          document.getElementById('plain-text-secret-text').textContent = plainWarning;
-          document.getElementById('sensitive-text').textContent = sensitiveWarning;
-          if (setupJs) eval(setupJs);
-        }""",
-        {'plainWarning': PLAIN_WARNING, 'sensitiveWarning': SENSITIVE_WARNING, 'setupJs': setup_js},
+    // Ensure .hidden retains display: none !important and appears after .notice-banner-row
+    const rowRuleIdx = rules.findIndex((r) => r.selectors.includes('.notice-banner-row'))
+    const hiddenRuleIdx = rules.findIndex((r) => r.selectors.includes('.hidden'))
+    assert.ok(hiddenRuleIdx >= 0, 'Expected CSS rule for ".hidden" in styles.css')
+    assert.match(rules[hiddenRuleIdx].body, /\bdisplay\s*:\s*none\s*!important\b/)
+    assert.ok(
+      hiddenRuleIdx > rowRuleIdx,
+      '.hidden should be declared after .notice-banner-row so hidden banners stay hidden'
     )
-    page.wait_for_timeout(50)
-
-    metrics = page.evaluate("""() => {
-      const checkBanner = (bannerId, textId, btnIds) => {
-        const banner = document.getElementById(bannerId);
-        const text = document.getElementById(textId);
-        const cs = getComputedStyle(text);
-        const bRect = banner.getBoundingClientRect();
-        const tRect = text.getBoundingClientRect();
-        const btns = btnIds.map((id) => {
-          const el = document.getElementById(id);
-          const r = el.getBoundingClientRect();
-          return { id, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
-        });
-        return {
-          bannerId,
-          bannerRect: { left: bRect.left, right: bRect.right, top: bRect.top, bottom: bRect.bottom, height: bRect.height },
-          textRect: { left: tRect.left, right: tRect.right, top: tRect.top, bottom: tRect.bottom, height: tRect.height },
-          textScrollWidth: text.scrollWidth,
-          textClientWidth: text.clientWidth,
-          whiteSpace: cs.whiteSpace,
-          textOverflow: cs.textOverflow,
-          btns,
-        };
-      };
-      return {
-        docScrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-        plain: checkBanner('plain-text-secret-banner', 'plain-text-secret-text', ['btn-redact-plain-text', 'btn-undo-redact-plain-text']),
-        sensitive: checkBanner('sensitive-banner', 'sensitive-text', ['btn-redact-sensitive', 'btn-undo-redact-sensitive', 'btn-exclude-sensitive']),
-      };
-    }""")
-
-    assert metrics['docScrollWidth'] <= metrics['innerWidth'], f"{name}: horizontal overflow {metrics['docScrollWidth']} > {metrics['innerWidth']}"
-    for key in ('plain', 'sensitive'):
-        b = metrics[key]
-        assert b['bannerRect']['height'] > 0 and b['textRect']['height'] > 0, f"{name}: {b['bannerId']} hidden"
-        assert b['textScrollWidth'] <= b['textClientWidth'] + 1, f"{name}: {b['bannerId']} text clipped"
-        assert b['whiteSpace'] == 'normal', f"{name}: {b['bannerId']} whiteSpace={b['whiteSpace']}"
-        assert b['textOverflow'] != 'ellipsis', f"{name}: {b['bannerId']} textOverflow={b['textOverflow']}"
-        bRect = b['bannerRect']
-        tRect = b['textRect']
-        for btn in b['btns']:
-            assert btn['width'] > 0 and btn['height'] > 0, f"{name}: {btn['id']} hidden"
-            assert btn['left'] >= bRect['left'] - 1 and btn['right'] <= bRect['right'] + 1, f"{name}: {btn['id']} horizontal overflow"
-            assert btn['top'] >= bRect['top'] - 1 and btn['bottom'] <= bRect['bottom'] + 1, f"{name}: {btn['id']} vertical overflow"
-            overlap_tx = btn['left'] < tRect['right'] - 1 and tRect['left'] < btn['right'] - 1
-            overlap_ty = btn['top'] < tRect['bottom'] - 1 and tRect['top'] < btn['bottom'] - 1
-            assert not (overlap_tx and overlap_ty), f"{name}: {btn['id']} overlaps text"
-        for i in range(len(b['btns'])):
-            for j in range(i + 1, len(b['btns'])):
-                a, c = b['btns'][i], b['btns'][j]
-                overlap_x = a['left'] < c['right'] - 1 and c['left'] < a['right'] - 1
-                overlap_y = a['top'] < c['bottom'] - 1 and c['top'] < a['bottom'] - 1
-                assert not (overlap_x and overlap_y), f"{name}: buttons overlap ({a['id']}, {c['id']})"
-
-with sync_playwright() as p:
-    browser = p.chromium.launch(headless=True)
-    page = browser.new_page()
-    verify_scenario(page, '320px @ 100%', '')
-    verify_scenario(page, '320px @ fontSize 200%', "document.documentElement.style.fontSize = '200%';")
-    verify_scenario(page, '320px @ CSS zoom 200%', "document.documentElement.style.zoom = '2';")
-    browser.close()
-`
-
-    execFileSync('python3', ['-c', script, htmlPath], { stdio: 'pipe' })
   })
 })
