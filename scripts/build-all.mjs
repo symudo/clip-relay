@@ -108,7 +108,8 @@ async function buildTests() {
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'clipStackStore.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'ignoreUtils.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'targetCollector.test.ts'),
-    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'extensionSymlink.test.ts')
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'extensionSymlink.test.ts'),
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'vscodeFileUtils.test.ts')
   ]
 
   for (const tf of testFiles) {
