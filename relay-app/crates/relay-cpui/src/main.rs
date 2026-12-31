@@ -9,6 +9,7 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Shortcut,
     Style, Ui, Waker, Window,
 };
+use relay_core::clipboard::parse_excluded_apps_input;
 use relay_core::ipc::{
     parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
     QuitSignalGuard,
@@ -249,6 +250,7 @@ struct ClipRelayApp {
     set_chunk_size_mb: u32,
     set_max_items: u32,
     set_max_total_mb: u32,
+    set_excluded_apps_input: String,
 
     // Unified browser connection pairing state (synchronized with reader-config.json)
     browser_reg_status: RegistrationStatus,
@@ -299,6 +301,7 @@ impl ClipRelayApp {
             set_chunk_size_mb: initial_settings.chunk_size_mb.min(5000) as u32,
             set_max_items: initial_settings.max_items.clamp(10, 5000) as u32,
             set_max_total_mb: initial_settings.max_total_mb.clamp(50, 20_000) as u32,
+            set_excluded_apps_input: initial_settings.excluded_apps.join(", "),
             settings: initial_settings,
             theme_choice,
             font_scale,
@@ -910,6 +913,7 @@ impl ClipRelayApp {
         s.chunk_size_mb = self.set_chunk_size_mb.min(5000) as usize;
         s.max_items = self.set_max_items.clamp(10, 5000) as usize;
         s.max_total_mb = self.set_max_total_mb.clamp(50, 20_000) as usize;
+        s.excluded_apps = parse_excluded_apps_input(&self.set_excluded_apps_input);
         s
     }
 
@@ -2956,6 +2960,41 @@ impl ClipRelayApp {
                             save_regular = true;
                         }
 
+                        if ui
+                            .switch(
+                                &mut self.settings.respect_privacy_formats,
+                                "自动捕获时跳过 Windows 隐私格式（密码管理器 / 隐藏剪贴板项）",
+                            )
+                            .changed()
+                        {
+                            save_regular = true;
+                        }
+
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text("自动捕获排除应用（可执行文件名，逗号分隔）")
+                                .text_sm()
+                                .font_medium();
+                            let excluded_resp = ui
+                                .text_input(&mut self.set_excluded_apps_input)
+                                .placeholder("例如：1password.exe, bitwarden.exe, keepass.exe")
+                                .w_fill()
+                                .response();
+                            if excluded_resp.focused() {
+                                *any_input_focused = true;
+                            }
+                            let parsed_excluded =
+                                parse_excluded_apps_input(&self.set_excluded_apps_input);
+                            if parsed_excluded != self.settings.excluded_apps {
+                                save_regular = true;
+                            }
+                            ui.text(format!(
+                                "已配置 {} 个排除进程（不区分大小写；仅对自动捕获生效，手动粘贴不受影响）",
+                                parsed_excluded.len()
+                            ))
+                            .text_sm()
+                            .muted();
+                        });
+
                         // Expandable Advanced details (collapsed by default)
                         ui.column()
                             .w_fill()
@@ -4030,5 +4069,70 @@ mod tests {
             .unchecked_paths
             .is_empty());
         assert!(app.pending_toasts.iter().any(|t| t.is_error));
+    }
+
+    #[test]
+    fn persists_privacy_settings_and_updates_worker_filter_immediately() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_privacy_settings.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        assert!(settings.respect_privacy_formats);
+        assert!(settings.excluded_apps.contains(&"keepass.exe".to_string()));
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+        // Open settings dialog and edit excluded apps + privacy format toggle
+        app.open_settings_requested = true;
+        app.set_excluded_apps_input = "KeePass.exe, 1Password.exe, company-vault.exe".to_string();
+        app.settings.respect_privacy_formats = false;
+
+        let mut target = Offscreen::new(1060.0, 760.0, 1.0).expect("offscreen");
+        let mut ctx_light = Context::new(zinc_light());
+        let t0 = Instant::now();
+        ctx_light.input.time = Some(t0);
+        ctx_light.frame(&mut target, &mut app);
+        ctx_light.input.time = Some(t0 + Duration::from_millis(500));
+        ctx_light.frame(&mut target, &mut app);
+        ctx_light.input.pointer = Some((530.0, 380.0));
+        ctx_light.input.scroll = 500.0;
+        ctx_light.input.time = Some(t0 + Duration::from_millis(600));
+        ctx_light.frame(&mut target, &mut app);
+        ctx_light.input.scroll = 0.0;
+        ctx_light.input.time = Some(t0 + Duration::from_millis(1200));
+        ctx_light.frame(&mut target, &mut app);
+
+        // Frame render must have detected the changed excluded_apps and synced worker filter immediately
+        let live_filter = core.privacy_filter();
+        assert!(!live_filter.respect_privacy_formats);
+        assert_eq!(
+            live_filter.excluded_apps,
+            vec![
+                "keepass.exe".to_string(),
+                "1password.exe".to_string(),
+                "company-vault.exe".to_string(),
+            ]
+        );
+
+        // Close cleanly and reopen DB -> settings must persist across restart
+        app.core.close_cleanly(app.current_persisted_settings());
+        let db2 = RelayDb::open_path(&db_path).expect("reopen db");
+        let s2 = db2.load_settings();
+        assert!(!s2.respect_privacy_formats);
+        assert_eq!(
+            s2.excluded_apps,
+            vec![
+                "keepass.exe".to_string(),
+                "1password.exe".to_string(),
+                "company-vault.exe".to_string(),
+            ]
+        );
+        let core2 = SharedCore::new(db_path, db2, false);
+        let app2 = ClipRelayApp::new(core2, s2);
+        assert_eq!(
+            app2.set_excluded_apps_input,
+            "keepass.exe, 1password.exe, company-vault.exe"
+        );
     }
 }
