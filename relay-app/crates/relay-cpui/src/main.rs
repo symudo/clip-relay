@@ -3426,6 +3426,7 @@ impl App for ClipRelayApp {
                         }
                         _ => {}
                     },
+                    _ => {}
                 }
             }
         }

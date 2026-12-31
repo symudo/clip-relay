@@ -1856,7 +1856,7 @@ impl ClipRelayReaderApp {
         if let Some(err) = &self.db_error {
             ui.column().fill().center().p(16).gap(6).children(|ui| {
                 ui.text("无法读取资料库").font_semibold();
-                ui.text(err).text_sm().muted().wrap();
+                ui.text(err).text_sm().muted().w_fill();
             });
         } else if filtered.is_empty() {
             ui.column().fill().center().p(16).gap(4).children(|ui| {
@@ -1869,7 +1869,7 @@ impl ClipRelayReaderApp {
             ui.list(filtered.len())
                 .row_height(60.0)
                 .fill()
-                .show(ui, |ui, idx| {
+                .show(|ui, idx| {
                     let item = &filtered[idx];
                     let is_sel = self.selected_id.as_deref() == Some(item.id.as_str());
                     let is_chk = self.checked_ids.contains(&item.id);
@@ -3839,6 +3839,7 @@ impl App for ClipRelayReaderApp {
                         }
                         _ => {}
                     },
+                    _ => {}
                 }
             }
         }
