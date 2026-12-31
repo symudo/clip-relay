@@ -12,42 +12,17 @@ pub const INGEST_PROTOCOL_VERSION: u32 = 1;
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn is_valid_windows_sid(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix("S-") else {
-        return false;
-    };
-    if rest.is_empty() || rest.starts_with('-') || rest.ends_with('-') {
-        return false;
-    }
-    let mut prev_dash = false;
-    for b in rest.bytes() {
-        if b == b'-' {
-            if prev_dash {
-                return false;
-            }
-            prev_dash = true;
-        } else if b.is_ascii_digit() {
-            prev_dash = false;
-        } else {
-            return false;
-        }
-    }
-    true
+    crate::win32_pipe::is_valid_windows_sid(sid)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn format_ingest_pipe_name_for_sid(sid: &str) -> Result<String, String> {
-    if !is_valid_windows_sid(sid) {
-        return Err(format!("无效的 Windows 用户 SID: {sid}"));
-    }
-    Ok(format!("{INGEST_PIPE_PREFIX}_{sid}"))
+    crate::win32_pipe::format_pipe_name_for_sid(INGEST_PIPE_PREFIX, sid)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_ingest_pipe_sddl(user_sid: &str) -> Result<String, String> {
-    if !is_valid_windows_sid(user_sid) {
-        return Err(format!("无效的 Windows 用户 SID: {user_sid}"));
-    }
-    Ok(format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)"))
+    crate::win32_pipe::build_pipe_sddl(user_sid)
 }
 
 pub fn ingest_pipe_name() -> String {
@@ -264,7 +239,7 @@ pub fn normalize_fs_lookup_key(path: &Path) -> String {
 pub struct IngestPipeServer {
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
-    shutdown_event: Option<Arc<win_pipe::WinEvent>>,
+    shutdown_event: Option<Arc<crate::win32_pipe::WinEvent>>,
     #[cfg(windows)]
     server_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -290,7 +265,7 @@ impl IngestPipeServer {
 
         #[cfg(windows)]
         let (shutdown_event, server_thread) = {
-            if let Ok(ev) = win_pipe::WinEvent::new_manual_reset() {
+            if let Ok(ev) = crate::win32_pipe::WinEvent::new_manual_reset() {
                 let shutdown_ev = Arc::new(ev);
                 let stop_bg = Arc::clone(&shutdown);
                 let stop_ev_bg = Arc::clone(&shutdown_ev);
@@ -380,122 +355,19 @@ fn finish_request_line_eof(buf: &[u8]) -> Option<String> {
 #[cfg(windows)]
 mod win_pipe {
     use super::*;
-    use std::ffi::{c_void, OsStr};
+    use crate::win32_pipe::{
+        connect_named_pipe_overlapped, create_pipe_security_descriptor, current_process_user_sid,
+        read_overlapped, wide_null, write_all_overlapped, ReadOutcome, WinEvent,
+    };
     use std::io;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_INSUFFICIENT_BUFFER,
-        ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE,
-        HLOCAL, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER,
-    };
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-        FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+        FlushFileBuffers, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
     };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
     };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
-        WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    };
-
-    struct OwnedHandle(HANDLE);
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
-    impl OwnedSecurityDescriptor {
-        fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
-            SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: self.0,
-                bInheritHandle: 0,
-            }
-        }
-    }
-    impl Drop for OwnedSecurityDescriptor {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    LocalFree(self.0 as HLOCAL);
-                }
-            }
-        }
-    }
-
-    struct OwnedLocalWideStr(*mut u16);
-    impl Drop for OwnedLocalWideStr {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    LocalFree(self.0 as HLOCAL);
-                }
-            }
-        }
-    }
-
-    pub struct WinEvent(HANDLE);
-    unsafe impl Send for WinEvent {}
-    unsafe impl Sync for WinEvent {}
-
-    impl WinEvent {
-        pub fn new_manual_reset() -> io::Result<Self> {
-            let h = unsafe { CreateEventW(null(), 1, 0, null()) };
-            if h.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self(h))
-        }
-
-        fn handle(&self) -> HANDLE {
-            self.0
-        }
-
-        pub fn signal(&self) {
-            unsafe {
-                let _ = SetEvent(self.0);
-            }
-        }
-
-        fn reset(&self) {
-            unsafe {
-                let _ = ResetEvent(self.0);
-            }
-        }
-
-        fn wait_timeout(&self, timeout_ms: u32) -> bool {
-            unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
-        }
-    }
-
-    impl Drop for WinEvent {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
 
     struct ServerPipeHandle {
         handle: HANDLE,
@@ -517,135 +389,9 @@ mod win_pipe {
         }
     }
 
-    fn wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn current_process_user_sid() -> Result<String, String> {
-        let mut token: HANDLE = null_mut();
-        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-        if ok == 0 || token.is_null() {
-            return Err(format!("OpenProcessToken failed ({})", unsafe {
-                GetLastError()
-            }));
-        }
-        let token = OwnedHandle(token);
-
-        let mut needed: u32 = 0;
-        let ok = unsafe { GetTokenInformation(token.0, TokenUser, null_mut(), 0, &mut needed) };
-        if ok != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
-            return Err("GetTokenInformation size query failed".to_string());
-        }
-        let words = needed as usize / std::mem::size_of::<usize>() + 1;
-        let mut buf = vec![0usize; words];
-        let ok = unsafe {
-            GetTokenInformation(
-                token.0,
-                TokenUser,
-                buf.as_mut_ptr() as *mut c_void,
-                needed,
-                &mut needed,
-            )
-        };
-        if ok == 0 {
-            return Err("GetTokenInformation failed".to_string());
-        }
-        let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-        let mut sid_ptr: *mut u16 = null_mut();
-        let ok = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) };
-        if ok == 0 || sid_ptr.is_null() {
-            return Err("ConvertSidToStringSidW failed".to_string());
-        }
-        let _guard = OwnedLocalWideStr(sid_ptr);
-        let mut len = 0usize;
-        unsafe {
-            while *sid_ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(sid_ptr, len);
-            Ok(String::from_utf16_lossy(slice))
-        }
-    }
-
     pub fn current_user_ingest_pipe_name() -> Result<String, String> {
         let sid = current_process_user_sid()?;
         format_ingest_pipe_name_for_sid(&sid)
-    }
-
-    fn create_pipe_sd(user_sid: &str) -> Result<OwnedSecurityDescriptor, String> {
-        let sddl = build_ingest_pipe_sddl(user_sid)?;
-        let wide = wide_null(&sddl);
-        let mut sd_ptr: PSECURITY_DESCRIPTOR = null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd_ptr,
-                null_mut(),
-            )
-        };
-        if ok == 0 || sd_ptr.is_null() {
-            return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
-        }
-        Ok(OwnedSecurityDescriptor(sd_ptr))
-    }
-
-    unsafe fn cancel_and_drain(handle: HANDLE, overlapped: &OVERLAPPED) {
-        let _ = CancelIoEx(handle, overlapped);
-        let mut transferred: u32 = 0;
-        let _ = GetOverlappedResult(handle, overlapped, &mut transferred, 1);
-    }
-
-    fn connect_overlapped(
-        handle: HANDLE,
-        connect_event: &WinEvent,
-        shutdown_event: &WinEvent,
-    ) -> Result<bool, u32> {
-        connect_event.reset();
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = connect_event.handle();
-
-        let ok = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
-        if ok != 0 {
-            return Ok(true);
-        }
-        let err = unsafe { GetLastError() };
-        if err == ERROR_PIPE_CONNECTED {
-            return Ok(true);
-        }
-        if err != ERROR_IO_PENDING {
-            return Err(err);
-        }
-
-        let wait_handles = [shutdown_event.handle(), connect_event.handle()];
-        let wait = unsafe {
-            WaitForMultipleObjects(wait_handles.len() as u32, wait_handles.as_ptr(), 0, INFINITE)
-        };
-        if wait == WAIT_OBJECT_0 {
-            unsafe {
-                cancel_and_drain(handle, &overlapped);
-            }
-            return Ok(false);
-        }
-        if wait == WAIT_OBJECT_0 + 1 {
-            let mut transferred: u32 = 0;
-            let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-            if res != 0 {
-                return Ok(true);
-            }
-            return Err(unsafe { GetLastError() });
-        }
-        unsafe {
-            cancel_and_drain(handle, &overlapped);
-        }
-        Err(unsafe { GetLastError() })
-    }
-
-    fn is_eof(err: u32) -> bool {
-        err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA
     }
 
     fn read_line_overlapped(
@@ -655,131 +401,25 @@ mod win_pipe {
     ) -> io::Result<Option<String>> {
         let mut buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
         let mut chunk = vec![0u8; READ_CHUNK_SIZE];
-        let wait_handles = [shutdown_event.handle(), read_event.handle()];
+        let stop_events = [shutdown_event.handle()];
 
         loop {
-            read_event.reset();
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.hEvent = read_event.handle();
-            let ok = unsafe {
-                ReadFile(
-                    handle,
-                    chunk.as_mut_ptr(),
-                    chunk.len() as u32,
-                    null_mut(),
-                    &mut overlapped,
-                )
-            };
-
-            let n = if ok != 0 {
-                let mut transferred: u32 = 0;
-                let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-                if res == 0 {
-                    let gerr = unsafe { GetLastError() };
-                    if is_eof(gerr) {
-                        0
-                    } else {
-                        return Err(io::Error::from_raw_os_error(gerr as i32));
-                    }
-                } else {
-                    transferred as usize
-                }
-            } else {
-                let err = unsafe { GetLastError() };
-                if is_eof(err) {
-                    0
-                } else if err != ERROR_IO_PENDING {
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                } else {
-                    let wait = unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
-                    if wait == WAIT_OBJECT_0 + 1 {
-                        let mut transferred: u32 = 0;
-                        let res =
-                            unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-                        if res == 0 {
-                            let gerr = unsafe { GetLastError() };
-                            if is_eof(gerr) {
-                                0
-                            } else {
-                                return Err(io::Error::from_raw_os_error(gerr as i32));
-                            }
-                        } else {
-                            transferred as usize
-                        }
-                    } else {
-                        unsafe {
-                            cancel_and_drain(handle, &overlapped);
-                        }
-                        return Ok(None);
+            match read_overlapped(handle, &mut chunk, read_event, &stop_events)? {
+                ReadOutcome::Bytes(n) => {
+                    if let Some(line) =
+                        append_request_line_chunk(&mut buf, &chunk[..n], MAX_REQUEST_LINE_BYTES)?
+                    {
+                        return Ok(Some(line));
                     }
                 }
-            };
-
-            if n == 0 {
-                return Ok(finish_request_line_eof(&buf));
-            }
-            if let Some(line) =
-                append_request_line_chunk(&mut buf, &chunk[..n], MAX_REQUEST_LINE_BYTES)?
-            {
-                return Ok(Some(line));
+                ReadOutcome::Eof => {
+                    return Ok(finish_request_line_eof(&buf));
+                }
+                ReadOutcome::Cancelled => {
+                    return Ok(None);
+                }
             }
         }
-    }
-
-    fn write_all_overlapped(
-        handle: HANDLE,
-        mut data: &[u8],
-        write_event: &WinEvent,
-        shutdown_event: &WinEvent,
-    ) -> io::Result<()> {
-        let wait_handles = [shutdown_event.handle(), write_event.handle()];
-        while !data.is_empty() {
-            write_event.reset();
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.hEvent = write_event.handle();
-            let chunk_len = data.len().min(u32::MAX as usize) as u32;
-            let ok = unsafe {
-                WriteFile(
-                    handle,
-                    data.as_ptr(),
-                    chunk_len,
-                    null_mut(),
-                    &mut overlapped,
-                )
-            };
-            let transferred = if ok != 0 {
-                let mut tr: u32 = 0;
-                let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut tr, 1) };
-                if res == 0 {
-                    return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
-                }
-                tr as usize
-            } else {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_IO_PENDING {
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                }
-                let wait = unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE) };
-                if wait == WAIT_OBJECT_0 + 1 {
-                    let mut tr: u32 = 0;
-                    let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut tr, 1) };
-                    if res == 0 {
-                        return Err(io::Error::from_raw_os_error(unsafe { GetLastError() } as i32));
-                    }
-                    tr as usize
-                } else {
-                    unsafe {
-                        cancel_and_drain(handle, &overlapped);
-                    }
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "write cancelled"));
-                }
-            };
-            if transferred == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "zero write"));
-            }
-            data = &data[transferred..];
-        }
-        Ok(())
     }
 
     pub fn run_server_loop<F>(
@@ -801,7 +441,7 @@ mod win_pipe {
                 Err(_) => return,
             },
         };
-        let Ok(sd) = create_pipe_sd(&user_sid) else {
+        let Ok(sd) = create_pipe_security_descriptor(&user_sid) else {
             return;
         };
         let Ok(connect_event) = WinEvent::new_manual_reset() else {
@@ -856,7 +496,7 @@ mod win_pipe {
                 handle: raw_handle,
                 connected: false,
             };
-            match connect_overlapped(pipe.handle, &connect_event, &shutdown_event) {
+            match connect_named_pipe_overlapped(pipe.handle, &connect_event, &shutdown_event) {
                 Ok(true) => {
                     pipe.connected = true;
                 }
@@ -897,7 +537,12 @@ mod win_pipe {
                     };
                     if let Ok(mut out) = serde_json::to_string(&response) {
                         out.push('\n');
-                        let _ = write_all_overlapped(pipe.handle, out.as_bytes(), &write_ev, &stop_ev);
+                        let _ = write_all_overlapped(
+                            pipe.handle,
+                            out.as_bytes(),
+                            &write_ev,
+                            &[stop_ev.handle()],
+                        );
                     }
                     drop(pipe);
                 })
