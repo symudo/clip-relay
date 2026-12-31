@@ -194,16 +194,16 @@
                     <span id="text-stats" class="muted tabular">0 字符 · 0 B</span>
                   </div>
                   <div id="plain-text-secret-banner" class="card card-padded danger-card hidden" role="alert">
-                    <div class="row between center gap-sm">
-                      <div class="row gap-xs center min-w-0">
+                    <div class="notice-banner-row">
+                      <div class="notice-banner-lead">
                         <svg class="ic danger-text flex-none" aria-hidden="true" viewBox="0 0 24 24">
                           <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
                           <path d="M12 9v4" />
                           <path d="M12 17h.01" />
                         </svg>
-                        <span id="plain-text-secret-text" class="truncate">检测到疑似密钥</span>
+                        <span id="plain-text-secret-text" class="notice-banner-text">检测到疑似密钥</span>
                       </div>
-                      <div class="row gap-xs flex-none">
+                      <div class="notice-banner-actions">
                         <button id="btn-redact-plain-text" class="btn btn-secondary btn-sm flex-none" type="button">
                           一键脱敏
                         </button>
@@ -265,16 +265,16 @@
 
             <!-- Sensitive Warning Banner -->
             <div id="sensitive-banner" class="card card-padded danger-card hidden" role="alert">
-              <div class="row between center gap-sm wrap">
-                <div class="row gap-xs center min-w-0 flex-1">
+              <div class="notice-banner-row">
+                <div class="notice-banner-lead">
                   <svg class="ic danger-text flex-none" aria-hidden="true" viewBox="0 0 24 24">
                     <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" />
                     <path d="M12 9v4" />
                     <path d="M12 17h.01" />
                   </svg>
-                  <span id="sensitive-text" class="truncate">检测到敏感文件</span>
+                  <span id="sensitive-text" class="notice-banner-text">检测到敏感文件</span>
                 </div>
-                <div class="row gap-xs flex-none">
+                <div class="notice-banner-actions">
                   <button id="btn-redact-sensitive" class="btn btn-secondary btn-sm hidden" type="button">
                     一键脱敏
                   </button>

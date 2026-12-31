@@ -565,6 +565,44 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   font-size: 12.5px;
 }
 
+.notice-banner-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.notice-banner-lead {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.notice-banner-lead > .ic {
+  margin-top: 2px;
+}
+
+.notice-banner-text {
+  flex: 1 1 0;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.4;
+}
+
+.notice-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
 .sub-banner {
   padding: 10px;
   border-radius: 9px;
@@ -825,6 +863,11 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   padding: 6px 10px;
   font-size: 12px;
   border-radius: 8px;
+}
+
+.notice-banner-actions .btn {
+  white-space: normal;
+  max-width: 100%;
 }
 
 .btn-icon {
