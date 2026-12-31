@@ -5,11 +5,13 @@ use relay_core::clipboard::{
 };
 use relay_core::ingest::{
     build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
-    prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest,
-    save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
+    prepare_clipboard_image_ingest, prepare_entries_ingest, prepare_paths_ingest,
+    prepare_paths_ingest_with_overrides, prepare_text_ingest, save_item_bytes_to_disk,
+    LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
 };
+use relay_core::ingest_pipe::{decode_pipe_entries, IngestPipeRequest, IngestPipeResponse};
 use relay_core::protocol::{
-    format_bytes, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
+    format_bytes, format_tokens, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
 };
 use relay_core::storage::{
     ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
@@ -1125,6 +1127,126 @@ pub fn persist_unchecked_async(
             ),
         }
     });
+}
+
+/// Handle an IDE direct-push request over the per-user Windows Named Pipe without touching the clipboard.
+pub fn handle_ingest_pipe_request(
+    core: &Arc<SharedCore>,
+    req: IngestPipeRequest,
+    tx: &Sender<AppEvent>,
+    shared_waker: &Arc<Mutex<Option<Waker>>>,
+) -> IngestPipeResponse {
+    if core.shutting_down.load(Ordering::SeqCst) {
+        return IngestPipeResponse::err("ClipRelay 正在退出");
+    }
+
+    let settings = match core.with_db(|db| Ok(db.load_settings())) {
+        Ok(s) => s,
+        Err(e) => return IngestPipeResponse::err(e),
+    };
+
+    let (input, source_tag, skipped) = match req {
+        IngestPipeRequest::Ping => return IngestPipeResponse::pong(),
+        IngestPipeRequest::IngestPaths {
+            paths,
+            dirty_overrides,
+            title,
+            source,
+        } => {
+            let path_bufs: Vec<PathBuf> = paths
+                .into_iter()
+                .map(|p| PathBuf::from(p.trim()))
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            if path_bufs.is_empty() {
+                return IngestPipeResponse::err("直推路径列表为空");
+            }
+            match prepare_paths_ingest_with_overrides(
+                &path_bufs,
+                &dirty_overrides,
+                title.as_deref(),
+                &settings,
+            ) {
+                Ok((inp, skip)) => (inp, source.unwrap_or_else(|| "IDE".to_string()), skip),
+                Err(e) => return IngestPipeResponse::err(e),
+            }
+        }
+        IngestPipeRequest::IngestText {
+            text,
+            title,
+            source,
+        } => {
+            let mut local_ra = ArchiveReassembler::default();
+            match prepare_text_ingest(&mut local_ra, text, &settings) {
+                Ok(PreparedTextIngest::Ready(mut inp)) => {
+                    if let Some(custom_title) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        inp.title = custom_title.to_string();
+                    }
+                    (inp, source.unwrap_or_else(|| "IDE".to_string()), 0)
+                }
+                Ok(PreparedTextIngest::PartialPart { .. }) => {
+                    return IngestPipeResponse::err("直推文本不应为不完整分片")
+                }
+                Err(e) => return IngestPipeResponse::err(e),
+            }
+        }
+        IngestPipeRequest::IngestEntries {
+            title,
+            entries,
+            source,
+        } => {
+            let decoded = match decode_pipe_entries(entries) {
+                Ok(v) => v,
+                Err(e) => return IngestPipeResponse::err(e),
+            };
+            match prepare_entries_ingest(&title, decoded, &settings) {
+                Ok(inp) => (inp, source.unwrap_or_else(|| "IDE".to_string()), 0),
+                Err(e) => return IngestPipeResponse::err(e),
+            }
+        }
+    };
+
+    let commit_res = core.with_db(|db| {
+        let latest = db.load_settings();
+        let item = commit_prepared_item(db, input, &latest)?;
+        let msg = format!(
+            "已接收 {} 直推：{} ({} 文件 · {} · ~{} tokens){}",
+            source_tag,
+            item.title,
+            item.file_count,
+            format_bytes(item.raw_size),
+            format_tokens(item.estimated_tokens),
+            if skipped > 0 {
+                format!(" · 跳过 {skipped} 个不可读项")
+            } else {
+                String::new()
+            }
+        );
+        let snap = build_snapshot(db, Some(item.id.clone()), Some(msg), false, true)?;
+        Ok((item, snap))
+    });
+
+    match commit_res {
+        Ok((item, snap)) => {
+            let _ = tx.send(AppEvent::Snapshot {
+                payload: snap,
+                clears_busy: false,
+            });
+            if let Ok(slot) = shared_waker.lock() {
+                if let Some(w) = slot.as_ref() {
+                    w.wake();
+                }
+            }
+            IngestPipeResponse::stored(
+                item.id,
+                item.title,
+                item.file_count,
+                item.raw_size,
+                item.estimated_tokens,
+            )
+        }
+        Err(e) => IngestPipeResponse::err(e),
+    }
 }
 
 #[cfg(test)]

@@ -220,17 +220,19 @@ pub fn has_windows_privacy_format() -> bool {
                 return true;
             }
             let size = GlobalSize(handle);
-            if size >= 4 {
-                let locked = GlobalLock(handle);
-                if locked.is_null() {
-                    return true;
-                }
-                let bytes = std::slice::from_raw_parts(locked as *const u8, 4);
-                if is_windows_privacy_dword_zero(bytes) {
-                    any_dword_zero = true;
-                }
-                GlobalUnlock(handle);
+            if size < 4 {
+                // Format was reported available with a truncated/invalid payload; fail closed.
+                return true;
             }
+            let locked = GlobalLock(handle);
+            if locked.is_null() {
+                return true;
+            }
+            let bytes = std::slice::from_raw_parts(locked as *const u8, 4);
+            if is_windows_privacy_dword_zero(bytes) {
+                any_dword_zero = true;
+            }
+            GlobalUnlock(handle);
             if any_dword_zero {
                 break;
             }

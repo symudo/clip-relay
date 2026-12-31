@@ -12,7 +12,6 @@ import {
   formatLineRange,
   formatStats,
   getLanguage,
-  isBinaryBuffer,
   isBinaryFile,
   isSensitiveFile,
   normalizePathKey,
@@ -20,7 +19,9 @@ import {
   sanitizeForClipboard
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
+import { type IngestPipeEntry, type IngestPipeRequest, pushToRelayWithAutoStart } from './relayPipeClient'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
+import { findOpenDocument, readTextFileWithBudget } from './vscodeFileUtils'
 
 interface ProcessUrisResult {
   content: string
@@ -300,33 +301,6 @@ async function collectFolderFileUris(
   return getAllFileUris(folderUri, scopes, new Set<string>(), onFileFound, token, counter)
 }
 
-function findOpenDocument(fileUri: vscode.Uri): vscode.TextDocument | undefined {
-  const targetUriStr = fileUri.toString()
-  const targetKey = normalizePathKey(fileUri.fsPath)
-  return vscode.workspace.textDocuments.find(
-    (d) =>
-      d.uri.toString() === targetUriStr ||
-      (d.uri.scheme === fileUri.scheme && normalizePathKey(d.uri.fsPath) === targetKey)
-  )
-}
-
-async function isFileHeaderBinary(fileUri: vscode.Uri, sampleSize = 8192): Promise<boolean> {
-  if (fileUri.scheme !== 'file') {
-    return false
-  }
-  let handle: fs.FileHandle | undefined
-  try {
-    handle = await fs.open(fileUri.fsPath, 'r')
-    const buffer = Buffer.alloc(sampleSize)
-    const { bytesRead } = await handle.read(buffer, 0, sampleSize, 0)
-    return isBinaryBuffer(buffer.subarray(0, bytesRead), sampleSize)
-  } catch {
-    return false
-  } finally {
-    await handle?.close().catch(() => {})
-  }
-}
-
 async function getFormattedFileString(
   fileUri: vscode.Uri,
   remainingBudget: number
@@ -338,42 +312,20 @@ async function getFormattedFileString(
     return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
   }
 
-  let fileContent: string
-  let language: string
-
-  const openDoc = findOpenDocument(fileUri)
-  if (openDoc) {
-    fileContent = openDoc.getText()
-    if (fileContent.length > remainingBudget) {
-      return { status: 'too_large' }
-    }
-    language = getLanguage(fileUri.fsPath, openDoc.languageId)
-  } else if (fileUri.scheme === 'untitled') {
+  const readResult = await readTextFileWithBudget(fileUri, remainingBudget)
+  if (readResult.status === 'missing') {
     return { status: 'missing' }
-  } else {
-    try {
-      const stat = await vscode.workspace.fs.stat(fileUri)
-      // 大文件在检查大小上限与全量读盘前，先仅读前 8KB 探测二进制，避免超大未知二进制文件误中断后续复制
-      if (stat.size > 8192 && (await isFileHeaderBinary(fileUri))) {
-        const block = `File: ${relativePath}\n`
-        return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
-      }
-      if (stat.size > remainingBudget) {
-        return { status: 'too_large' }
-      }
-      const fileContentBytes = await vscode.workspace.fs.readFile(fileUri)
-      if (isBinaryBuffer(fileContentBytes)) {
-        const block = `File: ${relativePath}\n`
-        return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
-      }
-      fileContent = Buffer.from(fileContentBytes).toString('utf8')
-    } catch {
-      return { status: 'missing' }
-    }
-    language = getLanguage(fileUri.fsPath)
+  }
+  if (readResult.status === 'too_large') {
+    return { status: 'too_large' }
+  }
+  if (readResult.status === 'binary') {
+    const block = `File: ${relativePath}\n`
+    return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
   }
 
-  const block = formatFileBlock(relativePath, language, fileContent)
+  const language = getLanguage(fileUri.fsPath, readResult.languageId)
+  const block = formatFileBlock(relativePath, language, readResult.content)
   if (block.length > remainingBudget) {
     return { status: 'too_large' }
   }
@@ -941,20 +893,12 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       let removedCount = 0
-      const statResults = await Promise.allSettled(
-        targetUris.map((uri) =>
-          uri.scheme === 'untitled'
-            ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
-            : vscode.workspace.fs.stat(uri)
-        )
-      )
-      for (let i = 0; i < targetUris.length; i++) {
-        const uri = targetUris[i]
-        const statRes = statResults[i]
-        if (statRes.status === 'fulfilled' && (statRes.value.type & vscode.FileType.Directory) !== 0) {
-          removedCount += stackManager.removeByDirectory(uri)
+      const resolvedTargets = await classifyTargetUris(targetUris)
+      for (const target of resolvedTargets) {
+        if (target.kind === 'directory') {
+          removedCount += stackManager.removeByDirectory(target.item)
         } else {
-          removedCount += stackManager.removeByUri(uri)
+          removedCount += stackManager.removeByUri(target.item)
         }
       }
 
@@ -1280,17 +1224,214 @@ export function activate(context: vscode.ExtensionContext) {
     }
   )
 
+  const sendToRelayCommand = vscode.commands.registerCommand(
+    'copy-code-with-path.sendToRelay',
+    async (uri?: vscode.Uri, uris?: vscode.Uri[]) => {
+      const editor = vscode.window.activeTextEditor
+      // If invoked from editor with an active selection and no multi-selection from Explorer, send the selection directly
+      const hasExplorerTargets = Array.isArray(uris) && uris.length > 0
+      const invokedOnActiveEditor =
+        !hasExplorerTargets && editor && (!uri || uri.toString() === editor.document.uri.toString())
+
+      let request: IngestPipeRequest | null = null
+      let fallbackCommand = 'copy-code-with-path.copyAsArchive'
+
+      if (invokedOnActiveEditor && editor && !editor.selection.isEmpty) {
+        const doc = editor.document
+        const selection = editor.selection
+        const relPath = getRelativePath(doc.uri)
+        const lineRange = formatLineRange(selection.start.line, selection.end.line, selection.end.character)
+        const selectedText = doc.getText(selection)
+        const lang = getLanguage(doc.uri.fsPath || doc.fileName, doc.languageId)
+        const block = sanitizeForClipboard(formatFileBlock(relPath, lang, selectedText, lineRange))
+        request = {
+          method: 'ingestText',
+          text: block,
+          title: `${path.basename(relPath)} (${lineRange})`,
+          source: 'VS Code'
+        }
+        fallbackCommand = 'copy-code-with-path.copySelection'
+      } else {
+        const targetUris: vscode.Uri[] = []
+        if (uris && uris.length > 0) {
+          targetUris.push(...uris)
+        } else if (uri) {
+          targetUris.push(uri)
+        } else if (editor) {
+          targetUris.push(editor.document.uri)
+        } else {
+          const folders = vscode.workspace.workspaceFolders
+          if (folders && folders.length > 0) {
+            targetUris.push(folders[0].uri)
+          }
+        }
+
+        if (targetUris.length === 0) {
+          vscode.window.showWarningMessage(vscode.l10n.t('No file or folder selected.'))
+          return
+        }
+
+        const filePaths: string[] = []
+        const untitledEntries: IngestPipeEntry[] = []
+        for (const target of targetUris) {
+          if (target.scheme === 'file') {
+            filePaths.push(target.fsPath)
+          } else {
+            const doc = findOpenDocument(target)
+            if (doc) {
+              const rel = path.basename(doc.fileName || 'untitled.txt')
+              untitledEntries.push({ relativePath: rel, contentUtf8: doc.getText() })
+            }
+          }
+        }
+
+        if (filePaths.length > 0 && untitledEntries.length === 0) {
+          const dirtyOverrides: Record<string, string> = {}
+          for (const doc of vscode.workspace.textDocuments) {
+            if (doc.isDirty && doc.uri.scheme === 'file') {
+              dirtyOverrides[doc.uri.fsPath] = doc.getText()
+            }
+          }
+          const inferredTitle =
+            filePaths.length === 1
+              ? path.basename(filePaths[0])
+              : vscode.workspace.name || `vscode_${filePaths.length}_items`
+          request = {
+            method: 'ingestPaths',
+            paths: filePaths,
+            dirtyOverrides,
+            title: inferredTitle,
+            source: 'VS Code'
+          }
+        } else if (untitledEntries.length > 0) {
+          request = {
+            method: 'ingestEntries',
+            title: untitledEntries.length === 1 ? untitledEntries[0].relativePath : 'vscode_untitled',
+            entries: untitledEntries,
+            source: 'VS Code'
+          }
+        }
+      }
+
+      if (!request) {
+        vscode.window.showWarningMessage(vscode.l10n.t('No files found to pack.'))
+        return
+      }
+
+      await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: 'ClipRelay: 正在直推到桌面主软件…',
+          cancellable: false
+        },
+        async () => {
+          const pushRes = await pushToRelayWithAutoStart(request as IngestPipeRequest)
+          if (pushRes.ok && pushRes.response) {
+            const r = pushRes.response
+            const sizeLabel = typeof r.totalBytes === 'number' ? formatBytes(r.totalBytes) : ''
+            const tokLabel =
+              typeof r.estimatedTokens === 'number' && r.estimatedTokens > 0
+                ? ` · ~${r.estimatedTokens >= 1000 ? `${(r.estimatedTokens / 1000).toFixed(1)}K` : r.estimatedTokens} tokens`
+                : ''
+            const launchNote = pushRes.autoLaunched ? '（已静默拉起托盘）' : ''
+            vscode.window.showInformationMessage(
+              `✅ 已直推入 ClipRelay${launchNote}：${r.title || '新条目'} (${r.fileCount ?? 1} 文件${sizeLabel ? ` · ${sizeLabel}` : ''}${tokLabel})`
+            )
+          } else {
+            const action = await vscode.window.showWarningMessage(
+              `直推 ClipRelay 失败：${pushRes.error || '无法连接主软件'}`,
+              '改为复制到剪贴板'
+            )
+            if (action === '改为复制到剪贴板') {
+              await vscode.commands.executeCommand(fallbackCommand, uri, uris)
+            }
+          }
+        }
+      )
+    }
+  )
+
+  const sendStackToRelayCommand = vscode.commands.registerCommand('copy-code-with-path.sendStackToRelay', async () => {
+    const items = stackManager.getItems()
+    if (items.length === 0) {
+      vscode.window.showWarningMessage(vscode.l10n.t('Clip stack is empty.'))
+      return
+    }
+
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'ClipRelay: 正在直推暂存栈到桌面主软件…',
+        cancellable: false
+      },
+      async () => {
+        const entries: IngestPipeEntry[] = []
+        for (const item of items) {
+          const rel = (item.relativePath || path.basename(item.uri.fsPath || 'item.txt')).replace(/\\/g, '/')
+          if (item.isSnippet && typeof item.snippetContent === 'string') {
+            entries.push({ relativePath: rel, contentUtf8: item.snippetContent })
+            continue
+          }
+          const openDoc = findOpenDocument(item.uri)
+          if (openDoc) {
+            entries.push({ relativePath: rel, contentUtf8: openDoc.getText() })
+            continue
+          }
+          if (item.uri.scheme === 'file') {
+            try {
+              const buf = await fs.readFile(item.uri.fsPath)
+              entries.push({ relativePath: rel, contentBase64: buf.toString('base64') })
+            } catch {
+              // skip unreadable entry
+            }
+          }
+        }
+
+        if (entries.length === 0) {
+          vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
+          return
+        }
+
+        const pushRes = await pushToRelayWithAutoStart({
+          method: 'ingestEntries',
+          title: `clip_stack_${entries.length}_items`,
+          entries,
+          source: 'VS Code 暂存栈'
+        })
+
+        if (pushRes.ok && pushRes.response) {
+          const r = pushRes.response
+          const sizeLabel = typeof r.totalBytes === 'number' ? formatBytes(r.totalBytes) : ''
+          const launchNote = pushRes.autoLaunched ? '（已静默拉起托盘）' : ''
+          vscode.window.showInformationMessage(
+            `✅ 已直推暂存栈入 ClipRelay${launchNote}：${r.title || '暂存栈'} (${r.fileCount ?? entries.length} 项${sizeLabel ? ` · ${sizeLabel}` : ''})`
+          )
+        } else {
+          const action = await vscode.window.showWarningMessage(
+            `直推暂存栈失败：${pushRes.error || '无法连接主软件'}`,
+            '改为复制归档到剪贴板'
+          )
+          if (action === '改为复制归档到剪贴板') {
+            await vscode.commands.executeCommand('copy-code-with-path.copyStackAsArchive')
+          }
+        }
+      }
+    )
+  })
+
   context.subscriptions.push(
     copySelectionCommand,
     copyCodeCommand,
     copyFolderCodeCommand,
     copyAsArchiveCommand,
+    sendToRelayCommand,
     addSelectionToStackCommand,
     addToStackCommand,
     removeFromStackCommand,
     popFromStackCommand,
     copyStackCommand,
     copyStackAsArchiveCommand,
+    sendStackToRelayCommand,
     clearStackCommand,
     manageStackCommand,
     stackManager.getStatusBarItem()
