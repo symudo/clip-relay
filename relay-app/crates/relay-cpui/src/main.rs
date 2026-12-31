@@ -44,7 +44,7 @@ use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
     spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
     spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
-    spawn_redact_item, spawn_save_item, spawn_save_settings, spawn_search_items, AppEvent,
+    spawn_set_item_redacted, spawn_save_item, spawn_save_settings, spawn_search_items, AppEvent,
     ItemDetail, PreviewLoaded, SharedCore, SnapshotPayload,
 };
 
@@ -583,9 +583,10 @@ impl ClipRelayApp {
                         self.multipart = None;
                     }
                 }
-                AppEvent::ItemRedacted {
+                AppEvent::ItemRedactionUpdated {
                     item_id,
                     detail,
+                    enabled,
                     redacted_count,
                 } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
@@ -603,10 +604,14 @@ impl ClipRelayApp {
                             self.request_default_preview_for_selected();
                         }
                     }
-                    let msg = if redacted_count > 0 {
-                        format!("已一键脱敏 {redacted_count} 处密钥（仅作用于发送副本，原文件不受影响）")
+                    let msg = if enabled {
+                        if redacted_count > 0 {
+                            format!("已开启出站脱敏（{redacted_count} 处密钥将在导出/复制/另存为及预览时自动替换为 [REDACTED:RULE]，原文件不受影响）")
+                        } else {
+                            "已开启出站脱敏（原文件不受影响）".to_string()
+                        }
                     } else {
-                        "当前条目未检测到可脱敏的密钥".to_string()
+                        "已撤销脱敏，恢复原始内容".to_string()
                     };
                     self.status_text = msg.clone();
                     self.status_is_error = false;
@@ -959,7 +964,6 @@ impl ClipRelayApp {
     }
 
     fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
-        self.core.update_redacted_unchecked(item_id, &next);
         if let Some(detail) = self.detail_cache.get_mut(item_id) {
             let prev = detail.unchecked_paths.clone();
             detail.unchecked_paths = next.clone();
@@ -2095,6 +2099,7 @@ impl ClipRelayApp {
                     }
                     ItemKind::Image | ItemKind::Text => {
                         if item.kind == ItemKind::Text {
+                            let is_redacted = self.core.is_item_redacted(&item.id);
                             let text_secret_info = self.detail_cache.get(&item.id).and_then(|d| {
                                 let count: usize = d.manifest.iter().map(|m| m.secret_match_count).sum();
                                 if count > 0 {
@@ -2111,7 +2116,44 @@ impl ClipRelayApp {
                                     None
                                 }
                             });
-                            if let Some((secret_count, rules)) = text_secret_info {
+                            if is_redacted {
+                                let t = ui.theme();
+                                let sem = SemanticPalette::for_theme(&t);
+                                let mut undo_redact = false;
+                                ui.row()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(8)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(sem.emerald_bg)
+                                    .border(1, sem.emerald_border)
+                                    .rounded_lg()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Shield)
+                                            .size(14)
+                                            .text_color(sem.emerald_fg);
+                                        ui.text("已开启出站脱敏：预览、复制、送入 AI 与另存为均会自动替换为 [REDACTED:RULE]")
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(sem.emerald_fg)
+                                            .truncate()
+                                            .w_fill();
+                                        if ui.button("撤销脱敏").outline().small().clicked() {
+                                            undo_redact = true;
+                                        }
+                                    });
+                                if undo_redact {
+                                    self.busy_count += 1;
+                                    spawn_set_item_redacted(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        false,
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                }
+                            } else if let Some((secret_count, rules)) = text_secret_info {
                                 let t = ui.theme();
                                 let sem = SemanticPalette::for_theme(&t);
                                 let rules_label = rules.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
@@ -2143,9 +2185,10 @@ impl ClipRelayApp {
                                     });
                                 if trigger_redact {
                                     self.busy_count += 1;
-                                    spawn_redact_item(
+                                    spawn_set_item_redacted(
                                         Arc::clone(&self.core),
                                         item.id.clone(),
+                                        true,
                                         self.tx.clone(),
                                         self.waker.clone(),
                                     );
@@ -2225,8 +2268,9 @@ impl ClipRelayApp {
             .sum();
         let has_collapsed = !self.collapsed_dirs.is_empty();
 
+        let is_redacted = self.core.is_item_redacted(&item.id);
         let mut next_unchecked: Option<Vec<String>> = None;
-        let mut trigger_redact = false;
+        let mut toggle_redact_to: Option<bool> = None;
         let mut toggle_collapse_dir: Option<String> = None;
         let mut preview_file_path: Option<String> = None;
 
@@ -2294,7 +2338,29 @@ impl ClipRelayApp {
                                 }
                                 self.tree_version = self.tree_version.wrapping_add(1);
                             }
-                            if secret_match_total > 0 {
+                            if is_redacted {
+                                let (_, undo_resp) = ui
+                                    .row()
+                                    .h(26)
+                                    .px(9)
+                                    .gap(5)
+                                    .items_center()
+                                    .bg(sem.emerald_bg)
+                                    .border(1, sem.emerald_border)
+                                    .rounded_sm()
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Shield)
+                                            .size(12)
+                                            .text_color(sem.emerald_fg);
+                                        ui.text("已脱敏 · 撤销")
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(sem.emerald_fg);
+                                    });
+                                if undo_resp.clicked() {
+                                    toggle_redact_to = Some(false);
+                                }
+                            } else if secret_match_total > 0 {
                                 let (_, redact_resp) = ui
                                     .row()
                                     .h(26)
@@ -2315,7 +2381,7 @@ impl ClipRelayApp {
                                             .text_color(sem.red_fg);
                                     });
                                 if redact_resp.clicked() {
-                                    trigger_redact = true;
+                                    toggle_redact_to = Some(true);
                                 }
                             }
                             if sensitive_count > 0 {
@@ -2564,11 +2630,12 @@ impl ClipRelayApp {
                 }
             });
 
-        if trigger_redact {
+        if let Some(enable_redact) = toggle_redact_to {
             self.busy_count += 1;
-            spawn_redact_item(
+            spawn_set_item_redacted(
                 Arc::clone(&self.core),
                 item.id.clone(),
+                enable_redact,
                 self.tx.clone(),
                 self.waker.clone(),
             );

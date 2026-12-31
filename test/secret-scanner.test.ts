@@ -134,4 +134,20 @@ describe('Cross-Language Content Secret Scanner & Redaction', () => {
     assert.equal(totalMatches, 0)
     assert.ok(elapsedMs < 50, `Expected 50-file scan < 50ms, took ${elapsedMs.toFixed(2)}ms`)
   })
+
+  it('enforces MAX_SECRET_SCAN_BYTES by UTF-8 byte length (matching Rust) and scans unclosed PEM headers linearly', () => {
+    // 200,000 CJK chars = 200,000 UTF-16 code units (< 512 KiB) but 600,000 UTF-8 bytes (> 512 KiB)
+    const cjkOverUtf8Cap = `${['AKIA', '9X8Y7Z6W5V4U3T2S'].join('')}\n${'中'.repeat(200_000)}`
+    assert.ok(cjkOverUtf8Cap.length < MAX_SECRET_SCAN_BYTES)
+    assert.ok(Buffer.byteLength(cjkOverUtf8Cap, 'utf8') > MAX_SECRET_SCAN_BYTES)
+    assert.equal(scanTextForSecrets(cjkOverUtf8Cap).matchCount, 0)
+
+    // 2,000 repeated unclosed PEM BEGIN markers must not backtrack quadratically
+    const pathological = '-----BEGIN RSA PRIVATE KEY-----\n'.repeat(2_000)
+    const start = performance.now()
+    const pemRes = scanTextForSecrets(pathological)
+    const elapsedMs = performance.now() - start
+    assert.equal(pemRes.matchCount, 0)
+    assert.ok(elapsedMs < 50, `Expected linear PEM scan < 50ms, took ${elapsedMs.toFixed(2)}ms`)
+  })
 })

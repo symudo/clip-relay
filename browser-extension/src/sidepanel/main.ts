@@ -240,11 +240,34 @@ function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
   }
 }
 
-function updatePlainTextControls(): void {
+let plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null = null
+const PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS = 200
+
+function renderPlainTextSecretBanner(text: string): void {
+  const secretBanner = document.getElementById('plain-text-secret-banner')
+  if (!secretBanner) return
+  const scan = scanTextForSecrets(text)
+  if (scan.matchCount > 0) {
+    const secretText = document.getElementById('plain-text-secret-text')
+    if (secretText) {
+      const rulesLabel = scan.rules.slice(0, 3).join(', ')
+      secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
+    }
+    secretBanner.classList.remove('hidden')
+  } else {
+    secretBanner.classList.add('hidden')
+  }
+}
+
+function updatePlainTextControls(options: { immediateScan?: boolean } = {}): void {
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
   const text = pasteInput.value
   const controls = $('plain-text-controls')
   const secretBanner = document.getElementById('plain-text-secret-banner')
+  if (plainTextSecretScanTimer !== null) {
+    clearTimeout(plainTextSecretScanTimer)
+    plainTextSecretScanTimer = null
+  }
   if (!text.trim() || probeArchiveEnvelope(text).match || estimateBlockClipForChat(text, 1).match) {
     controls.classList.add('hidden')
     secretBanner?.classList.add('hidden')
@@ -253,20 +276,22 @@ function updatePlainTextControls(): void {
   const bytes = utf8ByteLength(text)
   const lines = text.split('\n').length
   $('text-stats').textContent = `${text.length.toLocaleString()} 字符 · ${lines} 行 · ${formatBytes(bytes)}`
+  controls.classList.remove('hidden')
   if (secretBanner) {
-    const scan = scanTextForSecrets(text)
-    if (scan.matchCount > 0) {
-      const secretText = document.getElementById('plain-text-secret-text')
-      if (secretText) {
-        const rulesLabel = scan.rules.slice(0, 3).join(', ')
-        secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
-      }
-      secretBanner.classList.remove('hidden')
+    if (options.immediateScan !== false) {
+      renderPlainTextSecretBanner(text)
     } else {
-      secretBanner.classList.add('hidden')
+      plainTextSecretScanTimer = setTimeout(() => {
+        plainTextSecretScanTimer = null
+        const current = $<HTMLTextAreaElement>('bc-paste-input').value
+        if (!current.trim() || probeArchiveEnvelope(current).match || estimateBlockClipForChat(current, 1).match) {
+          secretBanner.classList.add('hidden')
+          return
+        }
+        renderPlainTextSecretBanner(current)
+      }, PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS)
     }
   }
-  controls.classList.remove('hidden')
 }
 
 function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
@@ -1822,7 +1847,7 @@ function bindEvents(): void {
     setTimeout(() => void tryParsePasteBox(), 30)
   })
   pasteInput.addEventListener('input', () => {
-    updatePlainTextControls()
+    updatePlainTextControls({ immediateScan: false })
   })
   $('btn-parse-bc').addEventListener('click', () => {
     if (!pasteInput.value.trim()) {

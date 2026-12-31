@@ -777,6 +777,56 @@ pub struct LoadedRelayItem {
     pub raw_bytes: Vec<u8>,
 }
 
+/// Update an item's in-memory manifest & unchecked_paths to reflect export-time redaction
+/// without decompressing or re-compressing the underlying ZIP archive.
+pub fn apply_redacted_manifest_view(
+    kind: ItemKind,
+    manifest: &mut [ArchiveEntryMeta],
+    unchecked_paths: &mut Vec<String>,
+) {
+    match kind {
+        ItemKind::Text => {
+            for entry in manifest.iter_mut() {
+                entry.secret_match_count = 0;
+                entry.secret_rules.clear();
+                entry.is_sensitive = false;
+            }
+            unchecked_paths.clear();
+        }
+        ItemKind::Archive | ItemKind::Code => {
+            let mut newly_clean: HashSet<String> = HashSet::new();
+            for entry in manifest.iter_mut() {
+                if entry.secret_match_count > 0 {
+                    entry.secret_match_count = 0;
+                    entry.secret_rules.clear();
+                    let path_sensitive = is_sensitive_path(&entry.path);
+                    entry.is_sensitive = path_sensitive;
+                    if !path_sensitive {
+                        newly_clean.insert(entry.path.clone());
+                    }
+                }
+            }
+            if !newly_clean.is_empty() {
+                unchecked_paths.retain(|p| !newly_clean.contains(p));
+            }
+        }
+        ItemKind::Image | ItemKind::File => {}
+    }
+}
+
+pub fn is_plain_text_excluded(meta: &RelayItemMeta) -> bool {
+    if meta.kind != ItemKind::Text || meta.unchecked_paths.is_empty() {
+        return false;
+    }
+    if meta.manifest.is_empty() {
+        return true;
+    }
+    let unchecked: HashSet<&str> = meta.unchecked_paths.iter().map(String::as_str).collect();
+    meta.manifest
+        .iter()
+        .all(|m| unchecked.contains(m.path.as_str()))
+}
+
 /// Produce an in-memory redacted copy of a loaded relay item (without modifying any files on disk).
 /// Replaces matched secret spans with `[REDACTED:RULE]`, clears content-secret flags in the copy's
 /// manifest, and re-checks entries that were only flagged due to content secrets.
@@ -873,6 +923,11 @@ pub fn build_raw_export_from_loaded(
     // Fast path: single plain text item
     if items.len() == 1 && items[0].meta.kind == ItemKind::Text {
         let single = items.remove(0);
+        if is_plain_text_excluded(&single.meta) {
+            return Err(
+                "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再导出".to_string(),
+            );
+        }
         let text = String::from_utf8_lossy(&single.raw_bytes).into_owned();
         return Ok(RawExportPayload {
             archive_name: single.meta.title,
@@ -955,6 +1010,9 @@ pub fn build_raw_export_from_loaded(
                 });
             }
             ItemKind::Text => {
+                if is_plain_text_excluded(&item) {
+                    continue;
+                }
                 let base_name = format!(
                     "notes/{}.txt",
                     sanitize_simple_name(&item.title, "note")
@@ -1113,6 +1171,11 @@ pub fn save_item_bytes_to_disk(
     raw_bytes: Vec<u8>,
     target: &Path,
 ) -> Result<usize, String> {
+    if is_plain_text_excluded(item) {
+        return Err(
+            "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再保存".to_string(),
+        );
+    }
     let bytes = if matches!(item.kind, ItemKind::Archive | ItemKind::Code)
         && !item.unchecked_paths.is_empty()
     {

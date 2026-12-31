@@ -225,51 +225,115 @@ fn is_secret_identifier(raw_ident: &str) -> bool {
     CAMEL_SECRET_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
-fn scan_pem_blocks(text: &str, out: &mut Vec<CandidateMatch>) {
-    let mut offset = 0usize;
-    while let Some(rel_begin) = text[offset..].find("-----BEGIN ") {
-        let start = offset + rel_begin;
-        let after_begin = start + "-----BEGIN ".len();
-        let rest = &text[after_begin..];
-        let Some(end_header_rel) = rest.find("PRIVATE KEY-----") else {
-            break;
+fn count_digits(value: &str) -> usize {
+    value.bytes().filter(|b| b.is_ascii_digit()).count()
+}
+
+fn is_valid_openai_key(full: &str) -> bool {
+    if full.starts_with("sk-ant-") {
+        return false;
+    }
+    for prefix in ["sk-proj-", "sk-svcacct-", "sk-admin-"] {
+        if let Some(body) = full.strip_prefix(prefix) {
+            return body.len() >= 20
+                && !is_safe_placeholder(body, false)
+                && count_char_classes(body) >= 2
+                && shannon_entropy(body) >= 3.2;
+        }
+    }
+    let body = &full[3..];
+    if is_safe_placeholder(body, false) {
+        return false;
+    }
+    if full.contains("T3BlbkFJ") && full.len() >= 51 {
+        return true;
+    }
+    if body.len() >= 32 && body.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        let has_lower = body.bytes().any(|b| b.is_ascii_lowercase());
+        let has_upper = body.bytes().any(|b| b.is_ascii_uppercase());
+        let has_digit = body.bytes().any(|b| b.is_ascii_digit());
+        return has_lower && has_upper && has_digit && shannon_entropy(body) >= 3.8;
+    }
+    false
+}
+
+fn is_high_entropy_generic_secret(val: &str) -> bool {
+    if val.starts_with("http://")
+        || val.starts_with("https://")
+        || val.starts_with('/')
+        || val.starts_with("./")
+        || val.starts_with("../")
+        || is_safe_placeholder(val, true)
+    {
+        return false;
+    }
+    let digits = count_digits(val);
+    let is_hex = val.len() >= 32 && val.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hex {
+        return digits >= 2 && digits < val.len() && shannon_entropy(val) >= 3.5;
+    }
+    let classes = count_char_classes(val);
+    let entropy = shannon_entropy(val);
+    (classes >= 3 && digits >= 2 && entropy >= 3.8)
+        || (classes >= 2 && digits >= 4 && entropy >= 3.8)
+}
+
+fn find_next_pem_tag(text: &str, from: usize, prefix: &str) -> Option<(usize, usize)> {
+    const SUFFIX: &str = "PRIVATE KEY-----";
+    let mut offset = from;
+    while offset < text.len() {
+        let Some(rel) = text[offset..].find(prefix) else {
+            return None;
         };
-        let header_middle = &rest[..end_header_rel];
-        if header_middle.len() <= 32
-            && header_middle
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
-        {
-            let body_start = after_begin + end_header_rel + "PRIVATE KEY-----".len();
-            let mut search_end = (body_start + 16384).min(text.len());
-            while search_end > body_start && !text.is_char_boundary(search_end) {
-                search_end -= 1;
-            }
-            let body_slice = &text[body_start..search_end];
-            if let Some(rel_end_tag) = body_slice.find("-----END ") {
-                let after_end = body_start + rel_end_tag + "-----END ".len();
-                let tail = &text[after_end..search_end];
-                if let Some(rel_pk_end) = tail.find("PRIVATE KEY-----") {
-                    let end_mid = &tail[..rel_pk_end];
-                    if end_mid.len() <= 32
-                        && end_mid
-                            .bytes()
-                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
-                    {
-                        let end = after_end + rel_pk_end + "PRIVATE KEY-----".len();
-                        out.push(CandidateMatch {
-                            rule: "PRIVATE_KEY_BLOCK",
-                            start,
-                            end,
-                            priority: 1,
-                        });
-                        offset = end;
-                        continue;
-                    }
-                }
+        let start = offset + rel;
+        let after_prefix = start + prefix.len();
+        let mut search_end = (after_prefix + 32 + SUFFIX.len()).min(text.len());
+        while search_end > after_prefix && !text.is_char_boundary(search_end) {
+            search_end -= 1;
+        }
+        if let Some(rel_suffix) = text[after_prefix..search_end].find(SUFFIX) {
+            let middle = &text[after_prefix..after_prefix + rel_suffix];
+            if middle.len() <= 32
+                && middle
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+            {
+                let end = after_prefix + rel_suffix + SUFFIX.len();
+                return Some((start, end));
             }
         }
-        offset = after_begin;
+        offset = after_prefix;
+    }
+    None
+}
+
+fn scan_pem_blocks(text: &str, out: &mut Vec<CandidateMatch>) {
+    let mut next_end = find_next_pem_tag(text, 0, "-----END ");
+    if next_end.is_none() {
+        return;
+    }
+    let mut offset = 0usize;
+    while let Some((begin_start, begin_end)) = find_next_pem_tag(text, offset, "-----BEGIN ") {
+        while let Some((es, _)) = next_end {
+            if es >= begin_end {
+                break;
+            }
+            next_end = find_next_pem_tag(text, es + "-----END ".len(), "-----END ");
+        }
+        let Some((end_start, end_finish)) = next_end else {
+            break;
+        };
+        if end_start > begin_end && end_start - begin_end <= 16384 {
+            out.push(CandidateMatch {
+                rule: "PRIVATE_KEY_BLOCK",
+                start: begin_start,
+                end: end_finish,
+                priority: 1,
+            });
+            offset = end_finish;
+        } else {
+            offset = begin_end;
+        }
     }
 }
 
@@ -420,7 +484,7 @@ fn scan_prefixed_tokens(text: &str, out: &mut Vec<CandidateMatch>) {
                         continue;
                     }
                 }
-                // OpenAI API Key: sk-proj-... or sk-...T3BlbkFJ... or sk-[0-9A-Za-z_-]{32,}
+                // OpenAI API Key: sk-proj-/sk-svcacct-/sk-admin-, legacy T3BlbkFJ, or high-entropy alphanumeric sk-
                 if b == b's'
                     && i + 28 <= len
                     && &bytes[i..i + 3] == b"sk-"
@@ -431,13 +495,7 @@ fn scan_prefixed_tokens(text: &str, out: &mut Vec<CandidateMatch>) {
                         end += 1;
                     }
                     let full = &text[i..end];
-                    let is_proj = full.starts_with("sk-proj-") && full.len() >= 28;
-                    let is_legacy = full.contains("T3BlbkFJ") && full.len() >= 51;
-                    let is_long = full.len() >= 35;
-                    if (is_proj || is_legacy || is_long)
-                        && has_token_boundary(bytes, i, end)
-                        && !is_safe_placeholder(&text[i + 3..end], false)
-                    {
+                    if has_token_boundary(bytes, i, end) && is_valid_openai_key(full) {
                         out.push(CandidateMatch {
                             rule: "OPENAI_API_KEY",
                             start: i,
@@ -651,13 +709,7 @@ fn scan_generic_secrets(text: &str, out: &mut Vec<CandidateMatch>) {
                             let val_len = val_end - val_start;
                             if (16..=256).contains(&val_len) {
                                 let val = &text[val_start..val_end];
-                                if !val.starts_with("http://")
-                                    && !val.starts_with("https://")
-                                    && !val.starts_with('/')
-                                    && !is_safe_placeholder(val, true)
-                                    && count_char_classes(val) >= 2
-                                    && shannon_entropy(val) >= 3.5
-                                {
+                                if is_high_entropy_generic_secret(val) {
                                     out.push(CandidateMatch {
                                         rule: "GENERIC_SECRET",
                                         start: val_start,

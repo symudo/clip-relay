@@ -70,6 +70,8 @@ pub enum GuiToHostMessage {
         item_ids: Vec<String>,
         unchecked_overrides: HashMap<String, Vec<String>>,
         restore_mode: Option<String>,
+        #[serde(default)]
+        redacted_item_ids: Vec<String>,
     },
     Pong,
 }

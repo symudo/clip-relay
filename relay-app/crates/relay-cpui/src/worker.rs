@@ -4,18 +4,20 @@ use relay_core::clipboard::{
     write_clipboard_text, ClipboardPayload,
 };
 use relay_core::ingest::{
-    build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
-    prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest, redact_loaded_item,
-    save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
+    apply_redacted_manifest_view, build_outbound_payload_from_loaded, commit_prepared_item,
+    is_plain_text_excluded, load_entry_preview_from_bytes, prepare_clipboard_image_ingest,
+    prepare_paths_ingest, prepare_text_ingest, redact_loaded_item, save_item_bytes_to_disk,
+    LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
 };
 use relay_core::protocol::{
     format_bytes, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
 };
+use relay_core::secret_scanner::redact_secrets_in_text;
 use relay_core::storage::{
     ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
 use relay_ui_common::decode_bitmap_from_bytes;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
@@ -30,7 +32,8 @@ pub struct SharedCore {
     pub last_clip_seq: AtomicU32,
     pub auto_capture: AtomicBool,
     pub shutting_down: AtomicBool,
-    pub redacted_copies: Mutex<HashMap<String, LoadedRelayItem>>,
+    /// Export-time opt-in redaction flags by item ID (zero blob memory overhead).
+    pub redacted_items: Mutex<HashSet<String>>,
 }
 
 impl SharedCore {
@@ -43,37 +46,37 @@ impl SharedCore {
             last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
             auto_capture: AtomicBool::new(initial_auto_capture),
             shutting_down: AtomicBool::new(false),
-            redacted_copies: Mutex::new(HashMap::new()),
+            redacted_items: Mutex::new(HashSet::new()),
         })
     }
 
-    pub fn get_redacted_copy(&self, item_id: &str) -> Option<LoadedRelayItem> {
-        self.redacted_copies
+    pub fn is_item_redacted(&self, item_id: &str) -> bool {
+        self.redacted_items
             .lock()
             .ok()
-            .and_then(|map| map.get(item_id).map(|it| LoadedRelayItem {
-                meta: it.meta.clone(),
-                raw_bytes: it.raw_bytes.clone(),
-            }))
+            .map(|set| set.contains(item_id))
+            .unwrap_or(false)
     }
 
-    pub fn update_redacted_unchecked(&self, item_id: &str, unchecked: &[String]) {
-        if let Ok(mut map) = self.redacted_copies.lock() {
-            if let Some(entry) = map.get_mut(item_id) {
-                entry.meta.unchecked_paths = unchecked.to_vec();
+    pub fn set_item_redacted(&self, item_id: &str, enabled: bool) {
+        if let Ok(mut set) = self.redacted_items.lock() {
+            if enabled {
+                set.insert(item_id.to_string());
+            } else {
+                set.remove(item_id);
             }
         }
     }
 
-    pub fn remove_redacted_copy(&self, item_id: &str) {
-        if let Ok(mut map) = self.redacted_copies.lock() {
-            map.remove(item_id);
+    pub fn remove_redacted_item(&self, item_id: &str) {
+        if let Ok(mut set) = self.redacted_items.lock() {
+            set.remove(item_id);
         }
     }
 
-    pub fn clear_redacted_copies(&self) {
-        if let Ok(mut map) = self.redacted_copies.lock() {
-            map.clear();
+    pub fn clear_redacted_items(&self) {
+        if let Ok(mut set) = self.redacted_items.lock() {
+            set.clear();
         }
     }
 
@@ -159,9 +162,10 @@ pub enum AppEvent {
         clears_busy: bool,
     },
     ItemDetail(ItemDetailLoaded),
-    ItemRedacted {
+    ItemRedactionUpdated {
         item_id: String,
         detail: ItemDetail,
+        enabled: bool,
         redacted_count: usize,
     },
     SearchResults(SearchResultsLoaded),
@@ -459,13 +463,11 @@ pub fn spawn_export_ai(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<ExportOutcome, String> {
-            let (loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
+            let (mut loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
                 let settings = db.load_settings();
                 let mut targets = Vec::with_capacity(item_ids.len());
                 for id in &item_ids {
-                    if let Some(redacted) = core.get_redacted_copy(id) {
-                        targets.push(redacted);
-                    } else if let Some(meta) = db.get_item_meta(id)? {
+                    if let Some(meta) = db.get_item_meta(id)? {
                         let raw_bytes = db.get_item_bytes(&meta.id)?;
                         targets.push(LoadedRelayItem { meta, raw_bytes });
                     }
@@ -480,6 +482,12 @@ pub fn spawn_export_ai(
                 };
                 Ok((targets, chunk_bytes, settings.max_archive_mb))
             })?;
+            for item in &mut loaded_items {
+                if core.is_item_redacted(&item.meta.id) {
+                    let (redacted, _) = redact_loaded_item(item)?;
+                    *item = redacted;
+                }
+            }
             let payload =
                 build_outbound_payload_from_loaded(loaded_items, chunk_bytes, max_archive_mb)?;
             let total = payload.parts.len();
@@ -600,33 +608,38 @@ pub fn spawn_copy_native(
             Text(String, String),
         }
         let res = (|| -> Result<String, String> {
-            let (item, raw_bytes, settings) = if let Some(redacted) = core.get_redacted_copy(&item_id) {
-                let settings = if matches!(redacted.meta.kind, ItemKind::Image | ItemKind::Text) {
+            let (mut item, mut raw_bytes, settings) = core.with_db(|db| {
+                let item = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "条目不存在".to_string())?;
+                let raw_bytes = db.get_item_bytes(&item.id)?;
+                let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
                     None
                 } else {
-                    Some(core.with_db(|db| Ok(db.load_settings()))?)
+                    Some(db.load_settings())
                 };
-                (redacted.meta, redacted.raw_bytes, settings)
-            } else {
-                core.with_db(|db| {
-                    let item = db
-                        .get_item_meta(&item_id)?
-                        .ok_or_else(|| "条目不存在".to_string())?;
-                    let raw_bytes = db.get_item_bytes(&item.id)?;
-                    let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
-                        None
-                    } else {
-                        Some(db.load_settings())
-                    };
-                    Ok((item, raw_bytes, settings))
-                })?
-            };
+                Ok((item, raw_bytes, settings))
+            })?;
+            if core.is_item_redacted(&item_id) {
+                let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
+                    meta: item,
+                    raw_bytes,
+                })?;
+                item = redacted.meta;
+                raw_bytes = redacted.raw_bytes;
+            }
             let data = match item.kind {
                 ItemKind::Image => NativeData::Image(
                     raw_bytes,
                     format!("已按原生位图复制 {}", item.title),
                 ),
                 ItemKind::Text => {
+                    if is_plain_text_excluded(&item) {
+                        return Err(
+                            "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再复制"
+                                .to_string(),
+                        );
+                    }
                     let s = String::from_utf8_lossy(&raw_bytes).into_owned();
                     NativeData::Text(s, format!("已按纯文本复制 {}", item.title))
                 }
@@ -705,13 +718,21 @@ pub fn spawn_save_item(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<String, String> {
-            let (item, raw_bytes) = core.with_db(|db| {
+            let (mut item, mut raw_bytes) = core.with_db(|db| {
                 let item = db
                     .get_item_meta(&item_id)?
                     .ok_or_else(|| "条目不存在".to_string())?;
                 let raw_bytes = db.get_item_bytes(&item.id)?;
                 Ok((item, raw_bytes))
             })?;
+            if core.is_item_redacted(&item_id) {
+                let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
+                    meta: item,
+                    raw_bytes,
+                })?;
+                item = redacted.meta;
+                raw_bytes = redacted.raw_bytes;
+            }
             let len = save_item_bytes_to_disk(&item, raw_bytes, &target)?;
             Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
         })();
@@ -748,25 +769,17 @@ pub fn spawn_load_item_detail(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        if let Some(redacted) = core.get_redacted_copy(&item_id) {
-            send_event(
-                &tx,
-                &waker,
-                AppEvent::ItemDetail(ItemDetailLoaded {
-                    seq,
-                    item_id,
-                    detail: ItemDetail {
-                        manifest: redacted.meta.manifest,
-                        unchecked_paths: redacted.meta.unchecked_paths,
-                    },
-                }),
-            );
-            return;
-        }
         let res = core.with_db(|db| {
-            let meta = db
+            let mut meta = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
+            if core.is_item_redacted(&item_id) {
+                apply_redacted_manifest_view(
+                    meta.kind,
+                    &mut meta.manifest,
+                    &mut meta.unchecked_paths,
+                );
+            }
             Ok(ItemDetailLoaded {
                 seq,
                 item_id,
@@ -792,42 +805,43 @@ pub fn spawn_load_item_detail(
     });
 }
 
-pub fn spawn_redact_item(
+pub fn spawn_set_item_redacted(
     core: Arc<SharedCore>,
     item_id: String,
+    enabled: bool,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = (|| -> Result<(ItemDetail, usize), String> {
-            let loaded = if let Some(existing) = core.get_redacted_copy(&item_id) {
-                existing
-            } else {
-                core.with_db(|db| {
-                    let meta = db
-                        .get_item_meta(&item_id)?
-                        .ok_or_else(|| "条目不存在".to_string())?;
-                    let raw_bytes = db.get_item_bytes(&meta.id)?;
-                    Ok(LoadedRelayItem { meta, raw_bytes })
-                })?
-            };
-            let (redacted, count) = redact_loaded_item(&loaded)?;
-            let detail = ItemDetail {
-                manifest: redacted.meta.manifest.clone(),
-                unchecked_paths: redacted.meta.unchecked_paths.clone(),
-            };
-            if let Ok(mut map) = core.redacted_copies.lock() {
-                map.insert(item_id.clone(), redacted);
+        let res = core.with_db(|db| {
+            let mut meta = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let secret_count: usize = meta.manifest.iter().map(|m| m.secret_match_count).sum();
+            core.set_item_redacted(&item_id, enabled);
+            if enabled {
+                apply_redacted_manifest_view(
+                    meta.kind,
+                    &mut meta.manifest,
+                    &mut meta.unchecked_paths,
+                );
             }
-            Ok((detail, count))
-        })();
+            Ok((
+                ItemDetail {
+                    manifest: meta.manifest,
+                    unchecked_paths: meta.unchecked_paths,
+                },
+                secret_count,
+            ))
+        });
         match res {
             Ok((detail, redacted_count)) => send_event(
                 &tx,
                 &waker,
-                AppEvent::ItemRedacted {
+                AppEvent::ItemRedactionUpdated {
                     item_id,
                     detail,
+                    enabled,
                     redacted_count,
                 },
             ),
@@ -888,17 +902,13 @@ pub fn spawn_load_preview(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<PreviewLoaded, String> {
-            let (item, raw_bytes) = if let Some(redacted) = core.get_redacted_copy(&item_id) {
-                (redacted.meta, redacted.raw_bytes)
-            } else {
-                core.with_db(|db| {
-                    let item = db
-                        .get_item_meta(&item_id)?
-                        .ok_or_else(|| "条目不存在".to_string())?;
-                    let raw_bytes = db.get_item_bytes(&item.id)?;
-                    Ok((item, raw_bytes))
-                })?
-            };
+            let (item, raw_bytes) = core.with_db(|db| {
+                let item = db
+                    .get_item_meta(&item_id)?
+                    .ok_or_else(|| "条目不存在".to_string())?;
+                let raw_bytes = db.get_item_bytes(&item.id)?;
+                Ok((item, raw_bytes))
+            })?;
             let loaded = load_entry_preview_from_bytes(&item, raw_bytes, &entry_path)?;
             if loaded.is_image {
                 let decoded = decode_bitmap_from_bytes(&loaded.bytes);
@@ -939,7 +949,12 @@ pub fn spawn_load_preview(
             }
             let (raw_text, cut) = truncate_utf8_preview(&loaded.bytes, MAX_TEXT_PREVIEW_BYTES);
             let truncated = loaded.truncated || cut;
-            let text = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+            let normalized_text = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+            let text = if core.is_item_redacted(&item_id) {
+                redact_secrets_in_text(&normalized_text).redacted_text
+            } else {
+                normalized_text
+            };
             let line_count = if text.is_empty() {
                 0
             } else {
@@ -981,7 +996,7 @@ pub fn spawn_delete_item(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        core.remove_redacted_copy(&item_id);
+        core.remove_redacted_item(&item_id);
         let res = core.with_db(|db| {
             db.delete_item(&item_id)?;
             build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
@@ -1011,7 +1026,7 @@ pub fn spawn_delete_item(
 
 pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
     std::thread::spawn(move || {
-        core.clear_redacted_copies();
+        core.clear_redacted_items();
         let res = core.with_db(|db| {
             let n = db.clear_unpinned()?;
             build_snapshot(
@@ -1326,5 +1341,126 @@ mod tests {
             }
             _ => panic!("expected error Message for stale preview"),
         }
+    }
+
+    #[test]
+    fn export_time_redaction_covers_save_as_preview_and_undo_without_retaining_blobs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("redact_test.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+        let (tx, rx) = mpsc::channel();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let secret_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
+        let snap = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(secret_text.clone()),
+            false,
+        )
+        .expect("ingest secret text");
+        let item_id = snap.select_id.expect("item id");
+
+        // Before redaction, plain-text secret item is excluded by default and Save As refuses raw export
+        let blocked_save = tmp.path().join("blocked.txt");
+        spawn_save_item(
+            Arc::clone(&core),
+            item_id.clone(),
+            blocked_save.clone(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("blocked save") {
+            AppEvent::Message { is_error, .. } => assert!(is_error),
+            _ => panic!("expected error Message when saving excluded secret text"),
+        }
+        assert!(!blocked_save.exists());
+
+        // Enable export-time redaction (stores only item_id in memory, no blob copy)
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redact on") {
+            AppEvent::ItemRedactionUpdated {
+                item_id: id,
+                enabled,
+                redacted_count,
+                ..
+            } => {
+                assert_eq!(id, item_id);
+                assert!(enabled);
+                assert_eq!(redacted_count, 1);
+            }
+            _ => panic!("expected ItemRedactionUpdated(true)"),
+        }
+        assert!(core.is_item_redacted(&item_id));
+
+        // Save As now succeeds and writes redacted content without leaking raw secret
+        let redacted_save = tmp.path().join("redacted.txt");
+        spawn_save_item(
+            Arc::clone(&core),
+            item_id.clone(),
+            redacted_save.clone(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redacted save") {
+            AppEvent::Message { is_error, .. } => assert!(!is_error),
+            _ => panic!("expected success Message for redacted save"),
+        }
+        let saved_body = std::fs::read_to_string(&redacted_save).expect("read saved");
+        assert!(saved_body.contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(!saved_body.contains(&aws_key));
+
+        // Preview also reflects on-demand redaction
+        spawn_load_preview(
+            Arc::clone(&core),
+            10,
+            item_id.clone(),
+            "text.txt".to_string(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redacted preview") {
+            AppEvent::Preview(p) => {
+                assert!(p.text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+                assert!(!p.text.contains(&aws_key));
+            }
+            _ => panic!("expected Preview for redacted item"),
+        }
+
+        // Undo redaction restores original preview while DB remained lossless throughout
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), false, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redact off") {
+            AppEvent::ItemRedactionUpdated {
+                item_id: id,
+                enabled,
+                ..
+            } => {
+                assert_eq!(id, item_id);
+                assert!(!enabled);
+            }
+            _ => panic!("expected ItemRedactionUpdated(false)"),
+        }
+        assert!(!core.is_item_redacted(&item_id));
+
+        spawn_load_preview(
+            Arc::clone(&core),
+            11,
+            item_id.clone(),
+            "text.txt".to_string(),
+            tx,
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("restored preview") {
+            AppEvent::Preview(p) => {
+                assert!(p.text.contains(&aws_key));
+            }
+            _ => panic!("expected restored Preview"),
+        }
+
+        // Verify SQLite still holds the original lossless bytes
+        let db_raw = core
+            .with_db(|db| db.get_item_bytes(&item_id))
+            .expect("db bytes");
+        assert_eq!(String::from_utf8(db_raw).unwrap(), secret_text);
     }
 }

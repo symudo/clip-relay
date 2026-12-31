@@ -2026,3 +2026,132 @@ fn secret_scanner_meets_50_file_performance_budget_and_skips_oversized() {
     );
 }
 
+#[test]
+fn plain_text_unchecked_paths_blocks_raw_export_and_save_until_redacted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut db = RelayDb::open_path(&tmp.path().join("relay.db")).unwrap();
+    let settings = db.load_settings();
+    let mut ra = ArchiveReassembler::default();
+
+    let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+    let secret_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        format!("AWS_ACCESS_KEY_ID={aws_key}\n"),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored secret text item"),
+    };
+    let clean_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "hello safe world\n".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored clean text item"),
+    };
+
+    assert!(relay_core::ingest::is_plain_text_excluded(&secret_item));
+    assert!(!relay_core::ingest::is_plain_text_excluded(&clean_item));
+
+    let secret_bytes = db.get_item_bytes(&secret_item.id).unwrap();
+    let clean_bytes = db.get_item_bytes(&clean_item.id).unwrap();
+
+    // Single excluded plain-text item must fail raw export and save_item_bytes_to_disk
+    let loaded_secret_single = relay_core::ingest::LoadedRelayItem {
+        meta: secret_item.clone(),
+        raw_bytes: secret_bytes.clone(),
+    };
+    assert!(
+        relay_core::ingest::build_raw_export_from_loaded(vec![loaded_secret_single], 16).is_err()
+    );
+    let blocked_path = tmp.path().join("blocked.txt");
+    assert!(
+        relay_core::ingest::save_item_bytes_to_disk(
+            &secret_item,
+            secret_bytes.clone(),
+            &blocked_path,
+        )
+        .is_err()
+    );
+    assert!(!blocked_path.exists());
+
+    // Multi-item combo export must skip excluded plain-text item and only include clean item
+    let combo = relay_core::ingest::build_raw_export_from_loaded(
+        vec![
+            relay_core::ingest::LoadedRelayItem {
+                meta: secret_item.clone(),
+                raw_bytes: secret_bytes.clone(),
+            },
+            relay_core::ingest::LoadedRelayItem {
+                meta: clean_item,
+                raw_bytes: clean_bytes,
+            },
+        ],
+        16,
+    )
+    .unwrap();
+    assert_eq!(combo.file_count, 1);
+    let mut combo_zip = zip::ZipArchive::new(std::io::Cursor::new(&combo.raw_bytes)).unwrap();
+    assert_eq!(combo_zip.len(), 1);
+    let mut combo_entry = combo_zip.by_index(0).unwrap();
+    let mut combo_text = String::new();
+    std::io::Read::read_to_string(&mut combo_entry, &mut combo_text).unwrap();
+    assert!(combo_text.contains("hello safe world"));
+    assert!(!combo_text.contains(&aws_key));
+
+    // After on-demand redaction, both raw export and save_item_bytes_to_disk succeed without raw key
+    let loaded_for_redact = relay_core::ingest::LoadedRelayItem {
+        meta: secret_item,
+        raw_bytes: secret_bytes,
+    };
+    let (redacted_loaded, count) =
+        relay_core::ingest::redact_loaded_item(&loaded_for_redact).unwrap();
+    assert_eq!(count, 1);
+    assert!(!relay_core::ingest::is_plain_text_excluded(
+        &redacted_loaded.meta
+    ));
+    let exported = relay_core::ingest::build_raw_export_from_loaded(
+        vec![relay_core::ingest::LoadedRelayItem {
+            meta: redacted_loaded.meta.clone(),
+            raw_bytes: redacted_loaded.raw_bytes.clone(),
+        }],
+        16,
+    )
+    .unwrap();
+    let exported_text = String::from_utf8(exported.raw_bytes).unwrap();
+    assert!(exported_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(!exported_text.contains(&aws_key));
+
+    let saved_path = tmp.path().join("redacted.txt");
+    relay_core::ingest::save_item_bytes_to_disk(
+        &redacted_loaded.meta,
+        redacted_loaded.raw_bytes,
+        &saved_path,
+    )
+    .unwrap();
+    let saved_text = std::fs::read_to_string(&saved_path).unwrap();
+    assert!(saved_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(!saved_text.contains(&aws_key));
+}
+
+#[test]
+fn pem_scanner_is_linear_on_repeated_unclosed_begin_markers() {
+    let pathological = "-----BEGIN RSA PRIVATE KEY-----\n".repeat(2_000);
+    let start = std::time::Instant::now();
+    let res = relay_core::secret_scanner::scan_text_for_secrets(&pathological);
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(res.match_count, 0);
+    assert!(
+        elapsed_ms < 50.0,
+        "Expected linear PEM scan < 50ms on 2000 unclosed markers, took {elapsed_ms:.2}ms"
+    );
+}
+
+

@@ -1,5 +1,6 @@
 import { bytesToBase64 } from '../../../protocol/ts/archiveEnvelope'
 import { makeTextFileName } from '../../../protocol/ts/fileNaming'
+import { scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import {
   type RestoredAttachment,
   restoreZipBytesToAttachments,
@@ -100,6 +101,16 @@ async function restoreNativePayloadAndInject(
 
   if (header.isPlainText) {
     const text = new TextDecoder().decode(bytes)
+    if (settings.excludeSensitiveByDefault) {
+      const scan = scanTextForSecrets(text)
+      if (scan.matchCount > 0) {
+        const rulesLabel = scan.rules.slice(0, 3).join(', ')
+        return {
+          ok: false,
+          error: `检测到纯文本包含 ${scan.matchCount} 处敏感密钥（${rulesLabel}），已拦截自动注入；请先在阅读器或工作台点击「一键脱敏」后再发送`
+        }
+      }
+    }
     const { fileName } = makeTextFileName(
       text,
       header.archiveName || '',
