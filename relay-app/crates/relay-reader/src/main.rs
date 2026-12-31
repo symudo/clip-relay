@@ -20,19 +20,20 @@ use register::{
 };
 use relay_core::clipboard::{write_clipboard_png_as_image, write_clipboard_text};
 use relay_core::ingest::{
-    build_outbound_payload_from_loaded, load_entry_preview_from_bytes, save_item_bytes_to_disk,
-    LoadedRelayItem,
+    build_outbound_payload_from_loaded, load_non_archive_preview_from_bytes,
+    save_item_bytes_to_disk, EntryPreviewData, LoadedRelayItem,
 };
 use relay_core::ipc::{
     parse_cli_action_from, signal_graceful_quit_named, spawn_quit_listener_named, CliAction,
     QuitSignalGuard,
 };
 use relay_core::protocol::{
-    format_bytes, is_image_path, sanitize_suggested_filename, ArchiveEntryMeta,
+    format_bytes, is_image_path, sanitize_suggested_filename, ActiveArchiveCache, ArchiveEntryMeta,
+    IndexedZipArchive,
 };
 use relay_core::storage::{default_db_path, ItemKind, RelayDb, RelayItemSummary, StorageStats};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -252,11 +253,87 @@ fn send_ev(tx: &Sender<ReaderEvent>, waker: &Option<Waker>, ev: ReaderEvent) {
     wake_ui(waker);
 }
 
+#[derive(Debug)]
+enum ReaderPreviewError {
+    Db(String),
+    Preview(String),
+}
+
+fn load_preview_with_cache(
+    db_path: &Path,
+    archive_cache: &ActiveArchiveCache,
+    item_id: &str,
+    item_hint: Option<(ItemKind, String)>,
+    entry_path: &str,
+) -> Result<EntryPreviewData, ReaderPreviewError> {
+    let cache_gen = archive_cache.generation();
+    let mut checked_cache = false;
+
+    if let Some((kind, ref sha)) = item_hint {
+        if matches!(kind, ItemKind::Archive | ItemKind::Code) {
+            checked_cache = true;
+            if let Some(cached) = archive_cache.get(sha) {
+                let mut archive = cached
+                    .lock()
+                    .map_err(|_| ReaderPreviewError::Preview("归档缓存锁异常".to_string()))?;
+                return archive
+                    .extract_preview(kind, entry_path)
+                    .map_err(ReaderPreviewError::Preview);
+            }
+        }
+    }
+
+    enum DbLoadOutcome {
+        Cached(ItemKind, Arc<Mutex<IndexedZipArchive>>),
+        Raw(ItemKind, String, Vec<u8>),
+    }
+
+    let outcome = RelayDb::with_read_only_retry(db_path, |db| {
+        let blob_ref = db
+            .get_item_blob_ref(item_id)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) && !checked_cache {
+            if let Some(cached) = archive_cache.get(&blob_ref.blob_sha256) {
+                return Ok(DbLoadOutcome::Cached(blob_ref.kind, cached));
+            }
+        }
+        let raw = db.get_blob_by_sha256(&blob_ref.blob_sha256)?;
+        Ok(DbLoadOutcome::Raw(blob_ref.kind, blob_ref.blob_sha256, raw))
+    })
+    .map_err(ReaderPreviewError::Db)?;
+
+    match outcome {
+        DbLoadOutcome::Cached(kind, cached) => {
+            let mut archive = cached
+                .lock()
+                .map_err(|_| ReaderPreviewError::Preview("归档缓存锁异常".to_string()))?;
+            archive
+                .extract_preview(kind, entry_path)
+                .map_err(ReaderPreviewError::Preview)
+        }
+        DbLoadOutcome::Raw(kind, sha, raw) => {
+            if matches!(kind, ItemKind::Archive | ItemKind::Code) {
+                let indexed = IndexedZipArchive::new(raw).map_err(ReaderPreviewError::Preview)?;
+                let cached = archive_cache.insert_if_generation(cache_gen, sha, indexed);
+                let mut archive = cached
+                    .lock()
+                    .map_err(|_| ReaderPreviewError::Preview("归档缓存锁异常".to_string()))?;
+                archive
+                    .extract_preview(kind, entry_path)
+                    .map_err(ReaderPreviewError::Preview)
+            } else {
+                Ok(load_non_archive_preview_from_bytes(kind, raw, entry_path))
+            }
+        }
+    }
+}
+
 struct ClipRelayReaderApp {
     config: ReaderConfig,
     db_path: PathBuf,
     shared_watch_path: Arc<Mutex<PathBuf>>,
     auto_refresh_flag: Arc<AtomicBool>,
+    archive_cache: Arc<ActiveArchiveCache>,
     tx: Sender<ReaderEvent>,
     rx: Receiver<ReaderEvent>,
     waker: Option<Waker>,
@@ -363,6 +440,7 @@ impl ClipRelayReaderApp {
             db_path,
             shared_watch_path,
             auto_refresh_flag,
+            archive_cache: Arc::new(ActiveArchiveCache::new()),
             tx,
             rx,
             waker: None,
@@ -512,6 +590,7 @@ impl ClipRelayReaderApp {
         };
         self.save_config();
         self.detail_cache.clear();
+        self.archive_cache.clear();
         self.temp_unchecked_overrides.clear();
         self.checked_ids.clear();
         self.active_preview = None;
@@ -573,7 +652,18 @@ impl ClipRelayReaderApp {
         self.collapsed_dirs.clear();
         self.tree_version = self.tree_version.wrapping_add(1);
         self.active_preview = None;
+        self.sync_archive_cache_for_selection();
         self.load_item_detail_async(item_id);
+    }
+
+    fn sync_archive_cache_for_selection(&self) {
+        let active_sha = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.items.iter().find(|it| it.id == id))
+            .filter(|it| matches!(it.kind, ItemKind::Archive | ItemKind::Code))
+            .map(|it| it.blob_sha256.as_str());
+        self.archive_cache.retain_sha256(active_sha);
     }
 
     fn load_item_detail_async(&mut self, item_id: String) {
@@ -628,60 +718,63 @@ impl ClipRelayReaderApp {
         self.preview_seq = self.preview_seq.wrapping_add(1);
         let seq = self.preview_seq;
         let db_path = self.db_path.clone();
+        let archive_cache = Arc::clone(&self.archive_cache);
+        let item_hint = self
+            .items
+            .iter()
+            .find(|it| it.id == item_id)
+            .map(|it| (it.kind, it.blob_sha256.clone()));
         let tx = self.tx.clone();
         let waker = self.waker.clone();
 
         std::thread::spawn(move || {
-            let res = RelayDb::with_read_only_retry(&db_path, |db| {
-                let meta = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw = db.get_item_bytes(&item_id)?;
-                Ok((meta, raw))
-            });
-            match res {
-                Ok((meta, raw)) => match load_entry_preview_from_bytes(&meta, raw, &entry_path) {
-                    Ok(data) => {
-                        let byte_len = data.bytes.len();
-                        let bitmap = if data.is_image {
-                            decode_bitmap_from_bytes(&data.bytes).map(|(bmp, _)| bmp)
-                        } else {
-                            None
-                        };
-                        let text = if !data.is_image && !data.is_binary {
-                            String::from_utf8_lossy(&data.bytes).into_owned()
-                        } else {
-                            String::new()
-                        };
-                        send_ev(
-                            &tx,
-                            &waker,
-                            ReaderEvent::PreviewLoaded(PreviewLoaded {
-                                seq,
-                                item_id,
-                                entry_path,
-                                is_image: data.is_image,
-                                is_binary: data.is_binary,
-                                truncated: data.truncated,
-                                lang: data.lang,
-                                mime: data.mime,
-                                text,
-                                bitmap,
-                                byte_len,
-                            }),
-                        );
-                    }
-                    Err(err) => send_ev(
+            match load_preview_with_cache(
+                &db_path,
+                &archive_cache,
+                &item_id,
+                item_hint,
+                &entry_path,
+            ) {
+                Ok(data) => {
+                    let byte_len = data.bytes.len();
+                    let bitmap = if data.is_image {
+                        decode_bitmap_from_bytes(&data.bytes).map(|(bmp, _)| bmp)
+                    } else {
+                        None
+                    };
+                    let text = if !data.is_image && !data.is_binary {
+                        String::from_utf8_lossy(&data.bytes).into_owned()
+                    } else {
+                        String::new()
+                    };
+                    send_ev(
                         &tx,
                         &waker,
-                        ReaderEvent::Status {
-                            text: format!("预览失败: {err}"),
-                            is_error: true,
-                            toast: false,
-                        },
-                    ),
-                },
-                Err(err) => send_ev(
+                        ReaderEvent::PreviewLoaded(PreviewLoaded {
+                            seq,
+                            item_id,
+                            entry_path,
+                            is_image: data.is_image,
+                            is_binary: data.is_binary,
+                            truncated: data.truncated,
+                            lang: data.lang,
+                            mime: data.mime,
+                            text,
+                            bitmap,
+                            byte_len,
+                        }),
+                    );
+                }
+                Err(ReaderPreviewError::Preview(err)) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: format!("预览失败: {err}"),
+                        is_error: true,
+                        toast: false,
+                    },
+                ),
+                Err(ReaderPreviewError::Db(err)) => send_ev(
                     &tx,
                     &waker,
                     ReaderEvent::Status {
@@ -1031,6 +1124,7 @@ impl ClipRelayReaderApp {
                             self.load_item_detail_async(sel);
                         }
                     }
+                    self.sync_archive_cache_for_selection();
 
                     if !self.search_query.trim().is_empty() {
                         self.last_dispatched_search.clear();
@@ -3432,5 +3526,114 @@ mod tests {
             ctx_light.frame(&mut target, &mut app);
             ctx_dark.frame(&mut target, &mut app);
         }
+    }
+
+    #[test]
+    fn reader_preview_cache_bypasses_sqlite_on_hits_and_evicts_on_switch() {
+        use relay_core::ingest::ingest_paths;
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_cache.db");
+        let db_path_other = tmp.path().join("reader_other.db");
+        let dir_a = tmp.path().join("repo_a");
+        let dir_b = tmp.path().join("repo_b");
+        std::fs::create_dir_all(dir_a.join("src")).unwrap();
+        std::fs::create_dir_all(dir_b.join("src")).unwrap();
+        for i in 0..10 {
+            std::fs::write(
+                dir_a.join(format!("src/a_{i}.ts")),
+                format!("export const a = {i};\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir_b.join("src/b_0.ts"), "export const b = 99;\n").unwrap();
+
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        let (item_a, _) = ingest_paths(&mut db, &[dir_a], &settings).expect("ingest a");
+        let (item_b, _) = ingest_paths(&mut db, &[dir_b], &settings).expect("ingest b");
+        db.prepare_clean_close();
+        drop(db);
+
+        let cache = ActiveArchiveCache::new();
+        let hint_a = Some((item_a.kind, item_a.blob_sha256.clone()));
+
+        // First preview opens SQLite read-only once and populates cache
+        let first = load_preview_with_cache(
+            &db_path,
+            &cache,
+            &item_a.id,
+            hint_a.clone(),
+            "repo_a/src/a_0.ts",
+        )
+        .expect("first preview");
+        assert_eq!(String::from_utf8_lossy(&first.bytes), "export const a = 0;\n");
+        assert_eq!(
+            cache.stats(),
+            ActiveArchiveCacheStats { hits: 0, misses: 1 }
+        );
+
+        // Temporarily move DB file away so any SQLite open_read_only call would fail!
+        let moved_db = tmp.path().join("reader_cache_hidden.db");
+        std::fs::rename(&db_path, &moved_db).expect("rename db away");
+
+        // Next 9 previews on different files inside Archive A must succeed from cache alone
+        for i in 1..10 {
+            let data = load_preview_with_cache(
+                &db_path,
+                &cache,
+                &item_a.id,
+                hint_a.clone(),
+                &format!("repo_a/src/a_{i}.ts"),
+            )
+            .expect("cached preview without sqlite");
+            assert_eq!(
+                String::from_utf8_lossy(&data.bytes),
+                format!("export const a = {i};\n")
+            );
+        }
+        assert_eq!(
+            cache.stats(),
+            ActiveArchiveCacheStats { hits: 9, misses: 1 }
+        );
+
+        // Restore DB file and verify app-level eviction on item switch and DB switch
+        std::fs::rename(&moved_db, &db_path).expect("restore db");
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path.clone()));
+        app.bg_started = true;
+        let _ = load_preview_with_cache(
+            &db_path,
+            &app.archive_cache,
+            &item_a.id,
+            hint_a,
+            "repo_a/src/a_0.ts",
+        )
+        .expect("warm app cache");
+        assert_eq!(
+            app.archive_cache.cached_sha256().as_deref(),
+            Some(item_a.blob_sha256.as_str())
+        );
+
+        // Switching selected item to Archive B immediately evicts Archive A
+        app.select_item(item_b.id.clone());
+        assert!(app.archive_cache.cached_sha256().is_none());
+
+        // Warm with Archive B, then switch DB path -> clears cache
+        let _ = load_preview_with_cache(
+            &db_path,
+            &app.archive_cache,
+            &item_b.id,
+            Some((item_b.kind, item_b.blob_sha256.clone())),
+            "repo_b/src/b_0.ts",
+        )
+        .expect("warm b");
+        assert_eq!(
+            app.archive_cache.cached_sha256().as_deref(),
+            Some(item_b.blob_sha256.as_str())
+        );
+        app.switch_db_path(db_path_other, false);
+        assert!(app.archive_cache.cached_sha256().is_none());
+        assert_eq!(app.archive_cache.cached_bytes(), 0);
     }
 }

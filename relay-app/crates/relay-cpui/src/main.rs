@@ -742,9 +742,19 @@ impl ClipRelayApp {
             self.dispatch_search_query();
         }
 
+        self.sync_archive_cache_for_selection();
+
         if selection_changed {
             self.request_default_preview_for_selected();
         }
+    }
+
+    fn sync_archive_cache_for_selection(&self) {
+        let active_sha = self
+            .selected_item()
+            .filter(|it| matches!(it.kind, ItemKind::Archive | ItemKind::Code))
+            .map(|it| it.blob_sha256.as_str());
+        self.core.archive_cache.retain_sha256(active_sha);
     }
 
     fn select_item(&mut self, id: String) {
@@ -757,6 +767,7 @@ impl ClipRelayApp {
         self.tree_filter.clear();
         self.tree_version = self.tree_version.wrapping_add(1);
         self.active_preview = None;
+        self.sync_archive_cache_for_selection();
         self.save_settings_async(false);
         self.request_default_preview_for_selected();
     }
@@ -987,7 +998,9 @@ impl ClipRelayApp {
             return;
         }
         let title = target.title.clone();
+        let deleted_sha = target.blob_sha256.clone();
         self.flush_pending_delete();
+        self.core.archive_cache.evict_sha256(&deleted_sha);
         self.checked_ids.remove(&id);
         self.multipart = None;
         self.pending_delete = Some((id.clone(), Instant::now()));
@@ -1004,6 +1017,7 @@ impl ClipRelayApp {
             self.tree_filter.clear();
             self.tree_version = self.tree_version.wrapping_add(1);
             self.active_preview = None;
+            self.sync_archive_cache_for_selection();
             self.request_default_preview_for_selected();
         }
 
@@ -1057,7 +1071,18 @@ impl ClipRelayApp {
             return;
         };
         self.items_version = self.items_version.wrapping_add(1);
-        let _ = self.core.with_db(|db| db.delete_item(&id));
+        let _ = self.core.with_db(|db| {
+            let deleted_sha = db
+                .get_item_blob_ref(&id)
+                .ok()
+                .flatten()
+                .map(|r| r.blob_sha256);
+            db.delete_item(&id)?;
+            if let Some(sha) = deleted_sha {
+                self.core.archive_cache.evict_sha256(&sha);
+            }
+            Ok(())
+        });
     }
 
     fn check_pending_delete_expiry(&mut self) {

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -662,6 +663,237 @@ pub fn extract_zip_entry_limited(
         }
     }
     Err(format!("entry not found in archive: {want}"))
+}
+
+/// Pre-parsed ZIP archive with an `O(1)` lookup index mapping each normalized relative path
+/// (`normalize_rel_path`) to its first non-directory entry index.
+pub struct IndexedZipArchive {
+    archive: ZipArchive<Cursor<Vec<u8>>>,
+    entry_index: HashMap<String, usize>,
+    byte_len: usize,
+}
+
+impl IndexedZipArchive {
+    pub fn new(zip_bytes: Vec<u8>) -> Result<Self, String> {
+        let byte_len = zip_bytes.len();
+        let reader = Cursor::new(zip_bytes);
+        let mut archive =
+            ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+        let mut entry_index = HashMap::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            let file = archive
+                .by_index_raw(i)
+                .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+            if file.is_dir() {
+                continue;
+            }
+            let normalized = normalize_rel_path(file.name());
+            entry_index.entry(normalized).or_insert(i);
+        }
+        Ok(Self {
+            archive,
+            entry_index,
+            byte_len,
+        })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub fn indexed_entry_count(&self) -> usize {
+        self.entry_index.len()
+    }
+
+    pub fn entry_index_for(&self, target_path: &str) -> Option<usize> {
+        let want = normalize_rel_path(target_path);
+        self.entry_index.get(&want).copied()
+    }
+
+    /// Read at most `max_bytes` from a single indexed ZIP entry without reparsing the
+    /// central directory or scanning entries linearly.
+    /// Returns `(bytes, truncated)` where `truncated == true` means the entry exceeded `max_bytes`.
+    pub fn extract_entry_limited(
+        &mut self,
+        target_path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let want = normalize_rel_path(target_path);
+        let idx = *self
+            .entry_index
+            .get(&want)
+            .ok_or_else(|| format!("entry not found in archive: {want}"))?;
+        let file = self
+            .archive
+            .by_index(idx)
+            .map_err(|e| format!("zip entry #{idx} error: {e}"))?;
+        let cap = (file.size() as usize).min(max_bytes).min(1024 * 1024);
+        let mut out = Vec::with_capacity(cap);
+        let limit = (max_bytes as u64).saturating_add(1);
+        file.take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("failed reading {want}: {e}"))?;
+        let truncated = out.len() > max_bytes;
+        if truncated {
+            out.truncate(max_bytes);
+        }
+        Ok((out, truncated))
+    }
+
+    /// Extract a full entry up to `DEFAULT_MAX_EXTRACT_BYTES`, matching `extract_zip_entry`.
+    pub fn extract_entry(&mut self, target_path: &str) -> Result<Vec<u8>, String> {
+        let (bytes, truncated) =
+            self.extract_entry_limited(target_path, DEFAULT_MAX_EXTRACT_BYTES)?;
+        if truncated {
+            return Err(format!(
+                "归档内文件 {} 解压体积超过安全上限 ({})",
+                normalize_rel_path(target_path),
+                format_bytes(DEFAULT_MAX_EXTRACT_BYTES)
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActiveArchiveCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+}
+
+struct CachedArchiveSlot {
+    blob_sha256: String,
+    archive: Arc<Mutex<IndexedZipArchive>>,
+    byte_len: usize,
+}
+
+#[derive(Default)]
+struct ActiveArchiveCacheState {
+    generation: u64,
+    entry: Option<CachedArchiveSlot>,
+    hits: u64,
+    misses: u64,
+}
+
+/// Thread-safe, single-archive bounded cache keyed by `blob_sha256`.
+/// Holding at most one active `IndexedZipArchive` keeps peak memory bounded to a single
+/// archive while eliminating repeated SQLite blob reads and ZIP central-directory parses.
+#[derive(Default)]
+pub struct ActiveArchiveCache {
+    inner: Mutex<ActiveArchiveCacheState>,
+}
+
+impl ActiveArchiveCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn generation(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation
+    }
+
+    pub fn get(&self, blob_sha256: &str) -> Option<Arc<Mutex<IndexedZipArchive>>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = guard
+            .entry
+            .as_ref()
+            .filter(|slot| slot.blob_sha256 == blob_sha256)
+            .map(|slot| Arc::clone(&slot.archive));
+        if let Some(archive) = hit {
+            guard.hits = guard.hits.saturating_add(1);
+            return Some(archive);
+        }
+        guard.misses = guard.misses.saturating_add(1);
+        None
+    }
+
+    pub fn insert(
+        &self,
+        blob_sha256: String,
+        archive: IndexedZipArchive,
+    ) -> Arc<Mutex<IndexedZipArchive>> {
+        let byte_len = archive.byte_len();
+        let handle = Arc::new(Mutex::new(archive));
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry = Some(CachedArchiveSlot {
+            blob_sha256,
+            archive: Arc::clone(&handle),
+            byte_len,
+        });
+        handle
+    }
+
+    /// Store `archive` in the cache only if `generation` has not been invalidated since
+    /// the load started (e.g. due to switching items, deleting, or clearing history).
+    /// Always returns a handle so the caller can finish extracting its current request.
+    pub fn insert_if_generation(
+        &self,
+        expected_gen: u64,
+        blob_sha256: String,
+        archive: IndexedZipArchive,
+    ) -> Arc<Mutex<IndexedZipArchive>> {
+        let byte_len = archive.byte_len();
+        let handle = Arc::new(Mutex::new(archive));
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == expected_gen {
+            guard.entry = Some(CachedArchiveSlot {
+                blob_sha256,
+                archive: Arc::clone(&handle),
+                byte_len,
+            });
+        }
+        handle
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.entry = None;
+    }
+
+    pub fn evict_sha256(&self, blob_sha256: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .entry
+            .as_ref()
+            .map(|s| s.blob_sha256 == blob_sha256)
+            .unwrap_or(false)
+        {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entry = None;
+        }
+    }
+
+    pub fn retain_sha256(&self, blob_sha256: Option<&str>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = match (guard.entry.as_ref(), blob_sha256) {
+            (Some(slot), Some(target)) => slot.blob_sha256 == target,
+            _ => false,
+        };
+        if !matches && guard.entry.is_some() {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entry = None;
+        }
+    }
+
+    pub fn cached_sha256(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry.as_ref().map(|s| s.blob_sha256.clone())
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry.as_ref().map(|s| s.byte_len).unwrap_or(0)
+    }
+
+    pub fn stats(&self) -> ActiveArchiveCacheStats {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        ActiveArchiveCacheStats {
+            hits: guard.hits,
+            misses: guard.misses,
+        }
+    }
 }
 
 pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, String> {
