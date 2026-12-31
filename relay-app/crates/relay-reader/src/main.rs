@@ -4375,7 +4375,6 @@ impl App for ClipRelayReaderApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.register_waker(ui.waker());
         if self.quit_requested.load(Ordering::SeqCst) {
             return;
         }
@@ -4385,6 +4384,7 @@ impl App for ClipRelayReaderApp {
             ui.hide_window();
             return;
         }
+        self.register_waker(ui.waker());
         self.ensure_background_services();
         self.drain_events();
 
@@ -5394,8 +5394,9 @@ mod tests {
 
         // Guard against re-enabling popups_outside(true) which pushed tooltips far to the right
         let src = include_str!("main.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(
-            !src.contains(".popups_outside(true)"),
+            !prod_src.contains(".popups_outside(true)"),
             "relay-reader must keep popups_outside disabled so tooltips stay anchored inside window"
         );
     }

@@ -3844,7 +3844,6 @@ impl App for ClipRelayApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.register_waker(ui.waker());
         if self.quit_requested.load(Ordering::SeqCst) {
             return;
         }
@@ -3855,6 +3854,7 @@ impl App for ClipRelayApp {
             ui.hide_window();
             return;
         }
+        self.register_waker(ui.waker());
         self.check_pending_delete_expiry();
         self.drain_events();
 
@@ -5004,8 +5004,9 @@ mod tests {
         }
 
         let src = include_str!("main.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(
-            !src.contains(".popups_outside(true)"),
+            !prod_src.contains(".popups_outside(true)"),
             "relay-cpui must keep popups_outside disabled so tooltips stay anchored inside window"
         );
     }
