@@ -566,6 +566,103 @@ describe('Sidepanel recovery payload reconstruction for quick-inject & Local Lib
     assert.equal(state.get(), null)
   })
 
+  it('suppresses Local Library recovery payloads when blocked by secret scan', async () => {
+    // Top-level blockedBySecretScan without text (standard contract)
+    const blockedNoTextRes: BgNativeExportResponse = {
+      ok: false,
+      intent: 'inject',
+      archiveName: 'secrets.txt',
+      isPlainText: true,
+      blockedBySecretScan: true,
+      injectResult: {
+        ok: false,
+        blockedBySecretScan: true,
+        error: '检测到纯文本包含 1 处敏感密钥（OpenAI API Key），已拦截自动注入'
+      },
+      error: '检测到纯文本包含 1 处敏感密钥（OpenAI API Key），已拦截自动注入'
+    }
+    const blockedNoTextPayload = await reconstructNativeExportRecoveryPayload(
+      blockedNoTextRes,
+      'secrets.txt',
+      DEFAULT_SETTINGS,
+      async () => new Uint8Array()
+    )
+    assert.equal(blockedNoTextPayload, null)
+
+    // Defense-in-depth: top-level blockedBySecretScan suppresses recovery even if raw text is present
+    const blockedWithTextRes: BgNativeExportResponse = {
+      ok: false,
+      intent: 'inject',
+      archiveName: 'secrets.txt',
+      isPlainText: true,
+      text: 'OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop',
+      blockedBySecretScan: true,
+      injectResult: { ok: false, error: '已拦截自动注入' }
+    }
+    const blockedWithTextPayload = await reconstructNativeExportRecoveryPayload(
+      blockedWithTextRes,
+      'secrets.txt',
+      DEFAULT_SETTINGS,
+      async () => new Uint8Array()
+    )
+    assert.equal(blockedWithTextPayload, null)
+
+    // Nested injectResult.blockedBySecretScan suppresses recovery for plain-text and ZIP payloads
+    let readZipCalled = false
+    const nestedPlainRes: BgNativeExportResponse = {
+      ok: true,
+      intent: 'inject',
+      archiveName: 'nested-secret.txt',
+      isPlainText: true,
+      text: 'ghp_1234567890abcdefghijklmnopqrstuvwxyz',
+      injectResult: { ok: false, blockedBySecretScan: true, error: '已拦截自动注入' }
+    }
+    assert.equal(
+      await reconstructNativeExportRecoveryPayload(nestedPlainRes, 'nested-secret.txt', DEFAULT_SETTINGS, async () => {
+        readZipCalled = true
+        return new Uint8Array()
+      }),
+      null
+    )
+
+    const nestedZipRes: BgNativeExportResponse = {
+      ok: true,
+      intent: 'inject',
+      archiveName: 'nested-secret.zip',
+      isPlainText: false,
+      zipBase64: bytesToBase64(new Uint8Array([1, 2, 3])),
+      injectResult: { ok: false, blockedBySecretScan: true, error: '已拦截自动注入' }
+    }
+    assert.equal(
+      await reconstructNativeExportRecoveryPayload(nestedZipRes, 'nested-secret.zip', DEFAULT_SETTINGS, async () => {
+        readZipCalled = true
+        return new Uint8Array()
+      }),
+      null
+    )
+    assert.equal(readZipCalled, false)
+
+    // Normal non-secret plain-text delivery failure still reconstructs recovery attachments
+    const normalFailureRes: BgNativeExportResponse = {
+      ok: true,
+      intent: 'inject',
+      archiveName: 'clean-note',
+      isPlainText: true,
+      text: 'Normal delivery failure text',
+      totalBytes: 28,
+      injectResult: { ok: false, error: '当前标签页未接收附件' }
+    }
+    const normalPayload = await reconstructNativeExportRecoveryPayload(
+      normalFailureRes,
+      'clean-note',
+      DEFAULT_SETTINGS,
+      async () => new Uint8Array()
+    )
+    assert.ok(normalPayload)
+    assert.equal(normalPayload.attachments.length, 1)
+    assert.equal(new TextDecoder().decode(normalPayload.attachments[0].bytes), 'Normal delivery failure text')
+  })
+
   it('uses localized Simplified Chinese button labels in sidepanel/index.html', () => {
     const htmlPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html')
     const html = fs.readFileSync(htmlPath, 'utf8')

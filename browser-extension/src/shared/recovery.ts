@@ -132,6 +132,9 @@ export async function reconstructNativeExportRecoveryPayload(
   settings: RecoveryRestoreSettings,
   readZipBytes: (response: ZipPayloadResponseLike) => Promise<Uint8Array>
 ): Promise<FailedInjectionPayload | null> {
+  if (res.blockedBySecretScan || res.injectResult?.blockedBySecretScan) {
+    return null
+  }
   const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
   if (res.isPlainText && typeof res.text === 'string') {
     const { fileName } = makeTextFileName(

@@ -94,6 +94,7 @@ export interface BgNativeExportResponse {
   downloadToken?: string
   totalChunks?: number
   totalBytes?: number
+  blockedBySecretScan?: boolean
   injectResult?: BgArchiveInjectResult
   error?: string
 }
@@ -146,6 +147,7 @@ export interface BgArchiveInjectResult {
   summary?: string
   totalBytes?: number
   attachmentCount?: number
+  blockedBySecretScan?: boolean
   error?: string
 }
 
