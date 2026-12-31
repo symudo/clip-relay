@@ -6,3 +6,4 @@ pub mod protocol;
 pub mod register;
 pub mod secret_scanner;
 pub mod storage;
+pub mod win32_pipe;

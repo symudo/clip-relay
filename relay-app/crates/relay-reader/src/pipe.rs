@@ -6,44 +6,19 @@ use std::sync::{Arc, Mutex};
 
 pub const PIPE_NAME_PREFIX: &str = r"\\.\pipe\ClipRelay_Reader_v1";
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub fn is_valid_windows_sid(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix("S-") else {
-        return false;
-    };
-    if rest.is_empty() || rest.starts_with('-') || rest.ends_with('-') {
-        return false;
-    }
-    let mut prev_dash = false;
-    for b in rest.bytes() {
-        if b == b'-' {
-            if prev_dash {
-                return false;
-            }
-            prev_dash = true;
-        } else if b.is_ascii_digit() {
-            prev_dash = false;
-        } else {
-            return false;
-        }
-    }
-    true
+    relay_core::win32_pipe::is_valid_windows_sid(sid)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn format_pipe_name_for_sid(sid: &str) -> Result<String, String> {
-    if !is_valid_windows_sid(sid) {
-        return Err(format!("无效的 Windows 用户 SID: {sid}"));
-    }
-    Ok(format!("{PIPE_NAME_PREFIX}_{sid}"))
+    relay_core::win32_pipe::format_pipe_name_for_sid(PIPE_NAME_PREFIX, sid)
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(dead_code)]
 pub fn build_pipe_sddl(user_sid: &str) -> Result<String, String> {
-    if !is_valid_windows_sid(user_sid) {
-        return Err(format!("无效的 Windows 用户 SID: {user_sid}"));
-    }
-    Ok(format!("D:P(A;;GA;;;{user_sid})(A;;GA;;;SY)"))
+    relay_core::win32_pipe::build_pipe_sddl(user_sid)
 }
 
 pub fn pipe_name() -> String {
@@ -113,7 +88,7 @@ pub struct PipeServer {
     connected_count: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
-    shutdown_event: Option<Arc<win_overlapped::WinEvent>>,
+    shutdown_event: Option<Arc<relay_core::win32_pipe::WinEvent>>,
     #[cfg(windows)]
     server_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -137,7 +112,7 @@ impl PipeServer {
 
         #[cfg(windows)]
         let (shutdown_event, server_thread) = {
-            if let Ok(ev) = win_overlapped::WinEvent::new_manual_reset() {
+            if let Ok(ev) = relay_core::win32_pipe::WinEvent::new_manual_reset() {
                 let shutdown_ev = Arc::new(ev);
                 let clients_bg = Arc::clone(&clients);
                 let count_bg = Arc::clone(&connected_count);
@@ -223,179 +198,23 @@ impl Drop for PipeServer {
 
 #[cfg(windows)]
 mod win_security {
-    use super::{build_pipe_sddl, format_pipe_name_for_sid};
-    use std::ffi::{c_void, OsStr};
+    use super::format_pipe_name_for_sid;
+    use relay_core::win32_pipe::{current_process_user_sid, token_user_sid, OwnedHandle};
     #[cfg(test)]
     use std::fs::File;
-    use std::os::windows::ffi::OsStrExt;
     #[cfg(test)]
     use std::os::windows::io::AsRawHandle;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, LocalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE, HLOCAL,
-        INVALID_HANDLE_VALUE,
-    };
-    use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1,
-    };
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-        TOKEN_USER,
-    };
+    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::Security::TOKEN_QUERY;
     use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
-
-    pub struct OwnedHandle(pub HANDLE);
-
-    impl Drop for OwnedHandle {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    pub struct OwnedSecurityDescriptor {
-        ptr: PSECURITY_DESCRIPTOR,
-    }
-
-    impl OwnedSecurityDescriptor {
-        pub fn as_ptr(&self) -> PSECURITY_DESCRIPTOR {
-            self.ptr
-        }
-
-        pub fn security_attributes(&self) -> SECURITY_ATTRIBUTES {
-            SECURITY_ATTRIBUTES {
-                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: self.as_ptr(),
-                bInheritHandle: 0,
-            }
-        }
-    }
-
-    impl Drop for OwnedSecurityDescriptor {
-        fn drop(&mut self) {
-            if !self.ptr.is_null() {
-                unsafe {
-                    LocalFree(self.ptr as HLOCAL);
-                }
-            }
-        }
-    }
-
-    struct OwnedLocalWideStr(*mut u16);
-
-    impl Drop for OwnedLocalWideStr {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    LocalFree(self.0 as HLOCAL);
-                }
-            }
-        }
-    }
-
-    pub fn wide_null(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-
-    fn token_user_sid(token: HANDLE) -> Result<String, String> {
-        let mut needed: u32 = 0;
-        let ok = unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
-        if ok != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || needed == 0 {
-            return Err(format!(
-                "查询进程令牌用户信息长度失败 (code={})",
-                unsafe { GetLastError() }
-            ));
-        }
-
-        let word_len = (needed as usize + std::mem::size_of::<usize>() - 1)
-            / std::mem::size_of::<usize>();
-        let mut buf = vec![0usize; word_len.max(1)];
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                buf.as_mut_ptr() as *mut c_void,
-                needed,
-                &mut needed,
-            )
-        };
-        if ok == 0 {
-            return Err(format!(
-                "获取进程令牌用户信息失败 (code={})",
-                unsafe { GetLastError() }
-            ));
-        }
-
-        let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-        let mut sid_ptr: *mut u16 = null_mut();
-        let conv_ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_ptr) };
-        if conv_ok == 0 || sid_ptr.is_null() {
-            return Err(format!(
-                "转换用户 SID 为字符串失败 (code={})",
-                unsafe { GetLastError() }
-            ));
-        }
-        let _sid_guard = OwnedLocalWideStr(sid_ptr);
-
-        let mut len = 0usize;
-        unsafe {
-            while *sid_ptr.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(sid_ptr, len);
-            Ok(String::from_utf16_lossy(slice))
-        }
-    }
-
-    pub fn current_process_user_sid() -> Result<String, String> {
-        let mut token: HANDLE = null_mut();
-        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
-        if ok == 0 || token.is_null() {
-            return Err(format!(
-                "打开当前进程令牌失败 (code={})",
-                unsafe { GetLastError() }
-            ));
-        }
-        let token = OwnedHandle(token);
-        token_user_sid(token.0)
-    }
 
     pub fn current_user_pipe_name() -> Result<String, String> {
         let sid = current_process_user_sid()?;
         format_pipe_name_for_sid(&sid)
-    }
-
-    pub fn create_pipe_security_descriptor(
-        user_sid: &str,
-    ) -> Result<OwnedSecurityDescriptor, String> {
-        let sddl = build_pipe_sddl(user_sid)?;
-        let sddl_w = wide_null(&sddl);
-        let mut sd: PSECURITY_DESCRIPTOR = null_mut();
-        let ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_w.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                null_mut(),
-            )
-        };
-        if ok == 0 || sd.is_null() {
-            return Err(format!(
-                "构建命名管道安全描述符失败 (code={})",
-                unsafe { GetLastError() }
-            ));
-        }
-        Ok(OwnedSecurityDescriptor { ptr: sd })
     }
 
     pub fn verify_pipe_server_owner_handle(
@@ -496,70 +315,17 @@ fn finish_pipe_line_eof(buf: &mut Vec<u8>, scan_from: &mut usize) -> Option<Stri
 
 #[cfg(windows)]
 mod win_overlapped {
-    use super::win_security;
+    use relay_core::win32_pipe::{read_overlapped, wide_null, ReadOutcome, WinEvent};
     use std::io;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
-        ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
     };
-    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
-    };
-
-    /// Manual-reset Win32 event wrapper safe to share across threads.
-    pub struct WinEvent(HANDLE);
-
-    unsafe impl Send for WinEvent {}
-    unsafe impl Sync for WinEvent {}
-
-    impl WinEvent {
-        pub fn new_manual_reset() -> io::Result<Self> {
-            let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
-            if handle.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self(handle))
-        }
-
-        pub fn handle(&self) -> HANDLE {
-            self.0
-        }
-
-        pub fn signal(&self) {
-            unsafe {
-                let _ = SetEvent(self.0);
-            }
-        }
-
-        pub fn reset(&self) {
-            unsafe {
-                let _ = ResetEvent(self.0);
-            }
-        }
-
-        /// Wait up to `timeout_ms` for this event to be signaled. Returns `true` if signaled.
-        pub fn wait_timeout(&self, timeout_ms: u32) -> bool {
-            unsafe { WaitForSingleObject(self.0, timeout_ms) == WAIT_OBJECT_0 }
-        }
-    }
-
-    impl Drop for WinEvent {
-        fn drop(&mut self) {
-            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
+    use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 
     /// Overlapped Win32 named pipe handle safe to share across concurrent reader and writer
     /// threads via `Arc<OwnedPipeHandle>`.
@@ -612,7 +378,7 @@ mod win_overlapped {
     }
 
     pub fn open_client_pipe_overlapped(pipe_name: &str) -> Result<OwnedPipeHandle, u32> {
-        let name_w = win_security::wide_null(pipe_name);
+        let name_w = wide_null(pipe_name);
         let handle = unsafe {
             CreateFileW(
                 name_w.as_ptr(),
@@ -628,226 +394,6 @@ mod win_overlapped {
             return Err(unsafe { GetLastError() });
         }
         Ok(OwnedPipeHandle::new_client(handle))
-    }
-
-    /// Cancels a specific pending overlapped operation and waits for the kernel to complete
-    /// cancellation before the caller releases `overlapped` or any associated I/O buffer.
-    unsafe fn cancel_and_drain(handle: HANDLE, overlapped: &OVERLAPPED) {
-        let _ = CancelIoEx(handle, overlapped);
-        let mut transferred: u32 = 0;
-        let _ = GetOverlappedResult(handle, overlapped, &mut transferred, 1);
-    }
-
-    /// Overlapped `ConnectNamedPipe` that can be interrupted cleanly by `shutdown_event`.
-    /// Returns `Ok(true)` if a client connected, `Ok(false)` if shutdown was signaled.
-    pub fn connect_named_pipe_overlapped(
-        handle: HANDLE,
-        connect_event: &WinEvent,
-        shutdown_event: &WinEvent,
-    ) -> Result<bool, u32> {
-        connect_event.reset();
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = connect_event.handle();
-
-        let ok = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
-        if ok != 0 {
-            return Ok(true);
-        }
-
-        let err = unsafe { GetLastError() };
-        if err == ERROR_PIPE_CONNECTED {
-            return Ok(true);
-        }
-        if err != ERROR_IO_PENDING {
-            return Err(err);
-        }
-
-        let wait_handles = [shutdown_event.handle(), connect_event.handle()];
-        let wait = unsafe {
-            WaitForMultipleObjects(wait_handles.len() as u32, wait_handles.as_ptr(), 0, INFINITE)
-        };
-        if wait == WAIT_OBJECT_0 {
-            unsafe {
-                cancel_and_drain(handle, &overlapped);
-            }
-            return Ok(false);
-        }
-        if wait == WAIT_OBJECT_0 + 1 {
-            let mut transferred: u32 = 0;
-            let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-            if res != 0 {
-                return Ok(true);
-            }
-            return Err(unsafe { GetLastError() });
-        }
-
-        unsafe {
-            cancel_and_drain(handle, &overlapped);
-        }
-        Err(unsafe { GetLastError() })
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ReadOutcome {
-        Bytes(usize),
-        Eof,
-        Cancelled,
-    }
-
-    fn is_pipe_eof_error(err: u32) -> bool {
-        err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED || err == ERROR_NO_DATA
-    }
-
-    pub fn read_overlapped(
-        handle: HANDLE,
-        buf: &mut [u8],
-        read_event: &WinEvent,
-        stop_events: &[HANDLE],
-    ) -> io::Result<ReadOutcome> {
-        debug_assert!(stop_events.len() <= 2);
-        read_event.reset();
-        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-        overlapped.hEvent = read_event.handle();
-
-        let len = buf.len().min(u32::MAX as usize) as u32;
-        let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), len, null_mut(), &mut overlapped) };
-        if ok != 0 {
-            let mut transferred: u32 = 0;
-            let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-            if res != 0 {
-                return if transferred == 0 {
-                    Ok(ReadOutcome::Eof)
-                } else {
-                    Ok(ReadOutcome::Bytes(transferred as usize))
-                };
-            }
-            let gerr = unsafe { GetLastError() };
-            if is_pipe_eof_error(gerr) {
-                return Ok(ReadOutcome::Eof);
-            }
-            return Err(io::Error::from_raw_os_error(gerr as i32));
-        }
-
-        let err = unsafe { GetLastError() };
-        if is_pipe_eof_error(err) {
-            return Ok(ReadOutcome::Eof);
-        }
-        if err != ERROR_IO_PENDING {
-            return Err(io::Error::from_raw_os_error(err as i32));
-        }
-
-        let mut wait_handles = [null_mut(); 3];
-        let stop_count = stop_events.len();
-        for (idx, &ev) in stop_events.iter().enumerate() {
-            wait_handles[idx] = ev;
-        }
-        wait_handles[stop_count] = read_event.handle();
-        let total = (stop_count + 1) as u32;
-
-        let wait = unsafe { WaitForMultipleObjects(total, wait_handles.as_ptr(), 0, INFINITE) };
-        if wait == WAIT_OBJECT_0 + (stop_count as u32) {
-            let mut transferred: u32 = 0;
-            let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-            if res != 0 {
-                return if transferred == 0 {
-                    Ok(ReadOutcome::Eof)
-                } else {
-                    Ok(ReadOutcome::Bytes(transferred as usize))
-                };
-            }
-            let gerr = unsafe { GetLastError() };
-            if is_pipe_eof_error(gerr) {
-                return Ok(ReadOutcome::Eof);
-            }
-            return Err(io::Error::from_raw_os_error(gerr as i32));
-        }
-
-        unsafe {
-            cancel_and_drain(handle, &overlapped);
-        }
-        Ok(ReadOutcome::Cancelled)
-    }
-
-    pub fn write_all_overlapped(
-        handle: HANDLE,
-        mut data: &[u8],
-        write_event: &WinEvent,
-        stop_events: &[HANDLE],
-    ) -> io::Result<()> {
-        debug_assert!(stop_events.len() <= 2);
-        let mut wait_handles = [null_mut(); 3];
-        let stop_count = stop_events.len();
-        for (idx, &ev) in stop_events.iter().enumerate() {
-            wait_handles[idx] = ev;
-        }
-        wait_handles[stop_count] = write_event.handle();
-        let total = (stop_count + 1) as u32;
-
-        while !data.is_empty() {
-            write_event.reset();
-            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
-            overlapped.hEvent = write_event.handle();
-
-            let chunk_len = data.len().min(u32::MAX as usize) as u32;
-            let ok = unsafe {
-                WriteFile(
-                    handle,
-                    data.as_ptr(),
-                    chunk_len,
-                    null_mut(),
-                    &mut overlapped,
-                )
-            };
-            if ok != 0 {
-                let mut transferred: u32 = 0;
-                let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-                if res == 0 {
-                    return Err(io::Error::from_raw_os_error(
-                        unsafe { GetLastError() } as i32,
-                    ));
-                }
-                if transferred == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "overlapped pipe write returned 0 bytes",
-                    ));
-                }
-                data = &data[transferred as usize..];
-                continue;
-            }
-
-            let err = unsafe { GetLastError() };
-            if err != ERROR_IO_PENDING {
-                return Err(io::Error::from_raw_os_error(err as i32));
-            }
-
-            let wait = unsafe { WaitForMultipleObjects(total, wait_handles.as_ptr(), 0, INFINITE) };
-            if wait == WAIT_OBJECT_0 + (stop_count as u32) {
-                let mut transferred: u32 = 0;
-                let res = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
-                if res == 0 {
-                    return Err(io::Error::from_raw_os_error(
-                        unsafe { GetLastError() } as i32,
-                    ));
-                }
-                if transferred == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "overlapped pipe write transferred 0 bytes",
-                    ));
-                }
-                data = &data[transferred as usize..];
-            } else {
-                unsafe {
-                    cancel_and_drain(handle, &overlapped);
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "overlapped pipe write cancelled",
-                ));
-            }
-        }
-        Ok(())
     }
 
     pub struct OverlappedLineReader {
@@ -903,9 +449,10 @@ mod win_overlapped {
 #[cfg(windows)]
 mod win_server {
     use super::*;
-    use crate::pipe::win_overlapped::{
-        connect_named_pipe_overlapped, write_all_overlapped, OverlappedLineReader, OwnedPipeHandle,
-        WinEvent,
+    use crate::pipe::win_overlapped::{OverlappedLineReader, OwnedPipeHandle};
+    use relay_core::win32_pipe::{
+        connect_named_pipe_overlapped, create_pipe_security_descriptor, current_process_user_sid,
+        wide_null, write_all_overlapped, WinEvent,
     };
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -926,7 +473,7 @@ mod win_server {
     ) where
         F: Fn(PipeServerEvent) + Send + Sync + 'static,
     {
-        let Ok(user_sid) = win_security::current_process_user_sid() else {
+        let Ok(user_sid) = current_process_user_sid() else {
             return;
         };
         let scoped_name = match pipe_name_override {
@@ -936,13 +483,13 @@ mod win_server {
                 Err(_) => return,
             },
         };
-        let Ok(sd) = win_security::create_pipe_security_descriptor(&user_sid) else {
+        let Ok(sd) = create_pipe_security_descriptor(&user_sid) else {
             return;
         };
         let Ok(connect_event) = WinEvent::new_manual_reset() else {
             return;
         };
-        let name_w = win_security::wide_null(&scoped_name);
+        let name_w = wide_null(&scoped_name);
         let sa = sd.security_attributes();
         let mut next_id = 1u64;
         let mut is_first_instance = true;
@@ -1136,7 +683,7 @@ pub struct PipeClientHandle {
     out_tx: Option<Sender<String>>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
-    shutdown_event: Option<Arc<win_overlapped::WinEvent>>,
+    shutdown_event: Option<Arc<relay_core::win32_pipe::WinEvent>>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1159,7 +706,7 @@ impl PipeClientHandle {
 
         #[cfg(windows)]
         let (shutdown_event, worker_thread) = {
-            if let Ok(ev) = win_overlapped::WinEvent::new_manual_reset() {
+            if let Ok(ev) = relay_core::win32_pipe::WinEvent::new_manual_reset() {
                 let shutdown_ev = Arc::new(ev);
                 let stop_ev_bg = Arc::clone(&shutdown_ev);
                 let handle = std::thread::Builder::new()
@@ -1221,17 +768,16 @@ fn run_client_loop<F>(
     pipe_name_override: Option<String>,
     out_rx: mpsc::Receiver<String>,
     shutdown: Arc<AtomicBool>,
-    shutdown_event: Arc<win_overlapped::WinEvent>,
+    shutdown_event: Arc<relay_core::win32_pipe::WinEvent>,
     on_message: Arc<F>,
 ) where
     F: Fn(GuiToHostMessage) + Send + Sync + 'static,
 {
-    use crate::pipe::win_overlapped::{
-        open_client_pipe_overlapped, write_all_overlapped, OverlappedLineReader, WinEvent,
-    };
+    use crate::pipe::win_overlapped::{open_client_pipe_overlapped, OverlappedLineReader};
+    use relay_core::win32_pipe::{current_process_user_sid, write_all_overlapped, WinEvent};
     use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
 
-    let Ok(expected_sid) = win_security::current_process_user_sid() else {
+    let Ok(expected_sid) = current_process_user_sid() else {
         return;
     };
     let target_pipe = match pipe_name_override {
@@ -1523,9 +1069,10 @@ mod tests {
             PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         };
 
-        let sid = win_security::current_process_user_sid().expect("current user SID");
+        let sid = relay_core::win32_pipe::current_process_user_sid().expect("current user SID");
         assert!(is_valid_windows_sid(&sid));
-        let sd = win_security::create_pipe_security_descriptor(&sid).expect("create DACL");
+        let sd =
+            relay_core::win32_pipe::create_pipe_security_descriptor(&sid).expect("create DACL");
         let sa = sd.security_attributes();
 
         let unique_pipe = format!(
@@ -1533,7 +1080,7 @@ mod tests {
             std::process::id(),
             sid
         );
-        let name_w = win_security::wide_null(&unique_pipe);
+        let name_w = relay_core::win32_pipe::wide_null(&unique_pipe);
 
         let handle1 = unsafe {
             CreateNamedPipeW(
@@ -1599,7 +1146,7 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(1);
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let sid = win_security::current_process_user_sid().expect("current user SID");
+        let sid = relay_core::win32_pipe::current_process_user_sid().expect("current user SID");
         format!(
             r"\\.\pipe\ClipRelay_Reader_OverlappedTest_{}_{}_{}_{}",
             label,
