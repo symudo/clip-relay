@@ -1502,6 +1502,7 @@ function applyLocalLibrarySnapshot(snapshot: LocalLibraryStateSnapshot): void {
   listEl.classList.toggle('is-loading', snapshot.loading && snapshot.items.length > 0)
 
   const refreshBtn = $<HTMLButtonElement>('btn-lib-refresh')
+  refreshBtn.disabled = snapshot.loading
   refreshBtn.setAttribute('aria-busy', snapshot.loading ? 'true' : 'false')
   refreshBtn.classList.toggle('is-busy', snapshot.loading)
   refreshBtn.textContent = snapshot.loading ? '刷新中…' : '刷新'

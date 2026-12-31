@@ -322,6 +322,7 @@ export class LocalLibraryQueryController {
       hasLoadedOnce: true,
       connected: true,
       items: [],
+      stats: null,
       lastStatus: fallbackStatus,
       errorMessage: detail,
       technicalDetails: rawError ? ['连接状态：读取异常', `诊断详情：${rawError}`] : null

@@ -709,7 +709,7 @@ fn build_paginated_items_response(
 ) -> Value {
     let total_matched = items.len();
     let start = offset.unwrap_or(0).min(total_matched);
-    let max_count = limit.unwrap_or(usize::MAX);
+    let max_count = limit.map(|n| n.max(1)).unwrap_or(usize::MAX);
     let db_path_str = db_path.to_string_lossy();
 
     let envelope_skeleton = json!({

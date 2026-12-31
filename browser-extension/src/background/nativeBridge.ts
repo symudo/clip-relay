@@ -6,6 +6,7 @@ import type { RestoreMode } from '../shared/settings'
 
 export const NATIVE_HOST_NAME = 'io.cliprelay.reader'
 export const NATIVE_LIST_PAGE_LIMIT = 500
+export const NATIVE_MAX_LIST_PAGES = 200
 
 export interface NativeExportHeader {
   transferId: string
@@ -428,7 +429,7 @@ export class NativeReaderBridge {
       total_stored_bytes: 0
     }
 
-    while (true) {
+    for (let page = 0; page < NATIVE_MAX_LIST_PAGES; page++) {
       const res = await this.sendRequest(method, { ...baseParams, offset, limit: NATIVE_LIST_PAGE_LIMIT }, 15_000)
       if (res.dbPath) {
         dbPath = String(res.dbPath)
