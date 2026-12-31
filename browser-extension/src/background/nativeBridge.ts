@@ -1,6 +1,6 @@
 import { base64ToBytes, sha256Hex } from '../../../protocol/ts/archiveEnvelope'
 import { classifyNativeBridgeError } from '../shared/bridgeCopy'
-import { extApi } from '../shared/browserApi'
+import { getExtApi } from '../shared/browserApi'
 import type { NativeBridgeErrorCode, NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
 import type { RestoreMode } from '../shared/settings'
 
@@ -148,12 +148,13 @@ export class NativeReaderBridge {
     this.connectFn =
       deps?.connectNative ??
       ((hostName: string) => {
-        if (!extApi?.runtime?.connectNative) {
+        const runtime = getExtApi()?.runtime
+        if (!runtime?.connectNative) {
           throw new Error('Browser runtime does not support connectNative.')
         }
-        return extApi.runtime.connectNative(hostName)
+        return runtime.connectNative(hostName)
       })
-    this.getLastRuntimeError = deps?.getLastRuntimeError ?? (() => extApi?.runtime?.lastError?.message)
+    this.getLastRuntimeError = deps?.getLastRuntimeError ?? (() => getExtApi()?.runtime?.lastError?.message)
   }
 
   private ensurePort(): NativePortLike {
