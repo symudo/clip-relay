@@ -23,6 +23,14 @@ fn default_window_height() -> f32 {
     720.0
 }
 
+fn default_mini_window_width() -> f32 {
+    390.0
+}
+
+fn default_mini_window_height() -> f32 {
+    580.0
+}
+
 fn default_sidebar_width() -> f32 {
     216.0
 }
@@ -49,6 +57,16 @@ pub struct ReaderConfig {
     pub window_width: f32,
     #[serde(default = "default_window_height")]
     pub window_height: f32,
+    #[serde(default)]
+    pub always_on_top: bool,
+    #[serde(default)]
+    pub mini_mode: bool,
+    #[serde(default = "default_mini_window_width")]
+    pub mini_window_width: f32,
+    #[serde(default = "default_mini_window_height")]
+    pub mini_window_height: f32,
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default)]
@@ -70,6 +88,11 @@ impl Default for ReaderConfig {
             auto_refresh: true,
             window_width: default_window_width(),
             window_height: default_window_height(),
+            always_on_top: false,
+            mini_mode: false,
+            mini_window_width: default_mini_window_width(),
+            mini_window_height: default_mini_window_height(),
+            minimize_to_tray: true,
             sidebar_width: default_sidebar_width(),
             chrome_extension_ids: Vec::new(),
             chunk_size_mb: default_chunk_size_mb(),

@@ -11,7 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
-cpui = { version = "0.4.3", features = ["jpeg", "webp"] }
+cpui = { version = "0.5.0", features = ["jpeg", "webp"] }
+cpui-desktop = "0.5.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 relay-core = { path = "../relay-core" }
 relay-ui-common = { path = "../relay-ui-common" }

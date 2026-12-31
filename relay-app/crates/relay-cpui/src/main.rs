@@ -9,9 +9,11 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Shortcut,
     Style, Ui, Waker, Window,
 };
+use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
+use relay_core::ingest_pipe::IngestPipeServer;
 use relay_core::ipc::{
-    parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
-    QuitSignalGuard,
+    parse_cli_action, should_start_hidden, should_start_hidden_from, signal_graceful_quit_and_wait,
+    spawn_quit_listener, CliAction, QuitSignalGuard,
 };
 use relay_core::protocol::{
     format_bytes, format_tokens, is_image_path, sanitize_suggested_filename,
@@ -41,14 +43,16 @@ use relay_ui_common::tree::{
 };
 use relay_ui_common::{app_locale, format_short_time};
 use worker::{
-    persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
-    spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
-    spawn_save_item, spawn_save_settings, spawn_search_items, AppEvent, ItemDetail, PreviewLoaded,
-    SharedCore, SnapshotPayload,
+    handle_ingest_pipe_request, persist_pinned_async, persist_unchecked_async,
+    spawn_auto_capture_thread, spawn_clear_unpinned, spawn_copy_native, spawn_copy_part,
+    spawn_delete_item, spawn_export_ai, spawn_ingest_clipboard, spawn_ingest_paths,
+    spawn_load_item_detail, spawn_load_preview, spawn_save_item, spawn_save_settings,
+    spawn_search_items, AppEvent, ItemDetail, PreviewLoaded, SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+const TRAY_APP_ID: &str = "io.cliprelay.main";
+const SINGLE_INSTANCE_ID: &str = "io.cliprelay.main.instance";
 const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
 
 /// 6 项快捷筛选分类
@@ -179,6 +183,12 @@ struct ClipRelayApp {
     // Kept alive until ClipRelayApp drops on process exit so `--quit` callers wait until
     // SQLite WAL and the EXE file lock are cleanly released.
     _quit_guard: Option<QuitSignalGuard>,
+    single_instance: Option<SingleInstance>,
+    tray: Option<Tray>,
+    tray_init_attempted: bool,
+    tray_menu_dirty: bool,
+    pending_hide_to_tray: bool,
+    ingest_pipe: Option<IngestPipeServer>,
     watcher_started: bool,
     initial_preview_requested: bool,
 
@@ -291,6 +301,12 @@ impl ClipRelayApp {
             shared_waker: Arc::new(Mutex::new(None)),
             quit_requested: Arc::new(AtomicBool::new(false)),
             _quit_guard: None,
+            single_instance: None,
+            tray: None,
+            tray_init_attempted: false,
+            tray_menu_dirty: false,
+            pending_hide_to_tray: false,
+            ingest_pipe: None,
             watcher_started: false,
             initial_preview_requested: false,
             items,
@@ -364,6 +380,41 @@ impl ClipRelayApp {
         if reload_saved_ids {
             self.browser_chrome_ids_input = load_saved_chrome_extension_ids().join(", ");
         }
+    }
+
+    fn build_tray_menu(&self) -> TrayMenu {
+        TrayMenu::new()
+            .item(TrayItem::new("show", "显示主窗口"))
+            .item(TrayItem::new("toggle", "显示 / 隐藏窗口"))
+            .separator()
+            .item(
+                TrayItem::new("pin", "窗口始终置顶")
+                    .checked(self.settings.always_on_top),
+            )
+            .item(
+                TrayItem::new("auto_capture", "自动监听剪贴板")
+                    .checked(self.settings.auto_capture),
+            )
+            .separator()
+            .item(TrayItem::new("clear_unpinned", "清空未置顶记录…"))
+            .separator()
+            .item(TrayItem::new("quit", "退出 ClipRelay"))
+    }
+
+    fn sync_tray_menu(&mut self) {
+        if let Some(tray) = &self.tray {
+            tray.set_menu(&self.build_tray_menu());
+            self.tray_menu_dirty = false;
+        }
+    }
+
+    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.ingest_pipe.take();
+        self.tray.take();
+        self.single_instance.take();
+        self.flush_pending_delete_sync();
+        self.core.close_cleanly(self.current_persisted_settings());
+        app.quit();
     }
 
     fn push_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -1177,6 +1228,7 @@ impl ClipRelayApp {
                 if pin_btn.clicked() {
                     self.settings.always_on_top = !self.settings.always_on_top;
                     self.pending_always_on_top = Some(self.settings.always_on_top);
+                    self.tray_menu_dirty = true;
                     self.save_settings_async(false);
                 }
 
@@ -1269,7 +1321,14 @@ impl ClipRelayApp {
                                 .size(14)
                                 .text_color(sem.red_fg);
                         });
-                    ui.tooltip(&close_resp, "关闭（彻底退出）");
+                    ui.tooltip(
+                        &close_resp,
+                        if self.settings.minimize_to_tray && self.tray.is_some() {
+                            "最小化到系统托盘（托盘右键可彻底退出）"
+                        } else {
+                            "关闭（彻底退出）"
+                        },
+                    );
                     if close_resp.clicked() {
                         do_close = true;
                     }
@@ -1547,7 +1606,7 @@ impl ClipRelayApp {
                                             ui.column().w_fill().gap(3).children(|ui| {
                                                 ui.text(&item.title)
                                                     .font_semibold()
-                                                    .truncate()
+                                                    .truncate_middle()
                                                     .w_fill();
                                                 ui.text(sub_meta)
                                                     .text_sm()
@@ -1567,7 +1626,8 @@ impl ClipRelayApp {
                                                     .border(1, t.border)
                                                     .rounded_sm()
                                                     .hover(|s| {
-                                                        s.bg(t.muted).border(1, t.border_strong)
+                                                        s.bg(sem.btn_hover_bg)
+                                                            .border(1, sem.btn_hover_border)
                                                     })
                                                     .children_with_response(|ui| {
                                                         ui.icon(IconName::Zap)
@@ -1589,6 +1649,16 @@ impl ClipRelayApp {
                                                 } else {
                                                     t.border
                                                 };
+                                                let pin_hover_bg = if item.pinned {
+                                                    sem.amber_hover
+                                                } else {
+                                                    sem.btn_hover_bg
+                                                };
+                                                let pin_hover_border = if item.pinned {
+                                                    sem.amber_hover_border
+                                                } else {
+                                                    sem.btn_hover_border
+                                                };
                                                 let (_, pin_resp) = ui
                                                     .row()
                                                     .size(28, 28)
@@ -1596,7 +1666,10 @@ impl ClipRelayApp {
                                                     .bg(pin_bg)
                                                     .border(1, pin_border)
                                                     .rounded_sm()
-                                                    .hover(|s| s.bg(t.muted))
+                                                    .hover(|s| {
+                                                        s.bg(pin_hover_bg)
+                                                            .border(1, pin_hover_border)
+                                                    })
                                                     .children_with_response(|ui| {
                                                         ui.icon(IconName::Star)
                                                             .size(14)
@@ -1787,6 +1860,10 @@ impl ClipRelayApp {
                     });
                 if toggle_auto {
                     self.settings.auto_capture = !self.settings.auto_capture;
+                    self.core
+                        .auto_capture
+                        .store(self.settings.auto_capture, Ordering::SeqCst);
+                    self.tray_menu_dirty = true;
                     self.save_settings_async(false);
                 }
             });
@@ -2956,6 +3033,16 @@ impl ClipRelayApp {
                             save_regular = true;
                         }
 
+                        if ui
+                            .switch(
+                                &mut self.settings.minimize_to_tray,
+                                "点击关闭按钮 (×) 时最小化到系统托盘常驻（托盘右键可退出）",
+                            )
+                            .changed()
+                        {
+                            save_regular = true;
+                        }
+
                         // Expandable Advanced details (collapsed by default)
                         ui.column()
                             .w_fill()
@@ -3235,15 +3322,37 @@ impl ClipRelayApp {
 
 impl App for ClipRelayApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
-        // Handle external CLI `--quit` graceful shutdown OR normal window close.
+        // Handle external CLI `--quit` graceful shutdown OR normal window close (when not tray-resident).
         // Leave `_quit_guard` intact until process teardown releases the named event handle.
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
-            self.flush_pending_delete_sync();
-            self.core.close_cleanly(self.current_persisted_settings());
-            app.quit();
+            self.perform_clean_shutdown(app);
             return;
         }
         self.register_waker(app.waker());
+        if !self.tray_init_attempted {
+            self.tray_init_attempted = true;
+            if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
+                if let Ok(tray) = Tray::new(TRAY_APP_ID, &icon_bmp) {
+                    tray.wake_with(app.waker());
+                    tray.set_tooltip("ClipRelay — 全媒体高速中转站");
+                    tray.set_menu(&self.build_tray_menu());
+                    self.tray = Some(tray);
+                }
+            }
+        }
+        if let Some(inst) = &self.single_instance {
+            inst.wake_with(app.waker());
+            let activations: Vec<_> = inst.activations().collect();
+            for act in activations {
+                let start_hidden = should_start_hidden_from(
+                    std::iter::once("clip-relay".to_string())
+                        .chain(act.args().iter().map(|s| s.to_string_lossy().into_owned())),
+                );
+                if !start_hidden {
+                    app.focus_window_with_token(Window::MAIN, act.activation_token());
+                }
+            }
+        }
         if !self.watcher_started {
             self.watcher_started = true;
             spawn_auto_capture_thread(
@@ -3252,11 +3361,90 @@ impl App for ClipRelayApp {
                 self.waker.clone(),
             );
         }
+        if self.ingest_pipe.is_none() {
+            let core_bg = Arc::clone(&self.core);
+            let tx_bg = self.tx.clone();
+            let waker_bg = Arc::clone(&self.shared_waker);
+            self.ingest_pipe = Some(IngestPipeServer::start(move |req| {
+                handle_ingest_pipe_request(&core_bg, req, &tx_bg, &waker_bg)
+            }));
+        }
+
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            app.hide_window(Window::MAIN);
+        }
+
+        if let Some(tray) = &self.tray {
+            let events: Vec<TrayEvent> = tray.events().collect();
+            for event in events {
+                match event {
+                    TrayEvent::Clicked => {
+                        if app.is_window_visible(Window::MAIN)
+                            && !app.is_window_minimized(Window::MAIN)
+                        {
+                            app.hide_window(Window::MAIN);
+                        } else {
+                            app.focus_window(Window::MAIN);
+                        }
+                    }
+                    TrayEvent::Menu(id) => match id.as_str() {
+                        "show" => {
+                            app.focus_window(Window::MAIN);
+                        }
+                        "toggle" => {
+                            if app.is_window_visible(Window::MAIN)
+                                && !app.is_window_minimized(Window::MAIN)
+                            {
+                                app.hide_window(Window::MAIN);
+                            } else {
+                                app.focus_window(Window::MAIN);
+                            }
+                        }
+                        "pin" => {
+                            self.settings.always_on_top = !self.settings.always_on_top;
+                            self.pending_always_on_top = Some(self.settings.always_on_top);
+                            self.tray_menu_dirty = true;
+                            self.save_settings_async(false);
+                        }
+                        "auto_capture" => {
+                            self.settings.auto_capture = !self.settings.auto_capture;
+                            self.core
+                                .auto_capture
+                                .store(self.settings.auto_capture, Ordering::SeqCst);
+                            self.tray_menu_dirty = true;
+                            self.save_settings_async(false);
+                        }
+                        "clear_unpinned" => {
+                            self.open_confirm_clear_requested = true;
+                            app.focus_window(Window::MAIN);
+                        }
+                        "quit" => {
+                            self.quit_requested.store(true, Ordering::SeqCst);
+                            self.perform_clean_shutdown(app);
+                            return;
+                        }
+                        _ => {}
+                    },
+                }
+            }
+        }
+        if self.tray_menu_dirty {
+            self.sync_tray_menu();
+        }
+
         self.check_pending_delete_expiry();
         self.drain_events();
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        if !self.quit_requested.load(Ordering::SeqCst)
+            && self.settings.minimize_to_tray
+            && self.tray.is_some()
+        {
+            self.pending_hide_to_tray = true;
+            return false;
+        }
         // Only signal background workers here so the OS window hides/destroys immediately;
         // actual SQLite flush + WAL truncate runs right after in `update()` once no window is open.
         self.core.mark_shutting_down();
@@ -3508,6 +3696,13 @@ fn main() -> Result<(), cpui::Error> {
         }
     }
 
+    let single_instance = match SingleInstance::acquire(SINGLE_INSTANCE_ID) {
+        Ok(Acquired::Held(inst)) => Some(inst),
+        Ok(Acquired::Forwarded) => return Ok(()),
+        Err(_) => None,
+    };
+
+    let start_hidden = should_start_hidden();
     let db_path = default_db_path();
     let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
     let initial_settings = db.load_settings();
@@ -3527,6 +3722,9 @@ fn main() -> Result<(), cpui::Error> {
         .centered()
         .decorations(false)
         .always_on_top(initial_settings.always_on_top)
+        .popups_outside(true)
+        .pause_loading_when_unfocused(true)
+        .visible(!start_hidden)
         .themes(zinc_light_for(font_scale), zinc_dark_for(font_scale))
         .appearance(appearance)
         .locale(app_locale());
@@ -3536,6 +3734,7 @@ fn main() -> Result<(), cpui::Error> {
     }
 
     let mut app = ClipRelayApp::new(core, initial_settings);
+    app.single_instance = single_instance;
     let quit_flag = Arc::clone(&app.quit_requested);
     let quit_waker = Arc::clone(&app.shared_waker);
     app._quit_guard = spawn_quit_listener(move || {

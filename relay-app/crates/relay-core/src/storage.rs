@@ -189,6 +189,10 @@ fn default_font_scale_preset() -> String {
     "standard".to_string()
 }
 
+fn default_minimize_to_tray() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
@@ -196,6 +200,8 @@ pub struct RelaySettings {
     pub theme_mode: Option<String>,
     pub auto_capture: bool,
     pub always_on_top: bool,
+    #[serde(default = "default_minimize_to_tray")]
+    pub minimize_to_tray: bool,
     pub max_items: usize,
     pub max_total_mb: usize,
     pub max_archive_mb: usize,
@@ -222,6 +228,7 @@ impl Default for RelaySettings {
             theme_mode: None,
             auto_capture: false,
             always_on_top: false,
+            minimize_to_tray: default_minimize_to_tray(),
             max_items: DEFAULT_MAX_ITEMS,
             max_total_mb: DEFAULT_MAX_TOTAL_MB,
             max_archive_mb: DEFAULT_MAX_ARCHIVE_MB,
