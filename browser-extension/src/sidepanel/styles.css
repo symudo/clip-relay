@@ -1431,6 +1431,94 @@ html.theme-transitioning .status-bar {
   color: var(--muted);
 }
 
+.lib-empty-actions {
+  margin-top: 10px;
+  display: flex;
+  justify-content: center;
+}
+
+.lib-reset-filter-btn {
+  min-width: 88px;
+}
+
+#btn-lib-refresh.is-busy {
+  color: var(--muted);
+  cursor: progress;
+}
+
+#lib-item-list.is-loading {
+  opacity: 0.72;
+  transition: opacity 0.14s ease;
+}
+
+.lib-loading-placeholder {
+  display: flex;
+  flex-direction: column;
+}
+
+.lib-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lib-skeleton-row:last-child {
+  border-bottom: none;
+}
+
+.lib-skeleton-tile {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  flex: none;
+  background: var(--fill);
+  animation: lib-shimmer 1.3s ease-in-out infinite;
+}
+
+.lib-skeleton-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.lib-skeleton-line {
+  height: 10px;
+  border-radius: 5px;
+  background: var(--fill);
+  animation: lib-shimmer 1.3s ease-in-out infinite;
+}
+
+.lib-skeleton-line-title {
+  width: 66%;
+}
+
+.lib-skeleton-line-meta {
+  width: 42%;
+  height: 8px;
+}
+
+@keyframes lib-shimmer {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lib-skeleton-tile,
+  .lib-skeleton-line {
+    animation: none;
+    opacity: 0.75;
+  }
+}
+
 .lib-item-row {
   display: flex;
   align-items: center;

@@ -341,7 +341,7 @@
             <div class="section-block">
               <div class="group-header">
                 <span class="group-label">本地资料库</span>
-                <button id="btn-lib-refresh" class="link" type="button">刷新</button>
+                <button id="btn-lib-refresh" class="link" type="button" aria-busy="false">刷新</button>
               </div>
               <div class="card card-padded stack-col">
                 <div class="row between center gap-sm">
@@ -392,10 +392,10 @@
 
             <div class="section-block">
               <div class="group-header">
-                <span id="lib-count-label" class="group-label">本地库记录 · 0 条</span>
+                <span id="lib-count-label" class="group-label">本地库记录</span>
                 <span id="lib-db-meta" class="muted tabular">本地只读</span>
               </div>
-              <div id="lib-item-list" class="card file-list"></div>
+              <div id="lib-item-list" class="card file-list" aria-busy="false"></div>
             </div>
           </section>
 
