@@ -31,11 +31,62 @@ import {
   type SidepanelEvent
 } from '../shared/messages'
 import { type ExtensionSettings, loadSettings, type RestoreMode, saveSettings } from '../shared/settings'
-import { ArchiveReassemblyStore } from './archiveReassemblyStore'
+import { ArchiveReassemblyStore, IndexedDbReassemblyBackend, MemoryReassemblyBackend } from './archiveReassemblyStore'
 import { type NativeExportHeader, NativeReaderBridge } from './nativeBridge'
 import { ActiveTabStatusCoordinator, classifyActiveTab, describeRestrictedPage, type TabLike } from './tabStatus'
 
-const archiveStore = new ArchiveReassemblyStore()
+export interface RuntimeSenderLike {
+  id?: string
+  url?: string
+  origin?: string
+  tab?: { id?: number; url?: string } | null
+}
+
+export interface RuntimeIdentityLike {
+  id?: string
+  getURL?: (path: string) => string
+}
+
+const CONTENT_SCRIPT_ALLOWED_BG_TYPES = new Set<BgRequest['type']>(['bg:getSettings', 'bg:pushArchivePart'])
+
+function getExtensionApi(): any {
+  return extApi ?? (globalThis as any).browser ?? (globalThis as any).chrome
+}
+
+function getRuntimeIdentity(): RuntimeIdentityLike | undefined {
+  return getExtensionApi()?.runtime
+}
+
+export function isSameExtensionSender(
+  sender: RuntimeSenderLike | undefined | null,
+  runtime: RuntimeIdentityLike | undefined = getRuntimeIdentity()
+): boolean {
+  const runtimeId = runtime?.id
+  return typeof runtimeId === 'string' && runtimeId.length > 0 && sender?.id === runtimeId
+}
+
+export function isPrivilegedExtensionSender(
+  sender: RuntimeSenderLike | undefined | null,
+  runtime: RuntimeIdentityLike | undefined = getRuntimeIdentity()
+): boolean {
+  if (!isSameExtensionSender(sender, runtime)) return false
+  if (sender?.tab) return false
+  const extensionBaseUrl = typeof runtime?.getURL === 'function' ? runtime.getURL('') : ''
+  if (typeof extensionBaseUrl !== 'string' || extensionBaseUrl.length === 0) return false
+  const normalizedBaseUrl = extensionBaseUrl.endsWith('/') ? extensionBaseUrl : `${extensionBaseUrl}/`
+  return typeof sender?.url === 'string' && sender.url.startsWith(normalizedBaseUrl)
+}
+
+export function isContentScriptSender(
+  sender: RuntimeSenderLike | undefined | null,
+  runtime: RuntimeIdentityLike | undefined = getRuntimeIdentity()
+): boolean {
+  return isSameExtensionSender(sender, runtime) && Boolean(sender?.tab)
+}
+
+const archiveStore = new ArchiveReassemblyStore(
+  typeof indexedDB !== 'undefined' ? new IndexedDbReassemblyBackend() : new MemoryReassemblyBackend()
+)
 
 interface CompletedArchiveBuffer {
   bytes: Uint8Array
@@ -78,12 +129,13 @@ function attachZipPayloadToResponse(
 
 function broadcastSidepanelEvent(event: SidepanelEvent): void {
   try {
+    const api = getExtensionApi()
     if (isFirefoxRuntime()) {
-      Promise.resolve(extApi.runtime?.sendMessage?.(event)).catch(() => {})
+      Promise.resolve(api?.runtime?.sendMessage?.(event)).catch(() => {})
       return
     }
-    extApi.runtime?.sendMessage?.(event, () => {
-      void extApi?.runtime?.lastError
+    api?.runtime?.sendMessage?.(event, () => {
+      void api?.runtime?.lastError
     })
   } catch {}
 }
@@ -200,12 +252,13 @@ async function ensureContentScriptOnTab(tabId: number, tabUrl?: string): Promise
     throw new Error(restricted)
   }
 
-  if (!extApi.scripting?.executeScript) {
+  const scriptingApi = getExtensionApi()?.scripting
+  if (!scriptingApi?.executeScript) {
     throw new Error('当前浏览器环境不支持动态注入脚本，请刷新目标 AI 网页后重试')
   }
 
   try {
-    await extApi.scripting.executeScript({
+    await scriptingApi.executeScript({
       target: { tabId },
       files: ['content.js']
     })
@@ -328,7 +381,21 @@ async function resolveQuickInjectTargetTab(
   throw new Error('未找到当前活动标签页，请先点击选中 AI 对话标签页')
 }
 
-async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
+export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike): Promise<any> {
+  if (!isSameExtensionSender(sender)) {
+    return { ok: false, error: 'Unauthorized sender' }
+  }
+
+  const privileged = isPrivilegedExtensionSender(sender)
+  if (!privileged) {
+    if (!isContentScriptSender(sender)) {
+      return { ok: false, error: 'Unauthorized sender' }
+    }
+    if (!CONTENT_SCRIPT_ALLOWED_BG_TYPES.has(msg.type)) {
+      return { ok: false, error: 'Privileged extension origin required' }
+    }
+  }
+
   switch (msg.type) {
     case 'bg:injectFiles': {
       try {
@@ -395,13 +462,18 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
     }
 
     case 'bg:pushArchivePart': {
-      const senderTabId = typeof sender?.tab?.id === 'number' ? sender.tab.id : undefined
+      const senderTabId = typeof sender?.tab?.id === 'number' && sender.tab.id >= 0 ? sender.tab.id : undefined
+      if (!privileged && senderTabId === undefined) {
+        return { ok: false, error: 'Missing sender tab' }
+      }
+      const effectiveIntent = privileged ? msg.intent : 'quick_inject'
+      const effectiveTabId = privileged ? (msg.tabId ?? senderTabId) : senderTabId
       try {
         const result = await archiveStore.pushText(msg.rawText, {
-          intent: msg.intent,
+          intent: effectiveIntent,
           restoreMode: msg.restoreMode,
           customName: msg.customName,
-          tabId: msg.tabId ?? senderTabId
+          tabId: effectiveTabId
         })
 
         if (!result.complete || !result.zipBytes) {
@@ -419,7 +491,7 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
         const nextPending = await archiveStore.getPending()
         broadcastPendingArchive(nextPending)
 
-        if (result.summary.intent === 'quick_inject') {
+        if (!privileged || result.summary.intent === 'quick_inject') {
           try {
             const settings = await loadSettings()
             const mode = result.summary.restoreMode ?? settings.restoreMode
@@ -434,7 +506,12 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
               { maxAttachmentBytes }
             )
             const totalBytes = restored.attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
-            const target = await resolveQuickInjectTargetTab(msg.tabId ?? senderTabId, result.summary.tabId)
+            const target = privileged
+              ? await resolveQuickInjectTargetTab(effectiveTabId, result.summary.tabId)
+              : {
+                  id: senderTabId as number,
+                  url: (await getTabById(senderTabId as number))?.url ?? sender?.tab?.url
+                }
             const delivered = await deliverAttachmentsToTab(
               target.id,
               restored.attachments,
@@ -458,7 +535,7 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
               intent: 'quick_inject',
               progress: result.summary,
               pending: nextPending,
-              ...(injectResult.ok ? {} : attachZipPayloadToResponse(result.zipBytes, 'qi')),
+              ...(privileged && !injectResult.ok ? attachZipPayloadToResponse(result.zipBytes, 'qi') : {}),
               injectResult
             }
             return quickRes
@@ -473,7 +550,7 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
               intent: 'quick_inject',
               progress: result.summary,
               pending: nextPending,
-              ...attachZipPayloadToResponse(result.zipBytes, 'qi'),
+              ...(privileged ? attachZipPayloadToResponse(result.zipBytes, 'qi') : {}),
               injectResult
             }
             return quickErrRes
@@ -566,13 +643,15 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
     }
 
     case 'bg:nativeStatus': {
-      const extensionId = typeof extApi?.runtime?.id === 'string' ? extApi.runtime.id : ''
+      const runtimeId = getRuntimeIdentity()?.id
+      const extensionId = typeof runtimeId === 'string' ? runtimeId : ''
       const status = await nativeBridge.getStatus(extensionId)
       return { ok: true, status }
     }
 
     case 'bg:getExtensionId': {
-      const extensionId = typeof extApi?.runtime?.id === 'string' ? extApi.runtime.id : ''
+      const runtimeId = getRuntimeIdentity()?.id
+      const extensionId = typeof runtimeId === 'string' ? runtimeId : ''
       return { ok: true, extensionId }
     }
 
@@ -691,17 +770,17 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
 }
 
 // Chromium Side Panel auto-open on action click
-if (extApi.sidePanel?.setPanelBehavior) {
+if (extApi?.sidePanel?.setPanelBehavior) {
   try {
     extApi.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {})
   } catch {}
 }
 
 // Firefox Sidebar toggle on toolbar click
-if (isFirefoxRuntime() && extApi.action?.onClicked) {
+if (isFirefoxRuntime() && extApi?.action?.onClicked) {
   extApi.action.onClicked.addListener(() => {
     try {
-      extApi.sidebarAction?.toggle?.()
+      extApi?.sidebarAction?.toggle?.()
     } catch {}
   })
 }
@@ -732,9 +811,9 @@ function createContextMenus(): void {
   }
 }
 
-extApi.runtime?.onInstalled?.addListener(() => {
+extApi?.runtime?.onInstalled?.addListener(() => {
   try {
-    const removeAll = extApi.contextMenus?.removeAll
+    const removeAll = extApi?.contextMenus?.removeAll
     if (!removeAll) {
       createContextMenus()
       return
@@ -761,7 +840,7 @@ function flashActionErrorBadge(tabId: number, err: unknown): void {
   } catch {}
 }
 
-extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
+extApi?.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
   const tabId = tab?.id
   if (typeof tabId !== 'number') return
   try {
@@ -779,7 +858,7 @@ extApi.contextMenus?.onClicked?.addListener(async (info: any, tab: any) => {
 })
 
 // Keyboard shortcuts
-extApi.commands?.onCommand?.addListener(async (command: string) => {
+extApi?.commands?.onCommand?.addListener(async (command: string) => {
   const tab = await queryActiveTab()
   const tabId = tab?.id
   if (typeof tabId !== 'number') return
@@ -806,7 +885,7 @@ const activeTabStatusCoordinator = new ActiveTabStatusCoordinator(({ status, win
 async function queryActiveTabForWindow(windowId?: number): Promise<TabLike | null> {
   if (typeof windowId === 'number' && windowId >= 0) {
     try {
-      const tabs = await extApi.tabs?.query?.({ active: true, windowId })
+      const tabs = await getExtensionApi()?.tabs?.query?.({ active: true, windowId })
       return tabs?.[0] ?? null
     } catch {
       return null
@@ -816,7 +895,7 @@ async function queryActiveTabForWindow(windowId?: number): Promise<TabLike | nul
 }
 
 // Live active tab readiness updates pushed passively to the sidepanel
-extApi.tabs?.onActivated?.addListener((activeInfo: { tabId?: number; windowId?: number }) => {
+extApi?.tabs?.onActivated?.addListener((activeInfo: { tabId?: number; windowId?: number }) => {
   void activeTabStatusCoordinator.publishAsync(activeInfo?.windowId, async () =>
     typeof activeInfo?.tabId === 'number'
       ? ((await getTabById(activeInfo.tabId)) ?? (await queryActiveTabForWindow(activeInfo.windowId)))
@@ -824,7 +903,7 @@ extApi.tabs?.onActivated?.addListener((activeInfo: { tabId?: number; windowId?: 
   )
 })
 
-extApi.tabs?.onUpdated?.addListener(
+extApi?.tabs?.onUpdated?.addListener(
   (tabId: number, changeInfo: { url?: string; status?: string }, tab?: TabLike & { active?: boolean }) => {
     if (!tab?.active) return
     if (changeInfo?.url === undefined && changeInfo?.status !== 'loading' && changeInfo?.status !== 'complete') {
@@ -843,17 +922,17 @@ extApi.tabs?.onUpdated?.addListener(
   }
 )
 
-extApi.windows?.onFocusChanged?.addListener((windowId: number) => {
-  const noneId = typeof extApi.windows?.WINDOW_ID_NONE === 'number' ? extApi.windows.WINDOW_ID_NONE : -1
+extApi?.windows?.onFocusChanged?.addListener((windowId: number) => {
+  const noneId = typeof extApi?.windows?.WINDOW_ID_NONE === 'number' ? extApi.windows.WINDOW_ID_NONE : -1
   if (windowId === noneId) return
   void activeTabStatusCoordinator.publishAsync(windowId, () => queryActiveTabForWindow(windowId))
 })
 
-extApi.windows?.onRemoved?.addListener((windowId: number) => {
+extApi?.windows?.onRemoved?.addListener((windowId: number) => {
   activeTabStatusCoordinator.clearWindow(windowId)
 })
 
-extApi.runtime?.onMessage?.addListener((msg: BgRequest, sender: any, sendResponse: (res: any) => void) => {
+extApi?.runtime?.onMessage?.addListener((msg: BgRequest, sender: any, sendResponse: (res: any) => void) => {
   if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('bg:')) return false
   const promise = handleBgRequest(msg, sender)
   if (isFirefoxRuntime()) {
