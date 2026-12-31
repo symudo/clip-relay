@@ -48,10 +48,11 @@ use relay_ui_common::{
 };
 use worker::{
     handle_ingest_pipe_request, persist_pinned_async, persist_unchecked_async,
-    spawn_auto_capture_thread, spawn_clear_unpinned, spawn_copy_native, spawn_copy_part,
-    spawn_delete_item, spawn_export_ai, spawn_ingest_clipboard, spawn_ingest_paths,
-    spawn_load_item_detail, spawn_load_preview, spawn_save_item, spawn_save_settings,
-    spawn_search_items, spawn_set_item_redacted, AppEvent, ItemDetail, PreviewLoaded, SharedCore,
+    spawn_auto_capture_thread, spawn_batch_set_items_redacted, spawn_clear_unpinned,
+    spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
+    spawn_save_item, spawn_save_settings, spawn_search_items, spawn_set_item_redacted,
+    spawn_set_plain_text_override, AppEvent, ItemDetail, PreviewLoaded, SharedCore,
     SnapshotPayload,
 };
 
@@ -672,6 +673,83 @@ impl ClipRelayApp {
                         is_error: false,
                     });
                 }
+                AppEvent::ItemPlainTextOverrideUpdated {
+                    item_id,
+                    detail,
+                    enabled,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.tree_version = self.tree_version.wrapping_add(1);
+                    if self.selected_id.as_deref() == Some(item_id.as_str()) {
+                        let preview_path = self
+                            .active_preview
+                            .as_ref()
+                            .filter(|p| p.item_id == item_id)
+                            .map(|p| p.entry_path.clone());
+                        if let Some(path) = preview_path {
+                            self.request_preview(item_id.clone(), path);
+                        } else {
+                            self.request_default_preview_for_selected();
+                        }
+                    }
+                    let msg = if enabled {
+                        "已临时放行原样导出（仅本次会话生效，重启后恢复默认拦截，不修改数据库）"
+                            .to_string()
+                    } else {
+                        "已恢复敏感密钥默认拦截".to_string()
+                    };
+                    self.status_text = msg.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
+                AppEvent::BatchRedactionUpdated {
+                    updated,
+                    redacted_count,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    let updated_count = updated.len();
+                    let mut selected_affected = false;
+                    for (item_id, detail) in updated {
+                        if self.items.iter().any(|it| it.id == item_id) {
+                            self.detail_cache.insert(item_id.clone(), detail);
+                        }
+                        if self.selected_id.as_deref() == Some(item_id.as_str()) {
+                            selected_affected = true;
+                        }
+                    }
+                    self.tree_version = self.tree_version.wrapping_add(1);
+                    if selected_affected {
+                        if let Some(sel_id) = self.selected_id.clone() {
+                            let preview_path = self
+                                .active_preview
+                                .as_ref()
+                                .filter(|p| p.item_id == sel_id)
+                                .map(|p| p.entry_path.clone());
+                            if let Some(path) = preview_path {
+                                self.request_preview(sel_id, path);
+                            } else {
+                                self.request_default_preview_for_selected();
+                            }
+                        }
+                    }
+                    let msg = if redacted_count > 0 {
+                        format!(
+                            "已批量为 {updated_count} 条纯文本开启出站脱敏（共 {redacted_count} 处密钥将在导出/复制/另存为时自动替换为 [REDACTED:RULE]，原文件不受影响）"
+                        )
+                    } else {
+                        format!("已批量为 {updated_count} 条纯文本开启出站脱敏（原文件不受影响）")
+                    };
+                    self.status_text = msg.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
                 AppEvent::Preview(preview) => {
                     if preview.seq == self.preview_seq
                         && self.selected_id.as_deref() == Some(preview.item_id.as_str())
@@ -755,6 +833,9 @@ impl ClipRelayApp {
         self.unchecked_mutation_seq.clear();
         self.items_version = self.items_version.wrapping_add(1);
         self.tree_version = self.tree_version.wrapping_add(1);
+
+        let all_db_ids: HashSet<String> = self.items.iter().map(|i| i.id.clone()).collect();
+        self.core.retain_redacted_items(&all_db_ids);
 
         let valid_ids: HashSet<&str> = self
             .items
@@ -2008,6 +2089,13 @@ impl ClipRelayApp {
         }
     }
 
+    fn is_plain_text_blocked(&self, item: &RelayItemSummary) -> bool {
+        item.kind == ItemKind::Text
+            && item.plain_text_secret_excluded
+            && !self.core.is_item_redacted(&item.id)
+            && !self.core.is_plain_text_overridden(&item.id)
+    }
+
     fn render_inspector(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
@@ -2023,18 +2111,81 @@ impl ClipRelayApp {
                     .filter(|it| self.checked_ids.contains(&it.id))
                     .cloned()
                     .collect();
+                let blocked_ids: Vec<String> = targets
+                    .iter()
+                    .filter(|it| self.is_plain_text_blocked(it))
+                    .map(|it| it.id.clone())
+                    .collect();
+                let mut trigger_batch_redact = false;
                 ui.column().fill().px(20).py(16).gap(12).children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.badge("组合打包");
                         ui.heading(format!("多条混合封装模式（已选 {} 项）", targets.len()));
+                        if !blocked_ids.is_empty() {
+                            ui.row()
+                                .px(8)
+                                .py(3)
+                                .gap(4)
+                                .items_center()
+                                .rounded_md()
+                                .bg(sem.red_bg)
+                                .border(1, sem.red_border)
+                                .children(|ui| {
+                                    ui.icon(IconName::Shield)
+                                        .size(12)
+                                        .text_color(sem.red_fg);
+                                    ui.text(format!("{} 项含密钥已拦截", blocked_ids.len()))
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(sem.red_fg);
+                                });
+                        }
                     });
                     ui.text("目录归档保留原始相对层级，截图/单文件自动归入 attachments/，文本笔记归入 notes/，点击顶部「合并送入 AI」一次导出。")
                         .text_sm()
                         .muted();
+                    if !blocked_ids.is_empty() {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(sem.red_bg)
+                            .border(1, sem.red_border)
+                            .rounded_lg()
+                            .children(|ui| {
+                                ui.icon(IconName::Shield)
+                                    .size(14)
+                                    .text_color(sem.red_fg);
+                                ui.text(format!(
+                                    "已勾选 {} 条含敏感密钥的纯文本（已默认拦截），合并导出前请先一键批量脱敏；如需原样放行请在单条视图单独确认",
+                                    blocked_ids.len()
+                                ))
+                                .text_sm()
+                                .font_medium()
+                                .text_color(sem.red_fg)
+                                .truncate()
+                                .w_fill();
+                                if ui
+                                    .button(format!("一键批量脱敏 ({})", blocked_ids.len()))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    trigger_batch_redact = true;
+                                }
+                            });
+                    }
                     ui.separator();
                     ui.scroll().fill().children(|ui| {
                         ui.column().w_fill().gap(8).children(|ui| {
                             for it in &targets {
+                                let is_blocked = self.is_plain_text_blocked(it);
+                                let is_redacted =
+                                    it.kind == ItemKind::Text && self.core.is_item_redacted(&it.id);
+                                let is_overridden = it.kind == ItemKind::Text
+                                    && self.core.is_plain_text_overridden(&it.id);
                                 ui.row()
                                     .w_fill()
                                     .px(12)
@@ -2042,10 +2193,65 @@ impl ClipRelayApp {
                                     .gap(8)
                                     .items_center()
                                     .bg(sem.card_bg)
-                                    .border(1, t.border)
+                                    .border(1, if is_blocked { sem.red_border } else { t.border })
                                     .rounded_md()
                                     .children(|ui| {
                                         ui.badge(kind_label(it.kind));
+                                        if is_blocked {
+                                            ui.row()
+                                                .px(6)
+                                                .py(2)
+                                                .gap(4)
+                                                .items_center()
+                                                .rounded_sm()
+                                                .bg(sem.red_bg)
+                                                .border(1, sem.red_border)
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Shield)
+                                                        .size(11)
+                                                        .text_color(sem.red_fg);
+                                                    ui.text("含密钥 · 已拦截")
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(sem.red_fg);
+                                                });
+                                        } else if is_redacted {
+                                            ui.row()
+                                                .px(6)
+                                                .py(2)
+                                                .gap(4)
+                                                .items_center()
+                                                .rounded_sm()
+                                                .bg(sem.emerald_bg)
+                                                .border(1, sem.emerald_border)
+                                                .children(|ui| {
+                                                    ui.icon(IconName::ShieldCheck)
+                                                        .size(11)
+                                                        .text_color(sem.emerald_fg);
+                                                    ui.text("已脱敏")
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(sem.emerald_fg);
+                                                });
+                                        } else if is_overridden {
+                                            ui.row()
+                                                .px(6)
+                                                .py(2)
+                                                .gap(4)
+                                                .items_center()
+                                                .rounded_sm()
+                                                .bg(sem.amber_bg)
+                                                .border(1, sem.amber_border)
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Unlock)
+                                                        .size(11)
+                                                        .text_color(sem.amber_fg);
+                                                    ui.text("已放行原样")
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(sem.amber_fg);
+                                                });
+                                        }
                                         ui.text(&it.title).font_medium().truncate().w_fill();
                                         ui.text(format!(
                                             "{} 文件 · {}",
@@ -2060,6 +2266,15 @@ impl ClipRelayApp {
                         });
                     });
                 });
+                if trigger_batch_redact && !blocked_ids.is_empty() {
+                    self.busy_count += 1;
+                    spawn_batch_set_items_redacted(
+                        Arc::clone(&self.core),
+                        blocked_ids,
+                        self.tx.clone(),
+                        self.waker.clone(),
+                    );
+                }
                 return;
             }
 
@@ -2187,6 +2402,7 @@ impl ClipRelayApp {
                     ItemKind::Image | ItemKind::Text => {
                         if item.kind == ItemKind::Text {
                             let is_redacted = self.core.is_item_redacted(&item.id);
+                            let is_overridden = self.core.is_plain_text_overridden(&item.id);
                             let text_secret_info = self.detail_cache.get(&item.id).and_then(|d| {
                                 let count: usize = d.manifest.iter().map(|m| m.secret_match_count).sum();
                                 if count > 0 {
@@ -2217,7 +2433,7 @@ impl ClipRelayApp {
                                     .border(1, sem.emerald_border)
                                     .rounded_lg()
                                     .children(|ui| {
-                                        ui.icon(IconName::Shield)
+                                        ui.icon(IconName::ShieldCheck)
                                             .size(14)
                                             .text_color(sem.emerald_fg);
                                         ui.text("已开启出站脱敏：预览、复制、送入 AI 与另存为均会自动替换为 [REDACTED:RULE]")
@@ -2240,11 +2456,71 @@ impl ClipRelayApp {
                                         self.waker.clone(),
                                     );
                                 }
-                            } else if let Some((secret_count, rules)) = text_secret_info {
+                            } else if is_overridden {
                                 let t = ui.theme();
                                 let sem = SemanticPalette::for_theme(&t);
-                                let rules_label = rules.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
                                 let mut trigger_redact = false;
+                                let mut restore_block = false;
+                                ui.row()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(8)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(sem.amber_bg)
+                                    .border(1, sem.amber_border)
+                                    .rounded_lg()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Unlock)
+                                            .size(14)
+                                            .text_color(sem.amber_fg);
+                                        ui.text("已临时放行原样导出（仅本次会话生效，重启后自动恢复默认拦截）")
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(sem.amber_fg)
+                                            .truncate()
+                                            .w_fill();
+                                        if ui.button("一键脱敏").outline().small().clicked() {
+                                            trigger_redact = true;
+                                        }
+                                        if ui.button("恢复拦截").outline().small().clicked() {
+                                            restore_block = true;
+                                        }
+                                    });
+                                if trigger_redact {
+                                    self.busy_count += 1;
+                                    spawn_set_item_redacted(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        true,
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                } else if restore_block {
+                                    self.busy_count += 1;
+                                    spawn_set_plain_text_override(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        false,
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                }
+                            } else if text_secret_info.is_some() || item.plain_text_secret_excluded {
+                                let t = ui.theme();
+                                let sem = SemanticPalette::for_theme(&t);
+                                let banner_text = if let Some((secret_count, rules)) = text_secret_info {
+                                    let rules_label =
+                                        rules.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                                    format!(
+                                        "检测到 {secret_count} 处敏感密钥（{rules_label}），发送前建议一键脱敏；如为误报可临时放行"
+                                    )
+                                } else {
+                                    "检测到敏感密钥并已默认拦截，发送前建议一键脱敏；如为误报可临时放行"
+                                        .to_string()
+                                };
+                                let mut trigger_redact = false;
+                                let mut trigger_override = false;
                                 ui.row()
                                     .w_fill()
                                     .px(12)
@@ -2258,21 +2534,43 @@ impl ClipRelayApp {
                                         ui.icon(IconName::Shield)
                                             .size(14)
                                             .text_color(sem.red_fg);
-                                        ui.text(format!(
-                                            "检测到 {secret_count} 处敏感密钥（{rules_label}），发送前建议一键脱敏"
-                                        ))
-                                        .text_sm()
-                                        .font_medium()
-                                        .text_color(sem.red_fg)
-                                        .truncate()
-                                        .w_fill();
+                                        ui.text(banner_text)
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(sem.red_fg)
+                                            .truncate()
+                                            .w_fill();
                                         if ui.button("一键脱敏").outline().small().clicked() {
                                             trigger_redact = true;
+                                        }
+                                        if item.plain_text_secret_excluded {
+                                            let allow_btn = ui
+                                                .button("允许原样导出")
+                                                .ghost()
+                                                .small()
+                                                .response();
+                                            ui.tooltip_with(
+                                                &allow_btn,
+                                                "误报放行：仅本次会话允许原样导出/复制/另存为，不修改本地数据库",
+                                            )
+                                            .align(Align::End);
+                                            if allow_btn.clicked() {
+                                                trigger_override = true;
+                                            }
                                         }
                                     });
                                 if trigger_redact {
                                     self.busy_count += 1;
                                     spawn_set_item_redacted(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        true,
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                } else if trigger_override {
+                                    self.busy_count += 1;
+                                    spawn_set_plain_text_override(
                                         Arc::clone(&self.core),
                                         item.id.clone(),
                                         true,
@@ -4936,5 +5234,124 @@ mod tests {
             d_cpui, d_reader,
             "relay-cpui and relay-reader must pin the same cpui-desktop version"
         );
+    }
+
+    #[test]
+    fn renders_plain_text_override_banner_and_combo_batch_redaction_offscreen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_override_combo_ui.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+
+        let aws_key_1 = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let aws_key_2 = ["AKIA", "1A2B3C4D5E6F7G8H"].concat();
+        let secret_1 = match relay_core::ingest::ingest_text(
+            &mut db,
+            &mut ra,
+            format!("export AWS_ACCESS_KEY_ID={aws_key_1}\n# sample doc token\n"),
+            &settings,
+        )
+        .expect("ingest secret 1")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let secret_2 = match relay_core::ingest::ingest_text(
+            &mut db,
+            &mut ra,
+            format!("BACKUP_KEY={aws_key_2}\n"),
+            &settings,
+        )
+        .expect("ingest secret 2")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let clean = match relay_core::ingest::ingest_text(
+            &mut db,
+            &mut ra,
+            "Regular architecture notes\n".to_string(),
+            &settings,
+        )
+        .expect("ingest clean")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+        app.selected_id = Some(secret_1.id.clone());
+        app.detail_cache.insert(
+            secret_1.id.clone(),
+            ItemDetail {
+                manifest: secret_1.manifest.clone(),
+                unchecked_paths: secret_1.unchecked_paths.clone(),
+            },
+        );
+        app.active_preview = Some(PreviewLoaded {
+            seq: app.preview_seq,
+            item_id: secret_1.id.clone(),
+            entry_path: "text".to_string(),
+            is_image: false,
+            text: format!("export AWS_ACCESS_KEY_ID={aws_key_1}\n# sample doc token\n"),
+            line_count: 2,
+            bitmap: None,
+            image_dims: None,
+            lang: "txt".to_string(),
+            truncated: false,
+        });
+
+        let dump = std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some();
+        let save_png = |target: &Offscreen, name: &str| {
+            let snap = target.snapshot();
+            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
+            for &px in &snap.pixels {
+                let r = ((px >> 16) & 0xff) as u8;
+                let g = ((px >> 8) & 0xff) as u8;
+                let b = (px & 0xff) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            image::save_buffer(
+                format!("/tmp/{name}"),
+                &rgba,
+                snap.width,
+                snap.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("save screenshot png");
+        };
+
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+
+        // 1. Single plain-text blocked state (shows 一键脱敏 + 允许原样导出)
+        ctx.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_single_blocked_light.png");
+        }
+
+        // 2. Single plain-text active override state (shows amber banner + 一键脱敏 + 恢复拦截)
+        core.set_plain_text_overridden(&secret_1.id, true);
+        ctx.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_single_overridden_light.png");
+        }
+
+        // 3. Combo view with 2 blocked plain-text items + 1 clean note
+        core.set_plain_text_overridden(&secret_1.id, false);
+        app.checked_ids.insert(secret_1.id.clone());
+        app.checked_ids.insert(secret_2.id.clone());
+        app.checked_ids.insert(clean.id.clone());
+        ctx.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_combo_blocked_light.png");
+        }
+        let mut ctx_dark = Context::new(zinc_dark());
+        ctx_dark.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_combo_blocked_dark.png");
+        }
     }
 }

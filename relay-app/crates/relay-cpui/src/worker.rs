@@ -52,6 +52,9 @@ pub struct SharedCore {
     pub shutting_down: AtomicBool,
     /// Export-time opt-in redaction flags by item ID (zero blob memory overhead).
     pub redacted_items: Mutex<HashSet<String>>,
+    /// Session-only plain-text false-positive override flags by item ID (NEVER persisted to relay.db).
+    /// Mutually exclusive with `redacted_items`.
+    pub plain_text_override_items: Mutex<HashSet<String>>,
     /// Per-item redaction auto-recheck tracking separating immutable `db_protected` paths
     /// from the current session's `active_rechecked` UI overlay.
     pub auto_rechecked_by_redaction: Mutex<HashMap<String, RedactionAutoRecheckState>>,
@@ -75,6 +78,7 @@ impl SharedCore {
             settings_save_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             redacted_items: Mutex::new(HashSet::new()),
+            plain_text_override_items: Mutex::new(HashSet::new()),
             auto_rechecked_by_redaction: Mutex::new(HashMap::new()),
             unchecked_write_seq: Mutex::new(HashMap::new()),
         })
@@ -96,11 +100,45 @@ impl SharedCore {
                 set.remove(item_id);
             }
         }
+        if enabled {
+            if let Ok(mut overrides) = self.plain_text_override_items.lock() {
+                overrides.remove(item_id);
+            }
+        }
+    }
+
+    pub fn is_plain_text_overridden(&self, item_id: &str) -> bool {
+        self.plain_text_override_items
+            .lock()
+            .ok()
+            .map(|set| set.contains(item_id))
+            .unwrap_or(false)
+    }
+
+    pub fn set_plain_text_overridden(&self, item_id: &str, enabled: bool) {
+        if let Ok(mut overrides) = self.plain_text_override_items.lock() {
+            if enabled {
+                overrides.insert(item_id.to_string());
+            } else {
+                overrides.remove(item_id);
+            }
+        }
+        if enabled {
+            if let Ok(mut redacted) = self.redacted_items.lock() {
+                redacted.remove(item_id);
+            }
+            if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
+                map.remove(item_id);
+            }
+        }
     }
 
     pub fn remove_redacted_item(&self, item_id: &str) {
         if let Ok(mut set) = self.redacted_items.lock() {
             set.remove(item_id);
+        }
+        if let Ok(mut overrides) = self.plain_text_override_items.lock() {
+            overrides.remove(item_id);
         }
         if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
             map.remove(item_id);
@@ -113,6 +151,9 @@ impl SharedCore {
     pub fn retain_redacted_items(&self, valid_ids: &HashSet<String>) {
         if let Ok(mut set) = self.redacted_items.lock() {
             set.retain(|id| valid_ids.contains(id));
+        }
+        if let Ok(mut overrides) = self.plain_text_override_items.lock() {
+            overrides.retain(|id| valid_ids.contains(id));
         }
         if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
             map.retain(|id, _| valid_ids.contains(id));
@@ -186,10 +227,13 @@ impl SharedCore {
             .unwrap_or(true)
     }
 
-    /// Computes the effective in-memory `unchecked_paths` view by subtracting
-    /// session-only `active_rechecked` paths from the authoritative DB list.
-    /// `relay.db` itself is never weakened by toggling redaction.
+    /// Computes the effective in-memory `unchecked_paths` view by applying
+    /// session-only plain-text overrides or subtracting `active_rechecked` paths
+    /// from the authoritative DB list. `relay.db` itself is never weakened.
     pub fn effective_unchecked_paths(&self, item_id: &str, db_unchecked: &[String]) -> Vec<String> {
+        if self.is_plain_text_overridden(item_id) {
+            return Vec::new();
+        }
         if !self.is_item_redacted(item_id) {
             return db_unchecked.to_vec();
         }
@@ -343,6 +387,15 @@ pub enum AppEvent {
         item_id: String,
         detail: ItemDetail,
         enabled: bool,
+        redacted_count: usize,
+    },
+    ItemPlainTextOverrideUpdated {
+        item_id: String,
+        detail: ItemDetail,
+        enabled: bool,
+    },
+    BatchRedactionUpdated {
+        updated: Vec<(String, ItemDetail)>,
         redacted_count: usize,
     },
     SearchResults(SearchResultsLoaded),
@@ -660,6 +713,40 @@ pub fn spawn_ingest_paths(
     });
 }
 
+fn prepare_export_payload(
+    core: &SharedCore,
+    item_ids: &[String],
+) -> Result<relay_core::ingest::OutboundRelayPayload, String> {
+    let (mut loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
+        let settings = db.load_settings();
+        let mut targets = Vec::with_capacity(item_ids.len());
+        for id in item_ids {
+            if let Some(meta) = db.get_item_meta(id)? {
+                let raw_bytes = db.get_item_bytes(&meta.id)?;
+                targets.push(LoadedRelayItem { meta, raw_bytes });
+            }
+        }
+        if targets.is_empty() {
+            return Err("未找到要导出的条目".to_string());
+        }
+        let chunk_bytes = if settings.chunk_size_mb == 0 {
+            0
+        } else {
+            settings.chunk_size_mb.saturating_mul(1024 * 1024)
+        };
+        Ok((targets, chunk_bytes, settings.max_archive_mb))
+    })?;
+    for item in &mut loaded_items {
+        item.meta.unchecked_paths =
+            core.effective_unchecked_paths(&item.meta.id, &item.meta.unchecked_paths);
+        if core.is_item_redacted(&item.meta.id) {
+            let (redacted, _) = redact_loaded_item(item)?;
+            *item = redacted;
+        }
+    }
+    build_outbound_payload_from_loaded(loaded_items, chunk_bytes, max_archive_mb)
+}
+
 pub fn spawn_export_ai(
     core: Arc<SharedCore>,
     item_ids: Vec<String>,
@@ -668,35 +755,7 @@ pub fn spawn_export_ai(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<ExportOutcome, String> {
-            let (mut loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
-                let settings = db.load_settings();
-                let mut targets = Vec::with_capacity(item_ids.len());
-                for id in &item_ids {
-                    if let Some(meta) = db.get_item_meta(id)? {
-                        let raw_bytes = db.get_item_bytes(&meta.id)?;
-                        targets.push(LoadedRelayItem { meta, raw_bytes });
-                    }
-                }
-                if targets.is_empty() {
-                    return Err("未找到要导出的条目".to_string());
-                }
-                let chunk_bytes = if settings.chunk_size_mb == 0 {
-                    0
-                } else {
-                    settings.chunk_size_mb.saturating_mul(1024 * 1024)
-                };
-                Ok((targets, chunk_bytes, settings.max_archive_mb))
-            })?;
-            for item in &mut loaded_items {
-                if core.is_item_redacted(&item.meta.id) {
-                    item.meta.unchecked_paths =
-                        core.effective_unchecked_paths(&item.meta.id, &item.meta.unchecked_paths);
-                    let (redacted, _) = redact_loaded_item(item)?;
-                    *item = redacted;
-                }
-            }
-            let payload =
-                build_outbound_payload_from_loaded(loaded_items, chunk_bytes, max_archive_mb)?;
+            let payload = prepare_export_payload(&core, &item_ids)?;
             let total = payload.parts.len();
             let (first_len, first_chars, parts_for_ui) = if total <= 1 {
                 let first = payload.parts.into_iter().next().unwrap_or_default();
@@ -803,6 +862,83 @@ pub fn spawn_copy_part(
     });
 }
 
+enum NativeCopyData {
+    Image(Vec<u8>, String),
+    Text(String, String),
+}
+
+fn prepare_native_copy_data(core: &SharedCore, item_id: &str) -> Result<NativeCopyData, String> {
+    let (mut item, mut raw_bytes, settings) = core.with_db(|db| {
+        let item = db
+            .get_item_meta(item_id)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let raw_bytes = db.get_item_bytes(&item.id)?;
+        let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+            None
+        } else {
+            Some(db.load_settings())
+        };
+        Ok((item, raw_bytes, settings))
+    })?;
+    item.unchecked_paths = core.effective_unchecked_paths(item_id, &item.unchecked_paths);
+    if core.is_item_redacted(item_id) {
+        let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
+            meta: item,
+            raw_bytes,
+        })?;
+        item = redacted.meta;
+        raw_bytes = redacted.raw_bytes;
+    }
+    match item.kind {
+        ItemKind::Image => Ok(NativeCopyData::Image(
+            raw_bytes,
+            format!("已按原生位图复制 {}", item.title),
+        )),
+        ItemKind::Text => {
+            if is_plain_text_excluded(&item) {
+                return Err(
+                    "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」或「允许原样导出」后再复制"
+                        .to_string(),
+                );
+            }
+            let s = String::from_utf8_lossy(&raw_bytes).into_owned();
+            Ok(NativeCopyData::Text(
+                s,
+                format!("已按纯文本复制 {}", item.title),
+            ))
+        }
+        _ => {
+            let settings = settings.unwrap_or_default();
+            let chunk = if settings.chunk_size_mb == 0 {
+                0
+            } else {
+                settings.chunk_size_mb.saturating_mul(1024 * 1024)
+            };
+            let title = item.title.clone();
+            let payload = build_outbound_payload_from_loaded(
+                vec![LoadedRelayItem {
+                    meta: item,
+                    raw_bytes,
+                }],
+                chunk,
+                settings.max_archive_mb,
+            )?;
+            if payload.parts.len() > 1 {
+                return Err(format!(
+                    "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
+                    title,
+                    payload.parts.len()
+                ));
+            }
+            let first = payload.parts.first().cloned().unwrap_or_default();
+            Ok(NativeCopyData::Text(
+                first,
+                format!("已复制 {} 的传输信封到剪贴板", title),
+            ))
+        }
+    }
+}
+
 pub fn spawn_copy_native(
     core: Arc<SharedCore>,
     item_id: String,
@@ -810,83 +946,16 @@ pub fn spawn_copy_native(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        enum NativeData {
-            Image(Vec<u8>, String),
-            Text(String, String),
-        }
         let res = (|| -> Result<String, String> {
-            let (mut item, mut raw_bytes, settings) = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw_bytes = db.get_item_bytes(&item.id)?;
-                let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
-                    None
-                } else {
-                    Some(db.load_settings())
-                };
-                Ok((item, raw_bytes, settings))
-            })?;
-            if core.is_item_redacted(&item_id) {
-                item.unchecked_paths =
-                    core.effective_unchecked_paths(&item_id, &item.unchecked_paths);
-                let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
-                    meta: item,
-                    raw_bytes,
-                })?;
-                item = redacted.meta;
-                raw_bytes = redacted.raw_bytes;
-            }
-            let data = match item.kind {
-                ItemKind::Image => NativeData::Image(
-                    raw_bytes,
-                    format!("已按原生位图复制 {}", item.title),
-                ),
-                ItemKind::Text => {
-                    if is_plain_text_excluded(&item) {
-                        return Err(
-                            "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再复制"
-                                .to_string(),
-                        );
-                    }
-                    let s = String::from_utf8_lossy(&raw_bytes).into_owned();
-                    NativeData::Text(s, format!("已按纯文本复制 {}", item.title))
-                }
-                _ => {
-                    let settings = settings.unwrap_or_default();
-                    let chunk = if settings.chunk_size_mb == 0 {
-                        0
-                    } else {
-                        settings.chunk_size_mb.saturating_mul(1024 * 1024)
-                    };
-                    let title = item.title.clone();
-                    let payload = build_outbound_payload_from_loaded(
-                        vec![LoadedRelayItem {
-                            meta: item,
-                            raw_bytes,
-                        }],
-                        chunk,
-                        settings.max_archive_mb,
-                    )?;
-                    if payload.parts.len() > 1 {
-                        return Err(format!(
-                            "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
-                            title,
-                            payload.parts.len()
-                        ));
-                    }
-                    let first = payload.parts.first().cloned().unwrap_or_default();
-                    NativeData::Text(first, format!("已复制 {} 的传输信封到剪贴板", title))
-                }
-            };
+            let data = prepare_native_copy_data(&core, &item_id)?;
             let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
             match data {
-                NativeData::Image(bytes, status) => {
+                NativeCopyData::Image(bytes, status) => {
                     let seq = write_clipboard_png_as_image(&bytes)?;
                     core.last_clip_seq.store(seq, Ordering::SeqCst);
                     Ok(status)
                 }
-                NativeData::Text(text, status) => {
+                NativeCopyData::Text(text, status) => {
                     let seq = write_clipboard_text(&text)?;
                     core.last_clip_seq.store(seq, Ordering::SeqCst);
                     Ok(status)
@@ -934,9 +1003,9 @@ pub fn spawn_save_item(
                 let raw_bytes = db.get_item_bytes(&item.id)?;
                 Ok((item, raw_bytes))
             })?;
+            item.unchecked_paths =
+                core.effective_unchecked_paths(&item_id, &item.unchecked_paths);
             if core.is_item_redacted(&item_id) {
-                item.unchecked_paths =
-                    core.effective_unchecked_paths(&item_id, &item.unchecked_paths);
                 let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
                     meta: item,
                     raw_bytes,
@@ -984,10 +1053,10 @@ pub fn spawn_load_item_detail(
             let mut meta = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
+            meta.unchecked_paths =
+                core.effective_unchecked_paths(&item_id, &meta.unchecked_paths);
             if core.is_item_redacted(&item_id) {
                 apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
-                meta.unchecked_paths =
-                    core.effective_unchecked_paths(&item_id, &meta.unchecked_paths);
             }
             Ok(ItemDetailLoaded {
                 seq,
@@ -1063,6 +1132,99 @@ pub fn spawn_set_item_redacted(
                     item_id,
                     detail,
                     enabled,
+                    redacted_count,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                    clears_busy: true,
+                },
+            ),
+        }
+    });
+}
+
+fn apply_set_plain_text_override_in_db(
+    core: &SharedCore,
+    db: &mut RelayDb,
+    item_id: &str,
+    enabled: bool,
+) -> Result<ItemDetail, String> {
+    let mut meta = db
+        .get_item_meta(item_id)?
+        .ok_or_else(|| "条目不存在".to_string())?;
+    if meta.kind != ItemKind::Text {
+        return Err("仅纯文本条目支持临时放行原样导出".to_string());
+    }
+    core.set_plain_text_overridden(item_id, enabled);
+    meta.unchecked_paths = core.effective_unchecked_paths(item_id, &meta.unchecked_paths);
+    Ok(ItemDetail {
+        manifest: meta.manifest,
+        unchecked_paths: meta.unchecked_paths,
+    })
+}
+
+pub fn spawn_set_plain_text_override(
+    core: Arc<SharedCore>,
+    item_id: String,
+    enabled: bool,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| apply_set_plain_text_override_in_db(&core, db, &item_id, enabled));
+        match res {
+            Ok(detail) => send_event(
+                &tx,
+                &waker,
+                AppEvent::ItemPlainTextOverrideUpdated {
+                    item_id,
+                    detail,
+                    enabled,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                    clears_busy: true,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_batch_set_items_redacted(
+    core: Arc<SharedCore>,
+    item_ids: Vec<String>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let mut updated = Vec::with_capacity(item_ids.len());
+            let mut total_redacted = 0usize;
+            for id in &item_ids {
+                let (detail, count) = apply_set_item_redacted_in_db(&core, db, id, true)?;
+                total_redacted = total_redacted.saturating_add(count);
+                updated.push((id.clone(), detail));
+            }
+            Ok((updated, total_redacted))
+        });
+        match res {
+            Ok((updated, redacted_count)) => send_event(
+                &tx,
+                &waker,
+                AppEvent::BatchRedactionUpdated {
+                    updated,
                     redacted_count,
                 },
             ),
@@ -1338,7 +1500,11 @@ pub fn spawn_save_settings(
                 let evicted = db.enforce_retention(latest.max_items, latest.max_total_mb)?;
                 if evicted > 0 {
                     core.archive_cache.clear();
-                    return build_snapshot(db, None, None, false, false).map(Some);
+                    let snap = build_snapshot(db, None, None, false, false)?;
+                    let remaining_ids: HashSet<String> =
+                        snap.items.iter().map(|it| it.id.clone()).collect();
+                    core.retain_redacted_items(&remaining_ids);
+                    return Ok(Some(snap));
                 }
             }
             Ok(None)
@@ -2595,5 +2761,242 @@ mod tests {
             final_db_unchecked.contains(&config_path),
             "T1 completing after spawn_set_item_redacted(false) must NEVER erase src/config.ts from relay.db"
         );
+    }
+
+    #[test]
+    fn plain_text_override_unblocks_export_native_copy_save_and_is_mutually_exclusive_with_redaction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_plain_text_override.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+        let (tx, rx) = mpsc::channel();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let secret_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
+        let snap = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(secret_text.clone()),
+            false,
+        )
+        .expect("ingest secret text");
+        let item_id = snap.select_id.expect("item id");
+
+        // 1. Default blocked state: export, native copy, and save all fail with both recovery actions named
+        let export_err = prepare_export_payload(&core, std::slice::from_ref(&item_id))
+            .err()
+            .expect("single export must be blocked by default");
+        assert!(export_err.contains("一键脱敏") && export_err.contains("允许原样导出"));
+
+        let copy_err = prepare_native_copy_data(&core, &item_id)
+            .err()
+            .expect("native copy must be blocked by default");
+        assert!(copy_err.contains("一键脱敏") && copy_err.contains("允许原样导出"));
+
+        let blocked_save = tmp.path().join("blocked.txt");
+        spawn_save_item(
+            Arc::clone(&core),
+            item_id.clone(),
+            blocked_save.clone(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("blocked save") {
+            AppEvent::Message { text, is_error, .. } => {
+                assert!(is_error);
+                assert!(text.contains("一键脱敏") && text.contains("允许原样导出"));
+            }
+            _ => panic!("expected blocked save error Message"),
+        }
+        assert!(!blocked_save.exists());
+
+        // 2. Enable session-only plain-text override -> export, native copy, and save succeed UNREDACTED
+        spawn_set_plain_text_override(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("override on") {
+            AppEvent::ItemPlainTextOverrideUpdated {
+                item_id: id,
+                detail,
+                enabled,
+            } => {
+                assert_eq!(id, item_id);
+                assert!(enabled);
+                assert!(detail.unchecked_paths.is_empty());
+            }
+            _ => panic!("expected ItemPlainTextOverrideUpdated(true)"),
+        }
+        assert!(core.is_plain_text_overridden(&item_id));
+        assert!(!core.is_item_redacted(&item_id));
+
+        // relay.db MUST still report is_plain_text_excluded == true
+        let db_meta = core
+            .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap()))
+            .expect("db meta");
+        assert!(is_plain_text_excluded(&db_meta));
+
+        let exported = prepare_export_payload(&core, std::slice::from_ref(&item_id))
+            .expect("overridden plain text export must succeed");
+        assert!(exported.is_plain_text);
+        assert_eq!(exported.parts, vec![secret_text.clone()]);
+
+        match prepare_native_copy_data(&core, &item_id)
+            .expect("overridden native copy must succeed")
+        {
+            NativeCopyData::Text(text, _) => assert_eq!(text, secret_text),
+            _ => panic!("expected NativeCopyData::Text"),
+        }
+
+        let overridden_save = tmp.path().join("overridden.txt");
+        spawn_save_item(
+            Arc::clone(&core),
+            item_id.clone(),
+            overridden_save.clone(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("overridden save") {
+            AppEvent::Message { is_error, .. } => assert!(!is_error),
+            _ => panic!("expected success Message for overridden save"),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&overridden_save).expect("read overridden save"),
+            secret_text
+        );
+
+        // 3. Mutual exclusion: enabling redaction clears override; enabling override clears redaction
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redact on") {
+            AppEvent::ItemRedactionUpdated { enabled, .. } => assert!(enabled),
+            _ => panic!("expected ItemRedactionUpdated(true)"),
+        }
+        assert!(core.is_item_redacted(&item_id));
+        assert!(!core.is_plain_text_overridden(&item_id));
+
+        let redacted_export = prepare_export_payload(&core, std::slice::from_ref(&item_id))
+            .expect("redacted export must succeed");
+        assert!(redacted_export.parts[0].contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(!redacted_export.parts[0].contains(&aws_key));
+
+        spawn_set_plain_text_override(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("override back on") {
+            AppEvent::ItemPlainTextOverrideUpdated { enabled, .. } => assert!(enabled),
+            _ => panic!("expected ItemPlainTextOverrideUpdated(true)"),
+        }
+        assert!(core.is_plain_text_overridden(&item_id));
+        assert!(!core.is_item_redacted(&item_id));
+
+        // 4. Restore-block re-enables the plain-text secret block
+        spawn_set_plain_text_override(Arc::clone(&core), item_id.clone(), false, tx, None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("restore block") {
+            AppEvent::ItemPlainTextOverrideUpdated {
+                detail, enabled, ..
+            } => {
+                assert!(!enabled);
+                assert!(!detail.unchecked_paths.is_empty());
+            }
+            _ => panic!("expected ItemPlainTextOverrideUpdated(false)"),
+        }
+        assert!(!core.is_plain_text_overridden(&item_id));
+        assert!(prepare_export_payload(&core, std::slice::from_ref(&item_id)).is_err());
+        assert!(prepare_native_copy_data(&core, &item_id).is_err());
+    }
+
+    #[test]
+    fn batch_redaction_unblocks_combo_export_and_cleanup_drops_overrides_on_delete_and_clear() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_batch_redact_and_cleanup.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+        let (tx, rx) = mpsc::channel();
+
+        let aws_key_1 = ["AKIA", "1111222233334444"].concat();
+        let aws_key_2 = ["AKIA", "5555666677778888"].concat();
+        let id1 = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(format!("FIRST_KEY={aws_key_1}\n")),
+            false,
+        )
+        .expect("ingest 1")
+        .select_id
+        .expect("id1");
+        let id2 = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(format!("SECOND_KEY={aws_key_2}\n")),
+            false,
+        )
+        .expect("ingest 2")
+        .select_id
+        .expect("id2");
+        let clean_id = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text("clean combo note\n".to_string()),
+            false,
+        )
+        .expect("ingest clean")
+        .select_id
+        .expect("clean_id");
+
+        let combo_ids = vec![id1.clone(), id2.clone(), clean_id.clone()];
+        let combo_err = prepare_export_payload(&core, &combo_ids)
+            .err()
+            .expect("combo with blocked plain text must fail");
+        assert!(combo_err.contains("批量脱敏") && combo_err.contains("允许原样导出"));
+
+        // Batch redact both secret plain-text items
+        spawn_batch_set_items_redacted(
+            Arc::clone(&core),
+            vec![id1.clone(), id2.clone()],
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("batch redact") {
+            AppEvent::BatchRedactionUpdated {
+                updated,
+                redacted_count,
+            } => {
+                assert_eq!(updated.len(), 2);
+                assert_eq!(redacted_count, 2);
+            }
+            _ => panic!("expected BatchRedactionUpdated"),
+        }
+        assert!(core.is_item_redacted(&id1));
+        assert!(core.is_item_redacted(&id2));
+        assert!(!core.is_plain_text_overridden(&id1));
+        assert!(!core.is_plain_text_overridden(&id2));
+
+        // Combo export now succeeds and contains redacted output, while relay.db stays excluded
+        let combo_payload =
+            prepare_export_payload(&core, &combo_ids).expect("batch-redacted combo must succeed");
+        assert!(!combo_payload.is_plain_text);
+        assert_eq!(combo_payload.file_count, 3);
+        let raw_zip = combo_payload.raw_zip_bytes.expect("combo zip");
+        let entries = relay_core::protocol::extract_all_zip_entries(&raw_zip).expect("unzip");
+        let all_text: String = entries
+            .iter()
+            .map(|e| String::from_utf8_lossy(&e.bytes).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(!all_text.contains(&aws_key_1));
+        assert!(!all_text.contains(&aws_key_2));
+
+        for id in [&id1, &id2] {
+            let db_meta = core
+                .with_db(|db| Ok(db.get_item_meta(id)?.unwrap()))
+                .expect("db meta");
+            assert!(is_plain_text_excluded(&db_meta));
+        }
+
+        // Cleanup: pin id1, override both id1 & id2, then clear_unpinned -> id1 kept, id2 dropped
+        core.with_db(|db| db.set_pinned(&id1, true)).expect("pin id1");
+        core.set_plain_text_overridden(&id1, true);
+        core.set_plain_text_overridden(&id2, true);
+        spawn_clear_unpinned(Arc::clone(&core), tx.clone(), None);
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("clear snap");
+        assert!(core.is_plain_text_overridden(&id1));
+        assert!(!core.is_plain_text_overridden(&id2));
+
+        // Deleting id1 drops its override entry
+        spawn_delete_item(Arc::clone(&core), id1.clone(), tx, None);
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("delete snap");
+        assert!(!core.is_plain_text_overridden(&id1));
     }
 }
