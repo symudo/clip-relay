@@ -41,7 +41,9 @@ use theme::{appearance_from_mode, macos_dark_for, macos_light_for, FontScalePres
 use relay_ui_common::tree::{
     build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
 };
-use relay_ui_common::{app_locale, decode_bitmap_from_bytes, format_short_time};
+use relay_ui_common::{
+    app_locale, decode_bitmap_from_bytes, format_short_time, SearchDebounceTimer,
+};
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/reader-icon-256.png");
@@ -292,6 +294,7 @@ struct ClipRelayReaderApp {
     last_dispatched_search: String,
     pending_search_query: Option<String>,
     pending_search_deadline: Option<Instant>,
+    search_debounce_timer: SearchDebounceTimer,
     search_seq: u64,
     search_match_ids: Option<HashSet<String>>,
     detail_cache: HashMap<String, ItemDetail>,
@@ -394,6 +397,7 @@ impl ClipRelayReaderApp {
             last_dispatched_search: String::new(),
             pending_search_query: None,
             pending_search_deadline: None,
+            search_debounce_timer: SearchDebounceTimer::new(),
             search_seq: 0,
             search_match_ids: None,
             detail_cache: HashMap::new(),
@@ -524,6 +528,7 @@ impl ClipRelayReaderApp {
         self.last_dispatched_search.clear();
         self.pending_search_query = None;
         self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
         self.trigger_refresh(false);
     }
 
@@ -706,6 +711,7 @@ impl ClipRelayReaderApp {
         let q = self.search_query.trim().to_string();
         self.pending_search_query = None;
         self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
         self.last_dispatched_search = q.clone();
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
@@ -740,6 +746,7 @@ impl ClipRelayReaderApp {
         if q.is_empty() {
             self.pending_search_query = None;
             self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
             if !self.last_dispatched_search.is_empty() || self.search_match_ids.is_some() {
                 self.last_dispatched_search.clear();
                 self.search_seq = self.search_seq.wrapping_add(1);
@@ -750,18 +757,16 @@ impl ClipRelayReaderApp {
         if q == self.last_dispatched_search {
             self.pending_search_query = None;
             self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
             return false;
         }
         if self.pending_search_query.as_deref() != Some(q.as_str()) {
+            let deadline = now + Self::SEARCH_DEBOUNCE_WINDOW;
             self.pending_search_query = Some(q);
-            self.pending_search_deadline = Some(now + Self::SEARCH_DEBOUNCE_WINDOW);
+            self.pending_search_deadline = Some(deadline);
             self.search_match_ids = None;
             if let Some(waker) = self.waker.clone() {
-                let wait = Self::SEARCH_DEBOUNCE_WINDOW;
-                std::thread::spawn(move || {
-                    std::thread::sleep(wait);
-                    waker.wake();
-                });
+                self.search_debounce_timer.schedule(deadline, waker);
             }
             return false;
         }

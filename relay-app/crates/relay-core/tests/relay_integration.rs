@@ -2292,3 +2292,116 @@ fn search_item_summaries_filters_by_query_and_kind_in_sql_with_ordering() {
         .unwrap();
     assert!(no_match.is_empty());
 }
+
+#[test]
+fn blobs_stored_size_repairs_interrupted_zero_values_idempotently() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("interrupted_migration.db");
+
+    let expected_stored_bytes = {
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        let mut ra = ArchiveReassembler::default();
+        let _ = ingest_text(
+            &mut db,
+            &mut ra,
+            "Sample payload to verify interrupted stored_size repair".to_string(),
+            &settings,
+        )
+        .expect("ingest text");
+        let _ = ingest_clipboard_image(&mut db, 4, 4, vec![0xAB; 64], &settings)
+            .expect("ingest image");
+        let bytes = db.stats().expect("stats").total_stored_bytes;
+        assert!(bytes > 0);
+        db.prepare_clean_close();
+        bytes
+    };
+
+    // Simulate an interrupted migration where the stored_size column already exists
+    // but historical non-empty blobs still have stored_size = 0.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        raw_conn
+            .execute("UPDATE blobs SET stored_size = 0", [])
+            .expect("zero stored_size");
+    }
+
+    let db = RelayDb::open_path(&db_path).expect("reopen with idempotent repair");
+    let repaired_stats = db.stats().expect("repaired stats");
+    assert_eq!(repaired_stats.total_stored_bytes, expected_stored_bytes);
+}
+
+#[test]
+fn manifest_fts_batched_backfill_handles_multiple_batches_and_malformed_json() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("batched_manifest_backfill.db");
+
+    let mut target_id = String::new();
+    let total_archives = 140usize;
+    {
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        for i in 0..total_archives {
+            let path = if i == 135 {
+                "services/batch_tail/src/unique_tail_marker.rs".to_string()
+            } else {
+                format!("packages/batch_{i:03}/src/mod_{i:03}.rs")
+            };
+            let item = db
+                .insert_item(relay_core::storage::NewItemInput {
+                    kind: ItemKind::Archive,
+                    title: format!("batch_archive_{i:03}.zip"),
+                    mime: "application/zip".to_string(),
+                    raw_bytes: format!("zip-placeholder-{i:03}").into_bytes(),
+                    file_count: 1,
+                    media_count: 0,
+                    estimated_tokens: 10,
+                    preview_text: format!("Archive {i}"),
+                    thumb_png: None,
+                    manifest: vec![relay_core::protocol::ArchiveEntryMeta {
+                        path,
+                        size: 128,
+                        is_binary: false,
+                        is_media: false,
+                        is_sensitive: false,
+                        mime: "text/x-rust".to_string(),
+                        language: "rust".to_string(),
+                        estimated_tokens: 32,
+                    }],
+                    unchecked_paths: vec![],
+                })
+                .expect("insert archive");
+            if i == 135 {
+                target_id = item.id;
+            }
+        }
+        db.prepare_clean_close();
+    }
+
+    // Clear item_manifest_fts and inject a malformed manifest_json row to confirm
+    // cursor-based batching advances cleanly across multiple 64-row batches without looping.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        raw_conn
+            .execute("DELETE FROM item_manifest_fts", [])
+            .expect("clear manifest fts");
+        raw_conn
+            .execute(
+                "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json, unchecked_json, estimated_tokens)
+                 VALUES ('bad-manifest-row', 'archive', 'broken.zip', 'application/zip', 4, 0, 0, 0, 1, 1, 'broken', NULL, 'deadbeef', 'not-valid-json', '[]', 0)",
+                [],
+            )
+            .expect("insert malformed manifest row");
+    }
+
+    let db = RelayDb::open_path(&db_path).expect("reopen with batched backfill");
+    let hits = db
+        .search_item_ids("unique_tail_marker.rs")
+        .expect("search tail batch item");
+    assert_eq!(hits, vec![target_id]);
+
+    let raw_conn = rusqlite::Connection::open(&db_path).expect("verify fts count");
+    let fts_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM item_manifest_fts", [], |r| r.get(0))
+        .expect("count fts rows");
+    assert_eq!(fts_count as usize, total_archives);
+}

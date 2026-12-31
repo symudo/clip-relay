@@ -1,4 +1,7 @@
+pub mod debounce;
 pub mod tree;
+
+pub use debounce::SearchDebounceTimer;
 
 use chrono::{Local, TimeZone};
 use cpui::{Bitmap, Locale};

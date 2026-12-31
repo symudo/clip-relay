@@ -331,7 +331,7 @@ impl RelayDb {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed creating DB directory {}: {e}", parent.display()))?;
         }
-        let conn = Connection::open(&path_buf)
+        let mut conn = Connection::open(&path_buf)
             .map_err(|e| format!("Failed opening SQLite DB {}: {e}", path_buf.display()))?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
 
@@ -405,19 +405,32 @@ impl RelayDb {
         }
 
         if !table_has_column(&conn, "blobs", "stored_size")? {
-            conn.execute(
+            let tx = conn.transaction().map_err(|e| {
+                format!("Failed starting blobs.stored_size migration transaction: {e}")
+            })?;
+            tx.execute(
                 "ALTER TABLE blobs ADD COLUMN stored_size INTEGER NOT NULL DEFAULT 0",
                 [],
             )
             .map_err(|e| format!("Failed migrating blobs.stored_size column: {e}"))?;
-            conn.execute("UPDATE blobs SET stored_size = LENGTH(data)", [])
+            tx.execute("UPDATE blobs SET stored_size = LENGTH(data)", [])
                 .map_err(|e| format!("Failed backfilling blobs.stored_size: {e}"))?;
+            tx.commit().map_err(|e| {
+                format!("Failed committing blobs.stored_size migration transaction: {e}")
+            })?;
         }
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_blobs_stored_size ON blobs(stored_size)",
             [],
         )
         .map_err(|e| format!("Failed creating idx_blobs_stored_size index: {e}"))?;
+        // Idempotent fallback repair in case an interrupted migration left stored_size = 0
+        // for non-empty blobs. Uses idx_blobs_stored_size so healthy DBs inspect zero rows.
+        conn.execute(
+            "UPDATE blobs SET stored_size = LENGTH(data) WHERE stored_size = 0 AND LENGTH(data) > 0",
+            [],
+        )
+        .map_err(|e| format!("Failed repairing blobs.stored_size: {e}"))?;
 
         let mut db = Self {
             conn,
@@ -455,54 +468,79 @@ impl RelayDb {
     }
 
     fn backfill_fts_manifest_items(&mut self) -> Result<(), String> {
-        let missing: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT i.id, i.manifest_json
-                     FROM items i
-                     WHERE i.manifest_json != '[]' AND i.manifest_json != ''
-                       AND NOT EXISTS (
-                           SELECT 1 FROM item_manifest_fts f WHERE f.item_id = i.id
-                       )",
-                )
-                .map_err(|e| format!("Prepare manifest FTS backfill query failed: {e}"))?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-                .map_err(|e| format!("Query manifest FTS backfill rows failed: {e}"))?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r.map_err(|e| format!("Read manifest FTS backfill row failed: {e}"))?);
+        const BATCH_SIZE: i64 = 64;
+        let mut last_rowid: i64 = 0;
+
+        loop {
+            let batch: Vec<(i64, String, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT i.rowid, i.id, i.manifest_json
+                         FROM items i
+                         WHERE i.rowid > ?1
+                           AND i.manifest_json != '[]' AND i.manifest_json != ''
+                           AND NOT EXISTS (
+                               SELECT 1 FROM item_manifest_fts f WHERE f.item_id = i.id
+                           )
+                         ORDER BY i.rowid ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| format!("Prepare manifest FTS backfill query failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![last_rowid, BATCH_SIZE], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Query manifest FTS backfill rows failed: {e}"))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(
+                        r.map_err(|e| format!("Read manifest FTS backfill row failed: {e}"))?,
+                    );
+                }
+                out
+            };
+
+            if batch.is_empty() {
+                break;
             }
-            out
-        };
 
-        if missing.is_empty() {
-            return Ok(());
-        }
+            if let Some((rowid, _, _)) = batch.last() {
+                last_rowid = *rowid;
+            }
 
-        let tx = self
-            .conn
-            .transaction()
-            .map_err(|e| format!("Begin manifest FTS backfill transaction failed: {e}"))?;
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| format!("Begin manifest FTS backfill transaction failed: {e}"))?;
 
-        {
-            let mut insert_stmt = tx
-                .prepare("INSERT INTO item_manifest_fts(item_id, paths) VALUES (?1, ?2)")
-                .map_err(|e| format!("Prepare manifest FTS backfill insert failed: {e}"))?;
+            {
+                let mut insert_stmt = tx
+                    .prepare("INSERT INTO item_manifest_fts(item_id, paths) VALUES (?1, ?2)")
+                    .map_err(|e| format!("Prepare manifest FTS backfill insert failed: {e}"))?;
 
-            for (item_id, manifest_json) in &missing {
-                let paths = extract_manifest_paths_from_json(manifest_json);
-                if !paths.is_empty() {
-                    insert_stmt
-                        .execute(params![item_id, paths])
-                        .map_err(|e| format!("Insert manifest FTS backfill row failed: {e}"))?;
+                for (_, item_id, manifest_json) in &batch {
+                    let paths = extract_manifest_paths_from_json(manifest_json);
+                    if !paths.is_empty() {
+                        insert_stmt
+                            .execute(params![item_id, paths])
+                            .map_err(|e| format!("Insert manifest FTS backfill row failed: {e}"))?;
+                    }
                 }
             }
+
+            tx.commit()
+                .map_err(|e| format!("Commit manifest FTS backfill failed: {e}"))?;
+
+            if (batch.len() as i64) < BATCH_SIZE {
+                break;
+            }
         }
 
-        tx.commit()
-            .map_err(|e| format!("Commit manifest FTS backfill failed: {e}"))?;
         Ok(())
     }
 

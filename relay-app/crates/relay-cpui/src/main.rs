@@ -39,7 +39,7 @@ use relay_ui_common::tree::{
     build_flat_tree_rows, collect_all_dir_paths, toggle_dir_unchecked, CheckState, FlatTreeRow,
     FlatTreeRowKind,
 };
-use relay_ui_common::{app_locale, format_short_time};
+use relay_ui_common::{app_locale, format_short_time, SearchDebounceTimer};
 use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
     spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
@@ -198,6 +198,7 @@ struct ClipRelayApp {
     last_dispatched_search: String,
     pending_search_query: Option<String>,
     pending_search_deadline: Option<Instant>,
+    search_debounce_timer: SearchDebounceTimer,
     search_seq: u64,
     search_match_ids: Option<HashSet<String>>,
     search_version: u64,
@@ -312,6 +313,7 @@ impl ClipRelayApp {
             last_dispatched_search: String::new(),
             pending_search_query: None,
             pending_search_deadline: None,
+            search_debounce_timer: SearchDebounceTimer::new(),
             search_seq: 0,
             search_match_ids: None,
             search_version: 0,
@@ -430,6 +432,7 @@ impl ClipRelayApp {
         let trimmed = self.search_query.trim().to_string();
         self.pending_search_query = None;
         self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
         self.last_dispatched_search = trimmed.clone();
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_match_ids = None;
@@ -455,6 +458,7 @@ impl ClipRelayApp {
         if trimmed.is_empty() {
             self.pending_search_query = None;
             self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
             if !self.last_dispatched_search.is_empty() || self.search_match_ids.is_some() {
                 self.last_dispatched_search.clear();
                 self.search_seq = self.search_seq.wrapping_add(1);
@@ -466,20 +470,18 @@ impl ClipRelayApp {
         if trimmed == self.last_dispatched_search {
             self.pending_search_query = None;
             self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
             return false;
         }
         if self.pending_search_query.as_deref() != Some(trimmed.as_str()) {
+            let deadline = now + SEARCH_DEBOUNCE_WINDOW;
             self.pending_search_query = Some(trimmed);
-            self.pending_search_deadline = Some(now + SEARCH_DEBOUNCE_WINDOW);
+            self.pending_search_deadline = Some(deadline);
             if self.search_match_ids.take().is_some() {
                 self.search_version = self.search_version.wrapping_add(1);
             }
             if let Some(waker) = self.waker.clone() {
-                let wait = SEARCH_DEBOUNCE_WINDOW;
-                std::thread::spawn(move || {
-                    std::thread::sleep(wait);
-                    waker.wake();
-                });
+                self.search_debounce_timer.schedule(deadline, waker);
             }
             return false;
         }
@@ -746,6 +748,7 @@ impl ClipRelayApp {
                         self.last_dispatched_search.clear();
                         self.pending_search_query = None;
                         self.pending_search_deadline = None;
+                        self.search_debounce_timer.cancel();
                         self.search_seq = self.search_seq.wrapping_add(1);
                         self.search_match_ids = None;
                         self.search_version = self.search_version.wrapping_add(1);
