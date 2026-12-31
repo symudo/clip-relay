@@ -28,6 +28,17 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[derive(Debug, Clone, Default)]
+pub struct RedactionAutoRecheckState {
+    /// Content-secret paths that were excluded in `relay.db` when redaction was enabled.
+    /// Never pruned until redaction is disabled or the item is removed, so toggling checkboxes
+    /// in redacted mode can never weaken `relay.db`'s default secret exclusion.
+    pub db_protected: Vec<String>,
+    /// Subset of `db_protected` currently auto-rechecked in the active redacted UI session
+    /// (`db_protected \ ui_unchecked`).
+    pub active_rechecked: Vec<String>,
+}
+
 pub struct SharedCore {
     pub db_path: PathBuf,
     pub db: Mutex<Option<RelayDb>>,
@@ -41,9 +52,12 @@ pub struct SharedCore {
     pub shutting_down: AtomicBool,
     /// Export-time opt-in redaction flags by item ID (zero blob memory overhead).
     pub redacted_items: Mutex<HashSet<String>>,
-    /// Paths that were auto-rechecked specifically when enabling redaction for an item,
-    /// so disabling redaction restores only those paths without clobbering manual unchecks.
-    pub auto_rechecked_by_redaction: Mutex<HashMap<String, Vec<String>>>,
+    /// Per-item redaction auto-recheck tracking separating immutable `db_protected` paths
+    /// from the current session's `active_rechecked` UI overlay.
+    pub auto_rechecked_by_redaction: Mutex<HashMap<String, RedactionAutoRecheckState>>,
+    /// Monotonic per-item write sequence for `persist_unchecked_async` so out-of-order
+    /// worker threads cannot overwrite a newer checkbox edit with an older snapshot.
+    pub unchecked_write_seq: Mutex<HashMap<String, u64>>,
 }
 
 impl SharedCore {
@@ -62,6 +76,7 @@ impl SharedCore {
             shutting_down: AtomicBool::new(false),
             redacted_items: Mutex::new(HashSet::new()),
             auto_rechecked_by_redaction: Mutex::new(HashMap::new()),
+            unchecked_write_seq: Mutex::new(HashMap::new()),
         })
     }
 
@@ -90,6 +105,9 @@ impl SharedCore {
         if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
             map.remove(item_id);
         }
+        if let Ok(mut map) = self.unchecked_write_seq.lock() {
+            map.remove(item_id);
+        }
     }
 
     pub fn retain_redacted_items(&self, valid_ids: &HashSet<String>) {
@@ -99,6 +117,9 @@ impl SharedCore {
         if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
             map.retain(|id, _| valid_ids.contains(id));
         }
+        if let Ok(mut map) = self.unchecked_write_seq.lock() {
+            map.retain(|id, _| valid_ids.contains(id));
+        }
     }
 
     pub fn record_auto_rechecked_paths(&self, item_id: &str, paths: Vec<String>) {
@@ -106,7 +127,13 @@ impl SharedCore {
             if paths.is_empty() {
                 map.remove(item_id);
             } else {
-                map.insert(item_id.to_string(), paths);
+                map.insert(
+                    item_id.to_string(),
+                    RedactionAutoRecheckState {
+                        db_protected: paths.clone(),
+                        active_rechecked: paths,
+                    },
+                );
             }
         }
     }
@@ -116,41 +143,66 @@ impl SharedCore {
             .lock()
             .ok()
             .and_then(|mut map| map.remove(item_id))
+            .map(|state| state.db_protected)
             .unwrap_or_default()
     }
 
-    pub fn prune_auto_rechecked_paths(&self, item_id: &str, manually_unchecked: &[String]) {
-        if manually_unchecked.is_empty() {
+    /// Updates `active_rechecked = db_protected \ ui_unchecked` for the current redacted
+    /// session while keeping `db_protected` intact until redaction is disabled or the item
+    /// is removed.
+    pub fn sync_active_rechecked_paths(&self, item_id: &str, ui_unchecked: &[String]) {
+        if !self.is_item_redacted(item_id) {
             return;
         }
-        let unchecked_set: HashSet<&str> = manually_unchecked.iter().map(String::as_str).collect();
+        let unchecked_set: HashSet<&str> = ui_unchecked.iter().map(String::as_str).collect();
         if let Ok(mut map) = self.auto_rechecked_by_redaction.lock() {
-            if let Some(paths) = map.get_mut(item_id) {
-                paths.retain(|p| !unchecked_set.contains(p.as_str()));
-                if paths.is_empty() {
-                    map.remove(item_id);
-                }
+            if let Some(state) = map.get_mut(item_id) {
+                state.active_rechecked = state
+                    .db_protected
+                    .iter()
+                    .filter(|p| !unchecked_set.contains(p.as_str()))
+                    .cloned()
+                    .collect();
             }
         }
     }
 
+    pub fn next_unchecked_write_seq(&self, item_id: &str) -> u64 {
+        let mut map = self
+            .unchecked_write_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(item_id.to_string()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+        *entry
+    }
+
+    pub fn is_latest_unchecked_write_seq(&self, item_id: &str, seq: u64) -> bool {
+        self.unchecked_write_seq
+            .lock()
+            .ok()
+            .and_then(|map| map.get(item_id).copied())
+            .map(|latest| latest == seq)
+            .unwrap_or(true)
+    }
+
     /// Computes the effective in-memory `unchecked_paths` view by subtracting
-    /// session-only `auto_rechecked_by_redaction` paths from the authoritative DB list.
+    /// session-only `active_rechecked` paths from the authoritative DB list.
     /// `relay.db` itself is never weakened by toggling redaction.
     pub fn effective_unchecked_paths(&self, item_id: &str, db_unchecked: &[String]) -> Vec<String> {
         if !self.is_item_redacted(item_id) {
             return db_unchecked.to_vec();
         }
-        let auto_rechecked = self
+        let active_rechecked = self
             .auto_rechecked_by_redaction
             .lock()
             .ok()
-            .and_then(|map| map.get(item_id).cloned())
+            .and_then(|map| map.get(item_id).map(|s| s.active_rechecked.clone()))
             .unwrap_or_default();
-        if auto_rechecked.is_empty() {
+        if active_rechecked.is_empty() {
             return db_unchecked.to_vec();
         }
-        let recheck_set: HashSet<&str> = auto_rechecked.iter().map(String::as_str).collect();
+        let recheck_set: HashSet<&str> = active_rechecked.iter().map(String::as_str).collect();
         db_unchecked
             .iter()
             .filter(|p| !recheck_set.contains(p.as_str()))
@@ -158,9 +210,10 @@ impl SharedCore {
             .collect()
     }
 
-    /// Merges session-only `auto_rechecked_by_redaction` paths back into `ui_unchecked`
+    /// Merges immutable `db_protected` secret paths back into `ui_unchecked`
     /// before persisting a user's manual checkbox change to `relay.db`, ensuring
-    /// default-excluded secret paths stay protected in SQLite across processes & restarts.
+    /// default-excluded secret paths stay protected in SQLite even if the user
+    /// unchecks and re-checks them while redaction is active.
     pub fn merge_auto_rechecked_for_db_persist(
         &self,
         item_id: &str,
@@ -170,17 +223,17 @@ impl SharedCore {
         if !self.is_item_redacted(item_id) {
             return db_unchecked;
         }
-        let auto_rechecked = self
+        let db_protected = self
             .auto_rechecked_by_redaction
             .lock()
             .ok()
-            .and_then(|map| map.get(item_id).cloned())
+            .and_then(|map| map.get(item_id).map(|s| s.db_protected.clone()))
             .unwrap_or_default();
-        if auto_rechecked.is_empty() {
+        if db_protected.is_empty() {
             return db_unchecked;
         }
         let mut existing: HashSet<String> = db_unchecked.iter().cloned().collect();
-        for p in auto_rechecked {
+        for p in db_protected {
             if existing.insert(p.clone()) {
                 db_unchecked.push(p);
             }
@@ -961,6 +1014,38 @@ pub fn spawn_load_item_detail(
     });
 }
 
+fn apply_set_item_redacted_in_db(
+    core: &SharedCore,
+    db: &mut RelayDb,
+    item_id: &str,
+    enabled: bool,
+) -> Result<(ItemDetail, usize), String> {
+    let mut meta = db
+        .get_item_meta(item_id)?
+        .ok_or_else(|| "条目不存在".to_string())?;
+    let secret_count: usize = meta.manifest.iter().map(|m| m.secret_match_count).sum();
+    core.set_item_redacted(item_id, enabled);
+    if enabled {
+        let recheck = collect_redaction_auto_recheck_paths(
+            meta.kind,
+            &meta.manifest,
+            &meta.unchecked_paths,
+        );
+        core.record_auto_rechecked_paths(item_id, recheck);
+        meta.unchecked_paths = core.effective_unchecked_paths(item_id, &meta.unchecked_paths);
+        apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
+    } else {
+        let _ = core.take_auto_rechecked_paths(item_id);
+    }
+    Ok((
+        ItemDetail {
+            manifest: meta.manifest,
+            unchecked_paths: meta.unchecked_paths,
+        },
+        secret_count,
+    ))
+}
+
 pub fn spawn_set_item_redacted(
     core: Arc<SharedCore>,
     item_id: String,
@@ -969,33 +1054,7 @@ pub fn spawn_set_item_redacted(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| {
-            let mut meta = db
-                .get_item_meta(&item_id)?
-                .ok_or_else(|| "条目不存在".to_string())?;
-            let secret_count: usize = meta.manifest.iter().map(|m| m.secret_match_count).sum();
-            core.set_item_redacted(&item_id, enabled);
-            if enabled {
-                let recheck = collect_redaction_auto_recheck_paths(
-                    meta.kind,
-                    &meta.manifest,
-                    &meta.unchecked_paths,
-                );
-                core.record_auto_rechecked_paths(&item_id, recheck);
-                meta.unchecked_paths =
-                    core.effective_unchecked_paths(&item_id, &meta.unchecked_paths);
-                apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
-            } else {
-                let _ = core.take_auto_rechecked_paths(&item_id);
-            }
-            Ok((
-                ItemDetail {
-                    manifest: meta.manifest,
-                    unchecked_paths: meta.unchecked_paths,
-                },
-                secret_count,
-            ))
-        });
+        let res = core.with_db(|db| apply_set_item_redacted_in_db(&core, db, &item_id, enabled));
         match res {
             Ok((detail, redacted_count)) => send_event(
                 &tx,
@@ -1361,22 +1420,33 @@ pub fn persist_unchecked_async(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
+    // Synchronously snapshot DB-protected secret paths, update the active in-memory
+    // recheck view, and allocate a monotonic per-item write sequence BEFORE spawning
+    // the worker thread. This closes the race where a subsequent `spawn_set_item_redacted(false)`
+    // could clear redaction state before this thread computes `db_unchecked`, and prevents
+    // out-of-order threads from clobbering newer checkbox edits.
+    let db_unchecked = core.merge_auto_rechecked_for_db_persist(&item_id, &unchecked);
+    core.sync_active_rechecked_paths(&item_id, &unchecked);
+    let write_seq = core.next_unchecked_write_seq(&item_id);
+
     std::thread::spawn(move || {
-        let db_unchecked = core.merge_auto_rechecked_for_db_persist(&item_id, &unchecked);
-        let res = core.with_db(|db| match db.set_unchecked_paths(&item_id, &db_unchecked) {
-            Ok(()) => {
-                core.prune_auto_rechecked_paths(&item_id, &unchecked);
-                Ok(None)
+        let res = core.with_db(|db| {
+            if !core.is_latest_unchecked_write_seq(&item_id, write_seq) {
+                return Ok(None);
             }
-            Err(err) => {
-                let msg = format!("保存文件勾选状态失败: {err}");
-                let authoritative = db
-                    .get_item_meta(&item_id)
-                    .ok()
-                    .flatten()
-                    .map(|meta| core.effective_unchecked_paths(&item_id, &meta.unchecked_paths))
-                    .unwrap_or_else(|| prev_unchecked.clone());
-                Ok(Some((authoritative, msg)))
+            match db.set_unchecked_paths(&item_id, &db_unchecked) {
+                Ok(()) => Ok(None),
+                Err(err) => {
+                    let msg = format!("保存文件勾选状态失败: {err}");
+                    let authoritative = db
+                        .get_item_meta(&item_id)
+                        .ok()
+                        .flatten()
+                        .map(|meta| core.effective_unchecked_paths(&item_id, &meta.unchecked_paths))
+                        .unwrap_or_else(|| prev_unchecked.clone());
+                    core.sync_active_rechecked_paths(&item_id, &authoritative);
+                    Ok(Some((authoritative, msg)))
+                }
             }
         });
         match res {
@@ -2299,6 +2369,231 @@ mod tests {
         assert_eq!(
             core.archive_cache.stats(),
             ActiveArchiveCacheStats { hits: 7, misses: 1 }
+        );
+    }
+
+    #[test]
+    fn redaction_uncheck_then_recheck_secret_file_never_weakens_db_protection() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("redact_toggle_secret_cb.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let (tx, rx) = mpsc::channel();
+
+        let aws_key = ["AKIA", "7W6V5U4T3S2R1Q0P"].concat();
+        let src_dir = tmp.path().join("toggle_repo");
+        std::fs::create_dir_all(src_dir.join("src")).expect("mkdir");
+        std::fs::write(
+            src_dir.join("src/config.ts"),
+            format!("export const key = \"{aws_key}\";\n"),
+        )
+        .expect("write secret file");
+        std::fs::write(src_dir.join("src/readme.md"), "# docs\n").expect("write clean file");
+
+        let settings = RelaySettings::default();
+        let (input, _) = prepare_paths_ingest(&[src_dir], &settings).expect("prepare archive");
+        let item_id = core
+            .with_db(|db| Ok(commit_prepared_item(db, input, &settings)?.id))
+            .expect("commit archive");
+
+        let config_path = core
+            .with_db(|db| {
+                Ok(db
+                    .get_item_meta(&item_id)?
+                    .unwrap()
+                    .manifest
+                    .into_iter()
+                    .find(|m| m.path.ends_with("src/config.ts"))
+                    .unwrap()
+                    .path)
+            })
+            .expect("config path");
+
+        // 1. Enable redaction -> UI auto-rechecks src/config.ts, DB still excludes it.
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redact on") {
+            AppEvent::ItemRedactionUpdated { detail, enabled, .. } => {
+                assert!(enabled);
+                assert!(!detail.unchecked_paths.contains(&config_path));
+            }
+            _ => panic!("expected ItemRedactionUpdated(true)"),
+        }
+
+        // 2. While redacted, user manually UNCHECKS src/config.ts.
+        persist_unchecked_async(
+            Arc::clone(&core),
+            item_id.clone(),
+            vec![config_path.clone()],
+            Vec::new(),
+            1,
+            tx.clone(),
+            None,
+        );
+        // Active session view must reflect manual uncheck, while DB stays protected.
+        spawn_load_item_detail(Arc::clone(&core), 1, item_id.clone(), tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("detail after uncheck") {
+            AppEvent::ItemDetail(loaded) => {
+                assert_eq!(loaded.detail.unchecked_paths, vec![config_path.clone()]);
+            }
+            _ => panic!("expected ItemDetail"),
+        }
+
+        // 3. Still redacted, user changes mind and RE-CHECKS src/config.ts (or clicks Select All).
+        persist_unchecked_async(
+            Arc::clone(&core),
+            item_id.clone(),
+            Vec::new(),
+            vec![config_path.clone()],
+            2,
+            tx.clone(),
+            None,
+        );
+        // Wait for async write thread to finish by acquiring DB lock after a brief poll.
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Active redacted UI view has src/config.ts checked again...
+        spawn_load_item_detail(Arc::clone(&core), 2, item_id.clone(), tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("detail after recheck") {
+            AppEvent::ItemDetail(loaded) => {
+                assert!(
+                    loaded.detail.unchecked_paths.is_empty(),
+                    "re-checking src/config.ts in redacted mode should restore it to active redacted view"
+                );
+            }
+            _ => panic!("expected ItemDetail"),
+        }
+
+        // ...but relay.db MUST STILL exclude src/config.ts!
+        let db_while_redacted = core
+            .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().unchecked_paths))
+            .expect("db unchecked after recheck");
+        assert!(
+            db_while_redacted.contains(&config_path),
+            "re-checking secret file while redacted must NEVER erase it from relay.db unchecked_paths"
+        );
+
+        // 4. Undo redaction -> src/config.ts is excluded again in UI and DB.
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), false, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redact off") {
+            AppEvent::ItemRedactionUpdated { detail, enabled, .. } => {
+                assert!(!enabled);
+                assert!(
+                    detail.unchecked_paths.contains(&config_path),
+                    "undoing redaction must restore exclusion of src/config.ts"
+                );
+            }
+            _ => panic!("expected ItemRedactionUpdated(false)"),
+        }
+
+        // 5. Simulate restart with fresh SharedCore -> relay.db still excludes src/config.ts.
+        let reopened_db = RelayDb::open_path(&db_path).expect("reopen db");
+        let fresh_core = SharedCore::new(db_path, reopened_db, false);
+        let fresh_unchecked = fresh_core
+            .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().unchecked_paths))
+            .expect("fresh db unchecked");
+        assert!(
+            fresh_unchecked.contains(&config_path),
+            "restarted session must still exclude src/config.ts in relay.db"
+        );
+    }
+
+    #[test]
+    fn persist_unchecked_async_preserves_db_secret_protection_when_undo_redaction_wins_db_lock() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("redact_race_persist.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+        let (tx, rx) = mpsc::channel();
+
+        let aws_key = ["AKIA", "8Z7Y6X5W4V3U2T1S"].concat();
+        let src_dir = tmp.path().join("race_repo");
+        std::fs::create_dir_all(src_dir.join("src")).expect("mkdir");
+        std::fs::write(
+            src_dir.join("src/config.ts"),
+            format!("export const key = \"{aws_key}\";\n"),
+        )
+        .expect("write secret file");
+        std::fs::write(src_dir.join("src/readme.md"), "# docs\n").expect("write clean file");
+
+        let settings = RelaySettings::default();
+        let (input, _) = prepare_paths_ingest(&[src_dir], &settings).expect("prepare archive");
+        let item_id = core
+            .with_db(|db| Ok(commit_prepared_item(db, input, &settings)?.id))
+            .expect("commit archive");
+
+        let (config_path, readme_path) = core
+            .with_db(|db| {
+                let manifest = db.get_item_meta(&item_id)?.unwrap().manifest;
+                let cfg = manifest
+                    .iter()
+                    .find(|m| m.path.ends_with("src/config.ts"))
+                    .unwrap()
+                    .path
+                    .clone();
+                let rdm = manifest
+                    .iter()
+                    .find(|m| m.path.ends_with("src/readme.md"))
+                    .unwrap()
+                    .path
+                    .clone();
+                Ok((cfg, rdm))
+            })
+            .expect("paths");
+
+        // 1. Enable redaction -> src/config.ts is auto-rechecked in UI, still protected in DB.
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redact on") {
+            AppEvent::ItemRedactionUpdated { enabled, .. } => assert!(enabled),
+            _ => panic!("expected ItemRedactionUpdated(true)"),
+        }
+        assert!(core.is_item_redacted(&item_id));
+
+        // 2. Deterministic race: hold the DB mutex so T1 (`persist_unchecked_async`) is spawned
+        //    with UI list `["src/readme.md"]` and blocks waiting for the DB lock, then run
+        //    T2 (`set_item_redacted(false)`) strictly BEFORE T1 acquires the DB lock.
+        {
+            let mut db_guard = core.db.lock().expect("lock db");
+            persist_unchecked_async(
+                Arc::clone(&core),
+                item_id.clone(),
+                vec![readme_path.clone()],
+                Vec::new(),
+                1,
+                tx.clone(),
+                None,
+            );
+
+            // Simulate T2 (`spawn_set_item_redacted(false)`) winning the DB lock before T1 runs.
+            let db = db_guard.as_mut().expect("db open");
+            let _ = apply_set_item_redacted_in_db(&core, db, &item_id, false)
+                .expect("undo redaction");
+            assert!(
+                !core.is_item_redacted(&item_id),
+                "redaction must already be disabled before T1 acquires DB lock"
+            );
+        }
+
+        // 3. Wait for T1 to finish committing to relay.db.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let final_db_unchecked = loop {
+            let current = core
+                .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().unchecked_paths))
+                .expect("read final db unchecked");
+            if current.contains(&readme_path) {
+                break current;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for persist_unchecked_async T1 to commit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        // 4. Both the manual uncheck of src/readme.md AND DB protection of src/config.ts MUST survive.
+        assert!(final_db_unchecked.contains(&readme_path));
+        assert!(
+            final_db_unchecked.contains(&config_path),
+            "T1 completing after spawn_set_item_redacted(false) must NEVER erase src/config.ts from relay.db"
         );
     }
 }

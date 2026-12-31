@@ -3643,59 +3643,16 @@ impl ClipRelayReaderApp {
             self.tree_version = self.tree_version.wrapping_add(1);
         }
         if let Some(nu) = next_unchecked {
-            if let Some(auto_rechecked) = self.redaction_auto_rechecked.get_mut(&item.id) {
-                let nu_set: HashSet<&str> = nu.iter().map(String::as_str).collect();
-                auto_rechecked.retain(|p| !nu_set.contains(p.as_str()));
-                if auto_rechecked.is_empty() {
-                    self.redaction_auto_rechecked.remove(&item.id);
-                }
-            }
-            self.temp_unchecked_overrides.insert(item.id.clone(), nu);
-            self.tree_version = self.tree_version.wrapping_add(1);
+            self.apply_temp_unchecked_override(&item.id, nu);
         }
         if let Some(enable_redact) = toggle_redact_to {
-            let mut current_unchecked = self.effective_unchecked_for(&item.id);
+            self.apply_redaction_toggle(&item.id, item.kind, enable_redact);
             if enable_redact {
-                let to_recheck = self
-                    .detail_cache
-                    .get(&item.id)
-                    .map(|detail| {
-                        collect_redaction_auto_recheck_paths(
-                            item.kind,
-                            &detail.manifest,
-                            &current_unchecked,
-                        )
-                    })
-                    .unwrap_or_default();
-                if !to_recheck.is_empty() {
-                    let recheck_set: HashSet<&str> =
-                        to_recheck.iter().map(String::as_str).collect();
-                    current_unchecked.retain(|p| !recheck_set.contains(p.as_str()));
-                    self.temp_unchecked_overrides
-                        .insert(item.id.clone(), current_unchecked);
-                    self.redaction_auto_rechecked
-                        .insert(item.id.clone(), to_recheck);
-                }
-                self.redacted_items.insert(item.id.clone());
                 self.push_toast(
                     "已开启出站脱敏（仅作用于预览与导出，不修改本地数据库）",
                     false,
                 );
             } else {
-                self.redacted_items.remove(&item.id);
-                if let Some(prev_rechecked) = self.redaction_auto_rechecked.remove(&item.id) {
-                    if !prev_rechecked.is_empty() {
-                        let mut existing: HashSet<String> =
-                            current_unchecked.iter().cloned().collect();
-                        for p in prev_rechecked {
-                            if existing.insert(p.clone()) {
-                                current_unchecked.push(p);
-                            }
-                        }
-                        self.temp_unchecked_overrides
-                            .insert(item.id.clone(), current_unchecked);
-                    }
-                }
                 self.push_toast("已撤销脱敏，恢复原始内容", false);
             }
             self.load_item_detail_async(item.id.clone());
@@ -3716,6 +3673,56 @@ impl ClipRelayReaderApp {
                     .file_name(&suggested),
             );
         }
+    }
+
+    fn apply_temp_unchecked_override(&mut self, item_id: &str, next_unchecked: Vec<String>) {
+        // Do NOT prune `redaction_auto_rechecked` here: it tracks the original DB-protected
+        // content-secret paths for this item so unchecking and then re-checking a secret file
+        // while redaction is active still restores its exclusion when redaction is undone.
+        self.temp_unchecked_overrides
+            .insert(item_id.to_string(), next_unchecked);
+        self.tree_version = self.tree_version.wrapping_add(1);
+    }
+
+    fn apply_redaction_toggle(&mut self, item_id: &str, item_kind: ItemKind, enable_redact: bool) {
+        let mut current_unchecked = self.effective_unchecked_for(item_id);
+        if enable_redact {
+            let to_recheck = self
+                .detail_cache
+                .get(item_id)
+                .map(|detail| {
+                    collect_redaction_auto_recheck_paths(
+                        item_kind,
+                        &detail.manifest,
+                        &current_unchecked,
+                    )
+                })
+                .unwrap_or_default();
+            if !to_recheck.is_empty() {
+                let recheck_set: HashSet<&str> = to_recheck.iter().map(String::as_str).collect();
+                current_unchecked.retain(|p| !recheck_set.contains(p.as_str()));
+                self.temp_unchecked_overrides
+                    .insert(item_id.to_string(), current_unchecked);
+                self.redaction_auto_rechecked
+                    .insert(item_id.to_string(), to_recheck);
+            }
+            self.redacted_items.insert(item_id.to_string());
+        } else {
+            self.redacted_items.remove(item_id);
+            if let Some(prev_protected) = self.redaction_auto_rechecked.remove(item_id) {
+                if !prev_protected.is_empty() {
+                    let mut existing: HashSet<String> = current_unchecked.iter().cloned().collect();
+                    for p in prev_protected {
+                        if existing.insert(p.clone()) {
+                            current_unchecked.push(p);
+                        }
+                    }
+                    self.temp_unchecked_overrides
+                        .insert(item_id.to_string(), current_unchecked);
+                }
+            }
+        }
+        self.tree_version = self.tree_version.wrapping_add(1);
     }
 
     fn render_bridge_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
@@ -5101,5 +5108,81 @@ mod tests {
             "cache-hit reader preview must not leak raw secret when redacted"
         );
         assert_eq!(cache.stats(), ActiveArchiveCacheStats { hits: 1, misses: 1 });
+    }
+
+    #[test]
+    fn reader_redaction_uncheck_then_recheck_secret_file_still_restores_exclusion_on_undo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_toggle_secret_cb.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let aws_key = ["AKIA", "6M5N4P3Q2R1S0T9U"].concat();
+        let blockclip = format!(
+            "File: src/config.ts\n```ts\nexport const AWS_KEY = \"{aws_key}\";\n```\n\
+             File: src/readme.md\n```md\n# hello\n```\n"
+        );
+        let item = match ingest_text(&mut db, &mut ra, blockclip, &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored archive"),
+        };
+        let config_path = item
+            .manifest
+            .iter()
+            .find(|m| m.path.ends_with("src/config.ts"))
+            .unwrap()
+            .path
+            .clone();
+        let readme_path = item
+            .manifest
+            .iter()
+            .find(|m| m.path.ends_with("src/readme.md"))
+            .unwrap()
+            .path
+            .clone();
+        assert!(item.unchecked_paths.contains(&config_path));
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.detail_cache.insert(
+            item.id.clone(),
+            ItemDetail {
+                manifest: item.manifest.clone(),
+                default_unchecked: item.unchecked_paths.clone(),
+            },
+        );
+
+        // 1. Enable redaction -> src/config.ts is auto-rechecked in session view.
+        app.apply_redaction_toggle(&item.id, item.kind, true);
+        assert!(app.redacted_items.contains(&item.id));
+        assert!(!app.effective_unchecked_for(&item.id).contains(&config_path));
+
+        // 2. While redacted, user manually unchecks src/config.ts and also unchecks src/readme.md.
+        app.apply_temp_unchecked_override(
+            &item.id,
+            vec![config_path.clone(), readme_path.clone()],
+        );
+        assert!(app.effective_unchecked_for(&item.id).contains(&config_path));
+        assert!(app.effective_unchecked_for(&item.id).contains(&readme_path));
+
+        // 3. Still redacted, user re-checks src/config.ts (leaving only src/readme.md unchecked).
+        app.apply_temp_unchecked_override(&item.id, vec![readme_path.clone()]);
+        assert!(!app.effective_unchecked_for(&item.id).contains(&config_path));
+
+        // 4. Undo redaction -> src/config.ts MUST be excluded again while keeping src/readme.md unchecked.
+        app.apply_redaction_toggle(&item.id, item.kind, false);
+        assert!(!app.redacted_items.contains(&item.id));
+        let restored = app.effective_unchecked_for(&item.id);
+        assert!(
+            restored.contains(&config_path),
+            "undoing redaction in relay-reader must restore exclusion of src/config.ts"
+        );
+        assert!(
+            restored.contains(&readme_path),
+            "undoing redaction must preserve manual uncheck of normal file src/readme.md"
+        );
     }
 }
