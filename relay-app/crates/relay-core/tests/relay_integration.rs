@@ -3532,3 +3532,155 @@ fn list_item_summaries_exposes_plain_text_secret_excluded_without_loading_manife
     );
 }
 
+#[test]
+fn list_item_summaries_handles_malformed_unchecked_json_and_legacy_missing_column() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Edge-case / malformed unchecked_json values must match map_meta_row + is_plain_text_excluded
+    let edge_db_path = tmp.path().join("edge_unchecked_json.db");
+    {
+        let conn = rusqlite::Connection::open(&edge_db_path).expect("create edge db");
+        conn.execute_batch(
+            "
+            CREATE TABLE blobs (
+                sha256 TEXT PRIMARY KEY,
+                compression TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_count INTEGER NOT NULL DEFAULT 1,
+                media_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                thumb_png BLOB,
+                blob_sha256 TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '[]',
+                unchecked_json TEXT
+            );
+            ",
+        )
+        .expect("init edge schema");
+
+        let sha = sha256_hex(b"hello");
+        conn.execute(
+            "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, 'none', 5, ?2)",
+            rusqlite::params![&sha, b"hello".as_slice()],
+        )
+        .unwrap();
+
+        let cases: &[(&str, Option<&str>, bool)] = &[
+            ("txt-null", None, false),
+            ("txt-empty", Some(""), false),
+            ("txt-spaces-arr", Some(" [ ] \n"), false),
+            ("txt-json-null", Some("null"), false),
+            ("txt-json-obj", Some("{}"), false),
+            ("txt-json-nums", Some("[123]"), false),
+            ("txt-invalid-json", Some("{broken"), false),
+            ("txt-valid-secret", Some("[\"clipboard.txt\"]"), true),
+        ];
+        for (i, (id, unchecked, _)) in cases.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json, unchecked_json)
+                 VALUES (?1, 'text', ?1, 'text/plain', 5, 1, 0, 0, ?2, ?2, 'hello', NULL, ?3, '[]', ?4)",
+                rusqlite::params![id, 1000 + i as i64, &sha, unchecked],
+            )
+            .unwrap();
+        }
+    }
+
+    let ro = RelayDb::open_read_only(&edge_db_path).expect("open edge db read-only");
+    let summaries = ro.list_item_summaries().expect("list summaries");
+    for (id, expected) in [
+        ("txt-null", false),
+        ("txt-empty", false),
+        ("txt-spaces-arr", false),
+        ("txt-json-null", false),
+        ("txt-json-obj", false),
+        ("txt-json-nums", false),
+        ("txt-invalid-json", false),
+        ("txt-valid-secret", true),
+    ] {
+        let s = summaries.iter().find(|x| x.id == id).expect("summary found");
+        assert_eq!(
+            s.plain_text_secret_excluded, expected,
+            "summary plain_text_secret_excluded mismatch for {id}"
+        );
+        let meta = ro.get_item_meta(id).expect("get_item_meta").expect("meta exists");
+        assert_eq!(
+            relay_core::storage::RelayItemSummary::from(&meta).plain_text_secret_excluded,
+            expected,
+            "From<&RelayItemMeta> mismatch for {id}"
+        );
+    }
+
+    // 2. Ultra-legacy DB missing both unchecked_json and estimated_tokens columns must open read-only cleanly
+    let legacy_db_path = tmp.path().join("legacy_no_unchecked_col.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db_path).expect("create legacy db");
+        conn.execute_batch(
+            "
+            CREATE TABLE blobs (
+                sha256 TEXT PRIMARY KEY,
+                compression TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_count INTEGER NOT NULL DEFAULT 1,
+                media_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                thumb_png BLOB,
+                blob_sha256 TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '[]'
+            );
+            ",
+        )
+        .expect("init ultra-legacy schema");
+
+        let sha = sha256_hex(b"legacy");
+        conn.execute(
+            "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, 'none', 6, ?2)",
+            rusqlite::params![&sha, b"legacy".as_slice()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json)
+             VALUES ('legacy-1', 'text', 'legacy note', 'text/plain', 6, 1, 0, 0, 1000, 1000, 'legacy', NULL, ?1, '[]')",
+            rusqlite::params![&sha],
+        )
+        .unwrap();
+    }
+
+    let legacy_ro = RelayDb::open_read_only(&legacy_db_path).expect("open ultra-legacy read-only");
+    let legacy_summaries = legacy_ro
+        .list_item_summaries()
+        .expect("list_item_summaries on ultra-legacy db");
+    assert_eq!(legacy_summaries.len(), 1);
+    assert!(!legacy_summaries[0].plain_text_secret_excluded);
+    let legacy_meta = legacy_ro
+        .get_item_meta("legacy-1")
+        .expect("get_item_meta on ultra-legacy db")
+        .expect("legacy item exists");
+    assert!(legacy_meta.unchecked_paths.is_empty());
+    let legacy_list = legacy_ro
+        .list_items()
+        .expect("list_items on ultra-legacy db");
+    assert_eq!(legacy_list.len(), 1);
+}
+

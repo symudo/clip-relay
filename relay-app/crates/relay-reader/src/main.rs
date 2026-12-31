@@ -2397,7 +2397,7 @@ impl ClipRelayReaderApp {
                                         ui.tooltip_with(
                                             &cp_resp,
                                             if is_plain_native {
-                                                "一键原生复制（双击行可复制为 AI 归档）"
+                                                "一键原生复制"
                                             } else {
                                                 "一键复制送入 AI (CR-ARCHIVE)"
                                             },
@@ -2462,9 +2462,7 @@ impl ClipRelayReaderApp {
                                     });
                                 });
 
-                            if row_resp.double_clicked() {
-                                copy_ai_ids = Some(vec![item.id.clone()]);
-                            } else if row_resp.clicked() {
+                            if row_resp.clicked() {
                                 select_and_expand_id = Some(item.id.clone());
                             }
                         });
@@ -3247,11 +3245,25 @@ impl ClipRelayReaderApp {
         }
     }
 
+    fn mini_multipart_window(
+        total: usize,
+        focus_idx: usize,
+        max_visible: usize,
+    ) -> std::ops::Range<usize> {
+        if total <= max_visible || max_visible == 0 {
+            return 0..total;
+        }
+        let half = max_visible / 2;
+        let start = focus_idx.saturating_sub(half).min(total - max_visible);
+        start..(start + max_visible)
+    }
+
     fn render_mini_multipart_bar(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let mut copy_idx: Option<usize> = None;
         let mut close_bar = false;
+        let mut expand_full = false;
 
         if let Some(mp) = &self.multipart {
             let total = mp.parts.len();
@@ -3259,6 +3271,12 @@ impl ClipRelayReaderApp {
             let name = mp.archive_name.clone();
             let copied_cnt = mp.copied_parts.len();
             let next_idx = Self::next_multipart_index(mp);
+
+            const PARTS_PER_ROW: usize = 5;
+            const MAX_VISIBLE_PARTS: usize = 10;
+            const PART_BTN_W: f32 = 56.0;
+            const PART_BTN_H: f32 = 24.0;
+            let win = Self::mini_multipart_window(total, next_idx, MAX_VISIBLE_PARTS);
 
             ui.column()
                 .w_fill()
@@ -3274,11 +3292,21 @@ impl ClipRelayReaderApp {
                             .text_color(pal.nav_active_fg)
                             .truncate()
                             .w_fill();
-                        let next_btn = ui
-                            .button(format!("复制第 {} 片", next_idx + 1))
-                            .primary()
-                            .small()
-                            .response();
+                        let (_, next_btn) = ui
+                            .row()
+                            .h(24)
+                            .px(8)
+                            .center()
+                            .rounded_sm()
+                            .bg(t.accent)
+                            .border(1, t.accent)
+                            .hover(|s| s.bg(t.accent_hover).border(1, t.accent_hover))
+                            .children_with_response(|ui| {
+                                ui.text(format!("复制第 {} 片", next_idx + 1))
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(t.accent_foreground);
+                            });
                         ui.tooltip_with(
                             &next_btn,
                             format!("复制第 {}/{total} 片到剪贴板", next_idx + 1),
@@ -3287,22 +3315,30 @@ impl ClipRelayReaderApp {
                         if next_btn.clicked() {
                             copy_idx = Some(next_idx);
                         }
-                        if ui
-                            .button("收起")
-                            .icon(IconName::Close)
-                            .icon_only()
-                            .ghost()
-                            .small()
-                            .tooltip("收起分片条")
-                            .clicked()
-                        {
+                        let (_, close_btn) = ui
+                            .row()
+                            .size(24, 24)
+                            .center()
+                            .rounded_sm()
+                            .bg(pal.card_bg)
+                            .border(1, pal.btn_border)
+                            .hover(|s| {
+                                s.bg(pal.btn_hover_bg)
+                                    .border(1, pal.btn_hover_border)
+                            })
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Close)
+                                    .size(12)
+                                    .text_color(t.foreground);
+                            });
+                        ui.tooltip_with(&close_btn, "收起分片条").align(Align::End);
+                        if close_btn.clicked() {
                             close_bar = true;
                         }
                     });
 
-                    const PARTS_PER_ROW: usize = 7;
-                    for row_start in (0..total).step_by(PARTS_PER_ROW) {
-                        let row_end = (row_start + PARTS_PER_ROW).min(total);
+                    for row_start in (win.start..win.end).step_by(PARTS_PER_ROW) {
+                        let row_end = (row_start + PARTS_PER_ROW).min(win.end);
                         ui.row().w_fill().gap(4).items_center().children(|ui| {
                             for idx in row_start..row_end {
                                 let is_cur = idx == last;
@@ -3312,11 +3348,46 @@ impl ClipRelayReaderApp {
                                 } else {
                                     format!("{}", idx + 1)
                                 };
-                                let btn = if is_cur {
-                                    ui.button(label).primary().small().response()
+                                let (bg, border, hover_bg, hover_border, fg) = if is_cur {
+                                    (
+                                        t.accent,
+                                        t.accent,
+                                        t.accent_hover,
+                                        t.accent_hover,
+                                        t.accent_foreground,
+                                    )
+                                } else if is_copied {
+                                    (
+                                        pal.pill_ok_bg,
+                                        pal.pill_ok_border,
+                                        pal.pill_ok_border,
+                                        pal.pill_ok_fg,
+                                        pal.pill_ok_fg,
+                                    )
                                 } else {
-                                    ui.button(label).outline().small().response()
+                                    (
+                                        pal.card_bg,
+                                        pal.btn_border,
+                                        pal.btn_hover_bg,
+                                        pal.btn_hover_border,
+                                        t.foreground,
+                                    )
                                 };
+                                let (_, btn) = ui
+                                    .row()
+                                    .size(PART_BTN_W, PART_BTN_H)
+                                    .center()
+                                    .rounded_sm()
+                                    .bg(bg)
+                                    .border(1, border)
+                                    .hover(|s| s.bg(hover_bg).border(1, hover_border))
+                                    .children_with_response(|ui| {
+                                        ui.text(label)
+                                            .text_sm()
+                                            .font_medium()
+                                            .tabular_nums(true)
+                                            .text_color(fg);
+                                    });
                                 ui.tooltip(
                                     &btn,
                                     if is_cur {
@@ -3333,6 +3404,43 @@ impl ClipRelayReaderApp {
                             }
                         });
                     }
+
+                    if total > MAX_VISIBLE_PARTS {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.text(format!(
+                                "显示第 {}–{} 片（共 {total} 片）",
+                                win.start + 1,
+                                win.end
+                            ))
+                            .text_sm()
+                            .muted()
+                            .truncate()
+                            .w_fill();
+                            let (_, expand_btn) = ui
+                                .row()
+                                .h(22)
+                                .px(7)
+                                .center()
+                                .rounded_sm()
+                                .bg(pal.card_bg)
+                                .border(1, pal.btn_border)
+                                .hover(|s| {
+                                    s.bg(pal.btn_hover_bg)
+                                        .border(1, pal.btn_hover_border)
+                                })
+                                .children_with_response(|ui| {
+                                    ui.text("展开大窗")
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(pal.nav_active_fg);
+                                });
+                            ui.tooltip_with(&expand_btn, "切换为完整窗口查看全部分片进度")
+                                .align(Align::End);
+                            if expand_btn.clicked() {
+                                expand_full = true;
+                            }
+                        });
+                    }
                 });
             ui.separator();
         }
@@ -3342,6 +3450,9 @@ impl ClipRelayReaderApp {
         }
         if close_bar {
             self.multipart = None;
+        }
+        if expand_full {
+            self.set_mini_mode(false);
         }
     }
 
@@ -5841,8 +5952,70 @@ mod tests {
             None,
         )
         .is_err());
+        // Multi-item merge export [secret, clean] must also be blocked again after undoing redaction.
+        let merge_err = native_host::prepare_export_bytes_with_shutdown(
+            &db_path,
+            &[secret_item.id.clone(), clean_item.id.clone()],
+            &app.temp_unchecked_overrides,
+            &app.redacted_items,
+            false,
+            false,
+            500,
+            None,
+        )
+        .expect_err("merge after undo must be blocked while secret item is excluded");
+        assert!(
+            merge_err.contains("默认排除") || merge_err.contains("一键脱敏"),
+            "unexpected merge block error: {merge_err}"
+        );
 
-        // 4. Read-only DB invariant: relay.db still has original unchecked_paths intact
+        // 4. Cold -> Warm roundtrip: enable redaction in mini-mode (cold detail_cache),
+        // then warm-load detail_cache as when expanding into full-mode inspector, then undo
+        // redaction in full-mode inspector -> default exclusion must be restored.
+        assert!(app.detail_cache.is_empty());
+        app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, true);
+        assert!(app.redacted_items.contains(&secret_item.id));
+        assert_eq!(
+            app.temp_unchecked_overrides.get(&secret_item.id),
+            Some(&Vec::<String>::new())
+        );
+
+        let loaded_meta = RelayDb::with_read_only_retry(&db_path, |ro| {
+            ro.get_item_meta(&secret_item.id)
+        })
+        .expect("read db meta")
+        .expect("meta exists");
+        app.detail_cache.insert(
+            secret_item.id.clone(),
+            ItemDetail {
+                manifest: loaded_meta.manifest,
+                default_unchecked: loaded_meta.unchecked_paths,
+            },
+        );
+        assert!(
+            app.effective_unchecked_for(&secret_item.id).is_empty(),
+            "while redacted, warm inspector must see empty effective unchecked list"
+        );
+
+        // Now undo redaction from warm inspector
+        app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, false);
+        assert!(!app.redacted_items.contains(&secret_item.id));
+        assert!(!app.temp_unchecked_overrides.contains_key(&secret_item.id));
+        assert!(
+            !app.effective_unchecked_for(&secret_item.id).is_empty(),
+            "undoing cold-enabled redaction after warm load must restore DB unchecked_paths"
+        );
+        assert!(prepare_native_copy_payload(
+            &db_path,
+            &secret_item.id,
+            app.temp_unchecked_overrides
+                .get(&secret_item.id)
+                .map(|v| v.as_slice()),
+            app.redacted_items.contains(&secret_item.id),
+        )
+        .is_err());
+
+        // 5. Read-only DB invariant: relay.db still has original unchecked_paths intact
         let db_meta = RelayDb::with_read_only_retry(&db_path, |ro| {
             ro.get_item_meta(&secret_item.id)
         })
@@ -5939,6 +6112,13 @@ mod tests {
             last_copied_idx: 1,
         };
         assert_eq!(ClipRelayReaderApp::next_multipart_index(&mp), 2);
+
+        // 5. mini_multipart_window bounds visible parts to at most 10 (2 rows of 5) around focus
+        assert_eq!(ClipRelayReaderApp::mini_multipart_window(8, 0, 10), 0..8);
+        assert_eq!(ClipRelayReaderApp::mini_multipart_window(10, 9, 10), 0..10);
+        assert_eq!(ClipRelayReaderApp::mini_multipart_window(40, 0, 10), 0..10);
+        assert_eq!(ClipRelayReaderApp::mini_multipart_window(40, 15, 10), 10..20);
+        assert_eq!(ClipRelayReaderApp::mini_multipart_window(40, 39, 10), 30..40);
     }
 
     #[test]
@@ -5972,17 +6152,45 @@ mod tests {
         db.prepare_clean_close();
         drop(db);
 
-        // Verify opaque redaction button colors against row_hover_bg in both themes
+        // Verify opaque redaction shield button colors and contrast against row_hover_bg in both themes
         for (name, theme) in [("light", theme::macos_light()), ("dark", theme::macos_dark())] {
             let pal = MacPalette::for_theme(&theme);
             for (label, c) in [
                 ("pill_danger_bg", pal.pill_danger_bg),
                 ("pill_danger_border", pal.pill_danger_border),
+                ("pill_danger_fg", pal.pill_danger_fg),
                 ("pill_ok_bg", pal.pill_ok_bg),
                 ("pill_ok_border", pal.pill_ok_border),
+                ("pill_ok_fg", pal.pill_ok_fg),
+                ("nav_active_bg", pal.nav_active_bg),
+                ("card_bg", pal.card_bg),
             ] {
                 assert!(c.a >= 0.99, "{name} {label} must be opaque");
             }
+            assert!(
+                color_dist(pal.pill_danger_bg, pal.row_hover_bg) >= 0.04,
+                "{name} unredacted shield bg must stay distinct from hovered row"
+            );
+            assert!(
+                color_dist(pal.pill_danger_border, pal.row_hover_bg) >= 0.12,
+                "{name} unredacted shield hover bg/border must not blend into hovered row"
+            );
+            assert!(
+                color_dist(pal.pill_danger_fg, pal.row_hover_bg) >= 0.25,
+                "{name} unredacted shield hover border/icon must stand out on hovered row"
+            );
+            assert!(
+                color_dist(pal.pill_ok_bg, pal.row_hover_bg) >= 0.04,
+                "{name} redacted shield bg must stay distinct from hovered row"
+            );
+            assert!(
+                color_dist(pal.pill_ok_border, pal.row_hover_bg) >= 0.12,
+                "{name} redacted shield hover bg/border must not blend into hovered row"
+            );
+            assert!(
+                color_dist(pal.pill_ok_fg, pal.row_hover_bg) >= 0.25,
+                "{name} redacted shield hover border/icon must stand out on hovered row"
+            );
         }
 
         let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
@@ -5992,17 +6200,20 @@ mod tests {
         app.busy_count = 1;
         app.status_text = "正在导出大归档…".to_string();
         let mut copied = HashSet::new();
-        copied.insert(0);
-        copied.insert(1);
+        for idx in 0..12 {
+            copied.insert(idx);
+        }
         app.multipart = Some(MultipartState {
             archive_name: "clip-relay-workspace-archive.zip".to_string(),
-            parts: (1..=10).map(|i| format!("part-{i}")).collect(),
+            parts: (1..=36).map(|i| format!("part-{i}")).collect(),
             copied_parts: copied,
-            last_copied_idx: 1,
+            last_copied_idx: 11,
         });
 
         let dump = std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some();
-        let save_png = |target: &Offscreen, path: &str| {
+        let dump_dir = std::env::temp_dir();
+        let save_png = |target: &Offscreen, filename: &str| {
+            let path = dump_dir.join(filename);
             let snap = target.snapshot();
             let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
             for &px in &snap.pixels {
@@ -6012,7 +6223,7 @@ mod tests {
                 rgba.extend_from_slice(&[r, g, b, 255]);
             }
             image::save_buffer(
-                path,
+                &path,
                 &rgba,
                 snap.width,
                 snap.height,
@@ -6021,29 +6232,31 @@ mod tests {
             .expect("save screenshot png");
         };
 
-        // Render at minimum width 320x580 in both light and dark themes (unredacted & redacted)
-        let mut target_320 = Offscreen::new(320.0, 580.0, 1.0).expect("320 offscreen");
-        let mut ctx_light = Context::new(theme::macos_light());
-        let mut ctx_dark = Context::new(theme::macos_dark());
+        // Render at minimum width 320x420 (and Comfort font scale) to verify no overflow or list starvation
+        let mut target_320 = Offscreen::new(320.0, 460.0, 1.0).expect("320 offscreen");
+        let mut ctx_light = Context::new(theme::macos_light_for(theme::FontScalePreset::Comfort));
+        let mut ctx_dark = Context::new(theme::macos_dark_for(theme::FontScalePreset::Comfort));
         ctx_light.frame(&mut target_320, &mut app);
         if dump {
-            save_png(&target_320, "/tmp/mini_mode_320_light_unredacted.png");
+            save_png(&target_320, "mini_mode_320_light_unredacted.png");
         }
         ctx_dark.frame(&mut target_320, &mut app);
         if dump {
-            save_png(&target_320, "/tmp/mini_mode_320_dark_unredacted.png");
+            save_png(&target_320, "mini_mode_320_dark_unredacted.png");
         }
 
-        // Toggle redaction on secret item and render again
+        // Toggle redaction on secret item and render again at 390x580
         app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, true);
         let mut target_390 = Offscreen::new(390.0, 580.0, 1.0).expect("390 offscreen");
-        ctx_light.frame(&mut target_390, &mut app);
+        let mut ctx_light_std = Context::new(theme::macos_light());
+        let mut ctx_dark_std = Context::new(theme::macos_dark());
+        ctx_light_std.frame(&mut target_390, &mut app);
         if dump {
-            save_png(&target_390, "/tmp/mini_mode_390_light_redacted.png");
+            save_png(&target_390, "mini_mode_390_light_redacted.png");
         }
-        ctx_dark.frame(&mut target_390, &mut app);
+        ctx_dark_std.frame(&mut target_390, &mut app);
         if dump {
-            save_png(&target_390, "/tmp/mini_mode_390_dark_redacted.png");
+            save_png(&target_390, "mini_mode_390_dark_redacted.png");
         }
     }
 }

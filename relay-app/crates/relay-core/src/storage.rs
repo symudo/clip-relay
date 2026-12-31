@@ -355,6 +355,7 @@ pub struct RelayDb {
     conn: Connection,
     path: PathBuf,
     has_estimated_tokens_col: bool,
+    has_unchecked_json_col: bool,
     has_blob_stored_size_col: bool,
 }
 
@@ -454,6 +455,14 @@ impl RelayDb {
             .map_err(|e| format!("Failed migrating items.estimated_tokens column: {e}"))?;
         }
 
+        if !table_has_column(&conn, "items", "unchecked_json")? {
+            conn.execute(
+                "ALTER TABLE items ADD COLUMN unchecked_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating items.unchecked_json column: {e}"))?;
+        }
+
         if !table_has_column(&conn, "blobs", "stored_size")? {
             let tx = conn.transaction().map_err(|e| {
                 format!("Failed starting blobs.stored_size migration transaction: {e}")
@@ -486,6 +495,7 @@ impl RelayDb {
             conn,
             path: path_buf,
             has_estimated_tokens_col: true,
+            has_unchecked_json_col: true,
             has_blob_stored_size_col: true,
         };
         db.backfill_fts_text_items()?;
@@ -698,12 +708,14 @@ impl RelayDb {
         }
 
         let has_estimated_tokens_col = table_has_column(&conn, "items", "estimated_tokens")?;
+        let has_unchecked_json_col = table_has_column(&conn, "items", "unchecked_json")?;
         let has_blob_stored_size_col = table_has_column(&conn, "blobs", "stored_size")?;
 
         Ok(Self {
             conn,
             path: path_buf,
             has_estimated_tokens_col,
+            has_unchecked_json_col,
             has_blob_stored_size_col,
         })
     }
@@ -944,21 +956,37 @@ impl RelayDb {
             .ok_or_else(|| "Inserted item disappeared".to_string())
     }
 
+    fn meta_select_columns(&self) -> &'static str {
+        match (self.has_estimated_tokens_col, self.has_unchecked_json_col) {
+            (true, true) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, thumb_png,
+                 blob_sha256, manifest_json, COALESCE(unchecked_json, '[]'), estimated_tokens"
+            }
+            (true, false) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, thumb_png,
+                 blob_sha256, manifest_json, '[]' AS unchecked_json, estimated_tokens"
+            }
+            (false, true) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, thumb_png,
+                 blob_sha256, manifest_json, COALESCE(unchecked_json, '[]'), 0 AS estimated_tokens"
+            }
+            (false, false) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, thumb_png,
+                 blob_sha256, manifest_json, '[]' AS unchecked_json, 0 AS estimated_tokens"
+            }
+        }
+    }
+
     pub fn get_item_meta(&self, id: &str) -> Result<Option<RelayItemMeta>, String> {
-        let sql = if self.has_estimated_tokens_col {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, thumb_png,
-                    blob_sha256, manifest_json, unchecked_json, estimated_tokens
-             FROM items WHERE id = ?1"
-        } else {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, thumb_png,
-                    blob_sha256, manifest_json, unchecked_json, 0 AS estimated_tokens
-             FROM items WHERE id = ?1"
-        };
+        let cols = self.meta_select_columns();
+        let sql = format!("SELECT {cols} FROM items WHERE id = ?1");
         let row = self
             .conn
-            .query_row(sql, params![id], Self::map_meta_row)
+            .query_row(&sql, params![id], Self::map_meta_row)
             .optional()
             .map_err(|e| format!("Query item meta failed: {e}"))?;
         Ok(row)
@@ -985,26 +1013,31 @@ impl RelayDb {
     }
 
     fn summary_select_columns(&self) -> &'static str {
-        if self.has_estimated_tokens_col {
-            "id, kind, title, mime, raw_size, file_count, media_count,
-             pinned, created_at, updated_at, preview_text, blob_sha256,
-             estimated_tokens,
-             CASE
-                 WHEN kind = 'text'
-                  AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(unchecked_json, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '') NOT IN ('', '[]')
-                 THEN 1
-                 ELSE 0
-             END AS plain_text_secret_excluded"
-        } else {
-            "id, kind, title, mime, raw_size, file_count, media_count,
-             pinned, created_at, updated_at, preview_text, blob_sha256,
-             0 AS estimated_tokens,
-             CASE
-                 WHEN kind = 'text'
-                  AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(unchecked_json, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '') NOT IN ('', '[]')
-                 THEN 1
-                 ELSE 0
-             END AS plain_text_secret_excluded"
+        match (self.has_estimated_tokens_col, self.has_unchecked_json_col) {
+            (true, true) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, blob_sha256,
+                 estimated_tokens,
+                 CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json"
+            }
+            (true, false) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, blob_sha256,
+                 estimated_tokens,
+                 '' AS plain_text_unchecked_json"
+            }
+            (false, true) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, blob_sha256,
+                 0 AS estimated_tokens,
+                 CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json"
+            }
+            (false, false) => {
+                "id, kind, title, mime, raw_size, file_count, media_count,
+                 pinned, created_at, updated_at, preview_text, blob_sha256,
+                 0 AS estimated_tokens,
+                 '' AS plain_text_unchecked_json"
+            }
         }
     }
 
@@ -1310,16 +1343,30 @@ impl RelayDb {
 
     fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayItemSummary> {
         let kind_str: String = row.get(1)?;
+        let kind = ItemKind::from_str(&kind_str);
+        let plain_text_secret_excluded = if kind == ItemKind::Text {
+            let raw_unchecked: String = row.get(13)?;
+            let trimmed = raw_unchecked.trim();
+            if trimmed.is_empty() || trimmed == "[]" {
+                false
+            } else {
+                serde_json::from_str::<Vec<String>>(trimmed)
+                    .map(|v| !v.is_empty())
+                    .unwrap_or(false)
+            }
+        } else {
+            false
+        };
         Ok(RelayItemSummary {
             id: row.get(0)?,
-            kind: ItemKind::from_str(&kind_str),
+            kind,
             title: row.get(2)?,
             mime: row.get(3)?,
             raw_size: row.get::<_, i64>(4)?.max(0) as usize,
             file_count: row.get::<_, i64>(5)?.max(0) as usize,
             media_count: row.get::<_, i64>(6)?.max(0) as usize,
             estimated_tokens: row.get::<_, i64>(12)?.max(0) as usize,
-            plain_text_secret_excluded: row.get::<_, i64>(13)? != 0,
+            plain_text_secret_excluded,
             pinned: row.get::<_, i64>(7)? != 0,
             created_at: row.get(8)?,
             updated_at: row.get(9)?,
@@ -1329,22 +1376,11 @@ impl RelayDb {
     }
 
     pub fn list_items(&self) -> Result<Vec<RelayItemMeta>, String> {
-        let sql = if self.has_estimated_tokens_col {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, thumb_png,
-                    blob_sha256, manifest_json, unchecked_json, estimated_tokens
-             FROM items
-             ORDER BY pinned DESC, updated_at DESC"
-        } else {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, thumb_png,
-                    blob_sha256, manifest_json, unchecked_json, 0 AS estimated_tokens
-             FROM items
-             ORDER BY pinned DESC, updated_at DESC"
-        };
+        let cols = self.meta_select_columns();
+        let sql = format!("SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC");
         let mut stmt = self
             .conn
-            .prepare(sql)
+            .prepare(&sql)
             .map_err(|e| format!("Prepare list_items failed: {e}"))?;
 
         let rows = stmt
