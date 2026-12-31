@@ -5298,8 +5298,8 @@ mod tests {
         .expect("ingest archive");
         let _ = ingest_text(&mut db, &mut ra, "plain text note".to_string(), &settings)
             .expect("ingest text");
-        let items = db.list_item_summaries();
-        let stats = db.stats();
+        let items = db.list_item_summaries().expect("list");
+        let stats = db.stats().expect("stats");
         db.prepare_clean_close();
         drop(db);
 
@@ -5356,7 +5356,7 @@ mod tests {
             _ => panic!("expected stored"),
         };
         let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
-        let raw_bytes = db.get_blob_by_sha256(&blob_ref.blob_sha256).unwrap().unwrap();
+        let raw_bytes = db.get_blob_by_sha256(&blob_ref.blob_sha256).unwrap();
         db.prepare_clean_close();
         drop(db);
 

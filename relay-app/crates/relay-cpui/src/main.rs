@@ -4891,7 +4891,7 @@ mod tests {
             _ => panic!("expected stored"),
         };
         let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
-        let raw_bytes = db.get_blob_by_sha256(&blob_ref.blob_sha256).unwrap().unwrap();
+        let raw_bytes = db.get_blob_by_sha256(&blob_ref.blob_sha256).unwrap();
 
         let core = SharedCore::new(db_path, db, false);
         let _ = core
