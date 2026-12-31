@@ -493,7 +493,8 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 0 4px;
 }
 
@@ -836,7 +837,13 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   cursor: pointer;
 }
 
-.link:hover {
+.link:disabled {
+  opacity: 0.45;
+  cursor: default;
+  text-decoration: none;
+}
+
+.link:hover:not(:disabled) {
   text-decoration: underline;
 }
 
@@ -1188,6 +1195,34 @@ button:focus-visible {
 .recovery-close-btn:hover {
   background: var(--hover-1);
   color: var(--text);
+}
+
+.status-undo-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--tint-amber-bg);
+  border-top: 1px solid var(--border-strong);
+}
+
+.status-undo-label {
+  flex: 1;
+  min-width: 140px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--tint-amber-fg);
+  line-height: 1.35;
+}
+
+.status-undo-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .status-bar {

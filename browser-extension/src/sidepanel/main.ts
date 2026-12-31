@@ -56,6 +56,7 @@ import {
   type ThemeMode,
   type UploadMode
 } from '../shared/settings'
+import { WORKBENCH_CLEAR_UNDO_MS, type WorkbenchArchiveSource, WorkbenchClearUndoState } from '../shared/workbenchUndo'
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
@@ -132,9 +133,10 @@ let settings: ExtensionSettings = { ...DEFAULT_SETTINGS }
 let items: WorkbenchItem[] = []
 const uncheckedIds = new Set<string>()
 let itemSeq = 0
-let lastArchiveSource: { bytes: Uint8Array; name: string; initialCount: number } | null = null
+let lastArchiveSource: WorkbenchArchiveSource | null = null
 let currentPendingArchive: PendingArchiveSummary | null = null
 const recoveryState = new SidepanelRecoveryState()
+const clearUndoState = new WorkbenchClearUndoState<WorkbenchItem>()
 let injectingAttachments = false
 let libItems: NativeDbItemSummary[] = []
 let libConnected = false
@@ -150,6 +152,55 @@ function setStatus(text: string): void {
 function clearRecoveryActions(): void {
   recoveryState.clear()
   document.getElementById('status-recovery-bar')?.classList.add('hidden')
+}
+
+function hideClearUndoBar(): void {
+  clearUndoState.discard()
+  document.getElementById('status-undo-bar')?.classList.add('hidden')
+}
+
+function showClearUndoBar(clearedCount: number): void {
+  const bar = document.getElementById('status-undo-bar')
+  bar?.classList.remove('hidden')
+  const label = document.getElementById('status-undo-label')
+  if (label) {
+    const message = `已清空 ${clearedCount} 个文件（5 秒内可撤销）`
+    label.textContent = ''
+    label.textContent = message
+  }
+}
+
+function clearWorkbenchList(): void {
+  if (items.length === 0) return
+  const snapshot = clearUndoState.capture(
+    items,
+    uncheckedIds,
+    lastArchiveSource,
+    () => {
+      document.getElementById('status-undo-bar')?.classList.add('hidden')
+    },
+    WORKBENCH_CLEAR_UNDO_MS
+  )
+  items = []
+  uncheckedIds.clear()
+  lastArchiveSource = null
+  renderFileList()
+  showClearUndoBar(snapshot.clearedCount)
+  setStatus(`已清空 ${snapshot.clearedCount} 个文件（5 秒内可撤销）`)
+}
+
+function undoClearWorkbenchList(): void {
+  const snapshot = clearUndoState.take()
+  document.getElementById('status-undo-bar')?.classList.add('hidden')
+  if (!snapshot) return
+  items = [...snapshot.items]
+  uncheckedIds.clear()
+  for (const id of snapshot.uncheckedIds) {
+    uncheckedIds.add(id)
+  }
+  lastArchiveSource = snapshot.lastArchiveSource
+  renderFileList()
+  setStatus(`已恢复 ${snapshot.items.length} 个文件`)
 }
 
 const DEFAULT_RECOVERY_LABEL = '注入失败，可重试或下载本地手动上传'
@@ -384,10 +435,12 @@ function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
   const byPath = new Map<string, number>()
   items.forEach((it, idx) => byPath.set(it.relativePath, idx))
   let added = 0
+  let touched = 0
 
   for (const next of incoming) {
     const clean = normalizePath(next.relativePath)
     if (!clean) continue
+    touched++
     const normalized: WorkbenchItem = {
       ...next,
       relativePath: clean,
@@ -405,6 +458,9 @@ function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
     if (normalized.isSensitive && settings.excludeSensitiveByDefault) {
       uncheckedIds.add(normalized.id)
     }
+  }
+  if (touched > 0) {
+    hideClearUndoBar()
   }
   renderFileList()
   return added
@@ -695,6 +751,11 @@ function syncWorkbenchSummary(): void {
 
   $('pack-count-label').textContent =
     `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` · 含 ${mediaCount} 媒体` : ''} · ${formatBytes(totalBytes)}${hasAnyTokens ? ` · ${formatTokens(totalTokens)}` : ''}`
+
+  const clearBtn = document.getElementById('btn-clear-workbench') as HTMLButtonElement | null
+  if (clearBtn) {
+    clearBtn.disabled = items.length === 0
+  }
 
   const sensitiveChecked = checked.filter((it) => it.isSensitive)
   const banner = $('sensitive-banner')
@@ -1565,16 +1626,16 @@ function bindEvents(): void {
     btn.addEventListener('click', () => activateTab(btn.dataset.tab || 'pack'))
   })
 
-  $('btn-clear-all').addEventListener('click', () => {
-    items = []
-    uncheckedIds.clear()
-    lastArchiveSource = null
-    clearRecoveryActions()
-    void clearPendingArchiveInBackground()
-    $<HTMLTextAreaElement>('bc-paste-input').value = ''
-    $('plain-text-controls').classList.add('hidden')
-    renderFileList()
-    setStatus('已清空工作台')
+  $('btn-clear-workbench').addEventListener('click', () => {
+    clearWorkbenchList()
+  })
+
+  $('btn-undo-clear').addEventListener('click', () => {
+    undoClearWorkbenchList()
+  })
+
+  $('btn-undo-dismiss').addEventListener('click', () => {
+    hideClearUndoBar()
   })
 
   $('btn-recovery-retry').addEventListener('click', () => {
