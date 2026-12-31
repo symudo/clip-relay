@@ -2016,6 +2016,211 @@ fn get_item_blob_ref_and_active_archive_cache_eviction_and_generation_guard() {
 }
 
 #[test]
+fn active_archive_cache_enforces_byte_limit_idle_ttl_and_singleflight() {
+    use relay_core::protocol::{
+        ActiveArchiveCache, ActiveArchiveCacheStats, IndexedZipArchive,
+        DEFAULT_ARCHIVE_CACHE_IDLE_TTL, DEFAULT_ARCHIVE_CACHE_MAX_BYTES,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("cache_limits.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let settings = RelaySettings::default();
+
+    let dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            dir.join(format!("f_{i}.txt")),
+            format!("content for file {i}\n{}", "x".repeat(512)),
+        )
+        .unwrap();
+    }
+    let (item, _) = ingest_paths(&mut db, &[dir], &settings).expect("ingest pkg");
+    let zip_bytes = db.get_blob_by_sha256(&item.blob_sha256).expect("blob");
+    let zip_len = zip_bytes.len();
+    assert!(zip_len > 128);
+
+    // 0. Verify defaults match documented desktop low-memory guardrails
+    let default_cache = ActiveArchiveCache::new();
+    assert_eq!(default_cache.max_cached_bytes(), DEFAULT_ARCHIVE_CACHE_MAX_BYTES);
+    assert_eq!(default_cache.idle_ttl(), DEFAULT_ARCHIVE_CACHE_IDLE_TTL);
+
+    // 1. Hard max byte ceiling: oversized archives are served on demand but never retained in cache
+    let tiny_limit_cache = ActiveArchiveCache::with_limits(zip_len - 1, Duration::from_secs(60));
+    let oversized_handle = tiny_limit_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .expect("oversized load succeeds on demand");
+    {
+        let mut archive = oversized_handle.lock().unwrap();
+        let (raw, truncated) = archive
+            .extract_entry_limited("pkg/f_0.txt", 1024)
+            .expect("extract from oversized handle");
+        assert!(!truncated);
+        assert!(String::from_utf8_lossy(&raw).starts_with("content for file 0"));
+    }
+    assert!(tiny_limit_cache.cached_sha256().is_none());
+    assert_eq!(tiny_limit_cache.cached_bytes(), 0);
+
+    // 2. Idle TTL eviction: cache evicts after idle_ttl elapses
+    let ttl_cache = ActiveArchiveCache::with_limits(zip_len + 1024, Duration::from_millis(60));
+    let _ = ttl_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .expect("populate ttl cache");
+    assert_eq!(ttl_cache.cached_bytes(), zip_len);
+    assert!(!ttl_cache.evict_if_idle());
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(ttl_cache.evict_if_idle());
+    assert!(ttl_cache.cached_sha256().is_none());
+    assert_eq!(ttl_cache.cached_bytes(), 0);
+
+    // Also verify get() lazily evicts expired entries without needing background tick
+    let _ = ttl_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .expect("repopulate ttl cache");
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(ttl_cache.get(&item.blob_sha256).is_none());
+    assert_eq!(ttl_cache.cached_bytes(), 0);
+
+    // 3. Singleflight thundering-herd protection on cache miss (normal size)
+    let sf_cache = Arc::new(ActiveArchiveCache::with_limits(
+        zip_len + 1024,
+        Duration::from_secs(60),
+    ));
+    let loader_calls = Arc::new(AtomicUsize::new(0));
+    let threads = 8usize;
+    let start_barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for i in 0..threads {
+        let cache_c = Arc::clone(&sf_cache);
+        let calls_c = Arc::clone(&loader_calls);
+        let barrier_c = Arc::clone(&start_barrier);
+        let sha_c = item.blob_sha256.clone();
+        let bytes_c = zip_bytes.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier_c.wait();
+            let handle = cache_c
+                .get_or_load(&sha_c, || {
+                    calls_c.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    IndexedZipArchive::new(bytes_c)
+                })
+                .expect("singleflight load");
+            {
+                let mut archive = handle.lock().unwrap();
+                let (raw, _) = archive
+                    .extract_entry_limited(&format!("pkg/f_{i}.txt"), 1024)
+                    .expect("extract");
+                assert!(String::from_utf8_lossy(&raw).starts_with(&format!("content for file {i}")));
+            }
+            handle
+        }));
+    }
+    let returned: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        loader_calls.load(Ordering::SeqCst),
+        1,
+        "concurrent misses for the same sha256 must execute loader exactly once"
+    );
+    for h in &returned[1..] {
+        assert!(Arc::ptr_eq(&returned[0], h));
+    }
+    assert_eq!(
+        sf_cache.stats(),
+        ActiveArchiveCacheStats { hits: 7, misses: 1 }
+    );
+    assert_eq!(sf_cache.cached_bytes(), zip_len);
+
+    // 4. Singleflight on oversized archive: still deduplicates concurrent loads, but drops after use
+    let oversized_sf = Arc::new(ActiveArchiveCache::with_limits(
+        zip_len - 1,
+        Duration::from_secs(60),
+    ));
+    let oversized_calls = Arc::new(AtomicUsize::new(0));
+    let oversized_barrier = Arc::new(Barrier::new(threads));
+    let mut oversized_threads = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let cache_c = Arc::clone(&oversized_sf);
+        let calls_c = Arc::clone(&oversized_calls);
+        let barrier_c = Arc::clone(&oversized_barrier);
+        let sha_c = item.blob_sha256.clone();
+        let bytes_c = zip_bytes.clone();
+        oversized_threads.push(std::thread::spawn(move || {
+            barrier_c.wait();
+            cache_c
+                .get_or_load(&sha_c, || {
+                    calls_c.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    IndexedZipArchive::new(bytes_c)
+                })
+                .expect("oversized singleflight")
+        }));
+    }
+    for h in oversized_threads {
+        let _ = h.join().unwrap();
+    }
+    assert_eq!(oversized_calls.load(Ordering::SeqCst), 1);
+    assert!(oversized_sf.cached_sha256().is_none());
+    assert_eq!(oversized_sf.cached_bytes(), 0);
+
+    // 5. Leader error propagates to followers, cleans up in-flight, and allows subsequent retry
+    let err_cache = Arc::new(ActiveArchiveCache::new());
+    let err_barrier = Arc::new(Barrier::new(4));
+    let mut err_threads = Vec::new();
+    for _ in 0..4 {
+        let cache_c = Arc::clone(&err_cache);
+        let barrier_c = Arc::clone(&err_barrier);
+        let sha_c = item.blob_sha256.clone();
+        err_threads.push(std::thread::spawn(move || {
+            barrier_c.wait();
+            cache_c.get_or_load(&sha_c, || {
+                std::thread::sleep(Duration::from_millis(30));
+                Err("simulated sqlite read error".to_string())
+            })
+        }));
+    }
+    for h in err_threads {
+        let err = h.join().unwrap().err().expect("expected error");
+        assert_eq!(err, "simulated sqlite read error");
+    }
+    // Retry after failed flight succeeds cleanly
+    assert!(err_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .is_ok());
+    assert_eq!(err_cache.cached_bytes(), zip_len);
+
+    // 6. Evicting an in-flight sha256 prevents stale population when leader finishes
+    let race_cache = Arc::new(ActiveArchiveCache::new());
+    let entered = Arc::new(Barrier::new(2));
+    let proceed = Arc::new(Barrier::new(2));
+    let cache_bg = Arc::clone(&race_cache);
+    let entered_bg = Arc::clone(&entered);
+    let proceed_bg = Arc::clone(&proceed);
+    let sha_bg = item.blob_sha256.clone();
+    let bytes_bg = zip_bytes;
+    let loader_thread = std::thread::spawn(move || {
+        cache_bg
+            .get_or_load(&sha_bg, || {
+                entered_bg.wait();
+                proceed_bg.wait();
+                IndexedZipArchive::new(bytes_bg)
+            })
+            .expect("in-flight load still returns handle to caller")
+    });
+    entered.wait();
+    race_cache.evict_sha256(&item.blob_sha256);
+    proceed.wait();
+    let _ = loader_thread.join().unwrap();
+    assert!(
+        race_cache.cached_sha256().is_none(),
+        "evict_sha256 during in-flight load must invalidate generation and prevent caching"
+    );
+}
+
+#[test]
 fn benchmark_cached_indexed_archive_preview_50mb_1000_entries() {
     use relay_core::ingest::load_entry_preview_from_bytes;
     use relay_core::protocol::{ActiveArchiveCache, ActiveArchiveCacheStats, IndexedZipArchive};

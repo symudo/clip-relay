@@ -301,6 +301,7 @@ pub fn spawn_auto_capture_thread(
             if core.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
+            core.archive_cache.evict_if_idle();
             if !core.auto_capture.load(Ordering::SeqCst) {
                 continue;
             }
@@ -775,24 +776,15 @@ pub fn spawn_load_preview(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<PreviewLoaded, String> {
-            let cache_gen = core.archive_cache.generation();
             let blob_ref = core
                 .with_db(|db| db.get_item_blob_ref(&item_id))?
                 .ok_or_else(|| "条目不存在".to_string())?;
             let loaded = if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) {
-                let cached = match core.archive_cache.get(&blob_ref.blob_sha256) {
-                    Some(hit) => hit,
-                    None => {
-                        let raw_bytes =
-                            core.with_db(|db| db.get_blob_by_sha256(&blob_ref.blob_sha256))?;
-                        let indexed = IndexedZipArchive::new(raw_bytes)?;
-                        core.archive_cache.insert_if_generation(
-                            cache_gen,
-                            blob_ref.blob_sha256,
-                            indexed,
-                        )
-                    }
-                };
+                let sha = blob_ref.blob_sha256;
+                let cached = core.archive_cache.get_or_load(&sha, || {
+                    let raw_bytes = core.with_db(|db| db.get_blob_by_sha256(&sha))?;
+                    IndexedZipArchive::new(raw_bytes)
+                })?;
                 let mut archive = cached.lock().map_err(|_| "归档缓存锁异常".to_string())?;
                 archive.extract_preview(blob_ref.kind, &entry_path)?
             } else {
@@ -1317,5 +1309,60 @@ mod tests {
         let _ = rx.recv_timeout(Duration::from_secs(5)).expect("clear");
         assert!(core.archive_cache.cached_sha256().is_none());
         assert_eq!(core.archive_cache.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn spawn_load_preview_coalesces_concurrent_misses_for_same_archive() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("concurrent_worker.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        let folder = tmp.path().join("burst");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        for i in 0..8 {
+            std::fs::write(
+                folder.join(format!("src/m_{i}.rs")),
+                format!("pub const V_{i}: usize = {i};\n{}", "// pad\n".repeat(200)),
+            )
+            .unwrap();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        spawn_ingest_paths(Arc::clone(&core), vec![folder], tx.clone(), None);
+        let item_id = match rx.recv_timeout(Duration::from_secs(5)).expect("ingest") {
+            AppEvent::Snapshot { payload, .. } => payload.select_id.expect("item id"),
+            _ => panic!("expected Snapshot"),
+        };
+
+        // Fire 8 concurrent preview requests against a cold cache for the same archive
+        for i in 0..8 {
+            spawn_load_preview(
+                Arc::clone(&core),
+                (i + 1) as u64,
+                item_id.clone(),
+                format!("burst/src/m_{i}.rs"),
+                tx.clone(),
+                None,
+            );
+        }
+        let mut received = 0usize;
+        for _ in 0..8 {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("preview") {
+                AppEvent::Preview(p) => {
+                    assert!(p.text.contains("pub const V_"));
+                    received += 1;
+                }
+                AppEvent::Message { text, .. } => panic!("concurrent preview failed: {text}"),
+                _ => panic!("expected Preview"),
+            }
+        }
+        assert_eq!(received, 8);
+        assert_eq!(
+            core.archive_cache.stats(),
+            ActiveArchiveCacheStats { hits: 7, misses: 1 }
+        );
     }
 }

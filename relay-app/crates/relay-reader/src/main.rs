@@ -266,64 +266,67 @@ fn load_preview_with_cache(
     item_hint: Option<(ItemKind, String)>,
     entry_path: &str,
 ) -> Result<EntryPreviewData, ReaderPreviewError> {
-    let cache_gen = archive_cache.generation();
-    let mut checked_cache = false;
+    const DB_ERR_PREFIX: &str = "\x00db:";
 
-    if let Some((kind, ref sha)) = item_hint {
-        if matches!(kind, ItemKind::Archive | ItemKind::Code) {
-            checked_cache = true;
-            if let Some(cached) = archive_cache.get(sha) {
-                let mut archive = cached
-                    .lock()
-                    .map_err(|_| ReaderPreviewError::Preview("归档缓存锁异常".to_string()))?;
-                return archive
-                    .extract_preview(kind, entry_path)
-                    .map_err(ReaderPreviewError::Preview);
-            }
-        }
-    }
-
-    enum DbLoadOutcome {
-        Cached(ItemKind, Arc<Mutex<IndexedZipArchive>>),
-        Raw(ItemKind, String, Vec<u8>),
-    }
-
-    let outcome = RelayDb::with_read_only_retry(db_path, |db| {
-        let blob_ref = db
-            .get_item_blob_ref(item_id)?
-            .ok_or_else(|| "条目不存在".to_string())?;
-        if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) && !checked_cache {
-            if let Some(cached) = archive_cache.get(&blob_ref.blob_sha256) {
-                return Ok(DbLoadOutcome::Cached(blob_ref.kind, cached));
-            }
-        }
-        let raw = db.get_blob_by_sha256(&blob_ref.blob_sha256)?;
-        Ok(DbLoadOutcome::Raw(blob_ref.kind, blob_ref.blob_sha256, raw))
-    })
-    .map_err(ReaderPreviewError::Db)?;
-
-    match outcome {
-        DbLoadOutcome::Cached(kind, cached) => {
+    let load_archive_via_cache =
+        |kind: ItemKind, sha: &str| -> Result<EntryPreviewData, ReaderPreviewError> {
+            let cached = archive_cache
+                .get_or_load(sha, || {
+                    let raw = RelayDb::with_read_only_retry(db_path, |db| {
+                        let blob_ref = db
+                            .get_item_blob_ref(item_id)?
+                            .ok_or_else(|| "条目不存在".to_string())?;
+                        db.get_blob_by_sha256(&blob_ref.blob_sha256)
+                    })
+                    .map_err(|e| format!("{DB_ERR_PREFIX}{e}"))?;
+                    IndexedZipArchive::new(raw)
+                })
+                .map_err(|e| {
+                    if let Some(db_err) = e.strip_prefix(DB_ERR_PREFIX) {
+                        ReaderPreviewError::Db(db_err.to_string())
+                    } else {
+                        ReaderPreviewError::Preview(e)
+                    }
+                })?;
             let mut archive = cached
                 .lock()
                 .map_err(|_| ReaderPreviewError::Preview("归档缓存锁异常".to_string()))?;
             archive
                 .extract_preview(kind, entry_path)
                 .map_err(ReaderPreviewError::Preview)
+        };
+
+    if let Some((kind, ref sha)) = item_hint {
+        if matches!(kind, ItemKind::Archive | ItemKind::Code) {
+            return load_archive_via_cache(kind, sha);
         }
-        DbLoadOutcome::Raw(kind, sha, raw) => {
-            if matches!(kind, ItemKind::Archive | ItemKind::Code) {
-                let indexed = IndexedZipArchive::new(raw).map_err(ReaderPreviewError::Preview)?;
-                let cached = archive_cache.insert_if_generation(cache_gen, sha, indexed);
-                let mut archive = cached
-                    .lock()
-                    .map_err(|_| ReaderPreviewError::Preview("归档缓存锁异常".to_string()))?;
-                archive
-                    .extract_preview(kind, entry_path)
-                    .map_err(ReaderPreviewError::Preview)
-            } else {
-                Ok(load_non_archive_preview_from_bytes(kind, raw, entry_path))
-            }
+    }
+
+    enum NonHintOutcome {
+        ArchiveRef(ItemKind, String),
+        NonArchiveRaw(ItemKind, Vec<u8>),
+    }
+
+    let outcome = RelayDb::with_read_only_retry(db_path, |db| {
+        let blob_ref = db
+            .get_item_blob_ref(item_id)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) {
+            Ok(NonHintOutcome::ArchiveRef(
+                blob_ref.kind,
+                blob_ref.blob_sha256,
+            ))
+        } else {
+            let raw = db.get_blob_by_sha256(&blob_ref.blob_sha256)?;
+            Ok(NonHintOutcome::NonArchiveRaw(blob_ref.kind, raw))
+        }
+    })
+    .map_err(ReaderPreviewError::Db)?;
+
+    match outcome {
+        NonHintOutcome::ArchiveRef(kind, sha) => load_archive_via_cache(kind, &sha),
+        NonHintOutcome::NonArchiveRaw(kind, raw) => {
+            Ok(load_non_archive_preview_from_bytes(kind, raw, entry_path))
         }
     }
 }
@@ -536,6 +539,7 @@ impl ClipRelayReaderApp {
         let guard = spawn_db_watcher(
             Arc::clone(&self.shared_watch_path),
             Arc::clone(&self.auto_refresh_flag),
+            Arc::clone(&self.archive_cache),
             move |path, _fp| {
                 let w = waker_watch.lock().ok().and_then(|g| g.clone());
                 match read_db_snapshot(&path) {
@@ -1472,6 +1476,7 @@ impl ClipRelayReaderApp {
         ui.separator();
 
         if do_min {
+            self.archive_cache.clear();
             ui.minimize_window();
         } else if do_max {
             ui.set_window_maximized(!maximized);
@@ -3115,6 +3120,7 @@ impl ClipRelayReaderApp {
 impl App for ClipRelayReaderApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
+            self.archive_cache.clear();
             self.save_config();
             app.quit();
             return;
@@ -3125,6 +3131,7 @@ impl App for ClipRelayReaderApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        self.archive_cache.clear();
         self.save_config();
         true
     }
@@ -3635,5 +3642,39 @@ mod tests {
         app.switch_db_path(db_path_other, false);
         assert!(app.archive_cache.cached_sha256().is_none());
         assert_eq!(app.archive_cache.cached_bytes(), 0);
+
+        // Concurrent cache misses on the same archive coalesce to a single load
+        let sf_cache = Arc::new(ActiveArchiveCache::new());
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let db_p = db_path.clone();
+            let cache_c = Arc::clone(&sf_cache);
+            let barrier_c = Arc::clone(&barrier);
+            let id_c = item_a.id.clone();
+            let hint_c = Some((item_a.kind, item_a.blob_sha256.clone()));
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                let data = load_preview_with_cache(
+                    &db_p,
+                    &cache_c,
+                    &id_c,
+                    hint_c,
+                    &format!("repo_a/src/a_{i}.ts"),
+                )
+                .expect("concurrent reader preview");
+                assert_eq!(
+                    String::from_utf8_lossy(&data.bytes),
+                    format!("export const a = {i};\n")
+                );
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            sf_cache.stats(),
+            ActiveArchiveCacheStats { hits: 5, misses: 1 }
+        );
     }
 }

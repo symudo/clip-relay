@@ -1,4 +1,5 @@
 use relay_core::storage::{RelayDb, RelayItemSummary, StorageStats};
+use relay_core::protocol::ActiveArchiveCache;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -83,6 +84,7 @@ impl Drop for DbWatcherGuard {
 pub fn spawn_db_watcher<F>(
     watch_path: Arc<Mutex<PathBuf>>,
     enabled: Arc<AtomicBool>,
+    archive_cache: Arc<ActiveArchiveCache>,
     on_change: F,
 ) -> DbWatcherGuard
 where
@@ -94,7 +96,7 @@ where
     let _ = std::thread::Builder::new()
         .name("clip-relay-reader-db-watcher".to_string())
         .spawn(move || {
-            run_watcher_loop(watch_path, enabled, stop_bg, on_change);
+            run_watcher_loop(watch_path, enabled, archive_cache, stop_bg, on_change);
         });
 
     DbWatcherGuard { shutdown }
@@ -111,6 +113,7 @@ fn current_watch_path(watch_path: &Arc<Mutex<PathBuf>>) -> PathBuf {
 fn run_watcher_loop<F>(
     watch_path: Arc<Mutex<PathBuf>>,
     enabled: Arc<AtomicBool>,
+    archive_cache: Arc<ActiveArchiveCache>,
     shutdown: Arc<AtomicBool>,
     on_change: F,
 ) where
@@ -196,6 +199,7 @@ fn run_watcher_loop<F>(
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
+        archive_cache.evict_if_idle();
         if !enabled.load(Ordering::Relaxed) {
             continue;
         }
@@ -220,6 +224,7 @@ fn run_watcher_loop<F>(
 fn run_watcher_loop<F>(
     watch_path: Arc<Mutex<PathBuf>>,
     enabled: Arc<AtomicBool>,
+    archive_cache: Arc<ActiveArchiveCache>,
     shutdown: Arc<AtomicBool>,
     on_change: F,
 ) where
@@ -232,6 +237,7 @@ fn run_watcher_loop<F>(
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
+        archive_cache.evict_if_idle();
         let latest = current_watch_path(&watch_path);
         if latest != tracked_path {
             tracked_path = latest;

@@ -1303,6 +1303,7 @@ impl ClipRelayApp {
         ui.separator();
 
         if do_min {
+            self.core.archive_cache.clear();
             ui.minimize_window();
         } else if do_max {
             ui.set_window_maximized(!maximized);
