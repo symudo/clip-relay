@@ -22,9 +22,16 @@
             </span>
             <div class="brand-text">
               <h1 class="brand-title">ClipRelay</h1>
-              <div id="site-status" class="status-pill" data-state="ready">
+              <div
+                id="site-status"
+                class="status-pill"
+                data-state="idle"
+                role="status"
+                aria-live="polite"
+                title="正在检测当前活动标签页状态..."
+              >
                 <span class="status-dot" aria-hidden="true"></span>
-                <span>内存无损还原 · 就绪</span>
+                <span id="site-status-text">正在检测当前标签页...</span>
               </div>
             </div>
           </div>

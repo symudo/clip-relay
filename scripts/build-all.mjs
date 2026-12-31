@@ -104,6 +104,7 @@ async function buildTests() {
     path.join(rootDir, 'test', 'browserApi.test.ts'),
     path.join(rootDir, 'test', 'overlay.test.ts'),
     path.join(rootDir, 'test', 'error-recovery.test.ts'),
+    path.join(rootDir, 'test', 'tab-status.test.ts'),
     path.join(rootDir, 'test', 'workbench-clear-undo.test.ts'),
     path.join(rootDir, 'test', 'local-library-controller.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'formatter.test.ts'),

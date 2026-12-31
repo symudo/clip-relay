@@ -300,10 +300,18 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
   font-size: 11px;
   font-weight: 500;
   color: var(--muted);
   margin-top: 1px;
+  cursor: default;
+}
+
+.status-pill > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -316,6 +324,34 @@ body {
 
 .status-pill[data-state="ready"] {
   color: var(--success-fg);
+}
+
+.status-pill[data-state="ready"] .status-dot {
+  background: var(--success-dot);
+}
+
+.status-pill[data-state="warning"] {
+  color: var(--tint-amber-fg);
+}
+
+.status-pill[data-state="warning"] .status-dot {
+  background: var(--tint-amber-fg);
+}
+
+.status-pill[data-state="restricted"] {
+  color: var(--danger);
+}
+
+.status-pill[data-state="restricted"] .status-dot {
+  background: var(--danger);
+}
+
+.status-pill[data-state="idle"] {
+  color: var(--muted);
+}
+
+.status-pill[data-state="idle"] .status-dot {
+  background: var(--muted);
 }
 
 .header-actions {
@@ -1570,10 +1606,6 @@ html.theme-transitioning .status-bar {
   align-items: center;
   gap: 5px;
   flex: none;
-}
-
-.status-pill[data-state="idle"] .status-dot {
-  background: var(--muted);
 }
 
 @media (forced-colors: active) {
