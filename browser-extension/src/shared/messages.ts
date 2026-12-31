@@ -146,6 +146,7 @@ export interface BgArchiveInjectResult {
   summary?: string
   totalBytes?: number
   attachmentCount?: number
+  secretBlocked?: boolean
   error?: string
 }
 

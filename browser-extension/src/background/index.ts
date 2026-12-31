@@ -109,6 +109,7 @@ async function restoreNativePayloadAndInject(
         const rulesLabel = scan.rules.slice(0, 3).join(', ')
         return {
           ok: false,
+          secretBlocked: true,
           error: `检测到纯文本包含 ${scan.matchCount} 处敏感密钥（${rulesLabel}），已拦截自动注入；请先在阅读器或工作台点击「一键脱敏」后再发送`
         }
       }
@@ -617,11 +618,12 @@ async function handleBgRequest(msg: BgRequest, sender?: any): Promise<any> {
               error: err instanceof Error ? err.message : String(err)
             }
           }
-          const recoveryPayload = injectResult.ok
-            ? { totalBytes: bytes.byteLength }
-            : header.isPlainText
-              ? { text: new TextDecoder().decode(bytes), totalBytes: bytes.byteLength }
-              : attachZipPayloadToResponse(bytes, 'nm')
+          const recoveryPayload =
+            injectResult.ok || injectResult.secretBlocked
+              ? { totalBytes: bytes.byteLength }
+              : header.isPlainText
+                ? { text: new TextDecoder().decode(bytes), totalBytes: bytes.byteLength }
+                : attachZipPayloadToResponse(bytes, 'nm')
           const out: BgNativeExportResponse = {
             ok: true,
             intent: 'inject',

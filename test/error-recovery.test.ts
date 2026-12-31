@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { describe, it } from 'node:test'
 import { LazyOverlay } from '../browser-extension/src/content/overlay'
+import { restoreZipBytesToAttachments } from '../browser-extension/src/shared/archiveRestore'
 import type { BgNativeExportResponse, BgPushArchivePartResponse } from '../browser-extension/src/shared/messages'
 import {
   buildDeliveryErrorActions,
@@ -564,6 +565,64 @@ describe('Sidepanel recovery payload reconstruction for quick-inject & Local Lib
     assert.equal(state.get(), zipPayload)
     state.clear()
     assert.equal(state.get(), null)
+  })
+
+  it('returns null from reconstructNativeExportRecoveryPayload when injectResult.secretBlocked is true', async () => {
+    const blockedWithoutText: BgNativeExportResponse = {
+      ok: true,
+      intent: 'inject',
+      archiveName: 'api-keys.txt',
+      isPlainText: true,
+      totalBytes: 42,
+      injectResult: {
+        ok: false,
+        secretBlocked: true,
+        error: '检测到纯文本包含 1 处敏感密钥（OpenAI API Key），已拦截自动注入'
+      }
+    }
+    const payloadWithoutText = await reconstructNativeExportRecoveryPayload(
+      blockedWithoutText,
+      'api-keys',
+      DEFAULT_SETTINGS,
+      async () => new Uint8Array()
+    )
+    assert.equal(payloadWithoutText, null)
+
+    // Defensive check: even if raw text were unexpectedly attached, secretBlocked must suppress recovery
+    const blockedWithText: BgNativeExportResponse = {
+      ...blockedWithoutText,
+      text: 'OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890abcdef'
+    }
+    const payloadWithText = await reconstructNativeExportRecoveryPayload(
+      blockedWithText,
+      'api-keys',
+      DEFAULT_SETTINGS,
+      async () => new Uint8Array()
+    )
+    assert.equal(payloadWithText, null)
+  })
+
+  it('uses 读入列表 instead of 读入工作台 in sensitive-only archive errors and sidepanel copy', async () => {
+    const envOnlyZip = await buildZipArchive([
+      { relativePath: '.env', content: new TextEncoder().encode('SECRET=value\n') }
+    ])
+
+    await assert.rejects(
+      () => restoreZipBytesToAttachments(envOnlyZip.bytes, 'secrets.zip', 'zip', true),
+      /归档中没有可注入的非敏感文件（请在侧边栏读入列表手动勾选）/
+    )
+    await assert.rejects(
+      () => restoreZipBytesToAttachments(envOnlyZip.bytes, 'secrets.zip', 'hybrid_md', true),
+      /归档中没有可注入的非敏感文件（请在侧边栏读入列表手动勾选）/
+    )
+
+    const mainTs = fs.readFileSync(path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts'), 'utf8')
+    const archiveRestoreTs = fs.readFileSync(
+      path.resolve(process.cwd(), 'browser-extension/src/shared/archiveRestore.ts'),
+      'utf8'
+    )
+    assert.equal(mainTs.includes('读入工作台'), false)
+    assert.equal(archiveRestoreTs.includes('读入工作台'), false)
   })
 
   it('uses localized Simplified Chinese button labels in sidepanel/index.html', () => {

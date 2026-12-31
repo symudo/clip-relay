@@ -670,7 +670,7 @@ export async function restoreZipBytesToAttachments(
     if (excludeSensitive) {
       const nonPathSensitive = manifest.filter((e) => !e.isSensitive)
       if (nonPathSensitive.length === 0) {
-        throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入工作台手动勾选）')
+        throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入列表手动勾选）')
       }
       const hasPathSensitive = nonPathSensitive.length < manifest.length
       if (hasPathSensitive) {
@@ -705,7 +705,7 @@ export async function restoreZipBytesToAttachments(
   const allEntries = await readZipArchive(zipBytes, options.zipReadOptions)
   const filtered = excludeSensitive ? allEntries.filter((e) => !e.isSensitive) : allEntries
   if (filtered.length === 0) {
-    throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入工作台手动勾选）')
+    throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入列表手动勾选）')
   }
   const canReusePrebuilt = mode === 'zip' && filtered.length === allEntries.length
   return buildRestoreAttachments(

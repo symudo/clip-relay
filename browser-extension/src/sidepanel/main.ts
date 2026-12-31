@@ -1184,7 +1184,10 @@ async function handleClipboardQuickInject(): Promise<void> {
         if (settings.skipBinaryPlaceholders) merged = merged.filter((m) => !m.isBinary)
         if (settings.excludeSensitiveByDefault) merged = merged.filter((m) => !m.isSensitive)
         if (merged.length === 0) {
-          setStatus('剪贴板中仅有敏感/占位文件，请点「📋 读入工作台」手动勾选')
+          const loadedCount = importBlockClipText(txt)
+          setStatus(
+            `⚠️ 剪贴板中仅有敏感/占位文件，已拦截自动注入并载入下方列表（共 ${loadedCount} 个文件，敏感文件默认未勾选），可预览、一键脱敏或手动勾选后发送`
+          )
           return
         }
         const enc = new TextEncoder()
@@ -1780,6 +1783,7 @@ async function handleLocalLibraryExport(
     if (!res?.ok) {
       const errMsg = res?.error || '未知错误'
       if (intent === 'inject' && !redactSecrets && (errMsg.includes('敏感密钥') || errMsg.includes('一键脱敏'))) {
+        clearRecoveryActions()
         btn.dataset.redactSecrets = '1'
         btn.textContent = '脱敏注入'
         btn.setAttribute('aria-label', formatLocalLibraryRowActionLabels(item.title, true).inject)
@@ -1798,6 +1802,14 @@ async function handleLocalLibraryExport(
         setStatus(
           `✅ 已从本地库注入 ${inj.injectedCount ?? inj.attachmentCount ?? 1} 个附件 (${inj.summary || item.title})`
         )
+      } else if (inj?.secretBlocked) {
+        clearRecoveryActions()
+        btn.dataset.redactSecrets = '1'
+        btn.textContent = '脱敏注入'
+        btn.setAttribute('aria-label', formatLocalLibraryRowActionLabels(item.title, true).inject)
+        btn.title = '点击出站脱敏后注入（不修改本地原件）'
+        const errMsg = inj.error || '检测到敏感密钥，已拦截自动注入'
+        setStatus(`⚠️ ${errMsg} — 可再次点击「脱敏注入」直接脱敏发送，或点击「工作台」预览`)
       } else {
         try {
           const recoveryPayload = await reconstructNativeExportRecoveryPayload(
