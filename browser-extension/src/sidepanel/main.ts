@@ -1858,7 +1858,16 @@ async function handleLocalLibraryExport(
     })
     if (!res?.ok) {
       const errMsg = res?.error || '未知错误'
-      if (intent === 'inject' && !redactSecrets && (errMsg.includes('敏感密钥') || errMsg.includes('一键脱敏'))) {
+      const blockedBySecretScan = Boolean(
+        res?.blockedBySecretScan ||
+          res?.injectResult?.blockedBySecretScan ||
+          errMsg.includes('敏感密钥') ||
+          errMsg.includes('一键脱敏')
+      )
+      if (blockedBySecretScan) {
+        clearRecoveryActions()
+      }
+      if (intent === 'inject' && !redactSecrets && blockedBySecretScan) {
         btn.dataset.redactSecrets = '1'
         btn.textContent = '脱敏注入'
         btn.setAttribute('aria-label', formatLocalLibraryRowActionLabels(item.title, true).inject)
