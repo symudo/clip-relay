@@ -42,7 +42,9 @@ use theme::{appearance_from_mode, macos_dark_for, macos_light_for, FontScalePres
 use relay_ui_common::tree::{
     build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
 };
-use relay_ui_common::{app_locale, decode_bitmap_from_bytes, format_short_time};
+use relay_ui_common::{
+    app_locale, decode_bitmap_from_bytes, format_short_time, SearchDebounceTimer,
+};
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/reader-icon-256.png");
@@ -335,6 +337,9 @@ struct ClipRelayReaderApp {
     checked_ids: HashSet<String>,
     search_query: String,
     last_dispatched_search: String,
+    pending_search_query: Option<String>,
+    pending_search_deadline: Option<Instant>,
+    search_debounce_timer: SearchDebounceTimer,
     search_seq: u64,
     search_match_ids: Option<HashSet<String>>,
     detail_cache: HashMap<String, ItemDetail>,
@@ -447,6 +452,9 @@ impl ClipRelayReaderApp {
             checked_ids: HashSet::new(),
             search_query: String::new(),
             last_dispatched_search: String::new(),
+            pending_search_query: None,
+            pending_search_deadline: None,
+            search_debounce_timer: SearchDebounceTimer::new(),
             search_seq: 0,
             search_match_ids: None,
             detail_cache: HashMap::new(),
@@ -636,6 +644,9 @@ impl ClipRelayReaderApp {
         self.selected_id = None;
         self.search_match_ids = None;
         self.last_dispatched_search.clear();
+        self.pending_search_query = None;
+        self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
         self.trigger_refresh(false);
     }
 
@@ -812,16 +823,18 @@ impl ClipRelayReaderApp {
         });
     }
 
-    fn sync_search_query(&mut self) {
+    const SEARCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(175);
+
+    fn dispatch_search_query(&mut self) {
         let q = self.search_query.trim().to_string();
-        if q == self.last_dispatched_search {
-            return;
-        }
+        self.pending_search_query = None;
+        self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
         self.last_dispatched_search = q.clone();
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
+        self.search_match_ids = None;
         if q.is_empty() {
-            self.search_match_ids = None;
             return;
         }
         let db_path = self.db_path.clone();
@@ -840,6 +853,56 @@ impl ClipRelayReaderApp {
                 );
             }
         });
+    }
+
+    fn sync_search_query(&mut self) {
+        self.sync_search_query_at(Instant::now());
+    }
+
+    fn sync_search_query_at(&mut self, now: Instant) -> bool {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
+            if !self.last_dispatched_search.is_empty() || self.search_match_ids.is_some() {
+                self.last_dispatched_search.clear();
+                self.search_seq = self.search_seq.wrapping_add(1);
+                self.search_match_ids = None;
+            }
+            return false;
+        }
+        if q == self.last_dispatched_search {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
+            return false;
+        }
+        if self.pending_search_query.as_deref() != Some(q.as_str()) {
+            let deadline = now + Self::SEARCH_DEBOUNCE_WINDOW;
+            self.pending_search_query = Some(q);
+            self.pending_search_deadline = Some(deadline);
+            self.search_match_ids = None;
+            if let Some(waker) = self.waker.clone() {
+                self.search_debounce_timer.schedule(deadline, waker);
+            }
+            return false;
+        }
+        if self
+            .pending_search_deadline
+            .map(|deadline| now >= deadline)
+            .unwrap_or(false)
+        {
+            self.dispatch_search_query();
+            return true;
+        }
+        false
+    }
+
+    fn flush_debounced_search_if_due(&mut self) {
+        if self.pending_search_deadline.is_some() {
+            self.sync_search_query();
+        }
     }
 
     fn target_item_ids(&self) -> Vec<String> {
@@ -1120,6 +1183,7 @@ impl ClipRelayReaderApp {
     }
 
     fn drain_events(&mut self) {
+        self.flush_debounced_search_if_due();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 ReaderEvent::SnapshotLoaded {
@@ -1164,8 +1228,7 @@ impl ClipRelayReaderApp {
                     }
 
                     if !self.search_query.trim().is_empty() {
-                        self.last_dispatched_search.clear();
-                        self.sync_search_query();
+                        self.dispatch_search_query();
                     }
 
                     if broadcast_to_browser {
@@ -4301,5 +4364,76 @@ mod tests {
             ctx_light.frame(&mut target, &mut app);
             ctx_dark.frame(&mut target, &mut app);
         }
+    }
+
+    #[test]
+    fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_search_debounce.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let archive = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/reader_target_mod.rs\n```rust\npub fn ok() -> bool { true }\n```\n"
+                .to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let _ = ingest_text(&mut db, &mut ra, "Unrelated note".to_string(), &settings).unwrap();
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        let t0 = Instant::now();
+
+        for (idx, partial) in ["r", "re", "rea", "reader_target_mod.rs"]
+            .into_iter()
+            .enumerate()
+        {
+            app.search_query = partial.to_string();
+            let dispatched = app.sync_search_query_at(t0 + Duration::from_millis((idx as u64) * 35));
+            assert!(!dispatched, "should not dispatch during rapid typing at step {idx}");
+            assert_eq!(app.search_seq, 0);
+        }
+
+        // Before 175ms elapsed from last keystroke (t0 + 105ms + 175ms = t0 + 280ms)
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(240)));
+        assert_eq!(app.search_seq, 0);
+
+        // After debounce window elapses, exactly one search is dispatched
+        assert!(app.sync_search_query_at(t0 + Duration::from_millis(290)));
+        assert_eq!(app.search_seq, 1);
+        assert_eq!(app.last_dispatched_search, "reader_target_mod.rs");
+
+        // Wait for async read-only search result
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app
+            .search_match_ids
+            .as_ref()
+            .map(|ids| ids.contains(&archive.id) && ids.len() == 1)
+            .unwrap_or(false));
+
+        // Clearing query immediately resets search results without debounce
+        app.search_query.clear();
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(300)));
+        assert!(app.search_match_ids.is_none());
+        assert!(app.last_dispatched_search.is_empty());
+        assert!(app.pending_search_query.is_none());
+        assert!(app.pending_search_deadline.is_none());
     }
 }

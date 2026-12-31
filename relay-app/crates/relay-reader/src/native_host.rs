@@ -4,10 +4,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use relay_core::ingest::{build_raw_export_from_loaded, LoadedRelayItem, RawExportPayload};
 use relay_core::protocol::sha256_hex;
-use relay_core::storage::{ItemKind, RelayDb, RelayItemSummary, StorageStats};
+use relay_core::storage::{RelayDb, RelayItemSummary, StorageStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -486,9 +486,8 @@ where
             };
             let kind_filter = req.kind.as_deref().unwrap_or("all");
             match RelayDb::with_read_only_retry(&db_path, |db| {
-                let mut items = db.list_item_summaries()?;
+                let items = db.search_item_summaries("", Some(kind_filter))?;
                 let stats = db.stats()?;
-                items.retain(|it| matches_kind(it.kind, it.pinned, kind_filter));
                 Ok((items, stats))
             }) {
                 Ok((items, stats)) => build_paginated_items_response(
@@ -511,13 +510,8 @@ where
             let query = req.query.as_deref().unwrap_or("");
             let kind_filter = req.kind.as_deref().unwrap_or("all");
             match RelayDb::with_read_only_retry(&db_path, |db| {
-                let matched_ids: HashSet<String> =
-                    db.search_item_ids(query)?.into_iter().collect();
-                let mut items = db.list_item_summaries()?;
+                let items = db.search_item_summaries(query, Some(kind_filter))?;
                 let stats = db.stats()?;
-                items.retain(|it| {
-                    matched_ids.contains(&it.id) && matches_kind(it.kind, it.pinned, kind_filter)
-                });
                 Ok((items, stats))
             }) {
                 Ok((items, stats)) => build_paginated_items_response(
@@ -772,21 +766,11 @@ fn build_paginated_items_response(
         "nextOffset": next_offset,
     })
 }
-
-fn matches_kind(kind: ItemKind, pinned: bool, filter: &str) -> bool {
-    match filter {
-        "archive" => matches!(kind, ItemKind::Archive | ItemKind::Code),
-        "image" => kind == ItemKind::Image,
-        "file" => kind == ItemKind::File,
-        "text" => kind == ItemKind::Text,
-        "pinned" => pinned,
-        _ => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relay_core::storage::ItemKind;
+    use std::collections::HashSet;
     use std::io::Cursor;
 
     #[test]
@@ -1740,5 +1724,375 @@ mod tests {
         assert!(resp2["error"].as_str().unwrap_or("").contains("上限"));
         let wire2 = serde_json::to_vec(&resp2).expect("serialize resp2");
         assert!(wire2.len() < MAX_OUTBOUND_FRAME_BYTES);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_200_item_stats_search_and_native_host() {
+        use relay_core::protocol::ArchiveEntryMeta;
+        use relay_core::storage::NewItemInput;
+        use std::time::Instant;
+
+        fn percentile_ms(samples: &mut [f64], p: f64) -> f64 {
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((samples.len().saturating_sub(1)) as f64 * p).round() as usize;
+            samples[idx.min(samples.len().saturating_sub(1))]
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("bench_200.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open bench db");
+
+        // Deterministic PRNG for incompressible multi-MB blobs
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_bytes = |len: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            for chunk in buf.chunks_mut(8) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let b = rng.to_le_bytes();
+                let n = chunk.len();
+                chunk.copy_from_slice(&b[..n]);
+            }
+            buf
+        };
+
+        // 1. 20 items with multi-MB (2 MiB) incompressible image/file blobs (~40 MiB stored)
+        for i in 0..20 {
+            let raw = next_bytes(2 * 1024 * 1024);
+            let item = db
+                .insert_item(NewItemInput {
+                    kind: if i % 2 == 0 {
+                        ItemKind::Image
+                    } else {
+                        ItemKind::File
+                    },
+                    title: format!("media_blob_{i:02}.png"),
+                    mime: "image/png".to_string(),
+                    raw_bytes: raw,
+                    file_count: 1,
+                    media_count: 1,
+                    estimated_tokens: 0,
+                    preview_text: format!("Binary media payload #{i}"),
+                    thumb_png: None,
+                    manifest: vec![],
+                    unchecked_paths: vec![],
+                })
+                .expect("insert multi-mb blob");
+            if i == 0 {
+                db.set_pinned(&item.id, true).expect("pin");
+            }
+        }
+
+        // 2. 30 items with 1 MiB text bodies
+        for i in 0..30 {
+            let mut body = String::with_capacity(1024 * 1024 + 128);
+            body.push_str(&format!("Text item #{i} header line\n"));
+            let chunk = format!("log_entry_{i:02} normal diagnostic payload line 0123456789abcdef\n");
+            while body.len() < 1024 * 1024 - 128 {
+                body.push_str(&chunk);
+            }
+            if i == 17 {
+                body.push_str("needle_text_marker_17 Q9\n");
+            }
+            db.insert_item(NewItemInput {
+                kind: ItemKind::Text,
+                title: format!("large_text_{i:02}.log"),
+                mime: "text/plain".to_string(),
+                raw_bytes: body.into_bytes(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 262_144,
+                preview_text: format!("Text item #{i} header line"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+            })
+            .expect("insert 1mib text");
+        }
+
+        // 3. 150 archive items with large manifests (250 entries each)
+        for i in 0..150 {
+            let mut manifest = Vec::with_capacity(250);
+            for j in 0..250 {
+                let path = if i == 111 && j == 199 {
+                    "services/billing/src/needle_manifest_path.rs".to_string()
+                } else {
+                    format!("packages/module_{i:03}/src/components/subdir_{}/handler_{j:03}.ts", j % 10)
+                };
+                manifest.push(ArchiveEntryMeta {
+                    path,
+                    size: 1024 + (j as usize * 17),
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/typescript".to_string(),
+                    language: "typescript".to_string(),
+                    estimated_tokens: 256,
+                });
+            }
+            let payload = format!("archive-zip-placeholder-{i:03}").into_bytes();
+            db.insert_item(NewItemInput {
+                kind: ItemKind::Archive,
+                title: format!("workspace_snapshot_{i:03}.zip"),
+                mime: "application/zip".to_string(),
+                raw_bytes: payload,
+                file_count: manifest.len(),
+                media_count: 0,
+                estimated_tokens: 12_000,
+                preview_text: format!("Archive snapshot #{i} with 250 files"),
+                thumb_png: None,
+                manifest,
+                unchecked_paths: vec![],
+            })
+            .expect("insert archive");
+        }
+        db.prepare_clean_close();
+        drop(db);
+
+        let ro = RelayDb::open_read_only(&db_path).expect("open ro");
+        let stats_check = ro.stats().expect("stats");
+        assert_eq!(stats_check.total_items, 200);
+        let m3 = ro.search_item_ids("needle_manifest_path.rs").expect("search 3+");
+        assert_eq!(m3.len(), 1);
+        let m2 = ro.search_item_ids("Q9").expect("search 2");
+        assert_eq!(m2.len(), 1);
+
+        // Warmup + measure stats()
+        for _ in 0..3 {
+            let _ = ro.stats().expect("warmup stats");
+        }
+        let mut stats_ms = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let t = Instant::now();
+            let _ = ro.stats().expect("stats");
+            stats_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Warmup + measure search_item_ids (3+ char)
+        for _ in 0..3 {
+            let _ = ro.search_item_ids("needle_manifest_path.rs").expect("warmup 3+");
+        }
+        let mut search3_ms = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let t = Instant::now();
+            let ids = ro.search_item_ids("needle_manifest_path.rs").expect("search 3+");
+            assert_eq!(ids.len(), 1);
+            search3_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Warmup + measure search_item_ids (1-2 char)
+        for _ in 0..2 {
+            let _ = ro.search_item_ids("Q9").expect("warmup 2");
+        }
+        let mut search2_ms = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let t = Instant::now();
+            let ids = ro.search_item_ids("Q9").expect("search 2");
+            assert_eq!(ids.len(), 1);
+            search2_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Warmup + measure native_host searchItems
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+        let sink = Mutex::new(Vec::<u8>::new());
+        for _ in 0..3 {
+            let req = HostRequest {
+                id: Some("w".to_string()),
+                method: "searchItems".to_string(),
+                query: Some("needle_manifest_path.rs".to_string()),
+                kind: Some("archive".to_string()),
+                offset: None,
+                limit: None,
+                item_id: None,
+                item_ids: None,
+                unchecked_overrides: None,
+                restore_mode: None,
+                transfer_id: None,
+                ok: None,
+                summary: None,
+            };
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["items"].as_array().unwrap().len(), 1);
+        }
+        let mut host_ms = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let req = HostRequest {
+                id: Some("b".to_string()),
+                method: "searchItems".to_string(),
+                query: Some("needle_manifest_path.rs".to_string()),
+                kind: Some("archive".to_string()),
+                offset: None,
+                limit: None,
+                item_id: None,
+                item_ids: None,
+                unchecked_overrides: None,
+                restore_mode: None,
+                transfer_id: None,
+                ok: None,
+                summary: None,
+            };
+            let t = Instant::now();
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            host_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["items"].as_array().unwrap().len(), 1);
+        }
+
+        println!(
+            "[BENCH 200-item] stats(): median={:.3}ms p95={:.3}ms (total_stored_bytes={})",
+            percentile_ms(&mut stats_ms, 0.50),
+            percentile_ms(&mut stats_ms, 0.95),
+            stats_check.total_stored_bytes
+        );
+        println!(
+            "[BENCH 200-item] search_item_ids(3+): median={:.3}ms p95={:.3}ms",
+            percentile_ms(&mut search3_ms, 0.50),
+            percentile_ms(&mut search3_ms, 0.95)
+        );
+        println!(
+            "[BENCH 200-item] search_item_ids(1-2): median={:.3}ms p95={:.3}ms",
+            percentile_ms(&mut search2_ms, 0.50),
+            percentile_ms(&mut search2_ms, 0.95)
+        );
+        println!(
+            "[BENCH 200-item] native_host searchItems: median={:.3}ms p95={:.3}ms",
+            percentile_ms(&mut host_ms, 0.50),
+            percentile_ms(&mut host_ms, 0.95)
+        );
+    }
+
+    #[test]
+    fn search_items_filters_by_query_and_kind_in_sql_preserving_response_schema() {
+        use relay_core::ingest::{ingest_text, TextIngestOutcome};
+        use relay_core::protocol::ArchiveReassembler;
+        use relay_core::storage::RelaySettings;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("native_host_sql_search.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let code_item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/bridge/query_router.rs\n```rust\npub fn route() {}\n```\n".to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let text_item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "Documentation for query_router behavior".to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.set_pinned(&code_item.id, true).unwrap();
+        db.prepare_clean_close();
+        drop(db);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        let make_req = |method: &str, query: Option<&str>, kind: Option<&str>| HostRequest {
+            id: Some("req-sql".to_string()),
+            method: method.to_string(),
+            query: query.map(str::to_string),
+            kind: kind.map(str::to_string),
+            offset: None,
+            limit: None,
+            item_id: None,
+            item_ids: None,
+            unchecked_overrides: None,
+            restore_mode: None,
+            transfer_id: None,
+            ok: None,
+            summary: None,
+        };
+
+        let all_resp = handle_request_with_config(
+            make_req("searchItems", Some("query_router"), Some("all")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(all_resp["ok"], true);
+        assert_eq!(all_resp["id"], "req-sql");
+        assert_eq!(all_resp["type"], "response");
+        assert!(all_resp["dbPath"].is_string());
+        assert_eq!(all_resp["stats"]["total_items"], 2);
+        assert_eq!(all_resp["totalMatched"], 2);
+        assert_eq!(all_resp["hasMore"], false);
+        assert_eq!(all_resp["nextOffset"], 2);
+        let all_ids: Vec<&str> = all_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(all_ids, vec![code_item.id.as_str(), text_item.id.as_str()]);
+
+        let arch_resp = handle_request_with_config(
+            make_req("searchItems", Some("query_router"), Some("archive")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(arch_resp["totalMatched"], 1);
+        assert_eq!(arch_resp["hasMore"], false);
+        let arch_ids: Vec<&str> = arch_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(arch_ids, vec![code_item.id.as_str()]);
+
+        let text_resp = handle_request_with_config(
+            make_req("searchItems", Some("query_router"), Some("text")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(text_resp["totalMatched"], 1);
+        let text_ids: Vec<&str> = text_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(text_ids, vec![text_item.id.as_str()]);
+
+        let pinned_list = handle_request_with_config(
+            make_req("listItems", None, Some("pinned")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(pinned_list["totalMatched"], 1);
+        let pinned_ids: Vec<&str> = pinned_list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(pinned_ids, vec![code_item.id.as_str()]);
     }
 }
