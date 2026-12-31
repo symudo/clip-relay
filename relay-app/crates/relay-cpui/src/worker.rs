@@ -1,7 +1,7 @@
 use cpui::{Bitmap, Waker};
 use relay_core::clipboard::{
-    clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
-    write_clipboard_text, ClipboardPayload,
+    clipboard_sequence_number, read_system_clipboard, should_skip_auto_capture,
+    write_clipboard_png_as_image, write_clipboard_text, ClipboardPayload, ClipboardPrivacyFilter,
 };
 use relay_core::ingest::{
     build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
@@ -18,7 +18,7 @@ use relay_core::storage::{
 };
 use relay_ui_common::decode_bitmap_from_bytes;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -30,11 +30,14 @@ pub struct SharedCore {
     pub clip_io_lock: Mutex<()>,
     pub last_clip_seq: AtomicU32,
     pub auto_capture: AtomicBool,
+    pub privacy_filter: Mutex<ClipboardPrivacyFilter>,
+    pub settings_save_seq: AtomicU64,
     pub shutting_down: AtomicBool,
 }
 
 impl SharedCore {
     pub fn new(db_path: PathBuf, db: RelayDb, initial_auto_capture: bool) -> Arc<Self> {
+        let initial_filter = ClipboardPrivacyFilter::from_settings(&db.load_settings());
         Arc::new(Self {
             db_path,
             db: Mutex::new(Some(db)),
@@ -42,8 +45,25 @@ impl SharedCore {
             clip_io_lock: Mutex::new(()),
             last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
             auto_capture: AtomicBool::new(initial_auto_capture),
+            privacy_filter: Mutex::new(initial_filter),
+            settings_save_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
         })
+    }
+
+    pub fn privacy_filter(&self) -> ClipboardPrivacyFilter {
+        self.privacy_filter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_privacy_filter(&self, filter: ClipboardPrivacyFilter) {
+        let mut guard = self
+            .privacy_filter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = filter;
     }
 
     pub fn with_db<F, R>(&self, f: F) -> Result<R, String>
@@ -168,25 +188,52 @@ fn build_snapshot(
     })
 }
 
-/// Atomically read the system clipboard under `clip_io_lock` and update `last_clip_seq`.
-/// When `only_if_changed` is true (auto-capture thread), returns `Ok(None)` if sequence didn't advance.
-fn read_clipboard_locked(
+fn read_clipboard_locked_with<FSeq, FSkip, FRead>(
     core: &SharedCore,
     only_if_changed: bool,
-) -> Result<Option<ClipboardPayload>, String> {
+    seq_fn: FSeq,
+    skip_fn: FSkip,
+    read_fn: FRead,
+) -> Result<Option<ClipboardPayload>, String>
+where
+    FSeq: FnOnce() -> u32,
+    FSkip: FnOnce(&ClipboardPrivacyFilter) -> bool,
+    FRead: FnOnce() -> Result<ClipboardPayload, String>,
+{
     let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = clipboard_sequence_number();
+    let seq = seq_fn();
     if only_if_changed {
         let prev = core.last_clip_seq.load(Ordering::SeqCst);
         if seq == 0 || seq == prev {
             return Ok(None);
         }
+        let filter = core.privacy_filter();
+        if skip_fn(&filter) {
+            core.last_clip_seq.store(seq, Ordering::SeqCst);
+            return Ok(None);
+        }
     }
-    let payload = read_system_clipboard()?;
+    let payload = read_fn()?;
     if seq != 0 {
         core.last_clip_seq.store(seq, Ordering::SeqCst);
     }
     Ok(Some(payload))
+}
+
+/// Atomically read the system clipboard under `clip_io_lock` and update `last_clip_seq`.
+/// When `only_if_changed` is true (auto-capture thread), returns `Ok(None)` if sequence didn't advance
+/// or if the clipboard matches the privacy filter (still advancing `last_clip_seq`).
+fn read_clipboard_locked(
+    core: &SharedCore,
+    only_if_changed: bool,
+) -> Result<Option<ClipboardPayload>, String> {
+    read_clipboard_locked_with(
+        core,
+        only_if_changed,
+        clipboard_sequence_number,
+        should_skip_auto_capture,
+        read_system_clipboard,
+    )
 }
 
 pub fn ingest_clipboard_payload(
@@ -931,6 +978,8 @@ pub fn spawn_save_settings(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
+    let save_seq = core.settings_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    core.set_privacy_filter(ClipboardPrivacyFilter::from_settings(&settings));
     let want_auto = settings.auto_capture;
     let turning_on_auto = want_auto && !core.auto_capture.load(Ordering::SeqCst);
     if !want_auto {
@@ -946,9 +995,17 @@ pub fn spawn_save_settings(
             core.auto_capture.store(true, Ordering::SeqCst);
         }
         let res = core.with_db(|db| {
-            db.save_settings(&settings)?;
+            let is_latest = core.settings_save_seq.load(Ordering::SeqCst) == save_seq;
+            if is_latest {
+                db.save_settings(&settings)?;
+            }
             if enforce_retention {
-                let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
+                let latest = if is_latest {
+                    settings
+                } else {
+                    db.load_settings()
+                };
+                let evicted = db.enforce_retention(latest.max_items, latest.max_total_mb)?;
                 if evicted > 0 {
                     return build_snapshot(db, None, None, false, false).map(Some);
                 }
@@ -1325,5 +1382,131 @@ mod tests {
             }
             _ => panic!("expected error Message for stale preview"),
         }
+    }
+
+    #[test]
+    fn auto_capture_skips_sensitive_clips_advances_seq_and_preserves_manual_capture() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("privacy_worker_test.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, true);
+        core.last_clip_seq.store(10, Ordering::SeqCst);
+
+        // 1. Sensitive clip on auto-capture: must NOT read clipboard, MUST advance last_clip_seq
+        let mut read_called = false;
+        let skipped = read_clipboard_locked_with(
+            &core,
+            true,
+            || 11,
+            |filter| {
+                assert!(filter.respect_privacy_formats);
+                true
+            },
+            || {
+                read_called = true;
+                Ok(ClipboardPayload::Text("top-secret-password".to_string()))
+            },
+        )
+        .expect("skip ok");
+        assert!(skipped.is_none());
+        assert!(!read_called, "sensitive clipboard payload must never be read");
+        assert_eq!(core.last_clip_seq.load(Ordering::SeqCst), 11);
+
+        // 2. Polling same sequence 11 again does not re-evaluate skip or read clipboard
+        let mut skip_called = false;
+        let repeated = read_clipboard_locked_with(
+            &core,
+            true,
+            || 11,
+            |_| {
+                skip_called = true;
+                true
+            },
+            || {
+                read_called = true;
+                Ok(ClipboardPayload::Text("should-not-read".to_string()))
+            },
+        )
+        .expect("repeat ok");
+        assert!(repeated.is_none());
+        assert!(!skip_called);
+        assert!(!read_called);
+
+        // 3. Next non-sensitive clip (seq 12) resumes normal capture
+        let captured = read_clipboard_locked_with(
+            &core,
+            true,
+            || 12,
+            |_| false,
+            || Ok(ClipboardPayload::Text("normal note".to_string())),
+        )
+        .expect("capture ok");
+        match captured {
+            Some(ClipboardPayload::Text(t)) => assert_eq!(t, "normal note"),
+            other => panic!("expected Text payload, got {other:?}"),
+        }
+        assert_eq!(core.last_clip_seq.load(Ordering::SeqCst), 12);
+
+        // 4. Manual capture (only_if_changed = false) bypasses privacy filter
+        let mut manual_skip_called = false;
+        let manual = read_clipboard_locked_with(
+            &core,
+            false,
+            || 12,
+            |_| {
+                manual_skip_called = true;
+                true
+            },
+            || Ok(ClipboardPayload::Text("explicit manual copy".to_string())),
+        )
+        .expect("manual ok");
+        assert!(!manual_skip_called);
+        match manual {
+            Some(ClipboardPayload::Text(t)) => assert_eq!(t, "explicit manual copy"),
+            other => panic!("expected manual Text payload, got {other:?}"),
+        }
+
+        // 5. spawn_save_settings updates live privacy_filter immediately without restarting
+        //    and monotonic settings_save_seq prevents older writes from clobbering newer ones.
+        let (tx, _rx) = mpsc::channel();
+        let mut stale_settings = RelaySettings::default();
+        stale_settings.excluded_apps = vec!["stale-vault.exe".to_string()];
+
+        let mut final_settings = RelaySettings::default();
+        final_settings.respect_privacy_formats = false;
+        final_settings.excluded_apps = vec!["myvault.exe".to_string()];
+
+        // Hold DB lock while spawning both saves so both threads queue behind the mutex;
+        // once released, the stale save must see a newer settings_save_seq and skip writing.
+        {
+            let _hold_db = core.db.lock().expect("lock db");
+            spawn_save_settings(Arc::clone(&core), stale_settings, false, tx.clone(), None);
+            spawn_save_settings(Arc::clone(&core), final_settings, false, tx, None);
+        }
+
+        let live = core.privacy_filter();
+        assert!(!live.respect_privacy_formats);
+        assert_eq!(live.excluded_apps, vec!["myvault.exe".to_string()]);
+
+        // Wait briefly for spawned threads to complete and verify SQLite has the latest settings
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let persisted = core.with_db(|db| Ok(db.load_settings())).expect("load");
+            if !persisted.respect_privacy_formats
+                && persisted.excluded_apps == vec!["myvault.exe".to_string()]
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for latest settings to persist: {persisted:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give any straggling stale thread a moment and confirm it did not overwrite newer settings
+        std::thread::sleep(Duration::from_millis(40));
+        let persisted = core.with_db(|db| Ok(db.load_settings())).expect("load");
+        assert!(!persisted.respect_privacy_formats);
+        assert_eq!(persisted.excluded_apps, vec!["myvault.exe".to_string()]);
     }
 }

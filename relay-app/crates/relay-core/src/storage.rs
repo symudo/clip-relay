@@ -220,10 +220,25 @@ fn default_font_scale_preset() -> String {
     "standard".to_string()
 }
 
-fn default_minimize_to_tray() -> bool {
+fn default_respect_privacy_formats() -> bool {
     true
 }
 
+pub fn default_excluded_apps() -> Vec<String> {
+    vec![
+        "1password.exe".to_string(),
+        "bitwarden.exe".to_string(),
+        "keepass.exe".to_string(),
+        "keepassxc.exe".to_string(),
+        "lastpass.exe".to_string(),
+        "dashlane.exe".to_string(),
+        "enpass.exe".to_string(),
+    ]
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
@@ -238,6 +253,10 @@ pub struct RelaySettings {
     pub max_archive_mb: usize,
     pub chunk_size_mb: usize,
     pub exclude_sensitive_by_default: bool,
+    #[serde(default = "default_respect_privacy_formats")]
+    pub respect_privacy_formats: bool,
+    #[serde(default = "default_excluded_apps")]
+    pub excluded_apps: Vec<String>,
     pub window_width: f32,
     pub window_height: f32,
     #[serde(default = "default_sidebar_width")]
@@ -265,6 +284,8 @@ impl Default for RelaySettings {
             max_archive_mb: DEFAULT_MAX_ARCHIVE_MB,
             chunk_size_mb: DEFAULT_CHUNK_SIZE_MB,
             exclude_sensitive_by_default: true,
+            respect_privacy_formats: default_respect_privacy_formats(),
+            excluded_apps: default_excluded_apps(),
             window_width: 960.0,
             window_height: 660.0,
             sidebar_width: default_sidebar_width(),
@@ -1583,5 +1604,65 @@ impl RelayDb {
             total_raw_bytes: total_raw_bytes.max(0) as usize,
             total_stored_bytes: total_stored_bytes.max(0) as usize,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_v1_json_upgrades_with_privacy_defaults() {
+        let legacy_json = r#"{
+            "dark_mode": false,
+            "auto_capture": true,
+            "always_on_top": false,
+            "max_items": 150,
+            "max_total_mb": 500,
+            "max_archive_mb": 80,
+            "chunk_size_mb": 6,
+            "exclude_sensitive_by_default": true,
+            "window_width": 1000.0,
+            "window_height": 700.0,
+            "filter_kind": "all",
+            "selected_item_id": null
+        }"#;
+
+        let loaded: RelaySettings =
+            serde_json::from_str(legacy_json).expect("legacy settings_v1 must deserialize");
+        assert!(!loaded.dark_mode);
+        assert!(loaded.auto_capture);
+        assert_eq!(loaded.max_items, 150);
+        assert!(loaded.respect_privacy_formats);
+        assert_eq!(loaded.excluded_apps, default_excluded_apps());
+
+        // Verify loading from SQLite app_state with legacy settings_v1 row
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db = RelayDb::open_path(tmp.path().join("legacy_settings.db")).expect("open db");
+        db.conn
+            .execute(
+                "INSERT INTO app_state(key, value) VALUES ('settings_v1', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![legacy_json],
+            )
+            .expect("seed legacy settings_v1");
+        let from_db = db.load_settings();
+        assert!(from_db.auto_capture);
+        assert!(from_db.respect_privacy_formats);
+        assert_eq!(from_db.excluded_apps, default_excluded_apps());
+
+        // Verify explicit overrides (false + custom/empty list) persist cleanly
+        let mut updated = from_db;
+        updated.respect_privacy_formats = false;
+        updated.excluded_apps = vec!["custom-vault.exe".to_string()];
+        db.save_settings(&updated).expect("save updated settings");
+        let reloaded = db.load_settings();
+        assert!(!reloaded.respect_privacy_formats);
+        assert_eq!(reloaded.excluded_apps, vec!["custom-vault.exe".to_string()]);
+
+        updated.excluded_apps.clear();
+        db.save_settings(&updated).expect("save empty excluded_apps");
+        let reloaded_empty = db.load_settings();
+        assert!(reloaded_empty.excluded_apps.is_empty());
     }
 }
