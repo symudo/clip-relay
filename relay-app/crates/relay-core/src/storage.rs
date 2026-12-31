@@ -82,6 +82,8 @@ pub struct RelayItemSummary {
     pub media_count: usize,
     #[serde(default)]
     pub estimated_tokens: usize,
+    #[serde(default)]
+    pub plain_text_secret_excluded: bool,
     pub pinned: bool,
     pub created_at: i64,
     pub updated_at: i64,
@@ -91,6 +93,12 @@ pub struct RelayItemSummary {
 
 impl From<RelayItemMeta> for RelayItemSummary {
     fn from(m: RelayItemMeta) -> Self {
+        let plain_text_secret_excluded = m.kind == ItemKind::Text
+            && !m.unchecked_paths.is_empty()
+            && (m.manifest.is_empty()
+                || m.manifest
+                    .iter()
+                    .all(|e| m.unchecked_paths.iter().any(|u| u == &e.path)));
         Self {
             id: m.id,
             kind: m.kind,
@@ -100,6 +108,7 @@ impl From<RelayItemMeta> for RelayItemSummary {
             file_count: m.file_count,
             media_count: m.media_count,
             estimated_tokens: m.estimated_tokens,
+            plain_text_secret_excluded,
             pinned: m.pinned,
             created_at: m.created_at,
             updated_at: m.updated_at,
@@ -111,6 +120,12 @@ impl From<RelayItemMeta> for RelayItemSummary {
 
 impl From<&RelayItemMeta> for RelayItemSummary {
     fn from(m: &RelayItemMeta) -> Self {
+        let plain_text_secret_excluded = m.kind == ItemKind::Text
+            && !m.unchecked_paths.is_empty()
+            && (m.manifest.is_empty()
+                || m.manifest
+                    .iter()
+                    .all(|e| m.unchecked_paths.iter().any(|u| u == &e.path)));
         Self {
             id: m.id.clone(),
             kind: m.kind,
@@ -120,6 +135,7 @@ impl From<&RelayItemMeta> for RelayItemSummary {
             file_count: m.file_count,
             media_count: m.media_count,
             estimated_tokens: m.estimated_tokens,
+            plain_text_secret_excluded,
             pinned: m.pinned,
             created_at: m.created_at,
             updated_at: m.updated_at,
@@ -972,11 +988,23 @@ impl RelayDb {
         if self.has_estimated_tokens_col {
             "id, kind, title, mime, raw_size, file_count, media_count,
              pinned, created_at, updated_at, preview_text, blob_sha256,
-             estimated_tokens"
+             estimated_tokens,
+             CASE
+                 WHEN kind = 'text'
+                  AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(unchecked_json, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '') NOT IN ('', '[]')
+                 THEN 1
+                 ELSE 0
+             END AS plain_text_secret_excluded"
         } else {
             "id, kind, title, mime, raw_size, file_count, media_count,
              pinned, created_at, updated_at, preview_text, blob_sha256,
-             0 AS estimated_tokens"
+             0 AS estimated_tokens,
+             CASE
+                 WHEN kind = 'text'
+                  AND REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(unchecked_json, ''), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), '') NOT IN ('', '[]')
+                 THEN 1
+                 ELSE 0
+             END AS plain_text_secret_excluded"
         }
     }
 
@@ -1291,6 +1319,7 @@ impl RelayDb {
             file_count: row.get::<_, i64>(5)?.max(0) as usize,
             media_count: row.get::<_, i64>(6)?.max(0) as usize,
             estimated_tokens: row.get::<_, i64>(12)?.max(0) as usize,
+            plain_text_secret_excluded: row.get::<_, i64>(13)? != 0,
             pinned: row.get::<_, i64>(7)? != 0,
             created_at: row.get(8)?,
             updated_at: row.get(9)?,

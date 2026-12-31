@@ -733,12 +733,29 @@ impl ClipRelayReaderApp {
             let mh = self.config.mini_window_height.clamp(420.0, 1200.0);
             self.pending_window_size = Some((mw, mh));
         } else {
+            if self.multipart.is_some() && !self.nav.is_item_view() {
+                self.nav = NavSection::AllItems;
+            }
             let fw = self.config.window_width.clamp(780.0, 2400.0);
             let fh = self.config.window_height.clamp(500.0, 1600.0);
             self.pending_window_size = Some((fw, fh));
         }
         self.tray_menu_dirty = true;
         self.save_config();
+    }
+
+    fn expand_to_item_inspector(&mut self, item_id: String) {
+        let matches_current_nav = self.nav.is_item_view()
+            && self
+                .items
+                .iter()
+                .find(|it| it.id == item_id)
+                .is_none_or(|it| self.nav.matches_item(it));
+        if !matches_current_nav {
+            self.nav = NavSection::AllItems;
+        }
+        self.select_item(item_id);
+        self.set_mini_mode(false);
     }
 
     fn toggle_always_on_top(&mut self) {
@@ -1902,6 +1919,7 @@ impl ClipRelayReaderApp {
         let mut copy_native_id: Option<String> = None;
         let mut send_browser_ids: Option<Vec<String>> = None;
         let mut toggle_check_id: Option<String> = None;
+        let mut toggle_redact_item: Option<(String, bool)> = None;
         let mut select_and_expand_id: Option<String> = None;
         let mut clear_checked = false;
 
@@ -2157,6 +2175,9 @@ impl ClipRelayReaderApp {
             ui.separator();
         }
 
+        // 3b. Compact multipart continuation bar (shown when multi-part archive copy is active)
+        self.render_mini_multipart_bar(ui);
+
         // 4. Compact single-column high-frequency item list
         let filtered = self.filtered_mini_items();
         if let Some(err) = &self.db_error {
@@ -2179,8 +2200,11 @@ impl ClipRelayReaderApp {
                     let item = &filtered[idx];
                     let is_sel = self.selected_id.as_deref() == Some(item.id.as_str());
                     let is_chk = self.checked_ids.contains(&item.id);
+                    let is_redacted = self.redacted_items.contains(&item.id);
+                    let show_secret_controls =
+                        item.kind == ItemKind::Text && (item.plain_text_secret_excluded || is_redacted);
                     let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
-                    let meta_str = if item.estimated_tokens > 0 {
+                    let base_meta_str = if item.estimated_tokens > 0 {
                         format!(
                             "{} · ~{} tok · {}",
                             format_bytes(item.raw_size),
@@ -2195,6 +2219,15 @@ impl ClipRelayReaderApp {
                             format_short_time(item.updated_at)
                         )
                     };
+                    let meta_str = if show_secret_controls {
+                        if is_redacted {
+                            format!("已脱敏 · {base_meta_str}")
+                        } else {
+                            format!("含密钥 · {base_meta_str}")
+                        }
+                    } else {
+                        base_meta_str
+                    };
 
                     ui.key(&item.id, |ui| {
                         ui.column().w_fill().px(8).py(3).children(|ui| {
@@ -2203,7 +2236,7 @@ impl ClipRelayReaderApp {
                                 .w_fill()
                                 .h(54)
                                 .px(8)
-                                .gap(7)
+                                .gap(6)
                                 .items_center()
                                 .rounded_md()
                                 .bg(if is_sel { pal.nav_active_bg } else { pal.card_bg })
@@ -2231,6 +2264,43 @@ impl ClipRelayReaderApp {
                                                     .size(11)
                                                     .text_color(pal.tile_amber_fg);
                                             }
+                                            if show_secret_controls {
+                                                let (_, badge_resp) = ui
+                                                    .row()
+                                                    .size(16, 16)
+                                                    .center()
+                                                    .rounded_sm()
+                                                    .bg(if is_redacted {
+                                                        pal.pill_ok_bg
+                                                    } else {
+                                                        pal.pill_danger_bg
+                                                    })
+                                                    .border(
+                                                        1,
+                                                        if is_redacted {
+                                                            pal.pill_ok_border
+                                                        } else {
+                                                            pal.pill_danger_border
+                                                        },
+                                                    )
+                                                    .children_with_response(|ui| {
+                                                        ui.icon(IconName::Shield)
+                                                            .size(10)
+                                                            .text_color(if is_redacted {
+                                                                pal.pill_ok_fg
+                                                            } else {
+                                                                pal.pill_danger_fg
+                                                            });
+                                                    });
+                                                ui.tooltip(
+                                                    &badge_resp,
+                                                    if is_redacted {
+                                                        "已开启出站脱敏，复制或发送时自动替换为 [REDACTED:RULE]"
+                                                    } else {
+                                                        "检测到敏感密钥并已默认拦截，请先点击右侧盾牌按钮一键脱敏"
+                                                    },
+                                                );
+                                            }
                                             ui.text(&item.title)
                                                 .font_semibold()
                                                 .truncate_middle()
@@ -2238,14 +2308,74 @@ impl ClipRelayReaderApp {
                                         });
                                         ui.text(meta_str)
                                             .text_sm()
-                                            .muted()
+                                            .text_color(if show_secret_controls {
+                                                if is_redacted {
+                                                    pal.pill_ok_fg
+                                                } else {
+                                                    pal.pill_danger_fg
+                                                }
+                                            } else {
+                                                t.muted_foreground
+                                            })
                                             .tabular_nums(true)
                                             .truncate()
                                             .w_fill();
                                     });
 
-                                    // Fast Copy & Inject buttons
+                                    // Fast Redact (if secret plain text), Copy & Inject buttons
                                     ui.row().gap(4).items_center().children(|ui| {
+                                        if show_secret_controls {
+                                            let (_, redact_resp) = ui
+                                                .row()
+                                                .size(28, 28)
+                                                .center()
+                                                .rounded_sm()
+                                                .bg(if is_redacted {
+                                                    pal.pill_ok_bg
+                                                } else {
+                                                    pal.pill_danger_bg
+                                                })
+                                                .border(
+                                                    1,
+                                                    if is_redacted {
+                                                        pal.pill_ok_border
+                                                    } else {
+                                                        pal.pill_danger_border
+                                                    },
+                                                )
+                                                .hover(|s| {
+                                                    if is_redacted {
+                                                        s.bg(pal.pill_ok_border)
+                                                            .border(1, pal.pill_ok_fg)
+                                                    } else {
+                                                        s.bg(pal.pill_danger_border)
+                                                            .border(1, pal.pill_danger_fg)
+                                                    }
+                                                })
+                                                .children_with_response(|ui| {
+                                                    ui.icon(IconName::Shield)
+                                                        .size(13)
+                                                        .text_color(if is_redacted {
+                                                            pal.pill_ok_fg
+                                                        } else {
+                                                            pal.pill_danger_fg
+                                                        });
+                                                });
+                                            ui.tooltip_with(
+                                                &redact_resp,
+                                                if is_redacted {
+                                                    "已开启出站脱敏（点击撤销，恢复默认拦截）"
+                                                } else {
+                                                    "一键脱敏（替换为 [REDACTED:RULE]，不修改数据库）"
+                                                },
+                                            )
+                                            .align(Align::End);
+                                            if redact_resp.clicked() {
+                                                toggle_redact_item =
+                                                    Some((item.id.clone(), !is_redacted));
+                                            }
+                                        }
+
                                         let is_plain_native =
                                             matches!(item.kind, ItemKind::Text | ItemKind::Image);
                                         let (_, cp_resp) = ui
@@ -2361,6 +2491,12 @@ impl ClipRelayReaderApp {
                     } else {
                         t.muted_foreground
                     });
+                if self.busy_count > 0 {
+                    ui.text("处理中…")
+                        .text_sm()
+                        .font_medium()
+                        .text_color(pal.nav_active_fg);
+                }
                 ui.text(format!("{} 条", filtered.len()))
                     .text_sm()
                     .muted()
@@ -2383,13 +2519,37 @@ impl ClipRelayReaderApp {
                 }
             });
 
+        let row_action_clicked = toggle_check_id.is_some()
+            || toggle_redact_item.is_some()
+            || copy_native_id.is_some()
+            || copy_ai_ids.is_some()
+            || send_browser_ids.is_some()
+            || do_expand_bridge;
+
         if let Some(id) = toggle_check_id {
             if !self.checked_ids.remove(&id) {
                 self.checked_ids.insert(id);
             }
         }
-        if let Some(id) = select_and_expand_id {
-            self.selected_id = Some(id);
+        if let Some((id, enable_redact)) = toggle_redact_item {
+            self.apply_redaction_toggle(&id, ItemKind::Text, enable_redact);
+            self.detail_cache.remove(&id);
+            if self.selected_id.as_deref() == Some(id.as_str()) {
+                self.active_preview = None;
+            }
+            if enable_redact {
+                self.push_toast(
+                    "已开启出站脱敏（仅作用于预览与导出，不修改本地数据库）",
+                    false,
+                );
+            } else {
+                self.push_toast("已撤销脱敏，恢复原始内容", false);
+            }
+        }
+        if !row_action_clicked {
+            if let Some(id) = select_and_expand_id {
+                self.expand_to_item_inspector(id);
+            }
         }
         if clear_checked {
             self.checked_ids.clear();
@@ -2421,8 +2581,8 @@ impl ClipRelayReaderApp {
         if do_expand {
             self.set_mini_mode(false);
         } else if do_expand_bridge {
-            self.nav = NavSection::Bridge;
             self.set_mini_mode(false);
+            self.nav = NavSection::Bridge;
         }
         if do_min {
             self.archive_cache.clear();
@@ -3054,6 +3214,137 @@ impl ClipRelayReaderApp {
         }
     }
 
+    fn next_multipart_index(mp: &MultipartState) -> usize {
+        let total = mp.parts.len();
+        if total == 0 {
+            return 0;
+        }
+        for offset in 1..=total {
+            let idx = (mp.last_copied_idx + offset) % total;
+            if !mp.copied_parts.contains(&idx) {
+                return idx;
+            }
+        }
+        (mp.last_copied_idx + 1) % total
+    }
+
+    fn copy_multipart_index(&mut self, idx: usize) {
+        if let Some(mp) = &mut self.multipart {
+            if let Some(part) = mp.parts.get(idx) {
+                match write_clipboard_text(part) {
+                    Ok(_) => {
+                        mp.last_copied_idx = idx;
+                        mp.copied_parts.insert(idx);
+                        let total = mp.parts.len();
+                        self.push_toast(
+                            format!("已复制第 {}/{total} 片到剪贴板", idx + 1),
+                            false,
+                        );
+                    }
+                    Err(err) => self.push_toast(format!("复制分片失败: {err}"), true),
+                }
+            }
+        }
+    }
+
+    fn render_mini_multipart_bar(&mut self, ui: &mut Ui<'_>) {
+        let t = ui.theme();
+        let pal = MacPalette::for_theme(&t);
+        let mut copy_idx: Option<usize> = None;
+        let mut close_bar = false;
+
+        if let Some(mp) = &self.multipart {
+            let total = mp.parts.len();
+            let last = mp.last_copied_idx;
+            let name = mp.archive_name.clone();
+            let copied_cnt = mp.copied_parts.len();
+            let next_idx = Self::next_multipart_index(mp);
+
+            ui.column()
+                .w_fill()
+                .px(10)
+                .py(6)
+                .gap(5)
+                .bg(pal.nav_active_bg)
+                .children(|ui| {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text(format!("分片 {copied_cnt}/{total} · {name}"))
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(pal.nav_active_fg)
+                            .truncate()
+                            .w_fill();
+                        let next_btn = ui
+                            .button(format!("复制第 {} 片", next_idx + 1))
+                            .primary()
+                            .small()
+                            .response();
+                        ui.tooltip_with(
+                            &next_btn,
+                            format!("复制第 {}/{total} 片到剪贴板", next_idx + 1),
+                        )
+                        .align(Align::End);
+                        if next_btn.clicked() {
+                            copy_idx = Some(next_idx);
+                        }
+                        if ui
+                            .button("收起")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("收起分片条")
+                            .clicked()
+                        {
+                            close_bar = true;
+                        }
+                    });
+
+                    const PARTS_PER_ROW: usize = 7;
+                    for row_start in (0..total).step_by(PARTS_PER_ROW) {
+                        let row_end = (row_start + PARTS_PER_ROW).min(total);
+                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                            for idx in row_start..row_end {
+                                let is_cur = idx == last;
+                                let is_copied = mp.copied_parts.contains(&idx);
+                                let label = if is_copied && !is_cur {
+                                    format!("✓{}", idx + 1)
+                                } else {
+                                    format!("{}", idx + 1)
+                                };
+                                let btn = if is_cur {
+                                    ui.button(label).primary().small().response()
+                                } else {
+                                    ui.button(label).outline().small().response()
+                                };
+                                ui.tooltip(
+                                    &btn,
+                                    if is_cur {
+                                        format!("当前已复制第 {}/{total} 片（点击重新复制）", idx + 1)
+                                    } else if is_copied {
+                                        format!("已复制第 {}/{total} 片（点击重新复制）", idx + 1)
+                                    } else {
+                                        format!("复制第 {}/{total} 片", idx + 1)
+                                    },
+                                );
+                                if btn.clicked() {
+                                    copy_idx = Some(idx);
+                                }
+                            }
+                        });
+                    }
+                });
+            ui.separator();
+        }
+
+        if let Some(idx) = copy_idx {
+            self.copy_multipart_index(idx);
+        }
+        if close_bar {
+            self.multipart = None;
+        }
+    }
+
     fn render_multipart_bar(&mut self, ui: &mut Ui<'_>) {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
@@ -3100,22 +3391,7 @@ impl ClipRelayReaderApp {
         }
 
         if let Some(idx) = copy_idx {
-            if let Some(mp) = &mut self.multipart {
-                if let Some(part) = mp.parts.get(idx) {
-                    match write_clipboard_text(part) {
-                        Ok(_) => {
-                            mp.last_copied_idx = idx;
-                            mp.copied_parts.insert(idx);
-                            let total = mp.parts.len();
-                            self.push_toast(
-                                format!("已复制第 {}/{total} 片到剪贴板", idx + 1),
-                                false,
-                            );
-                        }
-                        Err(err) => self.push_toast(format!("复制分片失败: {err}"), true),
-                    }
-                }
-            }
+            self.copy_multipart_index(idx);
         }
         if close_bar {
             self.multipart = None;
@@ -3724,24 +4000,27 @@ impl ClipRelayReaderApp {
     fn apply_redaction_toggle(&mut self, item_id: &str, item_kind: ItemKind, enable_redact: bool) {
         let mut current_unchecked = self.effective_unchecked_for(item_id);
         if enable_redact {
-            let to_recheck = self
-                .detail_cache
-                .get(item_id)
-                .map(|detail| {
-                    collect_redaction_auto_recheck_paths(
-                        item_kind,
-                        &detail.manifest,
-                        &current_unchecked,
-                    )
-                })
-                .unwrap_or_default();
-            if !to_recheck.is_empty() {
-                let recheck_set: HashSet<&str> = to_recheck.iter().map(String::as_str).collect();
-                current_unchecked.retain(|p| !recheck_set.contains(p.as_str()));
+            if let Some(detail) = self.detail_cache.get(item_id) {
+                let to_recheck = collect_redaction_auto_recheck_paths(
+                    item_kind,
+                    &detail.manifest,
+                    &current_unchecked,
+                );
+                if !to_recheck.is_empty() {
+                    let recheck_set: HashSet<&str> =
+                        to_recheck.iter().map(String::as_str).collect();
+                    current_unchecked.retain(|p| !recheck_set.contains(p.as_str()));
+                    self.temp_unchecked_overrides
+                        .insert(item_id.to_string(), current_unchecked);
+                    self.redaction_auto_rechecked
+                        .insert(item_id.to_string(), to_recheck);
+                } else if item_kind == ItemKind::Text {
+                    self.temp_unchecked_overrides
+                        .insert(item_id.to_string(), Vec::new());
+                }
+            } else if item_kind == ItemKind::Text {
                 self.temp_unchecked_overrides
-                    .insert(item_id.to_string(), current_unchecked);
-                self.redaction_auto_rechecked
-                    .insert(item_id.to_string(), to_recheck);
+                    .insert(item_id.to_string(), Vec::new());
             }
             self.redacted_items.insert(item_id.to_string());
         } else {
@@ -3756,7 +4035,11 @@ impl ClipRelayReaderApp {
                     }
                     self.temp_unchecked_overrides
                         .insert(item_id.to_string(), current_unchecked);
+                } else if item_kind == ItemKind::Text {
+                    self.temp_unchecked_overrides.remove(item_id);
                 }
+            } else if item_kind == ItemKind::Text {
+                self.temp_unchecked_overrides.remove(item_id);
             }
         }
         self.tree_version = self.tree_version.wrapping_add(1);
@@ -5406,5 +5689,361 @@ mod tests {
             !prod_src.contains(".popups_outside(true)"),
             "relay-reader must keep popups_outside disabled so tooltips stay anchored inside window"
         );
+    }
+
+    #[test]
+    fn mini_mode_cold_cache_redaction_toggle_unblocks_and_reblocks_all_export_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("mini_redaction_cold.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let secret_item = match ingest_text(
+            &mut db,
+            &mut ra,
+            format!("AWS_ACCESS_KEY_ID={aws_key}\n"),
+            &settings,
+        )
+        .expect("ingest secret")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored secret item"),
+        };
+        let clean_item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "clean companion note\n".to_string(),
+            &settings,
+        )
+        .expect("ingest clean")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored clean item"),
+        };
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path.clone()));
+        app.bg_started = true;
+        app.mini_mode = true;
+        assert!(
+            app.detail_cache.is_empty(),
+            "mini-mode must start with cold detail_cache"
+        );
+        let secret_summary = app
+            .items
+            .iter()
+            .find(|it| it.id == secret_item.id)
+            .expect("secret summary loaded");
+        assert!(secret_summary.plain_text_secret_excluded);
+
+        // 1. Before redaction: native copy, single AI export, merge export, and browser push all fail
+        assert!(prepare_native_copy_payload(
+            &db_path,
+            &secret_item.id,
+            app.temp_unchecked_overrides
+                .get(&secret_item.id)
+                .map(|v| v.as_slice()),
+            app.redacted_items.contains(&secret_item.id),
+        )
+        .is_err());
+        assert!(native_host::prepare_export_bytes_with_shutdown(
+            &db_path,
+            std::slice::from_ref(&secret_item.id),
+            &app.temp_unchecked_overrides,
+            &app.redacted_items,
+            false,
+            false,
+            500,
+            None,
+        )
+        .is_err());
+
+        // 2. Enable redaction in mini-mode while detail_cache is cold
+        app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, true);
+        assert!(app.redacted_items.contains(&secret_item.id));
+        assert_eq!(
+            app.temp_unchecked_overrides.get(&secret_item.id),
+            Some(&Vec::<String>::new())
+        );
+
+        // 2a. Native copy succeeds with masked secret
+        match prepare_native_copy_payload(
+            &db_path,
+            &secret_item.id,
+            app.temp_unchecked_overrides
+                .get(&secret_item.id)
+                .map(|v| v.as_slice()),
+            app.redacted_items.contains(&secret_item.id),
+        )
+        .expect("redacted native copy")
+        {
+            NativeCopyPayload::Text { text, .. } => {
+                assert!(text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+                assert!(!text.contains(&aws_key));
+            }
+            _ => panic!("expected text payload"),
+        }
+
+        // 2b. Single-item AI export & browser push path succeeds with masked secret
+        let single_push = native_host::prepare_export_bytes_with_shutdown(
+            &db_path,
+            std::slice::from_ref(&secret_item.id),
+            &app.temp_unchecked_overrides,
+            &app.redacted_items,
+            false,
+            false,
+            500,
+            None,
+        )
+        .expect("redacted single export/push");
+        let single_text = String::from_utf8(single_push.raw_bytes).expect("utf8");
+        assert!(single_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(!single_text.contains(&aws_key));
+
+        // 2c. Multi-item merge copy / browser push succeeds with masked secret
+        let merged = native_host::prepare_export_bytes_with_shutdown(
+            &db_path,
+            &[secret_item.id.clone(), clean_item.id.clone()],
+            &app.temp_unchecked_overrides,
+            &app.redacted_items,
+            false,
+            false,
+            500,
+            None,
+        )
+        .expect("redacted merge export");
+        assert!(!merged.is_plain_text);
+        assert_eq!(merged.file_count, 2);
+
+        // 3. Undo redaction in mini-mode restores default exclusion so unredacted exports fail again
+        app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, false);
+        assert!(!app.redacted_items.contains(&secret_item.id));
+        assert!(!app.temp_unchecked_overrides.contains_key(&secret_item.id));
+        assert!(prepare_native_copy_payload(
+            &db_path,
+            &secret_item.id,
+            app.temp_unchecked_overrides
+                .get(&secret_item.id)
+                .map(|v| v.as_slice()),
+            app.redacted_items.contains(&secret_item.id),
+        )
+        .is_err());
+        assert!(native_host::prepare_export_bytes_with_shutdown(
+            &db_path,
+            std::slice::from_ref(&secret_item.id),
+            &app.temp_unchecked_overrides,
+            &app.redacted_items,
+            false,
+            false,
+            500,
+            None,
+        )
+        .is_err());
+
+        // 4. Read-only DB invariant: relay.db still has original unchecked_paths intact
+        let db_meta = RelayDb::with_read_only_retry(&db_path, |ro| {
+            ro.get_item_meta(&secret_item.id)
+        })
+        .expect("read db")
+        .expect("meta exists");
+        assert!(is_plain_text_excluded(&db_meta));
+    }
+
+    #[test]
+    fn mini_mode_row_expand_and_multipart_expand_switch_nav_to_item_view() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("mini_expand_nav.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let text_item = match ingest_text(&mut db, &mut ra, "hello mini row\n".to_string(), &settings)
+            .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+
+        // 1. Clicking a row in mini-mode from Overview / Bridge / Preferences exits mini-mode,
+        // switches to AllItems, selects the item, and starts loading its inspector detail.
+        for start_nav in [
+            NavSection::Overview,
+            NavSection::Bridge,
+            NavSection::Preferences,
+            NavSection::Archives, // text item doesn't match Archives filter
+        ] {
+            app.mini_mode = true;
+            app.nav = start_nav;
+            app.selected_id = None;
+            app.detail_loading_id = None;
+            app.expand_to_item_inspector(text_item.id.clone());
+            assert!(!app.mini_mode, "row click must exit mini_mode");
+            assert_eq!(
+                app.nav,
+                NavSection::AllItems,
+                "row click from {start_nav:?} must switch to AllItems"
+            );
+            assert_eq!(app.selected_id.as_deref(), Some(text_item.id.as_str()));
+            assert_eq!(
+                app.detail_loading_id.as_deref(),
+                Some(text_item.id.as_str())
+            );
+        }
+
+        // 2. Expanding mini-mode while multipart is active switches non-item nav to AllItems
+        let mut copied = HashSet::new();
+        copied.insert(0);
+        app.multipart = Some(MultipartState {
+            archive_name: "large-repo.zip".to_string(),
+            parts: vec!["p1".into(), "p2".into(), "p3".into()],
+            copied_parts: copied,
+            last_copied_idx: 0,
+        });
+        for start_nav in [
+            NavSection::Overview,
+            NavSection::Bridge,
+            NavSection::Preferences,
+        ] {
+            app.mini_mode = true;
+            app.nav = start_nav;
+            app.set_mini_mode(false);
+            assert!(!app.mini_mode);
+            assert_eq!(
+                app.nav,
+                NavSection::AllItems,
+                "expanding with active multipart from {start_nav:?} must switch to AllItems"
+            );
+        }
+
+        // 3. Expanding without multipart preserves Overview nav
+        app.multipart = None;
+        app.mini_mode = true;
+        app.nav = NavSection::Overview;
+        app.set_mini_mode(false);
+        assert_eq!(app.nav, NavSection::Overview);
+
+        // 4. next_multipart_index picks the next uncopied part
+        let mut copied2 = HashSet::new();
+        copied2.insert(0);
+        copied2.insert(1);
+        let mp = MultipartState {
+            archive_name: "demo.zip".to_string(),
+            parts: vec!["p1".into(), "p2".into(), "p3".into(), "p4".into()],
+            copied_parts: copied2,
+            last_copied_idx: 1,
+        };
+        assert_eq!(ClipRelayReaderApp::next_multipart_index(&mp), 2);
+    }
+
+    #[test]
+    fn mini_mode_renders_secret_controls_multipart_bar_and_busy_footer_at_320px_min_width() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("mini_320_render.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let secret_item = match ingest_text(
+            &mut db,
+            &mut ra,
+            format!("PROD_AWS_KEY={aws_key}\n"),
+            &settings,
+        )
+        .expect("ingest secret")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let _ = ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/main.rs\n```rust\nfn main() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest archive");
+        let _ = ingest_text(&mut db, &mut ra, "Regular plain note\n".to_string(), &settings)
+            .expect("ingest clean");
+        db.prepare_clean_close();
+        drop(db);
+
+        // Verify opaque redaction button colors against row_hover_bg in both themes
+        for (name, theme) in [("light", theme::macos_light()), ("dark", theme::macos_dark())] {
+            let pal = MacPalette::for_theme(&theme);
+            for (label, c) in [
+                ("pill_danger_bg", pal.pill_danger_bg),
+                ("pill_danger_border", pal.pill_danger_border),
+                ("pill_ok_bg", pal.pill_ok_bg),
+                ("pill_ok_border", pal.pill_ok_border),
+            ] {
+                assert!(c.a >= 0.99, "{name} {label} must be opaque");
+            }
+        }
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.mini_mode = true;
+        app.bridge_clients = 1;
+        app.busy_count = 1;
+        app.status_text = "正在导出大归档…".to_string();
+        let mut copied = HashSet::new();
+        copied.insert(0);
+        copied.insert(1);
+        app.multipart = Some(MultipartState {
+            archive_name: "clip-relay-workspace-archive.zip".to_string(),
+            parts: (1..=10).map(|i| format!("part-{i}")).collect(),
+            copied_parts: copied,
+            last_copied_idx: 1,
+        });
+
+        let dump = std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some();
+        let save_png = |target: &Offscreen, path: &str| {
+            let snap = target.snapshot();
+            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
+            for &px in &snap.pixels {
+                let r = ((px >> 16) & 0xff) as u8;
+                let g = ((px >> 8) & 0xff) as u8;
+                let b = (px & 0xff) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            image::save_buffer(
+                path,
+                &rgba,
+                snap.width,
+                snap.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("save screenshot png");
+        };
+
+        // Render at minimum width 320x580 in both light and dark themes (unredacted & redacted)
+        let mut target_320 = Offscreen::new(320.0, 580.0, 1.0).expect("320 offscreen");
+        let mut ctx_light = Context::new(theme::macos_light());
+        let mut ctx_dark = Context::new(theme::macos_dark());
+        ctx_light.frame(&mut target_320, &mut app);
+        if dump {
+            save_png(&target_320, "/tmp/mini_mode_320_light_unredacted.png");
+        }
+        ctx_dark.frame(&mut target_320, &mut app);
+        if dump {
+            save_png(&target_320, "/tmp/mini_mode_320_dark_unredacted.png");
+        }
+
+        // Toggle redaction on secret item and render again
+        app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, true);
+        let mut target_390 = Offscreen::new(390.0, 580.0, 1.0).expect("390 offscreen");
+        ctx_light.frame(&mut target_390, &mut app);
+        if dump {
+            save_png(&target_390, "/tmp/mini_mode_390_light_redacted.png");
+        }
+        ctx_dark.frame(&mut target_390, &mut app);
+        if dump {
+            save_png(&target_390, "/tmp/mini_mode_390_dark_redacted.png");
+        }
     }
 }

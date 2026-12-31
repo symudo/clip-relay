@@ -278,7 +278,7 @@ fn prepare_export_bytes(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_export_bytes_with_shutdown(
+pub(crate) fn prepare_export_bytes_with_shutdown(
     db_path: &Path,
     item_ids: &[String],
     unchecked_overrides: &HashMap<String, Vec<String>>,
@@ -2914,6 +2914,7 @@ mod tests {
             file_count: 1,
             media_count: 0,
             estimated_tokens: 1000,
+            plain_text_secret_excluded: false,
             pinned: false,
             created_at: 1,
             updated_at: 2,
@@ -2957,6 +2958,7 @@ mod tests {
             file_count: 1,
             media_count: 0,
             estimated_tokens: 4,
+            plain_text_secret_excluded: false,
             pinned: false,
             created_at: 1,
             updated_at: 2,

@@ -3437,3 +3437,98 @@ fn manifest_fts_batched_backfill_handles_multiple_batches_and_malformed_json() {
         .expect("count fts rows");
     assert_eq!(fts_count as usize, total_archives);
 }
+
+#[test]
+fn list_item_summaries_exposes_plain_text_secret_excluded_without_loading_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("summary_secret_flag.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+    let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+
+    let secret_text = match ingest_text(
+        &mut db,
+        &mut ra,
+        format!("API_KEY={aws_key}\n"),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored secret text"),
+    };
+    let clean_text = match ingest_text(
+        &mut db,
+        &mut ra,
+        "ordinary safe note\n".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored clean text"),
+    };
+    let archive_with_secret = match ingest_text(
+        &mut db,
+        &mut ra,
+        format!("File: .env\n```dotenv\nAWS_KEY={aws_key}\n```\n\nFile: src/app.rs\n```rust\nfn ok() {{}}\n```\n"),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored archive"),
+    };
+    let mut allow_settings = RelaySettings::default();
+    allow_settings.exclude_sensitive_by_default = false;
+    let unexcluded_secret_text = match ingest_text(
+        &mut db,
+        &mut ra,
+        format!("ALLOW_KEY={aws_key}\n"),
+        &allow_settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored unexcluded secret text"),
+    };
+
+    // From<RelayItemMeta> / From<&RelayItemMeta> must agree with SQL summary query
+    assert!(relay_core::storage::RelayItemSummary::from(&secret_text).plain_text_secret_excluded);
+    assert!(!relay_core::storage::RelayItemSummary::from(&clean_text).plain_text_secret_excluded);
+    assert!(
+        !relay_core::storage::RelayItemSummary::from(&archive_with_secret)
+            .plain_text_secret_excluded
+    );
+    assert!(
+        !relay_core::storage::RelayItemSummary::from(&unexcluded_secret_text)
+            .plain_text_secret_excluded
+    );
+
+    let summaries = db.list_item_summaries().unwrap();
+    let by_id = |id: &str| {
+        summaries
+            .iter()
+            .find(|s| s.id == id)
+            .expect("summary present")
+    };
+    assert!(by_id(&secret_text.id).plain_text_secret_excluded);
+    assert!(!by_id(&clean_text.id).plain_text_secret_excluded);
+    assert!(!by_id(&archive_with_secret.id).plain_text_secret_excluded);
+    assert!(!by_id(&unexcluded_secret_text.id).plain_text_secret_excluded);
+
+    // Also verify read-only reader path
+    db.prepare_clean_close();
+    drop(db);
+    let ro_summaries =
+        RelayDb::with_read_only_retry(&db_path, |ro| ro.list_item_summaries()).unwrap();
+    assert!(
+        ro_summaries
+            .iter()
+            .find(|s| s.id == secret_text.id)
+            .unwrap()
+            .plain_text_secret_excluded
+    );
+}
+
