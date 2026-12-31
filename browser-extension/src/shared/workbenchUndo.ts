@@ -11,7 +11,7 @@ export interface WorkbenchClearSnapshot<T> {
   clearedCount: number
 }
 
-export const WORKBENCH_CLEAR_UNDO_MS = 5_000
+export const WORKBENCH_CLEAR_UNDO_MS = 0
 
 export interface UndoTimerScheduler {
   setTimeout: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>

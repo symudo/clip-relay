@@ -7,6 +7,11 @@ import {
   type WorkbenchArchiveSource,
   WorkbenchClearUndoState
 } from '../browser-extension/src/shared/workbenchUndo'
+import {
+  type FocusableElementLike,
+  focusFirstVisible,
+  restoreFocusIfContained
+} from '../browser-extension/src/sidepanel/focusHandoff'
 
 interface FakeItem {
   id: string
@@ -42,7 +47,7 @@ function createFakeScheduler() {
 }
 
 describe('WorkbenchClearUndoState', () => {
-  it('captures an isolated snapshot and restores items, uncheckedIds, and lastArchiveSource via take()', () => {
+  it('captures an isolated persistent snapshot by default (WORKBENCH_CLEAR_UNDO_MS === 0) without scheduling a timer', () => {
     const fake = createFakeScheduler()
     const undoState = new WorkbenchClearUndoState<FakeItem>(fake.scheduler)
 
@@ -62,14 +67,18 @@ describe('WorkbenchClearUndoState', () => {
       expired = true
     })
 
+    assert.equal(WORKBENCH_CLEAR_UNDO_MS, 0)
     assert.equal(captured.clearedCount, 2)
-    assert.equal(fake.timers.size, 1)
-    assert.equal(fake.timers.get(1)?.ms, WORKBENCH_CLEAR_UNDO_MS)
-    assert.equal(WORKBENCH_CLEAR_UNDO_MS, 5_000)
+    assert.equal(fake.timers.size, 0)
 
     // Mutate caller state after capture (simulating clear)
     items.length = 0
     uncheckedIds.clear()
+
+    // Firing timers does not expire a persistent snapshot
+    fake.fireAllActive()
+    assert.equal(expired, false)
+    assert.ok(undoState.get())
 
     const restored = undoState.take()
     assert.ok(restored)
@@ -79,23 +88,28 @@ describe('WorkbenchClearUndoState', () => {
     assert.deepEqual(Array.from(restored.uncheckedIds), ['2'])
     assert.equal(restored.lastArchiveSource, archiveSource)
     assert.equal(undoState.get(), null)
-    assert.equal(fake.timers.get(1)?.cleared, true)
 
-    // Second take returns null and expiration callback never fires
+    // Second take returns null
     assert.equal(undoState.take(), null)
-    fake.fireAllActive()
-    assert.equal(expired, false)
   })
 
-  it('releases the snapshot and invokes onExpire when the 5-second timer fires', () => {
+  it('releases the snapshot and invokes onExpire when an explicit durationMs > 0 timer fires', () => {
     const fake = createFakeScheduler()
     const undoState = new WorkbenchClearUndoState<FakeItem>(fake.scheduler)
 
     let expireCount = 0
-    undoState.capture([{ id: '1', relativePath: 'a.ts' }], new Set(), null, () => {
-      expireCount++
-    })
+    undoState.capture(
+      [{ id: '1', relativePath: 'a.ts' }],
+      new Set(),
+      null,
+      () => {
+        expireCount++
+      },
+      5_000
+    )
 
+    assert.equal(fake.timers.size, 1)
+    assert.equal(fake.timers.get(1)?.ms, 5_000)
     assert.ok(undoState.get())
     fake.fireAllActive()
 
@@ -104,14 +118,20 @@ describe('WorkbenchClearUndoState', () => {
     assert.equal(undoState.take(), null)
   })
 
-  it('clears the timer and releases snapshot on discard() (dismiss or new files loaded)', () => {
+  it('clears an explicit timer and releases snapshot on discard() (dismiss or new files loaded)', () => {
     const fake = createFakeScheduler()
     const undoState = new WorkbenchClearUndoState<FakeItem>(fake.scheduler)
 
     let expired = false
-    undoState.capture([{ id: '1', relativePath: 'a.ts' }], new Set(), null, () => {
-      expired = true
-    })
+    undoState.capture(
+      [{ id: '1', relativePath: 'a.ts' }],
+      new Set(),
+      null,
+      () => {
+        expired = true
+      },
+      5_000
+    )
 
     assert.equal(undoState.discard(), true)
     assert.equal(undoState.discard(), false)
@@ -122,15 +142,21 @@ describe('WorkbenchClearUndoState', () => {
     assert.equal(expired, false)
   })
 
-  it('cancels prior timer when capture() is called again', () => {
+  it('cancels prior explicit timer when capture() is called again', () => {
     const fake = createFakeScheduler()
     const undoState = new WorkbenchClearUndoState<FakeItem>(fake.scheduler)
 
     let firstExpired = false
     let secondExpired = false
-    undoState.capture([{ id: '1', relativePath: 'a.ts' }], new Set(), null, () => {
-      firstExpired = true
-    })
+    undoState.capture(
+      [{ id: '1', relativePath: 'a.ts' }],
+      new Set(),
+      null,
+      () => {
+        firstExpired = true
+      },
+      5_000
+    )
     undoState.capture(
       [
         { id: '2', relativePath: 'b.ts' },
@@ -140,7 +166,8 @@ describe('WorkbenchClearUndoState', () => {
       null,
       () => {
         secondExpired = true
-      }
+      },
+      5_000
     )
 
     assert.equal(fake.timers.get(1)?.cleared, true)
@@ -151,6 +178,84 @@ describe('WorkbenchClearUndoState', () => {
     assert.equal(firstExpired, false)
     assert.equal(secondExpired, true)
     assert.equal(undoState.get(), null)
+  })
+})
+
+function createMockFocusable(
+  id: string,
+  options: {
+    isConnected?: boolean
+    hidden?: boolean
+    disabled?: boolean
+    hasHiddenClass?: boolean
+    hasHiddenAncestor?: boolean
+  } = {}
+): FocusableElementLike & { id: string; focused: number } {
+  const el = {
+    id,
+    focused: 0,
+    isConnected: options.isConnected ?? true,
+    hidden: options.hidden ?? false,
+    disabled: options.disabled ?? false,
+    classList: {
+      contains: (token: string) => token === 'hidden' && Boolean(options.hasHiddenClass)
+    },
+    closest: (selector: string) =>
+      selector.includes('.hidden') && options.hasHiddenAncestor ? { hidden: true } : null,
+    focus() {
+      el.focused++
+    }
+  }
+  return el
+}
+
+describe('Sidepanel focus handoff helpers', () => {
+  it('focuses the first connected, visible, and enabled candidate', () => {
+    const disconnected = createMockFocusable('disconnected', { isConnected: false })
+    const hiddenAttr = createMockFocusable('hidden-attr', { hidden: true })
+    const hiddenClass = createMockFocusable('hidden-class', { hasHiddenClass: true })
+    const hiddenAncestor = createMockFocusable('hidden-ancestor', { hasHiddenAncestor: true })
+    const disabledBtn = createMockFocusable('disabled-btn', { disabled: true })
+    const validBtn = createMockFocusable('valid-btn')
+    const fallbackBtn = createMockFocusable('fallback-btn')
+
+    const focused = focusFirstVisible([
+      null,
+      undefined,
+      disconnected,
+      hiddenAttr,
+      hiddenClass,
+      hiddenAncestor,
+      disabledBtn,
+      validBtn,
+      fallbackBtn
+    ])
+
+    assert.equal(focused, validBtn)
+    assert.equal(validBtn.focused, 1)
+    assert.equal(fallbackBtn.focused, 0)
+    assert.equal(disabledBtn.focused, 0)
+  })
+
+  it('restoreFocusIfContained moves focus only when activeElement is inside the hiding container', () => {
+    const undoBtn = createMockFocusable('btn-undo-clear')
+    const outsideInput = createMockFocusable('bc-paste-input')
+    const clearBtn = createMockFocusable('btn-clear-workbench', { disabled: true })
+    const selectAllBtn = createMockFocusable('btn-select-all')
+    const undoBar = {
+      contains: (node: unknown) => node === undoBtn
+    }
+
+    // Background import hides undo bar while focus is outside -> must not steal focus
+    const ignored = restoreFocusIfContained(undoBar, [clearBtn, selectAllBtn], outsideInput)
+    assert.equal(ignored, null)
+    assert.equal(selectAllBtn.focused, 0)
+
+    // Dismissing undo bar while focus is inside -> moves focus to first enabled candidate
+    const moved = restoreFocusIfContained(undoBar, [clearBtn, selectAllBtn], undoBtn)
+    assert.equal(moved, selectAllBtn)
+    assert.equal(clearBtn.focused, 0)
+    assert.equal(selectAllBtn.focused, 1)
   })
 })
 
@@ -191,5 +296,15 @@ describe('Sidepanel workbench clear & undo bar structure', () => {
     assert.doesNotMatch(body, /bc-paste-input/)
     assert.doesNotMatch(body, /plain-text-controls/)
     assert.match(body, /clearUndoState\.capture\(/)
+    assert.doesNotMatch(mainTs, /5 秒内可撤销/)
+  })
+
+  it('uses aria-disabled instead of disabled on #btn-lib-refresh to preserve keyboard focus during loading', () => {
+    assert.doesNotMatch(mainTs, /refreshBtn\.disabled\s*=\s*snapshot\.loading/)
+    assert.match(
+      mainTs,
+      /refreshBtn\.setAttribute\(\s*['"]aria-disabled['"]\s*,\s*snapshot\.loading\s*\?\s*['"]true['"]\s*:\s*['"]false['"]\s*\)/
+    )
+    assert.match(mainTs, /libRefreshBtn\.getAttribute\(\s*['"]aria-disabled['"]\s*\)\s*===\s*['"]true['"]/)
   })
 })
