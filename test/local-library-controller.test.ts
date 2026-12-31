@@ -9,7 +9,9 @@ import type {
   NativeDbStats
 } from '../browser-extension/src/shared/messages'
 import {
+  formatLocalLibraryAnnouncement,
   formatLocalLibraryCountLabel,
+  formatLocalLibraryRowActionLabels,
   type LocalLibraryFilter,
   LocalLibraryQueryController,
   type LocalLibraryStateSnapshot,
@@ -371,7 +373,7 @@ describe('LocalLibraryQueryController', () => {
     assert.equal(zeroKindState.showReset, true)
   })
 
-  it('keeps initial sidepanel markup free of premature 0-count text and respects reduced motion in CSS', () => {
+  it('keeps initial sidepanel markup free of premature 0-count text, exposes persistent live regions, and respects reduced motion in CSS', () => {
     const htmlPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html')
     const cssPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/styles.css')
     const html = fs.readFileSync(htmlPath, 'utf8')
@@ -380,8 +382,143 @@ describe('LocalLibraryQueryController', () => {
     assert.equal(html.includes('本地库记录 · 0 条'), false)
     assert.equal(html.includes('id="lib-item-list" class="card file-list" aria-busy="false"'), true)
     assert.equal(html.includes('id="btn-lib-refresh" class="link" type="button" aria-busy="false"'), true)
+    assert.match(
+      html,
+      /<div[^>]*id="lib-bridge-pill"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"[^>]*>/
+    )
+    assert.match(
+      html,
+      /<span[^>]*id="lib-count-label"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"[^>]*>/
+    )
+    assert.equal(
+      html.includes(
+        '<div id="lib-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>'
+      ),
+      true
+    )
+    assert.equal(
+      html.includes(
+        '<div id="lib-error-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>'
+      ),
+      true
+    )
     assert.equal(css.includes('@keyframes lib-shimmer'), true)
     assert.equal(css.includes('.lib-skeleton-tile'), true)
     assert.equal(css.includes('prefers-reduced-motion: reduce'), true)
+  })
+
+  it('formats live announcements for every empty and error state while staying silent during loading and non-empty results', async () => {
+    const userMessages: string[] = []
+    let mode: 'connected_items' | 'empty_library' | 'zero_match' | 'silent_error' | 'disconnected' = 'connected_items'
+    const pending = createDeferred<BgNativeListResponse>()
+    let holdFirst = true
+
+    const controller = new LocalLibraryQueryController(
+      {
+        getStatus: async () => {
+          if (mode === 'disconnected') {
+            return {
+              ok: true,
+              status: { connected: false, errorCode: 'disconnected', diagnosticDetail: 'Native host exited' }
+            }
+          }
+          return { ok: true, status: { connected: true, dbExists: true } }
+        },
+        listItems: async () => {
+          if (holdFirst) {
+            holdFirst = false
+            return pending.promise
+          }
+          if (mode === 'connected_items') {
+            return { ok: true, connected: true, items: [makeItem('1', 'README.md')], stats: SAMPLE_STATS }
+          }
+          if (mode === 'empty_library' || mode === 'zero_match') {
+            return { ok: true, connected: true, items: [], stats: SAMPLE_STATS }
+          }
+          return { ok: false, connected: mode === 'silent_error', items: [], error: 'SQLite database is locked' }
+        }
+      },
+      {
+        onStateChange: () => {},
+        onUserMessage: (msg) => userMessages.push(msg)
+      }
+    )
+
+    controller.applyExternalStatus({ connected: true, dbExists: true })
+
+    // Loading state -> null (handled by #lib-count-label + aria-busy)
+    const pInit = controller.refresh({ trigger: 'tab', filter: { query: '', kind: 'all' } })
+    assert.equal(formatLocalLibraryAnnouncement(controller.getSnapshot()), null)
+
+    // Non-empty results -> null (handled by #lib-count-label)
+    pending.resolve({ ok: true, connected: true, items: [makeItem('1', 'README.md')], stats: SAMPLE_STATS })
+    await pInit
+    assert.equal(formatLocalLibraryAnnouncement(controller.getSnapshot()), null)
+
+    // Empty library -> polite announcement
+    mode = 'empty_library'
+    await controller.refresh({ trigger: 'tab', filter: { query: '', kind: 'all' } })
+    const emptyAnnouncement = formatLocalLibraryAnnouncement(controller.getSnapshot())
+    assert.deepEqual(emptyAnnouncement, {
+      politeness: 'polite',
+      text: '本地资料库还没有保存的记录。在 ClipRelay 桌面端粘贴或拖入代码、图片或文件后，即可在此快速搜索并一键注入 AI 对话。'
+    })
+
+    // Zero match -> polite announcement
+    mode = 'zero_match'
+    await controller.refresh({ trigger: 'search', filter: { query: 'missing', kind: 'all' } })
+    const zeroMatchAnnouncement = formatLocalLibraryAnnouncement(controller.getSnapshot())
+    assert.deepEqual(zeroMatchAnnouncement, {
+      politeness: 'polite',
+      text: '当前筛选条件下没有匹配的记录。未找到匹配当前搜索词或分类的本地资料库记录，可调整条件或一键重置筛选。'
+    })
+
+    // Silent non-manual read failure -> assertive announcement without triggering onUserMessage (#status-bar)
+    mode = 'silent_error'
+    await controller.refresh({ trigger: 'search', filter: { query: 'boom', kind: 'all' } })
+    assert.equal(userMessages.length, 0)
+    const errorAnnouncement = formatLocalLibraryAnnouncement(controller.getSnapshot())
+    assert.deepEqual(errorAnnouncement, {
+      politeness: 'assertive',
+      text: '暂时无法读取本地资料库。请确认 ClipRelay 桌面端正常运行，然后点击「刷新」重试。'
+    })
+
+    // Disconnected -> polite announcement
+    mode = 'disconnected'
+    await controller.refresh({ trigger: 'filter', filter: { query: '', kind: 'image' } })
+    const disconnectedAnnouncement = formatLocalLibraryAnnouncement(controller.getSnapshot())
+    assert.deepEqual(disconnectedAnnouncement, {
+      politeness: 'polite',
+      text: '与 ClipRelay 桌面端的连接已断开。请点击「刷新」重新连接；如果移动过应用文件夹，请在 ClipRelay 设置中点击「重新连接」。'
+    })
+  })
+
+  it('formats item-scoped row action labels for normal, redacted, and blank titles', () => {
+    const normal = formatLocalLibraryRowActionLabels('auth-config.ts', false)
+    assert.deepEqual(normal, {
+      inject: '注入 auth-config.ts',
+      load: '将 auth-config.ts 加载到工作台'
+    })
+    assert.equal(normal.inject.startsWith('注入'), true)
+    assert.equal(normal.load.includes('工作台'), true)
+
+    const redacted = formatLocalLibraryRowActionLabels('  .env.production  ', true)
+    assert.deepEqual(redacted, {
+      inject: '脱敏注入 .env.production',
+      load: '将 .env.production 加载到工作台'
+    })
+    assert.equal(redacted.inject.startsWith('脱敏注入'), true)
+
+    const blank = formatLocalLibraryRowActionLabels('   ', false)
+    assert.deepEqual(blank, {
+      inject: '注入 未命名记录',
+      load: '将 未命名记录 加载到工作台'
+    })
+
+    const blankRedacted = formatLocalLibraryRowActionLabels('', true)
+    assert.deepEqual(blankRedacted, {
+      inject: '脱敏注入 未命名记录',
+      load: '将 未命名记录 加载到工作台'
+    })
   })
 })
