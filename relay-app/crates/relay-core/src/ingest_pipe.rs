@@ -342,6 +342,41 @@ impl Drop for IngestPipeServer {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+const READ_CHUNK_SIZE: usize = 8192;
+/// Cap a single IDE direct-push JSON request line to 64 MiB (dirty overrides / stack entries).
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn append_request_line_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    if buf.len().saturating_add(chunk.len()) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "直推请求超过最大体积上限 (64 MiB)",
+        ));
+    }
+    if let Some(rel_pos) = chunk.iter().position(|&b| b == b'\n') {
+        buf.extend_from_slice(&chunk[..rel_pos]);
+        return Ok(Some(String::from_utf8_lossy(buf).into_owned()));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(None)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn finish_request_line_eof(buf: &[u8]) -> Option<String> {
+    if buf.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(buf).into_owned())
+    }
+}
+
 #[cfg(windows)]
 mod win_pipe {
     use super::*;
@@ -375,10 +410,6 @@ mod win_pipe {
         CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent, SetEvent,
         WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
-
-    const READ_CHUNK_SIZE: usize = 8192;
-    /// Cap a single IDE direct-push JSON request line to 64 MiB (dirty overrides / stack entries).
-    const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024 * 1024;
 
     struct OwnedHandle(HANDLE);
     impl Drop for OwnedHandle {
@@ -627,11 +658,6 @@ mod win_pipe {
         let wait_handles = [shutdown_event.handle(), read_event.handle()];
 
         loop {
-            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                let line = String::from_utf8_lossy(&buf[..pos]).into_owned();
-                return Ok(Some(line));
-            }
-
             read_event.reset();
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.hEvent = read_event.handle();
@@ -690,18 +716,13 @@ mod win_pipe {
             };
 
             if n == 0 {
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+                return Ok(finish_request_line_eof(&buf));
             }
-            if buf.len().saturating_add(n) > MAX_REQUEST_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "直推请求超过最大体积上限 (64 MiB)",
-                ));
+            if let Some(line) =
+                append_request_line_chunk(&mut buf, &chunk[..n], MAX_REQUEST_LINE_BYTES)?
+            {
+                return Ok(Some(line));
             }
-            buf.extend_from_slice(&chunk[..n]);
         }
     }
 
@@ -935,6 +956,97 @@ mod tests {
             }
             _ => panic!("expected IngestText"),
         }
+    }
+
+    #[test]
+    fn request_line_framing_handles_chunks_crlf_eof_utf8_and_limits() {
+        // Multi-chunk single line with trailing bytes after newline
+        let mut buf = Vec::new();
+        assert_eq!(
+            append_request_line_chunk(&mut buf, b"{\"method\":", 1024).unwrap(),
+            None
+        );
+        assert_eq!(
+            append_request_line_chunk(&mut buf, b"\"ping\"}\nextra", 1024).unwrap(),
+            Some(r#"{"method":"ping"}"#.to_string())
+        );
+
+        // Multi-line chunk returns only the first line (excluding '\n')
+        let mut buf = Vec::new();
+        assert_eq!(
+            append_request_line_chunk(&mut buf, b"first\nsecond\n", 1024).unwrap(),
+            Some("first".to_string())
+        );
+
+        // CRLF preserves '\r' (excluding '\n') so caller `.trim()` strips it
+        let mut buf = Vec::new();
+        let line = append_request_line_chunk(&mut buf, b"hello\r\n", 1024)
+            .unwrap()
+            .expect("line");
+        assert_eq!(line, "hello\r");
+        assert_eq!(line.trim(), "hello");
+
+        // EOF without newline returns buffered bytes; empty EOF returns None
+        let mut buf = Vec::new();
+        assert_eq!(finish_request_line_eof(&buf), None);
+        assert_eq!(
+            append_request_line_chunk(&mut buf, b"no-newline", 1024).unwrap(),
+            None
+        );
+        assert_eq!(
+            finish_request_line_eof(&buf),
+            Some("no-newline".to_string())
+        );
+
+        // Invalid UTF-8 is decoded lossily
+        let mut buf = Vec::new();
+        let lossy = append_request_line_chunk(&mut buf, &[b'a', 0xff, b'b', b'\n'], 1024)
+            .unwrap()
+            .expect("lossy line");
+        assert_eq!(lossy, "a\u{FFFD}b");
+
+        // Size limit: exact cap succeeds; cap + 1 fails even when chunk contains '\n'
+        let mut buf = Vec::new();
+        assert_eq!(
+            append_request_line_chunk(&mut buf, b"1234", 8).unwrap(),
+            None
+        );
+        assert_eq!(
+            append_request_line_chunk(&mut buf, b"567\n", 8).unwrap(),
+            Some("1234567".to_string())
+        );
+
+        let mut buf = Vec::new();
+        assert_eq!(
+            append_request_line_chunk(&mut buf, b"1234", 8).unwrap(),
+            None
+        );
+        let err = append_request_line_chunk(&mut buf, b"\n5678", 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "直推请求超过最大体积上限 (64 MiB)");
+    }
+
+    #[test]
+    fn request_line_framing_handles_multi_megabyte_payload_in_8kib_chunks() {
+        let payload_len = 4 * 1024 * 1024;
+        let mut payload = vec![b'x'; payload_len];
+        payload.push(b'\n');
+
+        let mut buf = Vec::with_capacity(READ_CHUNK_SIZE);
+        let mut result = None;
+        for chunk in payload.chunks(READ_CHUNK_SIZE) {
+            if let Some(line) =
+                append_request_line_chunk(&mut buf, chunk, MAX_REQUEST_LINE_BYTES)
+                    .expect("chunk within 64 MiB limit")
+            {
+                result = Some(line);
+                break;
+            }
+        }
+
+        let line = result.expect("expected completed multi-megabyte line");
+        assert_eq!(line.len(), payload_len);
+        assert!(line.as_bytes().iter().all(|&b| b == b'x'));
     }
 
     #[cfg(windows)]
