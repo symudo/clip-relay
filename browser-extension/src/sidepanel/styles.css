@@ -529,7 +529,8 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   padding: 0 4px;
 }
 
@@ -872,7 +873,13 @@ html[data-theme="dark"] .circle-btn .icon-moon {
   cursor: pointer;
 }
 
-.link:hover {
+.link:disabled {
+  opacity: 0.45;
+  cursor: default;
+  text-decoration: none;
+}
+
+.link:hover:not(:disabled) {
   text-decoration: underline;
 }
 
@@ -1226,6 +1233,34 @@ button:focus-visible {
   color: var(--text);
 }
 
+.status-undo-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--tint-amber-bg);
+  border-top: 1px solid var(--border-strong);
+}
+
+.status-undo-label {
+  flex: 1;
+  min-width: 140px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--tint-amber-fg);
+  line-height: 1.35;
+}
+
+.status-undo-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .status-bar {
   flex: none;
   padding: 8px 14px;
@@ -1430,6 +1465,94 @@ html.theme-transitioning .status-bar {
   font-size: 12px;
   line-height: 1.45;
   color: var(--muted);
+}
+
+.lib-empty-actions {
+  margin-top: 10px;
+  display: flex;
+  justify-content: center;
+}
+
+.lib-reset-filter-btn {
+  min-width: 88px;
+}
+
+#btn-lib-refresh.is-busy {
+  color: var(--muted);
+  cursor: progress;
+}
+
+#lib-item-list.is-loading {
+  opacity: 0.72;
+  transition: opacity 0.14s ease;
+}
+
+.lib-loading-placeholder {
+  display: flex;
+  flex-direction: column;
+}
+
+.lib-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.lib-skeleton-row:last-child {
+  border-bottom: none;
+}
+
+.lib-skeleton-tile {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  flex: none;
+  background: var(--fill);
+  animation: lib-shimmer 1.3s ease-in-out infinite;
+}
+
+.lib-skeleton-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.lib-skeleton-line {
+  height: 10px;
+  border-radius: 5px;
+  background: var(--fill);
+  animation: lib-shimmer 1.3s ease-in-out infinite;
+}
+
+.lib-skeleton-line-title {
+  width: 66%;
+}
+
+.lib-skeleton-line-meta {
+  width: 42%;
+  height: 8px;
+}
+
+@keyframes lib-shimmer {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lib-skeleton-tile,
+  .lib-skeleton-line {
+    animation: none;
+    opacity: 0.75;
+  }
 }
 
 .lib-item-row {

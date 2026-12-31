@@ -60,19 +60,6 @@
                 <path d="m19.07 4.93-1.41 1.41" />
               </svg>
             </button>
-            <button
-              id="btn-clear-all"
-              class="circle-btn"
-              type="button"
-              title="清空当前工作台列表"
-              aria-label="清空当前工作台列表"
-            >
-              <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
-                <path d="M3 6h18" />
-                <path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" />
-                <path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />
-              </svg>
-            </button>
           </div>
         </div>
       </header>
@@ -276,6 +263,7 @@
                 <div class="row gap-xs">
                   <button id="btn-select-all" class="link" type="button">全选</button>
                   <button id="btn-select-none" class="link" type="button">反选</button>
+                  <button id="btn-clear-workbench" class="link danger-text" type="button" disabled>清空列表</button>
                 </div>
               </div>
               <div id="file-list" class="card file-list"></div>
@@ -360,7 +348,7 @@
             <div class="section-block">
               <div class="group-header">
                 <span class="group-label">本地资料库</span>
-                <button id="btn-lib-refresh" class="link" type="button">刷新</button>
+                <button id="btn-lib-refresh" class="link" type="button" aria-busy="false">刷新</button>
               </div>
               <div class="card card-padded stack-col">
                 <div class="row between center gap-sm">
@@ -411,10 +399,10 @@
 
             <div class="section-block">
               <div class="group-header">
-                <span id="lib-count-label" class="group-label">本地库记录 · 0 条</span>
+                <span id="lib-count-label" class="group-label">本地库记录</span>
                 <span id="lib-db-meta" class="muted tabular">本地只读</span>
               </div>
-              <div id="lib-item-list" class="card file-list"></div>
+              <div id="lib-item-list" class="card file-list" aria-busy="false"></div>
             </div>
           </section>
 
@@ -598,6 +586,22 @@
           <button id="btn-recovery-retry" type="button" class="btn btn-primary btn-sm">重试</button>
           <button id="btn-recovery-download" type="button" class="btn btn-secondary btn-sm">下载 .zip</button>
           <button id="btn-recovery-dismiss" type="button" class="recovery-close-btn" title="关闭" aria-label="关闭">
+            ✕
+          </button>
+        </div>
+      </section>
+      <section
+        id="status-undo-bar"
+        class="status-undo-bar hidden"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        aria-label="清空列表撤销操作"
+      >
+        <span id="status-undo-label" class="status-undo-label">已清空工作台列表</span>
+        <div class="status-undo-actions">
+          <button id="btn-undo-clear" type="button" class="btn btn-primary btn-sm">撤销</button>
+          <button id="btn-undo-dismiss" type="button" class="recovery-close-btn" title="关闭" aria-label="关闭">
             ✕
           </button>
         </div>
