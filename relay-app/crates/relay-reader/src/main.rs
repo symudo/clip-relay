@@ -249,6 +249,30 @@ fn send_ev(tx: &Sender<ReaderEvent>, waker: &Option<Waker>, ev: ReaderEvent) {
     wake_ui(waker);
 }
 
+fn send_status(
+    tx: &Sender<ReaderEvent>,
+    waker: &Option<Waker>,
+    text: impl Into<String>,
+    is_error: bool,
+    toast: bool,
+) {
+    send_ev(
+        tx,
+        waker,
+        ReaderEvent::Status {
+            text: text.into(),
+            is_error,
+            toast,
+        },
+    );
+}
+
+fn redact_export_item(item: &LoadedRelayItem) -> Result<LoadedRelayItem, String> {
+    redact_loaded_item(item)
+        .map(|(redacted, _)| redacted)
+        .map_err(|err| format!("脱敏处理失败: {err}"))
+}
+
 #[derive(Debug)]
 enum ReaderPreviewError {
     Db(String),
@@ -360,11 +384,10 @@ fn prepare_native_copy_payload(
     .map_err(|err| format!("读取记录失败: {err}"))?;
 
     if is_redacted {
-        let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
+        let redacted = redact_export_item(&LoadedRelayItem {
             meta,
             raw_bytes: bytes,
-        })
-        .map_err(|err| format!("脱敏处理失败: {err}"))?;
+        })?;
         meta = redacted.meta;
         bytes = redacted.raw_bytes;
     }
@@ -714,6 +737,64 @@ impl ClipRelayReaderApp {
         self.save_config();
     }
 
+    fn toggle_theme_choice(&mut self, is_dark: bool) {
+        self.theme_choice = if is_dark {
+            ThemeChoice::Light
+        } else {
+            ThemeChoice::Dark
+        };
+        self.pending_appearance = Some(self.theme_choice.to_appearance());
+        self.save_config();
+    }
+
+    fn should_hide_to_tray(&self) -> bool {
+        Self::should_hide_to_tray_when(
+            self.quit_requested.load(Ordering::SeqCst),
+            self.config.minimize_to_tray,
+            self.tray.is_some(),
+        )
+    }
+
+    fn should_hide_to_tray_when(
+        quit_requested: bool,
+        minimize_to_tray: bool,
+        has_tray: bool,
+    ) -> bool {
+        !quit_requested && minimize_to_tray && has_tray
+    }
+
+    fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.archive_cache.clear();
+        ui.minimize_window();
+    }
+
+    fn close_or_hide_main_window(&mut self, ui: &mut Ui<'_>) {
+        if self.should_hide_to_tray() {
+            self.archive_cache.clear();
+            ui.hide_window();
+        } else {
+            ui.request_close();
+        }
+    }
+
+    fn toggle_main_window_visibility(&mut self, app: &mut AppControl<'_>) {
+        if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
+            self.archive_cache.clear();
+            app.hide_window(Window::MAIN);
+        } else {
+            app.focus_window(Window::MAIN);
+        }
+    }
+
+    fn spawn_worker<F>(&self, work: F)
+    where
+        F: FnOnce(Sender<ReaderEvent>, Option<Waker>) + Send + 'static,
+    {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || work(tx, waker));
+    }
+
     fn build_tray_menu(&self) -> TrayMenu {
         TrayMenu::new()
             .item(TrayItem::new("show", "显示只读伴侣"))
@@ -770,12 +851,10 @@ impl ClipRelayReaderApp {
 
     fn trigger_refresh(&mut self, silent: bool) {
         let path = self.db_path.clone();
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
         if !silent {
             self.busy_count += 1;
         }
-        std::thread::spawn(move || match read_db_snapshot(&path) {
+        self.spawn_worker(move |tx, waker| match read_db_snapshot(&path) {
             Ok(snap) => send_ev(
                 &tx,
                 &waker,
@@ -840,10 +919,8 @@ impl ClipRelayReaderApp {
         self.detail_loading_id = Some(item_id.clone());
         let db_path = self.db_path.clone();
         let is_redacted = self.redacted_items.contains(&item_id);
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
 
-        std::thread::spawn(move || {
+        self.spawn_worker(move |tx, waker| {
             let res = RelayDb::with_read_only_retry(&db_path, |db| db.get_item_meta(&item_id));
             match res {
                 Ok(Some(mut meta)) => {
@@ -864,24 +941,14 @@ impl ClipRelayReaderApp {
                         },
                     );
                 }
-                Ok(None) => send_ev(
+                Ok(None) => send_status(
                     &tx,
                     &waker,
-                    ReaderEvent::Status {
-                        text: "该条目已不在当前数据库中，请刷新".to_string(),
-                        is_error: true,
-                        toast: false,
-                    },
+                    "该条目已不在当前数据库中，请刷新",
+                    true,
+                    false,
                 ),
-                Err(err) => send_ev(
-                    &tx,
-                    &waker,
-                    ReaderEvent::Status {
-                        text: format!("读取详情失败: {err}"),
-                        is_error: true,
-                        toast: false,
-                    },
-                ),
+                Err(err) => send_status(&tx, &waker, format!("读取详情失败: {err}"), true, false),
             }
         });
     }
@@ -897,10 +964,8 @@ impl ClipRelayReaderApp {
             .iter()
             .find(|it| it.id == item_id)
             .map(|it| (it.kind, it.blob_sha256.clone()));
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
 
-        std::thread::spawn(move || {
+        self.spawn_worker(move |tx, waker| {
             match load_preview_with_cache(
                 &db_path,
                 &archive_cache,
@@ -934,33 +999,19 @@ impl ClipRelayReaderApp {
                         }),
                     );
                 }
-                Err(ReaderPreviewError::Preview(err)) => send_ev(
-                    &tx,
-                    &waker,
-                    ReaderEvent::Status {
-                        text: format!("预览失败: {err}"),
-                        is_error: true,
-                        toast: false,
-                    },
-                ),
-                Err(ReaderPreviewError::Db(err)) => send_ev(
-                    &tx,
-                    &waker,
-                    ReaderEvent::Status {
-                        text: format!("读取预览数据失败: {err}"),
-                        is_error: true,
-                        toast: false,
-                    },
-                ),
+                Err(ReaderPreviewError::Preview(err)) => {
+                    send_status(&tx, &waker, format!("预览失败: {err}"), true, false);
+                }
+                Err(ReaderPreviewError::Db(err)) => {
+                    send_status(&tx, &waker, format!("读取预览数据失败: {err}"), true, false);
+                }
             }
         });
     }
 
     fn spawn_read_only_search(&self, seq: u64, q: String) {
         let db_path = self.db_path.clone();
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        std::thread::spawn(move || {
+        self.spawn_worker(move |tx, waker| {
             if let Ok(ids) = RelayDb::with_read_only_retry(&db_path, |db| db.search_item_ids(&q)) {
                 send_ev(
                     &tx,
@@ -1107,10 +1158,8 @@ impl ClipRelayReaderApp {
         let redacted_items = self.redacted_items.clone();
         let chunk_bytes = (self.chunk_size_mb_input as usize).saturating_mul(1024 * 1024);
         let max_archive_mb = self.config.max_archive_mb.max(500);
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
 
-        std::thread::spawn(move || {
+        self.spawn_worker(move |tx, waker| {
             let loaded_res: Result<Vec<LoadedRelayItem>, String> =
                 RelayDb::with_read_only_retry(&db_path, |db| {
                     let mut out = Vec::with_capacity(ids.len());
@@ -1129,32 +1178,16 @@ impl ClipRelayReaderApp {
             let mut loaded = match loaded_res {
                 Ok(v) => v,
                 Err(err) => {
-                    send_ev(
-                        &tx,
-                        &waker,
-                        ReaderEvent::Status {
-                            text: format!("读取数据库失败: {err}"),
-                            is_error: true,
-                            toast: true,
-                        },
-                    );
+                    send_status(&tx, &waker, format!("读取数据库失败: {err}"), true, true);
                     return;
                 }
             };
             for item in &mut loaded {
                 if redacted_items.contains(&item.meta.id) {
-                    match redact_loaded_item(item) {
-                        Ok((redacted, _)) => *item = redacted,
+                    match redact_export_item(item) {
+                        Ok(redacted) => *item = redacted,
                         Err(err) => {
-                            send_ev(
-                                &tx,
-                                &waker,
-                                ReaderEvent::Status {
-                                    text: format!("脱敏处理失败: {err}"),
-                                    is_error: true,
-                                    toast: true,
-                                },
-                            );
+                            send_status(&tx, &waker, err, true, true);
                             return;
                         }
                     }
@@ -1164,15 +1197,7 @@ impl ClipRelayReaderApp {
                 Ok(payload) => {
                     if let Some(first) = payload.parts.first() {
                         if let Err(err) = write_clipboard_text(first) {
-                            send_ev(
-                                &tx,
-                                &waker,
-                                ReaderEvent::Status {
-                                    text: format!("写入剪贴板失败: {err}"),
-                                    is_error: true,
-                                    toast: true,
-                                },
-                            );
+                            send_status(&tx, &waker, format!("写入剪贴板失败: {err}"), true, true);
                             return;
                         }
                     }
@@ -1188,15 +1213,7 @@ impl ClipRelayReaderApp {
                         },
                     );
                 }
-                Err(err) => send_ev(
-                    &tx,
-                    &waker,
-                    ReaderEvent::Status {
-                        text: err,
-                        is_error: true,
-                        toast: true,
-                    },
-                ),
+                Err(err) => send_status(&tx, &waker, err, true, true),
             }
         });
     }
@@ -1205,11 +1222,9 @@ impl ClipRelayReaderApp {
         let db_path = self.db_path.clone();
         let override_unchecked = self.temp_unchecked_overrides.get(&item_id).cloned();
         let is_redacted = self.redacted_items.contains(&item_id);
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
         self.busy_count += 1;
 
-        std::thread::spawn(move || {
+        self.spawn_worker(move |tx, waker| {
             let copy_res = match prepare_native_copy_payload(
                 &db_path,
                 &item_id,
@@ -1225,24 +1240,8 @@ impl ClipRelayReaderApp {
                 Err(err) => Err(err),
             };
             match copy_res {
-                Ok(msg) => send_ev(
-                    &tx,
-                    &waker,
-                    ReaderEvent::Status {
-                        text: msg,
-                        is_error: false,
-                        toast: true,
-                    },
-                ),
-                Err(err) => send_ev(
-                    &tx,
-                    &waker,
-                    ReaderEvent::Status {
-                        text: err,
-                        is_error: true,
-                        toast: true,
-                    },
-                ),
+                Ok(msg) => send_status(&tx, &waker, msg, false, true),
+                Err(err) => send_status(&tx, &waker, err, true, true),
             }
         });
     }
@@ -1251,11 +1250,9 @@ impl ClipRelayReaderApp {
         let db_path = self.db_path.clone();
         let override_unchecked = self.temp_unchecked_overrides.get(&item_id).cloned();
         let is_redacted = self.redacted_items.contains(&item_id);
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
         self.busy_count += 1;
 
-        std::thread::spawn(move || {
+        self.spawn_worker(move |tx, waker| {
             let res = RelayDb::with_read_only_retry(&db_path, |db| {
                 let mut meta = db
                     .get_item_meta(&item_id)?
@@ -1269,62 +1266,36 @@ impl ClipRelayReaderApp {
             match res {
                 Ok((mut meta, mut raw)) => {
                     if is_redacted {
-                        match redact_loaded_item(&LoadedRelayItem {
+                        match redact_export_item(&LoadedRelayItem {
                             meta,
                             raw_bytes: raw,
                         }) {
-                            Ok((redacted, _)) => {
+                            Ok(redacted) => {
                                 meta = redacted.meta;
                                 raw = redacted.raw_bytes;
                             }
                             Err(err) => {
-                                send_ev(
-                                    &tx,
-                                    &waker,
-                                    ReaderEvent::Status {
-                                        text: format!("脱敏处理失败: {err}"),
-                                        is_error: true,
-                                        toast: true,
-                                    },
-                                );
+                                send_status(&tx, &waker, err, true, true);
                                 return;
                             }
                         }
                     }
                     match save_item_bytes_to_disk(&meta, raw, &target) {
-                    Ok(written) => send_ev(
-                        &tx,
-                        &waker,
-                        ReaderEvent::Status {
-                            text: format!(
+                        Ok(written) => send_status(
+                            &tx,
+                            &waker,
+                            format!(
                                 "已导出至 {} ({})",
                                 target.display(),
                                 format_bytes(written)
                             ),
-                            is_error: false,
-                            toast: true,
-                        },
-                    ),
-                    Err(err) => send_ev(
-                        &tx,
-                        &waker,
-                        ReaderEvent::Status {
-                            text: err,
-                            is_error: true,
-                            toast: true,
-                        },
-                    ),
+                            false,
+                            true,
+                        ),
+                        Err(err) => send_status(&tx, &waker, err, true, true),
                     }
                 }
-                Err(err) => send_ev(
-                    &tx,
-                    &waker,
-                    ReaderEvent::Status {
-                        text: format!("读取导出数据失败: {err}"),
-                        is_error: true,
-                        toast: true,
-                    },
-                ),
+                Err(err) => send_status(&tx, &waker, format!("读取导出数据失败: {err}"), true, true),
             }
         });
     }
@@ -1708,13 +1679,7 @@ impl ClipRelayReaderApp {
                     .tooltip("切换浅色 / 深色外观（偏好设置中可恢复跟随系统）")
                     .clicked()
                 {
-                    self.theme_choice = if is_dark {
-                        ThemeChoice::Light
-                    } else {
-                        ThemeChoice::Dark
-                    };
-                    self.pending_appearance = Some(self.theme_choice.to_appearance());
-                    self.save_config();
+                    self.toggle_theme_choice(is_dark);
                 }
 
                 ui.vertical_separator();
@@ -1736,24 +1701,9 @@ impl ClipRelayReaderApp {
         ui.separator();
 
         match window_action {
-            WindowControlAction::Minimize => {
-                self.archive_cache.clear();
-                ui.minimize_window();
-            }
-            WindowControlAction::ToggleMaximize => {
-                ui.set_window_maximized(!maximized);
-            }
-            WindowControlAction::Close => {
-                if !self.quit_requested.load(Ordering::SeqCst)
-                    && self.config.minimize_to_tray
-                    && self.tray.is_some()
-                {
-                    self.archive_cache.clear();
-                    ui.hide_window();
-                } else {
-                    ui.request_close();
-                }
-            }
+            WindowControlAction::Minimize => self.minimize_main_window(ui),
+            WindowControlAction::ToggleMaximize => ui.set_window_maximized(!maximized),
+            WindowControlAction::Close => self.close_or_hide_main_window(ui),
             WindowControlAction::None => {}
         }
     }
@@ -2444,13 +2394,7 @@ impl ClipRelayReaderApp {
             self.toggle_always_on_top();
         }
         if do_toggle_theme {
-            self.theme_choice = if is_dark {
-                ThemeChoice::Light
-            } else {
-                ThemeChoice::Dark
-            };
-            self.pending_appearance = Some(self.theme_choice.to_appearance());
-            self.save_config();
+            self.toggle_theme_choice(is_dark);
         }
         if do_refresh {
             self.trigger_refresh(false);
@@ -2462,18 +2406,9 @@ impl ClipRelayReaderApp {
             self.nav = NavSection::Bridge;
         }
         if do_min {
-            self.archive_cache.clear();
-            ui.minimize_window();
+            self.minimize_main_window(ui);
         } else if do_close {
-            if !self.quit_requested.load(Ordering::SeqCst)
-                && self.config.minimize_to_tray
-                && self.tray.is_some()
-            {
-                self.archive_cache.clear();
-                ui.hide_window();
-            } else {
-                ui.request_close();
-            }
+            self.close_or_hide_main_window(ui);
         }
     }
 
@@ -4579,28 +4514,14 @@ impl App for ClipRelayReaderApp {
             for event in events {
                 match event {
                     TrayEvent::Clicked => {
-                        if app.is_window_visible(Window::MAIN)
-                            && !app.is_window_minimized(Window::MAIN)
-                        {
-                            self.archive_cache.clear();
-                            app.hide_window(Window::MAIN);
-                        } else {
-                            app.focus_window(Window::MAIN);
-                        }
+                        self.toggle_main_window_visibility(app);
                     }
                     TrayEvent::Menu(id) => match id.as_str() {
                         "show" => {
                             app.focus_window(Window::MAIN);
                         }
                         "toggle" => {
-                            if app.is_window_visible(Window::MAIN)
-                                && !app.is_window_minimized(Window::MAIN)
-                            {
-                                self.archive_cache.clear();
-                                app.hide_window(Window::MAIN);
-                            } else {
-                                app.focus_window(Window::MAIN);
-                            }
+                            self.toggle_main_window_visibility(app);
                         }
                         "mini" => {
                             let next = !self.mini_mode;
@@ -4632,14 +4553,9 @@ impl App for ClipRelayReaderApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        if !self.quit_requested.load(Ordering::SeqCst)
-            && self.config.minimize_to_tray
-            && self.tray.is_some()
-        {
+        if self.should_hide_to_tray() {
             self.pending_hide_to_tray = true;
-            if let Some(w) = &self.waker {
-                w.wake();
-            }
+            wake_ui(&self.waker);
             return false;
         }
         self.archive_cache.clear();
@@ -6117,5 +6033,87 @@ mod tests {
         if dump {
             save_png(&target_390, "mini_mode_390_dark_redacted.png");
         }
+    }
+
+    #[test]
+    fn send_status_emits_expected_status_event_flags() {
+        let (tx, rx) = mpsc::channel();
+        send_status(&tx, &None, "读取详情失败: mock", true, false);
+        send_status(&tx, &None, "已导出至 test.zip (1 KB)", false, true);
+
+        match rx.try_recv().expect("first status event") {
+            ReaderEvent::Status {
+                text,
+                is_error,
+                toast,
+            } => {
+                assert_eq!(text, "读取详情失败: mock");
+                assert!(is_error);
+                assert!(!toast);
+            }
+            _ => panic!("expected ReaderEvent::Status"),
+        }
+
+        match rx.try_recv().expect("second status event") {
+            ReaderEvent::Status {
+                text,
+                is_error,
+                toast,
+            } => {
+                assert_eq!(text, "已导出至 test.zip (1 KB)");
+                assert!(!is_error);
+                assert!(toast);
+            }
+            _ => panic!("expected ReaderEvent::Status"),
+        }
+    }
+
+    #[test]
+    fn toggle_theme_choice_updates_choice_pending_appearance_and_config() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("theme_toggle.db");
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+
+        app.toggle_theme_choice(true);
+        assert_eq!(app.theme_choice, ThemeChoice::Light);
+        assert_eq!(
+            app.pending_appearance,
+            Some(ThemeChoice::Light.to_appearance())
+        );
+        assert_eq!(app.config.theme_mode, ThemeChoice::Light.as_str());
+
+        app.toggle_theme_choice(false);
+        assert_eq!(app.theme_choice, ThemeChoice::Dark);
+        assert_eq!(
+            app.pending_appearance,
+            Some(ThemeChoice::Dark.to_appearance())
+        );
+        assert_eq!(app.config.theme_mode, ThemeChoice::Dark.as_str());
+    }
+
+    #[test]
+    fn should_hide_to_tray_respects_quit_flag_config_and_tray_presence() {
+        assert!(ClipRelayReaderApp::should_hide_to_tray_when(
+            false, true, true
+        ));
+        assert!(!ClipRelayReaderApp::should_hide_to_tray_when(
+            true, true, true
+        ));
+        assert!(!ClipRelayReaderApp::should_hide_to_tray_when(
+            false, false, true
+        ));
+        assert!(!ClipRelayReaderApp::should_hide_to_tray_when(
+            false, true, false
+        ));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("tray_guard.db");
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.config.minimize_to_tray = true;
+        app.quit_requested.store(false, Ordering::SeqCst);
+        assert!(app.tray.is_none());
+        assert!(!app.should_hide_to_tray());
     }
 }
