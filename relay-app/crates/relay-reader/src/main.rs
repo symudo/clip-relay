@@ -10,8 +10,8 @@ mod watcher;
 use chrono::Local;
 use config::{parse_chrome_extension_ids, ReaderConfig};
 use cpui::{
-    App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Options, Shortcut, Style, Ui,
-    Waker, Window,
+    Align, App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Options, Shortcut,
+    Style, Ui, Waker, Window,
 };
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use pipe::{pipe_name, GuiToHostMessage, PipeServer, PipeServerEvent};
@@ -1700,19 +1700,21 @@ impl ClipRelayReaderApp {
                             .font_medium()
                             .text_color(pill_fg);
                     });
-                ui.tooltip(&pill_resp, "点击查看并管理浏览器连接设置");
+                ui.tooltip_with(&pill_resp, "点击查看并管理浏览器连接设置")
+                    .align(Align::Center);
                 if pill_resp.clicked() {
                     self.nav = NavSection::Bridge;
                 }
 
-                if ui
+                let refresh_btn = ui
                     .button("刷新")
                     .icon(IconName::Zap)
                     .outline()
                     .small()
-                    .tooltip("重新读取当前本地资料库 (F5 / Ctrl+R)")
-                    .clicked()
-                {
+                    .response();
+                ui.tooltip_with(&refresh_btn, "重新读取当前本地资料库 (F5 / Ctrl+R)")
+                    .align(Align::Center);
+                if refresh_btn.clicked() {
                     self.trigger_refresh(false);
                 }
 
@@ -1723,28 +1725,41 @@ impl ClipRelayReaderApp {
                         .icon_only()
                         .primary()
                         .small()
-                        .tooltip("已开启窗口始终置顶（点击取消）")
+                        .response()
                 } else {
                     ui.button("窗口始终置顶")
                         .icon(IconName::Pin)
                         .icon_only()
                         .outline()
                         .small()
-                        .tooltip("窗口始终置顶")
+                        .response()
                 };
+                ui.tooltip_with(
+                    &pin_btn,
+                    if pin_on {
+                        "已开启窗口始终置顶（点击取消）"
+                    } else {
+                        "窗口始终置顶"
+                    },
+                )
+                .align(Align::Center);
                 if pin_btn.clicked() {
                     self.toggle_always_on_top();
                 }
 
-                if ui
+                let mini_btn = ui
                     .button("小窗模式")
                     .icon(IconName::FloatingWindow)
                     .icon_only()
                     .outline()
                     .small()
-                    .tooltip("切换为简约小窗模式，快速复制或直注对话 (Ctrl+Shift+M)")
-                    .clicked()
-                {
+                    .response();
+                ui.tooltip_with(
+                    &mini_btn,
+                    "切换为简约小窗模式，快速复制或直注对话 (Ctrl+Shift+M)",
+                )
+                .align(Align::Center);
+                if mini_btn.clicked() {
                     self.set_mini_mode(true);
                 }
 
@@ -1753,15 +1768,19 @@ impl ClipRelayReaderApp {
                 } else {
                     IconName::Moon
                 };
-                if ui
+                let theme_btn = ui
                     .button("切换主题")
                     .icon(theme_icon)
                     .icon_only()
                     .outline()
                     .small()
-                    .tooltip("切换浅色 / 深色外观（偏好设置中可恢复跟随系统）")
-                    .clicked()
-                {
+                    .response();
+                ui.tooltip_with(
+                    &theme_btn,
+                    "切换浅色 / 深色外观（偏好设置中可恢复跟随系统）",
+                )
+                .align(Align::Center);
+                if theme_btn.clicked() {
                     self.theme_choice = if is_dark {
                         ThemeChoice::Light
                     } else {
@@ -1787,6 +1806,7 @@ impl ClipRelayReaderApp {
                                 .size(14)
                                 .text_color(t.muted_foreground);
                         });
+                    ui.tooltip_with(&min_resp, "最小化").align(Align::Center);
                     if min_resp.clicked() {
                         do_min = true;
                     }
@@ -1807,6 +1827,8 @@ impl ClipRelayReaderApp {
                             .size(13)
                             .text_color(t.muted_foreground);
                         });
+                    ui.tooltip_with(&max_resp, if maximized { "向下还原" } else { "最大化" })
+                        .align(Align::Center);
                     if max_resp.clicked() {
                         do_max = true;
                     }
@@ -1823,14 +1845,15 @@ impl ClipRelayReaderApp {
                                 .size(14)
                                 .text_color(pal.pill_danger_fg);
                         });
-                    ui.tooltip(
+                    ui.tooltip_with(
                         &close_resp,
                         if self.config.minimize_to_tray && self.tray.is_some() {
                             "最小化到系统托盘（托盘右键可退出）"
                         } else {
                             "关闭（彻底退出）"
                         },
-                    );
+                    )
+                    .align(Align::End);
                     if close_resp.clicked() {
                         do_close = true;
                     }
@@ -1844,7 +1867,15 @@ impl ClipRelayReaderApp {
         } else if do_max {
             ui.set_window_maximized(!maximized);
         } else if do_close {
-            ui.request_close();
+            if !self.quit_requested.load(Ordering::SeqCst)
+                && self.config.minimize_to_tray
+                && self.tray.is_some()
+            {
+                self.archive_cache.clear();
+                ui.hide_window();
+            } else {
+                ui.request_close();
+            }
         }
     }
 
@@ -1962,28 +1993,41 @@ impl ClipRelayReaderApp {
                         .icon_only()
                         .primary()
                         .small()
-                        .tooltip("已始终置顶（点击取消）")
+                        .response()
                 } else {
                     ui.button("始终置顶")
                         .icon(IconName::Pin)
                         .icon_only()
                         .outline()
                         .small()
-                        .tooltip("窗口始终置顶")
+                        .response()
                 };
+                ui.tooltip_with(
+                    &pin_btn,
+                    if pin_on {
+                        "已始终置顶（点击取消）"
+                    } else {
+                        "窗口始终置顶"
+                    },
+                )
+                .align(Align::Center);
                 if pin_btn.clicked() {
                     do_toggle_pin = true;
                 }
 
-                if ui
+                let expand_btn = ui
                     .button("展开主窗")
                     .icon(IconName::Expand)
                     .icon_only()
                     .outline()
                     .small()
-                    .tooltip("展开完整视图查看文件树与预览 (Ctrl+Shift+M)")
-                    .clicked()
-                {
+                    .response();
+                ui.tooltip_with(
+                    &expand_btn,
+                    "展开完整视图查看文件树与预览 (Ctrl+Shift+M)",
+                )
+                .align(Align::Center);
+                if expand_btn.clicked() {
                     do_expand = true;
                 }
 
@@ -1999,7 +2043,7 @@ impl ClipRelayReaderApp {
                             .size(13)
                             .text_color(t.muted_foreground);
                     });
-                ui.tooltip(&min_resp, "最小化");
+                ui.tooltip_with(&min_resp, "最小化").align(Align::Center);
                 if min_resp.clicked() {
                     do_min = true;
                 }
@@ -2016,14 +2060,15 @@ impl ClipRelayReaderApp {
                             .size(13)
                             .text_color(pal.pill_danger_fg);
                     });
-                ui.tooltip(
+                ui.tooltip_with(
                     &close_resp,
                     if self.config.minimize_to_tray && self.tray.is_some() {
                         "最小化到托盘"
                     } else {
                         "关闭"
                     },
-                );
+                )
+                .align(Align::End);
                 if close_resp.clicked() {
                     do_close = true;
                 }
@@ -2246,14 +2291,15 @@ impl ClipRelayReaderApp {
                                                     .size(13)
                                                     .text_color(t.foreground);
                                             });
-                                        ui.tooltip(
+                                        ui.tooltip_with(
                                             &cp_resp,
                                             if is_plain_native {
                                                 "一键原生复制（双击行可复制为 AI 归档）"
                                             } else {
                                                 "一键复制送入 AI (CR-ARCHIVE)"
                                             },
-                                        );
+                                        )
+                                        .align(Align::End);
                                         if cp_resp.clicked() {
                                             if is_plain_native {
                                                 copy_native_id = Some(item.id.clone());
@@ -2288,14 +2334,15 @@ impl ClipRelayReaderApp {
                                                     },
                                                 );
                                             });
-                                        ui.tooltip(
+                                        ui.tooltip_with(
                                             &send_resp,
                                             if connected {
                                                 "一键注入当前浏览器 AI 对话"
                                             } else {
                                                 "未检测到浏览器扩展（点击去配对）"
                                             },
-                                        );
+                                        )
+                                        .align(Align::End);
                                         if send_resp.clicked() {
                                             if connected {
                                                 send_browser_ids = Some(vec![item.id.clone()]);
@@ -2350,7 +2397,8 @@ impl ClipRelayReaderApp {
                             .size(12)
                             .text_color(t.muted_foreground);
                     });
-                ui.tooltip(&th_r, "切换深色 / 浅色外观");
+                ui.tooltip_with(&th_r, "切换深色 / 浅色外观")
+                    .align(Align::End);
                 if th_r.clicked() {
                     do_toggle_theme = true;
                 }
@@ -2401,7 +2449,15 @@ impl ClipRelayReaderApp {
             self.archive_cache.clear();
             ui.minimize_window();
         } else if do_close {
-            ui.request_close();
+            if !self.quit_requested.load(Ordering::SeqCst)
+                && self.config.minimize_to_tray
+                && self.tray.is_some()
+            {
+                self.archive_cache.clear();
+                ui.hide_window();
+            } else {
+                ui.request_close();
+            }
         }
     }
 
@@ -2858,27 +2914,29 @@ impl ClipRelayReaderApp {
 
                     ui.spacer();
 
-                    if ui
+                    let copy_ai_btn = ui
                         .button(copy_label)
                         .icon(IconName::Copy)
                         .outline()
                         .small()
                         .disabled(!can_send)
-                        .tooltip("编码为 ClipRelay 归档并复制到系统剪贴板")
-                        .clicked()
-                    {
+                        .response();
+                    ui.tooltip_with(&copy_ai_btn, "编码为 ClipRelay 归档并复制到系统剪贴板")
+                        .align(Align::Center);
+                    if copy_ai_btn.clicked() {
                         trigger_copy_ai = true;
                     }
 
-                    if ui
+                    let send_ai_btn = ui
                         .button(send_label)
                         .icon(IconName::Upload)
                         .primary()
                         .small()
                         .disabled(!can_send)
-                        .tooltip("通过本地安全通道直接发送到当前 AI 对话")
-                        .clicked()
-                    {
+                        .response();
+                    ui.tooltip_with(&send_ai_btn, "通过本地安全通道直接发送到当前 AI 对话")
+                        .align(Align::End);
+                    if send_ai_btn.clicked() {
                         trigger_send = true;
                     }
                 });
@@ -4327,6 +4385,9 @@ impl App for ClipRelayReaderApp {
             && self.tray.is_some()
         {
             self.pending_hide_to_tray = true;
+            if let Some(w) = &self.waker {
+                w.wake();
+            }
             return false;
         }
         self.archive_cache.clear();
@@ -4337,6 +4398,12 @@ impl App for ClipRelayReaderApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.register_waker(ui.waker());
         if self.quit_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.archive_cache.clear();
+            ui.hide_window();
             return;
         }
         self.ensure_background_services();
@@ -4678,7 +4745,6 @@ fn main() -> Result<(), cpui::Error> {
                 .centered()
                 .decorations(false)
                 .always_on_top(cfg.always_on_top)
-                .popups_outside(true)
                 .pause_loading_when_unfocused(true)
                 .themes(macos_light_for(font_scale), macos_dark_for(font_scale))
                 .appearance(appearance)

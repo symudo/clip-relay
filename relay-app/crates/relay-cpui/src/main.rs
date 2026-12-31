@@ -6,8 +6,8 @@ mod theme;
 mod worker;
 
 use cpui::{
-    App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Shortcut,
-    Style, Ui, Waker, Window,
+    Align, App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options,
+    Shortcut, Style, Ui, Waker, Window,
 };
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use relay_core::clipboard::parse_excluded_apps_input;
@@ -1354,14 +1354,23 @@ impl ClipRelayApp {
                         .icon(IconName::Pin)
                         .icon_only()
                         .primary()
-                        .tooltip("取消窗口总在最前")
+                        .response()
                 } else {
                     ui.button("窗口总在最前")
                         .icon(IconName::Pin)
                         .icon_only()
                         .outline()
-                        .tooltip("窗口总在最前")
+                        .response()
                 };
+                ui.tooltip_with(
+                    &pin_btn,
+                    if pin_on {
+                        "取消窗口总在最前"
+                    } else {
+                        "窗口总在最前"
+                    },
+                )
+                .align(Align::Center);
                 if pin_btn.clicked() {
                     self.settings.always_on_top = !self.settings.always_on_top;
                     self.pending_always_on_top = Some(self.settings.always_on_top);
@@ -1374,14 +1383,18 @@ impl ClipRelayApp {
                 } else {
                     IconName::Moon
                 };
-                if ui
+                let theme_btn = ui
                     .button("切换主题")
                     .icon(theme_icon)
                     .icon_only()
                     .outline()
-                    .tooltip("切换深色 / 浅色主题（设置中可恢复跟随系统）")
-                    .clicked()
-                {
+                    .response();
+                ui.tooltip_with(
+                    &theme_btn,
+                    "切换深色 / 浅色主题（设置中可恢复跟随系统）",
+                )
+                .align(Align::Center);
+                if theme_btn.clicked() {
                     self.theme_choice = if is_dark {
                         ThemeChoice::Light
                     } else {
@@ -1391,14 +1404,15 @@ impl ClipRelayApp {
                     self.save_settings_async(false);
                 }
 
-                if ui
+                let settings_btn = ui
                     .button("设置")
                     .icon(IconName::Settings)
                     .icon_only()
                     .outline()
-                    .tooltip("管理本地资料库、浏览器连接与外观主题")
-                    .clicked()
-                {
+                    .response();
+                ui.tooltip_with(&settings_btn, "管理本地资料库、浏览器连接与外观主题")
+                    .align(Align::Center);
+                if settings_btn.clicked() {
                     self.refresh_browser_bridge_state(true);
                     ui.open_dialog("settings");
                 }
@@ -1419,7 +1433,7 @@ impl ClipRelayApp {
                                 .size(14)
                                 .text_color(t.muted_foreground);
                         });
-                    ui.tooltip(&min_resp, "最小化");
+                    ui.tooltip_with(&min_resp, "最小化").align(Align::Center);
                     if min_resp.clicked() {
                         do_min = true;
                     }
@@ -1440,7 +1454,8 @@ impl ClipRelayApp {
                             .size(13)
                             .text_color(t.muted_foreground);
                         });
-                    ui.tooltip(&max_resp, if maximized { "向下还原" } else { "最大化" });
+                    ui.tooltip_with(&max_resp, if maximized { "向下还原" } else { "最大化" })
+                        .align(Align::Center);
                     if max_resp.clicked() {
                         do_max = true;
                     }
@@ -1458,14 +1473,15 @@ impl ClipRelayApp {
                                 .size(14)
                                 .text_color(sem.red_fg);
                         });
-                    ui.tooltip(
+                    ui.tooltip_with(
                         &close_resp,
                         if self.settings.minimize_to_tray && self.tray.is_some() {
                             "最小化到系统托盘（托盘右键可彻底退出）"
                         } else {
                             "关闭（彻底退出）"
                         },
-                    );
+                    )
+                    .align(Align::End);
                     if close_resp.clicked() {
                         do_close = true;
                     }
@@ -1474,12 +1490,22 @@ impl ClipRelayApp {
         ui.separator();
 
         if do_min {
+            self.flush_pending_excluded_apps_if_dirty();
             self.core.archive_cache.clear();
             ui.minimize_window();
         } else if do_max {
             ui.set_window_maximized(!maximized);
         } else if do_close {
-            ui.request_close();
+            if !self.quit_requested.load(Ordering::SeqCst)
+                && self.settings.minimize_to_tray
+                && self.tray.is_some()
+            {
+                self.flush_pending_excluded_apps_if_dirty();
+                self.core.archive_cache.clear();
+                ui.hide_window();
+            } else {
+                ui.request_close();
+            }
         }
     }
 
@@ -1772,7 +1798,8 @@ impl ClipRelayApp {
                                                             .size(14)
                                                             .text_color(t.foreground);
                                                     });
-                                                ui.tooltip(&exp_resp, "一键复制此项送入 AI");
+                                                ui.tooltip_with(&exp_resp, "一键复制此项送入 AI")
+                                                    .align(Align::Center);
                                                 if exp_resp.clicked() {
                                                     action_export = Some(item.id.clone());
                                                 }
@@ -1817,14 +1844,15 @@ impl ClipRelayApp {
                                                                 t.foreground
                                                             });
                                                     });
-                                                ui.tooltip(
+                                                ui.tooltip_with(
                                                     &pin_resp,
                                                     if item.pinned {
                                                         "取消置顶"
                                                     } else {
                                                         "置顶（永不自动淘汰）"
                                                     },
-                                                );
+                                                )
+                                                .align(Align::Center);
                                                 if pin_resp.clicked() {
                                                     action_pin = Some(item.id.clone());
                                                 }
@@ -1844,10 +1872,11 @@ impl ClipRelayApp {
                                                                     t.muted_foreground.alpha(0.45),
                                                                 );
                                                         });
-                                                    ui.tooltip(
+                                                    ui.tooltip_with(
                                                         &del_resp,
                                                         "已置顶，请先取消置顶后再删除",
-                                                    );
+                                                    )
+                                                    .align(Align::Center);
                                                 } else {
                                                     let (_, del_resp) = ui
                                                         .row()
@@ -1865,7 +1894,8 @@ impl ClipRelayApp {
                                                                 .size(14)
                                                                 .text_color(t.muted_foreground);
                                                         });
-                                                    ui.tooltip(&del_resp, "删除此项");
+                                                    ui.tooltip_with(&del_resp, "删除此项")
+                                                        .align(Align::Center);
                                                     if del_resp.clicked() {
                                                         action_delete = Some(item.id.clone());
                                                     }
@@ -1975,14 +2005,18 @@ impl ClipRelayApp {
                             toggle_auto = true;
                         }
 
-                        if ui
+                        let clear_btn = ui
                             .button("清未置顶")
                             .icon(IconName::Trash)
                             .ghost()
                             .small()
-                            .tooltip("清空所有未置顶记录（保留置顶项并立即缩容数据库）")
-                            .clicked()
-                        {
+                            .response();
+                        ui.tooltip_with(
+                            &clear_btn,
+                            "清空所有未置顶记录（保留置顶项并立即缩容数据库）",
+                        )
+                        .align(Align::Center);
+                        if clear_btn.clicked() {
                             if self.visible_unpinned_count() == 0 {
                                 let msg = "没有可清空的未置顶记录".to_string();
                                 self.status_text = msg.clone();
@@ -2213,29 +2247,35 @@ impl ClipRelayApp {
                         });
 
                         ui.row().gap(8).items_center().children(|ui| {
-                            if matches!(item.kind, ItemKind::Image | ItemKind::Text)
-                                && ui
+                            if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+                                let copy_native_btn = ui
                                     .button("原生复制")
                                     .icon(IconName::Copy)
                                     .outline()
-                                    .tooltip("图片按原生位图、文本按纯文本复制给本地其他软件")
-                                    .clicked()
-                            {
-                                self.busy_count += 1;
-                                spawn_copy_native(
-                                    Arc::clone(&self.core),
-                                    item.id.clone(),
-                                    self.tx.clone(),
-                                    self.waker.clone(),
-                                );
+                                    .response();
+                                ui.tooltip_with(
+                                    &copy_native_btn,
+                                    "图片按原生位图、文本按纯文本复制给本地其他软件",
+                                )
+                                .align(Align::Center);
+                                if copy_native_btn.clicked() {
+                                    self.busy_count += 1;
+                                    spawn_copy_native(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                }
                             }
-                            if ui
+                            let save_btn = ui
                                 .button("另存为")
                                 .icon(IconName::Save)
                                 .outline()
-                                .tooltip("另存原始文件或归档到磁盘")
-                                .clicked()
-                            {
+                                .response();
+                            ui.tooltip_with(&save_btn, "另存原始文件或归档到磁盘")
+                                .align(Align::End);
+                            if save_btn.clicked() {
                                 let suggested = sanitize_suggested_filename(
                                     &item.title,
                                     item.kind == ItemKind::Text,
@@ -2914,14 +2954,16 @@ impl ClipRelayApp {
                                 .muted()
                                 .tabular_nums(true);
                             let wrap_btn = if self.preview_word_wrap {
-                                ui.button("自动换行").primary().small()
+                                ui.button("自动换行").primary().small().response()
                             } else {
-                                ui.button("自动换行").outline().small()
+                                ui.button("自动换行").outline().small().response()
                             };
-                            if wrap_btn
-                                .tooltip("切换自动换行 / 横向滚动（支持跨行拖选与 Ctrl+A 全选复制）")
-                                .clicked()
-                            {
+                            ui.tooltip_with(
+                                &wrap_btn,
+                                "切换自动换行 / 横向滚动（支持跨行拖选与 Ctrl+A 全选复制）",
+                            )
+                            .align(Align::End);
+                            if wrap_btn.clicked() {
                                 toggle_wrap = true;
                             }
                         }
@@ -3100,7 +3142,8 @@ impl ClipRelayApp {
                                     .size(14)
                                     .text_color(t.foreground);
                             });
-                        ui.tooltip(&x_resp, "关闭设置 (Esc)");
+                        ui.tooltip_with(&x_resp, "关闭设置 (Esc)")
+                            .align(Align::End);
                         if x_resp.clicked() {
                             close_now = true;
                         }
@@ -3108,8 +3151,7 @@ impl ClipRelayApp {
 
                 ui.separator();
 
-                ui.scroll().w_fill().max_h(520).children(|ui| {
-                    ui.column().w_fill().gap(14).pr(4).children(|ui| {
+                ui.column().w_fill().gap(14).children(|ui| {
                         // Browser Connection unified pairing card
                         let any_reg = self.browser_reg_status.any_registered();
                         let stale_path = any_reg && !self.browser_reg_status.exe_matches;
@@ -3453,7 +3495,6 @@ impl ClipRelayApp {
                                     });
                                 }
                             });
-                    });
                 });
 
                 ui.separator();
@@ -3804,6 +3845,9 @@ impl App for ClipRelayApp {
             && self.tray.is_some()
         {
             self.pending_hide_to_tray = true;
+            if let Some(w) = &self.waker {
+                w.wake();
+            }
             return false;
         }
         // Only signal background workers here so the OS window hides/destroys immediately;
@@ -3815,6 +3859,13 @@ impl App for ClipRelayApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.register_waker(ui.waker());
         if self.quit_requested.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.flush_pending_excluded_apps_if_dirty();
+            self.core.archive_cache.clear();
+            ui.hide_window();
             return;
         }
         self.check_pending_delete_expiry();
@@ -4083,7 +4134,6 @@ fn main() -> Result<(), cpui::Error> {
         .centered()
         .decorations(false)
         .always_on_top(initial_settings.always_on_top)
-        .popups_outside(true)
         .pause_loading_when_unfocused(true)
         .visible(!start_hidden)
         .themes(zinc_light_for(font_scale), zinc_dark_for(font_scale))
