@@ -41,20 +41,8 @@ class SendStackToRelayAction : AnAction(), DumbAware {
         ) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
-                val entries = mutableListOf<IngestPipeEntry>()
-                for (item in items) {
-                    val rel = ArchiveEnvelopePacker.normalizeRelativePath(item.relativePath)
-                    if (rel.isEmpty()) continue
-                    if (item.isSnippet && item.snippetContent != null) {
-                        val header = item.lineRange?.let { "// Snippet $rel ($it)\n" } ?: ""
-                        entries.add(IngestPipeEntry(relativePath = rel, contentUtf8 = "$header${item.snippetContent}"))
-                    } else {
-                        val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file, Long.MAX_VALUE)
-                        if (bytes != null && bytes !== CopyAsArchiveAction.SIZE_LIMIT_EXCEEDED) {
-                            entries.add(RelayPipeClient.entryFromBytes(rel, bytes))
-                        }
-                    }
-                }
+                val buildResult = StackEntryBuilder.buildEntries(items = items)
+                val entries = StackEntryBuilder.toIngestPipeEntries(buildResult.entries)
                 if (entries.isEmpty()) {
                     BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.no.readable"), NotificationType.WARNING)
                     return

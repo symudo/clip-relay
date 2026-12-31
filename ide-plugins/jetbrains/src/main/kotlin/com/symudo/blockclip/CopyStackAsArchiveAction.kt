@@ -11,7 +11,6 @@ import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.DumbAware
 import java.awt.datatransfer.StringSelection
-import java.nio.charset.StandardCharsets
 
 class CopyStackAsArchiveAction : AnAction(), DumbAware {
 
@@ -49,56 +48,23 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                     val enforceLimit = maxSizeMB > 0
                     val maxArchiveBytes = if (enforceLimit) maxSizeMB.toLong() * 1024L * 1024L else Long.MAX_VALUE
                     val rawScanLimit = if (enforceLimit) maxArchiveBytes.coerceAtMost(Long.MAX_VALUE / 4) * 4 else Long.MAX_VALUE
-                    var runningBytes = 0L
 
-                    val wholeFiles = LinkedHashMap<String, ByteArray>()
-                    val snippets = LinkedHashMap<String, MutableList<String>>()
-
-                    for (item in items) {
-                        indicator.checkCanceled()
-                        val rel = ArchiveEnvelopePacker.normalizeRelativePath(item.relativePath)
-                        if (rel.isEmpty()) continue
-                        if (item.isSnippet && item.snippetContent != null) {
-                            val header = item.lineRange?.let { formatSnippetHeader(rel, it) } ?: ""
-                            val body = "$header${item.snippetContent}"
-                            runningBytes += body.toByteArray(StandardCharsets.UTF_8).size
-                            snippets.getOrPut(rel) { mutableListOf() }.add(body)
-                        } else {
-                            val prevSize = wholeFiles[rel]?.size?.toLong() ?: 0L
-                            val effectiveRunning = runningBytes - prevSize
-                            val remaining = if (enforceLimit) (rawScanLimit - effectiveRunning).coerceAtLeast(0L) else Long.MAX_VALUE
-                            val bytes = CopyAsArchiveAction.readBytesDirtyFirst(item.file, remaining)
-                            if (bytes === CopyAsArchiveAction.SIZE_LIMIT_EXCEEDED) {
-                                BlockClipActionSupport.notify(
-                                    project,
-                                    BlockClipBundle.message("notification.error.too.large", maxSizeMB),
-                                    NotificationType.WARNING
-                                )
-                                return
-                            }
-                            if (bytes == null) continue
-                            runningBytes = effectiveRunning + bytes.size
-                            wholeFiles[rel] = bytes
-                        }
-                        if (enforceLimit && runningBytes > rawScanLimit) {
-                            BlockClipActionSupport.notify(
-                                project,
-                                BlockClipBundle.message("notification.error.too.large", maxSizeMB),
-                                NotificationType.WARNING
-                            )
-                            return
-                        }
+                    val buildResult = StackEntryBuilder.buildEntries(
+                        items = items,
+                        rawScanLimit = rawScanLimit,
+                        enforceLimit = enforceLimit,
+                        onItem = { indicator.checkCanceled() }
+                    )
+                    if (buildResult.sizeLimitExceeded) {
+                        BlockClipActionSupport.notify(
+                            project,
+                            BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                            NotificationType.WARNING
+                        )
+                        return
                     }
 
-                    val entries = mutableListOf<ArchivePackEntry>()
-                    for ((rel, bytes) in wholeFiles) {
-                        entries.add(ArchivePackEntry(rel, bytes))
-                    }
-                    for ((rel, parts) in snippets) {
-                        if (!wholeFiles.containsKey(rel)) {
-                            entries.add(ArchivePackEntry(rel, parts.joinToString("\n\n").toByteArray(StandardCharsets.UTF_8)))
-                        }
-                    }
+                    val entries = StackEntryBuilder.toArchivePackEntries(buildResult.entries)
 
                     if (entries.isEmpty()) {
                         BlockClipActionSupport.notify(
@@ -151,22 +117,5 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                 }
             }
         })
-    }
-
-    private fun formatSnippetHeader(relPath: String, lineRange: String): String {
-        val ext = relPath.substringAfterLast('/').substringAfterLast('.', "").lowercase()
-        return when (ext) {
-            "json" -> ""
-            "py", "sh", "bash", "zsh", "yml", "yaml", "toml", "rb", "pl", "r", "ps1", "dockerfile", "ini", "cfg" ->
-                "# Snippet ($lineRange)\n"
-            "html", "htm", "xml", "svg", "vue", "svelte", "md" ->
-                "<!-- Snippet ($lineRange) -->\n"
-            "sql", "lua", "hs" ->
-                "-- Snippet ($lineRange)\n"
-            "css", "less" ->
-                "/* Snippet ($lineRange) */\n"
-            else ->
-                "// Snippet ($lineRange)\n"
-        }
     }
 }
