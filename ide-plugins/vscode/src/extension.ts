@@ -12,7 +12,6 @@ import {
   formatLineRange,
   formatStats,
   getLanguage,
-  isBinaryBuffer,
   isBinaryFile,
   isSensitiveFile,
   normalizePathKey,
@@ -21,6 +20,7 @@ import {
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
+import { findOpenDocument, readTextFileWithBudget } from './vscodeFileUtils'
 
 interface ProcessUrisResult {
   content: string
@@ -300,33 +300,6 @@ async function collectFolderFileUris(
   return getAllFileUris(folderUri, scopes, new Set<string>(), onFileFound, token, counter)
 }
 
-function findOpenDocument(fileUri: vscode.Uri): vscode.TextDocument | undefined {
-  const targetUriStr = fileUri.toString()
-  const targetKey = normalizePathKey(fileUri.fsPath)
-  return vscode.workspace.textDocuments.find(
-    (d) =>
-      d.uri.toString() === targetUriStr ||
-      (d.uri.scheme === fileUri.scheme && normalizePathKey(d.uri.fsPath) === targetKey)
-  )
-}
-
-async function isFileHeaderBinary(fileUri: vscode.Uri, sampleSize = 8192): Promise<boolean> {
-  if (fileUri.scheme !== 'file') {
-    return false
-  }
-  let handle: fs.FileHandle | undefined
-  try {
-    handle = await fs.open(fileUri.fsPath, 'r')
-    const buffer = Buffer.alloc(sampleSize)
-    const { bytesRead } = await handle.read(buffer, 0, sampleSize, 0)
-    return isBinaryBuffer(buffer.subarray(0, bytesRead), sampleSize)
-  } catch {
-    return false
-  } finally {
-    await handle?.close().catch(() => {})
-  }
-}
-
 async function getFormattedFileString(
   fileUri: vscode.Uri,
   remainingBudget: number
@@ -338,42 +311,20 @@ async function getFormattedFileString(
     return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
   }
 
-  let fileContent: string
-  let language: string
-
-  const openDoc = findOpenDocument(fileUri)
-  if (openDoc) {
-    fileContent = openDoc.getText()
-    if (fileContent.length > remainingBudget) {
-      return { status: 'too_large' }
-    }
-    language = getLanguage(fileUri.fsPath, openDoc.languageId)
-  } else if (fileUri.scheme === 'untitled') {
+  const readResult = await readTextFileWithBudget(fileUri, remainingBudget)
+  if (readResult.status === 'missing') {
     return { status: 'missing' }
-  } else {
-    try {
-      const stat = await vscode.workspace.fs.stat(fileUri)
-      // 大文件在检查大小上限与全量读盘前，先仅读前 8KB 探测二进制，避免超大未知二进制文件误中断后续复制
-      if (stat.size > 8192 && (await isFileHeaderBinary(fileUri))) {
-        const block = `File: ${relativePath}\n`
-        return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
-      }
-      if (stat.size > remainingBudget) {
-        return { status: 'too_large' }
-      }
-      const fileContentBytes = await vscode.workspace.fs.readFile(fileUri)
-      if (isBinaryBuffer(fileContentBytes)) {
-        const block = `File: ${relativePath}\n`
-        return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
-      }
-      fileContent = Buffer.from(fileContentBytes).toString('utf8')
-    } catch {
-      return { status: 'missing' }
-    }
-    language = getLanguage(fileUri.fsPath)
+  }
+  if (readResult.status === 'too_large') {
+    return { status: 'too_large' }
+  }
+  if (readResult.status === 'binary') {
+    const block = `File: ${relativePath}\n`
+    return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
   }
 
-  const block = formatFileBlock(relativePath, language, fileContent)
+  const language = getLanguage(fileUri.fsPath, readResult.languageId)
+  const block = formatFileBlock(relativePath, language, readResult.content)
   if (block.length > remainingBudget) {
     return { status: 'too_large' }
   }
@@ -941,20 +892,12 @@ export function activate(context: vscode.ExtensionContext) {
       }
 
       let removedCount = 0
-      const statResults = await Promise.allSettled(
-        targetUris.map((uri) =>
-          uri.scheme === 'untitled'
-            ? Promise.resolve({ type: vscode.FileType.File } as vscode.FileStat)
-            : vscode.workspace.fs.stat(uri)
-        )
-      )
-      for (let i = 0; i < targetUris.length; i++) {
-        const uri = targetUris[i]
-        const statRes = statResults[i]
-        if (statRes.status === 'fulfilled' && (statRes.value.type & vscode.FileType.Directory) !== 0) {
-          removedCount += stackManager.removeByDirectory(uri)
+      const resolvedTargets = await classifyTargetUris(targetUris)
+      for (const target of resolvedTargets) {
+        if (target.kind === 'directory') {
+          removedCount += stackManager.removeByDirectory(target.item)
         } else {
-          removedCount += stackManager.removeByUri(uri)
+          removedCount += stackManager.removeByUri(target.item)
         }
       }
 
