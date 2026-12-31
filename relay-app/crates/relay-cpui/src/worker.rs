@@ -4,14 +4,15 @@ use relay_core::clipboard::{
     write_clipboard_png_as_image, write_clipboard_text, ClipboardPayload, ClipboardPrivacyFilter,
 };
 use relay_core::ingest::{
-    build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
+    build_outbound_payload_from_loaded, commit_prepared_item, load_non_archive_preview_from_bytes,
     prepare_clipboard_image_ingest, prepare_entries_ingest, prepare_paths_ingest,
     prepare_paths_ingest_with_overrides, prepare_text_ingest, save_item_bytes_to_disk,
     LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
 };
 use relay_core::ingest_pipe::{decode_pipe_entries, IngestPipeRequest, IngestPipeResponse};
 use relay_core::protocol::{
-    format_bytes, format_tokens, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
+    format_bytes, format_tokens, truncate_utf8_preview, ActiveArchiveCache, ArchiveEntryMeta,
+    ArchiveReassembler, IndexedZipArchive,
 };
 use relay_core::storage::{
     ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
@@ -27,6 +28,7 @@ pub struct SharedCore {
     pub db_path: PathBuf,
     pub db: Mutex<Option<RelayDb>>,
     pub reassembler: Mutex<ArchiveReassembler>,
+    pub archive_cache: ActiveArchiveCache,
     pub clip_io_lock: Mutex<()>,
     pub last_clip_seq: AtomicU32,
     pub auto_capture: AtomicBool,
@@ -42,6 +44,7 @@ impl SharedCore {
             db_path,
             db: Mutex::new(Some(db)),
             reassembler: Mutex::new(ArchiveReassembler::default()),
+            archive_cache: ActiveArchiveCache::new(),
             clip_io_lock: Mutex::new(()),
             last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
             auto_capture: AtomicBool::new(initial_auto_capture),
@@ -82,6 +85,7 @@ impl SharedCore {
 
     pub fn close_cleanly(&self, final_settings: RelaySettings) {
         self.mark_shutting_down();
+        self.archive_cache.clear();
         if let Ok(mut guard) = self.db.lock() {
             if let Some(db) = guard.take() {
                 let _ = db.save_settings(&final_settings);
@@ -346,6 +350,7 @@ pub fn spawn_auto_capture_thread(
             if core.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
+            core.archive_cache.evict_if_idle();
             if !core.auto_capture.load(Ordering::SeqCst) {
                 continue;
             }
@@ -820,14 +825,22 @@ pub fn spawn_load_preview(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<PreviewLoaded, String> {
-            let (item, raw_bytes) = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw_bytes = db.get_item_bytes(&item.id)?;
-                Ok((item, raw_bytes))
-            })?;
-            let loaded = load_entry_preview_from_bytes(&item, raw_bytes, &entry_path)?;
+            let blob_ref = core
+                .with_db(|db| db.get_item_blob_ref(&item_id))?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let loaded = if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) {
+                let sha = blob_ref.blob_sha256;
+                let cached = core.archive_cache.get_or_load(&sha, || {
+                    let raw_bytes = core.with_db(|db| db.get_blob_by_sha256(&sha))?;
+                    IndexedZipArchive::new(raw_bytes)
+                })?;
+                let mut archive = cached.lock().map_err(|_| "归档缓存锁异常".to_string())?;
+                archive.extract_preview(blob_ref.kind, &entry_path)?
+            } else {
+                let raw_bytes =
+                    core.with_db(|db| db.get_blob_by_sha256(&blob_ref.blob_sha256))?;
+                load_non_archive_preview_from_bytes(blob_ref.kind, raw_bytes, &entry_path)
+            };
             if loaded.is_image {
                 let decoded = decode_bitmap_from_bytes(&loaded.bytes);
                 let (bitmap, image_dims) = match decoded {
@@ -910,7 +923,15 @@ pub fn spawn_delete_item(
 ) {
     std::thread::spawn(move || {
         let res = core.with_db(|db| {
+            let deleted_sha = db
+                .get_item_blob_ref(&item_id)
+                .ok()
+                .flatten()
+                .map(|r| r.blob_sha256);
             db.delete_item(&item_id)?;
+            if let Some(sha) = deleted_sha {
+                core.archive_cache.evict_sha256(&sha);
+            }
             build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
         });
         match res {
@@ -940,6 +961,7 @@ pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: 
     std::thread::spawn(move || {
         let res = core.with_db(|db| {
             let n = db.clear_unpinned()?;
+            core.archive_cache.clear();
             build_snapshot(
                 db,
                 None,
@@ -1007,6 +1029,7 @@ pub fn spawn_save_settings(
                 };
                 let evicted = db.enforce_retention(latest.max_items, latest.max_total_mb)?;
                 if evicted > 0 {
+                    core.archive_cache.clear();
                     return build_snapshot(db, None, None, false, false).map(Some);
                 }
             }
@@ -1508,5 +1531,143 @@ mod tests {
         let persisted = core.with_db(|db| Ok(db.load_settings())).expect("load");
         assert!(!persisted.respect_privacy_formats);
         assert_eq!(persisted.excluded_apps, vec!["myvault.exe".to_string()]);
+    }
+
+    #[test]
+    fn spawn_load_preview_caches_active_archive_and_evicts_on_delete_and_clear() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cache_worker.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        let folder = tmp.path().join("bundle");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        for i in 0..10 {
+            std::fs::write(
+                folder.join(format!("src/file_{i}.rs")),
+                format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        spawn_ingest_paths(Arc::clone(&core), vec![folder.clone()], tx.clone(), None);
+        let item_id = match rx.recv_timeout(Duration::from_secs(5)).expect("ingest") {
+            AppEvent::Snapshot { payload, .. } => payload.select_id.expect("item id"),
+            _ => panic!("expected Snapshot event"),
+        };
+
+        // 10 different file previews in the same archive -> 1 miss + 9 cache hits
+        for i in 0..10 {
+            spawn_load_preview(
+                Arc::clone(&core),
+                (i + 1) as u64,
+                item_id.clone(),
+                format!("bundle/src/file_{i}.rs"),
+                tx.clone(),
+                None,
+            );
+            match rx.recv_timeout(Duration::from_secs(5)).expect("preview") {
+                AppEvent::Preview(p) => {
+                    assert!(p.text.contains(&format!("f_{i}()")));
+                }
+                AppEvent::Message { text, .. } => panic!("preview {i} failed: {text}"),
+                _ => panic!("expected Preview"),
+            }
+        }
+        assert_eq!(
+            core.archive_cache.stats(),
+            ActiveArchiveCacheStats { hits: 9, misses: 1 }
+        );
+        assert!(core.archive_cache.cached_bytes() > 0);
+
+        // Deleting the item evicts its cached archive buffer
+        spawn_delete_item(Arc::clone(&core), item_id, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("delete") {
+            AppEvent::Snapshot { .. } => {}
+            _ => panic!("expected Snapshot after delete"),
+        }
+        assert!(core.archive_cache.cached_sha256().is_none());
+        assert_eq!(core.archive_cache.cached_bytes(), 0);
+
+        // Re-ingest, warm cache, and verify spawn_clear_unpinned clears cache
+        spawn_ingest_paths(Arc::clone(&core), vec![folder], tx.clone(), None);
+        let item_id_2 = match rx.recv_timeout(Duration::from_secs(5)).expect("re-ingest") {
+            AppEvent::Snapshot { payload, .. } => payload.select_id.expect("item id 2"),
+            _ => panic!("expected Snapshot"),
+        };
+        spawn_load_preview(
+            Arc::clone(&core),
+            11,
+            item_id_2,
+            "bundle/src/file_0.rs".to_string(),
+            tx.clone(),
+            None,
+        );
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("preview 2");
+        assert!(core.archive_cache.cached_sha256().is_some());
+
+        spawn_clear_unpinned(Arc::clone(&core), tx, None);
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("clear");
+        assert!(core.archive_cache.cached_sha256().is_none());
+        assert_eq!(core.archive_cache.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn spawn_load_preview_coalesces_concurrent_misses_for_same_archive() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("concurrent_worker.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        let folder = tmp.path().join("burst");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        for i in 0..8 {
+            std::fs::write(
+                folder.join(format!("src/m_{i}.rs")),
+                format!("pub const V_{i}: usize = {i};\n{}", "// pad\n".repeat(200)),
+            )
+            .unwrap();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        spawn_ingest_paths(Arc::clone(&core), vec![folder], tx.clone(), None);
+        let item_id = match rx.recv_timeout(Duration::from_secs(5)).expect("ingest") {
+            AppEvent::Snapshot { payload, .. } => payload.select_id.expect("item id"),
+            _ => panic!("expected Snapshot"),
+        };
+
+        // Fire 8 concurrent preview requests against a cold cache for the same archive
+        for i in 0..8 {
+            spawn_load_preview(
+                Arc::clone(&core),
+                (i + 1) as u64,
+                item_id.clone(),
+                format!("burst/src/m_{i}.rs"),
+                tx.clone(),
+                None,
+            );
+        }
+        let mut received = 0usize;
+        for _ in 0..8 {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("preview") {
+                AppEvent::Preview(p) => {
+                    assert!(p.text.contains("pub const V_"));
+                    received += 1;
+                }
+                AppEvent::Message { text, .. } => panic!("concurrent preview failed: {text}"),
+                _ => panic!("expected Preview"),
+            }
+        }
+        assert_eq!(received, 8);
+        assert_eq!(
+            core.archive_cache.stats(),
+            ActiveArchiveCacheStats { hits: 7, misses: 1 }
+        );
     }
 }

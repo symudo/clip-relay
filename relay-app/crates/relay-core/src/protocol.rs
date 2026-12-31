@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -12,6 +13,8 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 pub const ARCHIVE_START_MARKER: &str = "<<<CLIP-RELAY-ARCHIVE-V1>>>";
 pub const ARCHIVE_END_MARKER: &str = "<<<END-CLIP-RELAY-ARCHIVE-V1>>>";
 pub const DEFAULT_MAX_EXTRACT_BYTES: usize = 128 * 1024 * 1024;
+pub const DEFAULT_ARCHIVE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_ARCHIVE_CACHE_IDLE_TTL: Duration = Duration::from_secs(120);
 const MAX_PENDING_REASSEMBLIES: usize = 4;
 const PENDING_REASSEMBLY_TTL: Duration = Duration::from_secs(600);
 const MAX_REASSEMBLY_RAW_BYTES: usize = 512 * 1024 * 1024;
@@ -677,6 +680,503 @@ pub fn extract_zip_entry_limited(
         }
     }
     Err(format!("entry not found in archive: {want}"))
+}
+
+/// Pre-parsed ZIP archive with an `O(1)` lookup index mapping each normalized relative path
+/// (`normalize_rel_path`) to its first non-directory entry index.
+pub struct IndexedZipArchive {
+    archive: ZipArchive<Cursor<Vec<u8>>>,
+    entry_index: HashMap<String, usize>,
+    byte_len: usize,
+}
+
+impl IndexedZipArchive {
+    pub fn new(zip_bytes: Vec<u8>) -> Result<Self, String> {
+        let byte_len = zip_bytes.len();
+        let reader = Cursor::new(zip_bytes);
+        let mut archive =
+            ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+        let mut entry_index = HashMap::with_capacity(archive.len());
+        for i in 0..archive.len() {
+            let file = archive
+                .by_index_raw(i)
+                .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+            if file.is_dir() {
+                continue;
+            }
+            let normalized = normalize_rel_path(file.name());
+            entry_index.entry(normalized).or_insert(i);
+        }
+        Ok(Self {
+            archive,
+            entry_index,
+            byte_len,
+        })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub fn indexed_entry_count(&self) -> usize {
+        self.entry_index.len()
+    }
+
+    pub fn entry_index_for(&self, target_path: &str) -> Option<usize> {
+        let want = normalize_rel_path(target_path);
+        self.entry_index.get(&want).copied()
+    }
+
+    /// Read at most `max_bytes` from a single indexed ZIP entry without reparsing the
+    /// central directory or scanning entries linearly.
+    /// Returns `(bytes, truncated)` where `truncated == true` means the entry exceeded `max_bytes`.
+    pub fn extract_entry_limited(
+        &mut self,
+        target_path: &str,
+        max_bytes: usize,
+    ) -> Result<(Vec<u8>, bool), String> {
+        let want = normalize_rel_path(target_path);
+        let idx = *self
+            .entry_index
+            .get(&want)
+            .ok_or_else(|| format!("entry not found in archive: {want}"))?;
+        let file = self
+            .archive
+            .by_index(idx)
+            .map_err(|e| format!("zip entry #{idx} error: {e}"))?;
+        let cap = (file.size() as usize).min(max_bytes).min(1024 * 1024);
+        let mut out = Vec::with_capacity(cap);
+        let limit = (max_bytes as u64).saturating_add(1);
+        file.take(limit)
+            .read_to_end(&mut out)
+            .map_err(|e| format!("failed reading {want}: {e}"))?;
+        let truncated = out.len() > max_bytes;
+        if truncated {
+            out.truncate(max_bytes);
+        }
+        Ok((out, truncated))
+    }
+
+    /// Extract a full entry up to `DEFAULT_MAX_EXTRACT_BYTES`, matching `extract_zip_entry`.
+    pub fn extract_entry(&mut self, target_path: &str) -> Result<Vec<u8>, String> {
+        let (bytes, truncated) =
+            self.extract_entry_limited(target_path, DEFAULT_MAX_EXTRACT_BYTES)?;
+        if truncated {
+            return Err(format!(
+                "归档内文件 {} 解压体积超过安全上限 ({})",
+                normalize_rel_path(target_path),
+                format_bytes(DEFAULT_MAX_EXTRACT_BYTES)
+            ));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActiveArchiveCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+}
+
+struct CachedArchiveSlot {
+    blob_sha256: String,
+    archive: Arc<Mutex<IndexedZipArchive>>,
+    byte_len: usize,
+    last_accessed: Instant,
+}
+
+enum InFlightState {
+    Loading,
+    Ready(Arc<Mutex<IndexedZipArchive>>),
+    Failed(String),
+}
+
+struct InFlightLoad {
+    state: Mutex<InFlightState>,
+    cvar: Condvar,
+}
+
+impl InFlightLoad {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightState::Loading),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, next: InFlightState) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = next;
+        self.cvar.notify_all();
+    }
+
+    fn wait(&self) -> Result<Arc<Mutex<IndexedZipArchive>>, String> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &*guard {
+                InFlightState::Loading => {
+                    guard = self.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                InFlightState::Ready(handle) => return Ok(Arc::clone(handle)),
+                InFlightState::Failed(err) => return Err(err.clone()),
+            }
+        }
+    }
+}
+
+struct InFlightDropGuard<'a> {
+    cache: &'a ActiveArchiveCache,
+    blob_sha256: String,
+    flight: Arc<InFlightLoad>,
+    completed: bool,
+}
+
+impl<'a> Drop for InFlightDropGuard<'a> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut guard = self.cache.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .in_flight
+                    .get(&self.blob_sha256)
+                    .map(|existing| Arc::ptr_eq(existing, &self.flight))
+                    .unwrap_or(false)
+                {
+                    guard.in_flight.remove(&self.blob_sha256);
+                }
+            }
+            self.flight
+                .complete(InFlightState::Failed("归档加载任务异常中断".to_string()));
+        }
+    }
+}
+
+#[derive(Default)]
+struct ActiveArchiveCacheState {
+    generation: u64,
+    entry: Option<CachedArchiveSlot>,
+    in_flight: HashMap<String, Arc<InFlightLoad>>,
+    hits: u64,
+    misses: u64,
+}
+
+/// Thread-safe, single-archive bounded cache keyed by `blob_sha256`.
+///
+/// Enforces:
+/// - Single active archive slot
+/// - Hard byte ceiling (`max_cached_bytes`, default 64 MiB): oversized archives bypass persistent
+///   caching and are read on demand without remaining resident in memory
+/// - Idle TTL eviction (`idle_ttl`, default 120s) + explicit eviction on minimize/switch/delete
+/// - Singleflight in-flight deduplication per `blob_sha256` (`get_or_load`) to prevent cache-miss
+///   thundering herds during rapid preview clicks
+pub struct ActiveArchiveCache {
+    inner: Mutex<ActiveArchiveCacheState>,
+    max_cached_bytes: usize,
+    idle_ttl: Duration,
+}
+
+impl Default for ActiveArchiveCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActiveArchiveCache {
+    pub fn new() -> Self {
+        Self::with_limits(
+            DEFAULT_ARCHIVE_CACHE_MAX_BYTES,
+            DEFAULT_ARCHIVE_CACHE_IDLE_TTL,
+        )
+    }
+
+    pub fn with_limits(max_cached_bytes: usize, idle_ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(ActiveArchiveCacheState::default()),
+            max_cached_bytes,
+            idle_ttl,
+        }
+    }
+
+    pub fn max_cached_bytes(&self) -> usize {
+        self.max_cached_bytes
+    }
+
+    pub fn idle_ttl(&self) -> Duration {
+        self.idle_ttl
+    }
+
+    pub fn generation(&self) -> u64 {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation
+    }
+
+    fn evict_expired_locked(guard: &mut ActiveArchiveCacheState, idle_ttl: Duration) -> bool {
+        let expired = guard
+            .entry
+            .as_ref()
+            .map(|slot| slot.last_accessed.elapsed() >= idle_ttl)
+            .unwrap_or(false);
+        if expired {
+            guard.generation = guard.generation.wrapping_add(1);
+            guard.entry = None;
+            return true;
+        }
+        false
+    }
+
+    /// Evict the cached archive if it has been idle for at least `idle_ttl`.
+    /// Returns `true` if an entry was evicted.
+    pub fn evict_if_idle(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_expired_locked(&mut guard, self.idle_ttl)
+    }
+
+    pub fn get(&self, blob_sha256: &str) -> Option<Arc<Mutex<IndexedZipArchive>>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_expired_locked(&mut guard, self.idle_ttl);
+        if let Some(slot) = guard.entry.as_mut() {
+            if slot.blob_sha256 == blob_sha256 {
+                slot.last_accessed = Instant::now();
+                let archive = Arc::clone(&slot.archive);
+                guard.hits = guard.hits.saturating_add(1);
+                return Some(archive);
+            }
+        }
+        guard.misses = guard.misses.saturating_add(1);
+        None
+    }
+
+    /// Return a cached `IndexedZipArchive` for `blob_sha256`, or coalesce concurrent cache misses
+    /// for the same `blob_sha256` so `loader` executes only once (singleflight).
+    ///
+    /// Archives larger than `max_cached_bytes` are still deduplicated across concurrent in-flight
+    /// requests, but are NOT retained in the cache slot after the active requests finish.
+    pub fn get_or_load<F>(
+        &self,
+        blob_sha256: &str,
+        loader: F,
+    ) -> Result<Arc<Mutex<IndexedZipArchive>>, String>
+    where
+        F: FnOnce() -> Result<IndexedZipArchive, String>,
+    {
+        enum Action {
+            Hit(Arc<Mutex<IndexedZipArchive>>),
+            Wait(Arc<InFlightLoad>),
+            Lead(u64, Arc<InFlightLoad>),
+        }
+
+        let action = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            Self::evict_expired_locked(&mut guard, self.idle_ttl);
+            if let Some(slot) = guard.entry.as_mut() {
+                if slot.blob_sha256 == blob_sha256 {
+                    slot.last_accessed = Instant::now();
+                    let archive = Arc::clone(&slot.archive);
+                    guard.hits = guard.hits.saturating_add(1);
+                    Action::Hit(archive)
+                } else if let Some(existing) = guard.in_flight.get(blob_sha256) {
+                    Action::Wait(Arc::clone(existing))
+                } else {
+                    guard.misses = guard.misses.saturating_add(1);
+                    let load_gen = guard.generation;
+                    let flight = Arc::new(InFlightLoad::new());
+                    guard
+                        .in_flight
+                        .insert(blob_sha256.to_string(), Arc::clone(&flight));
+                    Action::Lead(load_gen, flight)
+                }
+            } else if let Some(existing) = guard.in_flight.get(blob_sha256) {
+                Action::Wait(Arc::clone(existing))
+            } else {
+                guard.misses = guard.misses.saturating_add(1);
+                let load_gen = guard.generation;
+                let flight = Arc::new(InFlightLoad::new());
+                guard
+                    .in_flight
+                    .insert(blob_sha256.to_string(), Arc::clone(&flight));
+                Action::Lead(load_gen, flight)
+            }
+        };
+
+        match action {
+            Action::Hit(handle) => Ok(handle),
+            Action::Wait(flight) => {
+                let res = flight.wait()?;
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.hits = guard.hits.saturating_add(1);
+                if let Some(slot) = guard.entry.as_mut() {
+                    if slot.blob_sha256 == blob_sha256 {
+                        slot.last_accessed = Instant::now();
+                    }
+                }
+                Ok(res)
+            }
+            Action::Lead(load_gen, flight) => {
+                let mut drop_guard = InFlightDropGuard {
+                    cache: self,
+                    blob_sha256: blob_sha256.to_string(),
+                    flight: Arc::clone(&flight),
+                    completed: false,
+                };
+                let loaded = loader();
+                match loaded {
+                    Ok(indexed) => {
+                        let byte_len = indexed.byte_len();
+                        let handle = Arc::new(Mutex::new(indexed));
+                        {
+                            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard
+                                .in_flight
+                                .get(blob_sha256)
+                                .map(|existing| Arc::ptr_eq(existing, &flight))
+                                .unwrap_or(false)
+                            {
+                                guard.in_flight.remove(blob_sha256);
+                            }
+                            if guard.generation == load_gen {
+                                if byte_len <= self.max_cached_bytes {
+                                    guard.entry = Some(CachedArchiveSlot {
+                                        blob_sha256: blob_sha256.to_string(),
+                                        archive: Arc::clone(&handle),
+                                        byte_len,
+                                        last_accessed: Instant::now(),
+                                    });
+                                } else {
+                                    guard.entry = None;
+                                }
+                            }
+                        }
+                        flight.complete(InFlightState::Ready(Arc::clone(&handle)));
+                        drop_guard.completed = true;
+                        Ok(handle)
+                    }
+                    Err(err) => {
+                        {
+                            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard
+                                .in_flight
+                                .get(blob_sha256)
+                                .map(|existing| Arc::ptr_eq(existing, &flight))
+                                .unwrap_or(false)
+                            {
+                                guard.in_flight.remove(blob_sha256);
+                            }
+                        }
+                        flight.complete(InFlightState::Failed(err.clone()));
+                        drop_guard.completed = true;
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn insert(
+        &self,
+        blob_sha256: String,
+        archive: IndexedZipArchive,
+    ) -> Arc<Mutex<IndexedZipArchive>> {
+        let byte_len = archive.byte_len();
+        let handle = Arc::new(Mutex::new(archive));
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if byte_len <= self.max_cached_bytes {
+            guard.entry = Some(CachedArchiveSlot {
+                blob_sha256,
+                archive: Arc::clone(&handle),
+                byte_len,
+                last_accessed: Instant::now(),
+            });
+        } else {
+            guard.entry = None;
+        }
+        handle
+    }
+
+    /// Store `archive` in the cache only if `generation` has not been invalidated since
+    /// the load started (e.g. due to switching items, deleting, or clearing history) and
+    /// `archive.byte_len() <= max_cached_bytes`.
+    /// Always returns a handle so the caller can finish extracting its current request.
+    pub fn insert_if_generation(
+        &self,
+        expected_gen: u64,
+        blob_sha256: String,
+        archive: IndexedZipArchive,
+    ) -> Arc<Mutex<IndexedZipArchive>> {
+        let byte_len = archive.byte_len();
+        let handle = Arc::new(Mutex::new(archive));
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == expected_gen {
+            if byte_len <= self.max_cached_bytes {
+                guard.entry = Some(CachedArchiveSlot {
+                    blob_sha256,
+                    archive: Arc::clone(&handle),
+                    byte_len,
+                    last_accessed: Instant::now(),
+                });
+            } else {
+                guard.entry = None;
+            }
+        }
+        handle
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.entry = None;
+    }
+
+    pub fn evict_sha256(&self, blob_sha256: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_entry = guard
+            .entry
+            .as_ref()
+            .map(|s| s.blob_sha256 == blob_sha256)
+            .unwrap_or(false);
+        let matches_inflight = guard.in_flight.contains_key(blob_sha256);
+        if matches_entry || matches_inflight {
+            guard.generation = guard.generation.wrapping_add(1);
+            if matches_entry {
+                guard.entry = None;
+            }
+        }
+    }
+
+    pub fn retain_sha256(&self, blob_sha256: Option<&str>) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_entry = match (guard.entry.as_ref(), blob_sha256) {
+            (Some(slot), Some(target)) => slot.blob_sha256 == target,
+            _ => false,
+        };
+        let has_other_inflight = match blob_sha256 {
+            Some(target) => guard.in_flight.keys().any(|k| k != target),
+            None => !guard.in_flight.is_empty(),
+        };
+        if (!matches_entry && guard.entry.is_some()) || has_other_inflight {
+            guard.generation = guard.generation.wrapping_add(1);
+            if !matches_entry {
+                guard.entry = None;
+            }
+        }
+    }
+
+    pub fn cached_sha256(&self) -> Option<String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry.as_ref().map(|s| s.blob_sha256.clone())
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry.as_ref().map(|s| s.byte_len).unwrap_or(0)
+    }
+
+    pub fn stats(&self) -> ActiveArchiveCacheStats {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        ActiveArchiveCacheStats {
+            hits: guard.hits,
+            misses: guard.misses,
+        }
+    }
 }
 
 pub fn extract_all_zip_entries(zip_bytes: &[u8]) -> Result<Vec<ZipBuildEntry>, String> {

@@ -65,6 +65,12 @@ pub struct RelayItemMeta {
     pub unchecked_paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemBlobRef {
+    pub kind: ItemKind,
+    pub blob_sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayItemSummary {
     pub id: String,
@@ -940,6 +946,26 @@ impl RelayDb {
             .optional()
             .map_err(|e| format!("Query item meta failed: {e}"))?;
         Ok(row)
+    }
+
+    /// Lightweight metadata lookup fetching only `kind` and `blob_sha256` without
+    /// reading `thumb_png` or deserializing `manifest_json` / `unchecked_json`.
+    pub fn get_item_blob_ref(&self, id: &str) -> Result<Option<ItemBlobRef>, String> {
+        self.conn
+            .query_row(
+                "SELECT kind, blob_sha256 FROM items WHERE id = ?1",
+                params![id],
+                |row| {
+                    let kind_str: String = row.get(0)?;
+                    let blob_sha256: String = row.get(1)?;
+                    Ok(ItemBlobRef {
+                        kind: ItemKind::from_str(&kind_str),
+                        blob_sha256,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| format!("Query item blob ref failed: {e}"))
     }
 
     fn summary_select_columns(&self) -> &'static str {
