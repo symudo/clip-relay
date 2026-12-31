@@ -62,7 +62,9 @@ import {
 } from '../shared/settings'
 import { WORKBENCH_CLEAR_UNDO_MS, type WorkbenchArchiveSource, WorkbenchClearUndoState } from '../shared/workbenchUndo'
 import {
+  formatLocalLibraryAnnouncement,
   formatLocalLibraryCountLabel,
+  formatLocalLibraryRowActionLabels,
   LocalLibraryQueryController,
   type LocalLibraryRefreshTrigger,
   type LocalLibraryStateSnapshot,
@@ -1465,7 +1467,10 @@ function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   const hintEl = $('lib-setup-hint')
   if (status.connected) {
     pill.dataset.state = 'ready'
-    textEl.textContent = status.dbExists ? '已连接 ClipRelay 桌面端' : '已连接（等待首次保存内容）'
+    const nextPillText = status.dbExists ? '已连接 ClipRelay 桌面端' : '已连接（等待首次保存内容）'
+    if (textEl.textContent !== nextPillText) {
+      textEl.textContent = nextPillText
+    }
     hintEl.classList.add('hidden')
     const diagLines = [
       '连接状态：已连接',
@@ -1477,7 +1482,9 @@ function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   } else {
     const copy = describeNativeBridgeError(status)
     pill.dataset.state = 'idle'
-    textEl.textContent = copy.pillText
+    if (textEl.textContent !== copy.pillText) {
+      textEl.textContent = copy.pillText
+    }
     hintEl.classList.remove('hidden')
     const diagLines = [
       '连接状态：未连接',
@@ -1506,8 +1513,7 @@ function resetLocalLibraryFilters(): void {
 function renderLocalLibraryLoadingPlaceholder(listEl: HTMLElement): void {
   const placeholder = document.createElement('div')
   placeholder.className = 'lib-loading-placeholder'
-  placeholder.setAttribute('role', 'status')
-  placeholder.setAttribute('aria-label', '正在加载本地资料库')
+  placeholder.setAttribute('aria-hidden', 'true')
   for (let i = 0; i < 3; i++) {
     const row = document.createElement('div')
     row.className = 'lib-skeleton-row'
@@ -1605,11 +1611,13 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     actions.className = 'lib-item-actions'
 
     const hasRedactedMarker = item.title.includes('[REDACTED:') || (item.preview_text ?? '').includes('[REDACTED:')
+    const actionLabels = formatLocalLibraryRowActionLabels(item.title, hasRedactedMarker)
     const injectBtn = document.createElement('button')
     injectBtn.type = 'button'
     injectBtn.className = 'btn btn-primary btn-sm'
     injectBtn.dataset.redactSecrets = hasRedactedMarker ? '1' : '0'
     injectBtn.textContent = hasRedactedMarker ? '脱敏注入' : '注入'
+    injectBtn.setAttribute('aria-label', actionLabels.inject)
     injectBtn.title = hasRedactedMarker
       ? '该条目含疑似密钥：出站自动脱敏后注入当前 AI 对话（不修改本地原件）'
       : '按当前还原模式直接注入当前 AI 对话'
@@ -1621,6 +1629,7 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     loadBtn.type = 'button'
     loadBtn.className = 'btn btn-secondary btn-sm'
     loadBtn.textContent = '工作台'
+    loadBtn.setAttribute('aria-label', actionLabels.load)
     loadBtn.title = '载入工作台预览、筛选文件或一键脱敏'
     loadBtn.addEventListener('click', () => {
       void handleLocalLibraryExport(item, 'workbench', loadBtn, false)
@@ -1632,6 +1641,47 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     row.appendChild(main)
     row.appendChild(actions)
     listEl.appendChild(row)
+  }
+}
+
+function syncLocalLibraryAnnouncements(snapshot: LocalLibraryStateSnapshot): void {
+  const statusAnnouncer = document.getElementById('lib-status-announcer')
+  const errorAnnouncer = document.getElementById('lib-error-announcer')
+  const announcement = formatLocalLibraryAnnouncement(snapshot)
+
+  if (!announcement) {
+    if (statusAnnouncer && statusAnnouncer.textContent !== '') {
+      statusAnnouncer.textContent = ''
+    }
+    if (errorAnnouncer && errorAnnouncer.textContent !== '') {
+      errorAnnouncer.textContent = ''
+    }
+    return
+  }
+
+  if (announcement.politeness === 'assertive') {
+    if (statusAnnouncer && statusAnnouncer.textContent !== '') {
+      statusAnnouncer.textContent = ''
+    }
+    if (errorAnnouncer) {
+      if (snapshot.trigger === 'manual' || errorAnnouncer.textContent !== announcement.text) {
+        errorAnnouncer.textContent = ''
+        errorAnnouncer.textContent = announcement.text
+      }
+    }
+    return
+  }
+
+  if (errorAnnouncer && errorAnnouncer.textContent !== '') {
+    errorAnnouncer.textContent = ''
+  }
+  if (statusAnnouncer) {
+    if (snapshot.trigger === 'manual' && statusAnnouncer.textContent === announcement.text) {
+      statusAnnouncer.textContent = ''
+      statusAnnouncer.textContent = announcement.text
+    } else if (statusAnnouncer.textContent !== announcement.text) {
+      statusAnnouncer.textContent = announcement.text
+    }
   }
 }
 
@@ -1649,7 +1699,12 @@ function applyLocalLibrarySnapshot(snapshot: LocalLibraryStateSnapshot): void {
   refreshBtn.classList.toggle('is-busy', snapshot.loading)
   refreshBtn.textContent = snapshot.loading ? '刷新中…' : '刷新'
 
-  $('lib-count-label').textContent = formatLocalLibraryCountLabel(snapshot)
+  const countLabelEl = $('lib-count-label')
+  const nextCountLabel = formatLocalLibraryCountLabel(snapshot)
+  if (countLabelEl.textContent !== nextCountLabel) {
+    countLabelEl.textContent = nextCountLabel
+  }
+  syncLocalLibraryAnnouncements(snapshot)
 
   if (!snapshot.connected && !snapshot.loading) {
     $('lib-db-meta').textContent = '等待连接'
@@ -1727,6 +1782,7 @@ async function handleLocalLibraryExport(
       if (intent === 'inject' && !redactSecrets && (errMsg.includes('敏感密钥') || errMsg.includes('一键脱敏'))) {
         btn.dataset.redactSecrets = '1'
         btn.textContent = '脱敏注入'
+        btn.setAttribute('aria-label', formatLocalLibraryRowActionLabels(item.title, true).inject)
         btn.title = '点击出站脱敏后注入（不修改本地原件）'
         setStatus(`⚠️ ${errMsg} — 可再次点击「脱敏注入」直接脱敏发送，或点击「工作台」预览`)
         return

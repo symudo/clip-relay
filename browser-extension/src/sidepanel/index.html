@@ -384,7 +384,14 @@
               </div>
               <div class="card card-padded stack-col">
                 <div class="row between center gap-sm">
-                  <div id="lib-bridge-pill" class="status-pill" data-state="idle">
+                  <div
+                    id="lib-bridge-pill"
+                    class="status-pill"
+                    data-state="idle"
+                    role="status"
+                    aria-live="polite"
+                    aria-atomic="true"
+                  >
                     <span class="status-dot" aria-hidden="true"></span>
                     <span id="lib-bridge-text">正在检查 ClipRelay 桌面端连接…</span>
                   </div>
@@ -431,11 +438,15 @@
 
             <div class="section-block">
               <div class="group-header">
-                <span id="lib-count-label" class="group-label">本地库记录</span>
+                <span id="lib-count-label" class="group-label" role="status" aria-live="polite" aria-atomic="true">
+                  本地库记录
+                </span>
                 <span id="lib-db-meta" class="muted tabular">本地只读</span>
               </div>
               <div id="lib-item-list" class="card file-list" aria-busy="false"></div>
             </div>
+            <div id="lib-status-announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+            <div id="lib-error-announcer" class="sr-only" role="alert" aria-live="assertive" aria-atomic="true"></div>
           </section>
 
           <!-- Tab 3: macOS System Settings Grouped Preferences -->

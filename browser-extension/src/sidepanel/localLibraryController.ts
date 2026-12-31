@@ -104,6 +104,16 @@ export function resolveLocalLibraryEmptyState(snapshot: LocalLibraryStateSnapsho
   }
 }
 
+export interface LocalLibraryAnnouncement {
+  politeness: 'polite' | 'assertive'
+  text: string
+}
+
+export interface LocalLibraryRowActionLabels {
+  inject: string
+  load: string
+}
+
 export function formatLocalLibraryCountLabel(snapshot: LocalLibraryStateSnapshot): string {
   if (snapshot.loading) {
     return snapshot.hasLoadedOnce ? '本地库记录 · 刷新中…' : '本地库记录 · 加载中…'
@@ -115,6 +125,29 @@ export function formatLocalLibraryCountLabel(snapshot: LocalLibraryStateSnapshot
     return '本地库读取失败'
   }
   return `本地库记录 · ${snapshot.items.length} 条`
+}
+
+export function formatLocalLibraryAnnouncement(snapshot: LocalLibraryStateSnapshot): LocalLibraryAnnouncement | null {
+  if (snapshot.loading || snapshot.items.length > 0) {
+    return null
+  }
+  const emptyState = resolveLocalLibraryEmptyState(snapshot)
+  if (emptyState.kind === 'loading') {
+    return null
+  }
+  const text = `${emptyState.title}。${emptyState.hint}`
+  return {
+    politeness: emptyState.kind === 'error' ? 'assertive' : 'polite',
+    text
+  }
+}
+
+export function formatLocalLibraryRowActionLabels(title: string, redactSecrets: boolean): LocalLibraryRowActionLabels {
+  const normalizedTitle = title.trim() || '未命名记录'
+  return {
+    inject: redactSecrets ? `脱敏注入 ${normalizedTitle}` : `注入 ${normalizedTitle}`,
+    load: `将 ${normalizedTitle} 加载到工作台`
+  }
 }
 
 export class LocalLibraryQueryController {
