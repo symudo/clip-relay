@@ -1,0 +1,19 @@
+# ClipRelay 项目开发与审查规范
+
+## 核心工程纪律
+
+1. **事实优先，不确定的事必须查证与谷歌搜索**：
+   - 遇到任何不确定的外部库 API、框架行为（如 `cpui` / `cpui-desktop`、Win32 API、浏览器扩展 MV3、VS Code / JetBrains SDK）、版本特性或跨平台细节，**必须先查阅实际源码/文档或使用 Google 搜索核实**，绝不凭印象回答或盲目编码。
+2. **每个已修 Bug 必须沉淀为自动化防复发测试**：
+   - **以前修过的每一个 Bug，以及今后新修复的每一个 Bug，都必须配套至少一条自动化回归测试**（纳入 `cargo test --workspace`、`pnpm run test:ts` 或 JetBrains `./gradlew test` CI 门禁），用自动化测试而不是人工记忆杜绝复发。
+
+## 架构红线
+
+- **纯 Rust + CPUI 桌面端**：仅维护 `clip-relay.exe`（主中转站）与 `clip-relay-reader.exe`（只读伴侣），保持 `relay-ui-common` / `relay-cpui` / `relay-reader` 的 `cpui` 与 `cpui-desktop` 版本严格对齐，不引入 WebView/Tauri 残余。
+- **零网络端口**：绝不监听任何 TCP/HTTP/WebSocket 端口；跨进程仅走每用户 SID + Windows SDDL 保护的 Overlapped 命名管道与 Chrome/Firefox Native Messaging。
+- **只读短连接隔离**：`clip-relay-reader` 生产路径必须严格只读短连接访问 `relay.db`（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`），兼容旧库结构且绝不执行写库。
+- **低内存定位**：不引入无字节上限的常驻归档/脱敏副本缓存；窗口最小化/隐藏到托盘/切入小窗时及时释放归档缓存。
+- **UI 视觉底线**：
+  - 主软件使用 shadcn/ui Zinc 双主题，只读伴侣与浏览器扩展保持 macOS System Settings 低对比度柔和配色；
+  - 所有悬停按钮背景与边框在浅色、深色模式下均须使用不透明实色且与父容器/行悬停背景保持清晰色差，杜绝悬停融色消失；
+  - 桌面端禁用 `.popups_outside(true)`，所有 `.icon_only()` 按钮必须提供 `.tooltip(...)`，`ui.dialog` 内不得再嵌套 `ui.scroll()`。

@@ -126,6 +126,16 @@ pub fn macos_dark_for(preset: FontScalePreset) -> Theme {
     }
 }
 
+#[cfg(test)]
+pub fn macos_light() -> Theme {
+    macos_light_for(FontScalePreset::Standard)
+}
+
+#[cfg(test)]
+pub fn macos_dark() -> Theme {
+    macos_dark_for(FontScalePreset::Standard)
+}
+
 pub fn appearance_from_mode(mode: &str) -> Appearance {
     match mode {
         "light" => Appearance::Light,
@@ -141,6 +151,11 @@ pub struct MacPalette {
     pub sidebar_bg: Color,
     pub card_bg: Color,
     pub card_border: Color,
+    pub row_hover_bg: Color,
+    pub btn_bg: Color,
+    pub btn_border: Color,
+    pub btn_hover_bg: Color,
+    pub btn_hover_border: Color,
     pub divider: Color,
     pub nav_active_bg: Color,
     pub nav_active_fg: Color,
@@ -173,6 +188,11 @@ impl MacPalette {
         sidebar_bg: Color::hex(0xefeff2),
         card_bg: Color::hex(0xffffff),
         card_border: Color::hex(0xe5e5ea),
+        row_hover_bg: Color::hex(0xebebf0),
+        btn_bg: Color::hex(0xf5f5f7),
+        btn_border: Color::hex(0xd8d8df),
+        btn_hover_bg: Color::hex(0xe2e2ea),
+        btn_hover_border: Color::hex(0xb8b8c4),
         divider: Color::hex(0xebebf0),
         nav_active_bg: Color::hex(0xe1efff),
         nav_active_fg: Color::hex(0x007aff),
@@ -204,6 +224,11 @@ impl MacPalette {
         sidebar_bg: Color::hex(0x232325),
         card_bg: Color::hex(0x2c2c2e),
         card_border: Color::hex(0x3a3a3c),
+        row_hover_bg: Color::hex(0x353538),
+        btn_bg: Color::hex(0x232326),
+        btn_border: Color::hex(0x48484c),
+        btn_hover_bg: Color::hex(0x4a4a4f),
+        btn_hover_border: Color::hex(0x68686f),
         divider: Color::hex(0x38383a),
         nav_active_bg: Color::hex(0x1b3452),
         nav_active_fg: Color::hex(0x409cff),
@@ -248,6 +273,13 @@ impl MacPalette {
             sidebar_bg: Self::LIGHT.sidebar_bg.mix(Self::DARK.sidebar_bg, t),
             card_bg: Self::LIGHT.card_bg.mix(Self::DARK.card_bg, t),
             card_border: Self::LIGHT.card_border.mix(Self::DARK.card_border, t),
+            row_hover_bg: Self::LIGHT.row_hover_bg.mix(Self::DARK.row_hover_bg, t),
+            btn_bg: Self::LIGHT.btn_bg.mix(Self::DARK.btn_bg, t),
+            btn_border: Self::LIGHT.btn_border.mix(Self::DARK.btn_border, t),
+            btn_hover_bg: Self::LIGHT.btn_hover_bg.mix(Self::DARK.btn_hover_bg, t),
+            btn_hover_border: Self::LIGHT
+                .btn_hover_border
+                .mix(Self::DARK.btn_hover_border, t),
             divider: Self::LIGHT.divider.mix(Self::DARK.divider, t),
             nav_active_bg: Self::LIGHT.nav_active_bg.mix(Self::DARK.nav_active_bg, t),
             nav_active_fg: Self::LIGHT.nav_active_fg.mix(Self::DARK.nav_active_fg, t),

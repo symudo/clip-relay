@@ -2095,6 +2095,7 @@ impl ClipRelayApp {
                         .icon_only()
                         .ghost()
                         .small()
+                        .tooltip("关闭分片引导")
                         .clicked()
                     {
                         dismiss = true;
@@ -4827,5 +4828,233 @@ mod tests {
         assert!(app.last_dispatched_search.is_empty());
         assert!(app.pending_search_query.is_none());
         assert!(app.pending_search_deadline.is_none());
+    }
+
+    fn color_dist(a: Color, b: Color) -> f32 {
+        let dr = a.r - b.r;
+        let dg = a.g - b.g;
+        let db = a.b - b.b;
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    #[test]
+    fn dark_and_light_hover_button_tokens_stay_distinct_from_card_and_muted_surfaces() {
+        for (name, theme) in [("light", zinc_light()), ("dark", zinc_dark())] {
+            let sem = SemanticPalette::for_theme(&theme);
+            for (label, c) in [
+                ("amber_hover", sem.amber_hover),
+                ("amber_hover_border", sem.amber_hover_border),
+                ("btn_hover_bg", sem.btn_hover_bg),
+                ("btn_hover_border", sem.btn_hover_border),
+                ("red_hover", sem.red_hover),
+            ] {
+                assert!(
+                    c.a >= 0.99,
+                    "{name} {label} must be opaque to prevent alpha hover flash"
+                );
+            }
+            assert!(
+                color_dist(sem.amber_hover, theme.muted) >= 0.06,
+                "{name} pinned star hover bg must not blend into hovered card (theme.muted)"
+            );
+            assert!(
+                color_dist(sem.amber_hover_border, theme.muted) >= 0.15,
+                "{name} pinned star hover border must stay clearly visible"
+            );
+            assert!(
+                color_dist(sem.btn_hover_bg, theme.muted) >= 0.05,
+                "{name} card action button hover bg must not blend into hovered card"
+            );
+            assert!(
+                color_dist(sem.btn_hover_border, theme.muted) >= 0.15,
+                "{name} card action button hover border must stay clearly visible"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_hide_to_tray_is_consumed_in_ui_frame_and_flushes_state() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_close_regression.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+        let item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/app.rs\n```rust\nfn main() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
+        let raw_bytes = db.get_blob_by_sha256(&blob_ref.blob_sha256).unwrap().unwrap();
+
+        let core = SharedCore::new(db_path, db, false);
+        let _ = core
+            .archive_cache
+            .get_or_load(&blob_ref.blob_sha256, || {
+                relay_core::protocol::IndexedZipArchive::new(raw_bytes.clone())
+            })
+            .expect("seed cache");
+        assert_eq!(
+            core.archive_cache.cached_sha256().as_deref(),
+            Some(blob_ref.blob_sha256.as_str())
+        );
+
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+        app.set_excluded_apps_input = "keepass.exe, bitwarden.exe".to_string();
+        app.pending_hide_to_tray = true;
+
+        // Next ui() frame must immediately consume pending_hide_to_tray, flush excluded_apps,
+        // and clear active archive cache (never waiting on App::update()).
+        let mut target = Offscreen::new(980.0, 640.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_dark());
+        ctx.frame(&mut target, &mut app);
+
+        assert!(
+            !app.pending_hide_to_tray,
+            "ui() must consume pending_hide_to_tray on the very next frame"
+        );
+        assert!(
+            core.archive_cache.cached_sha256().is_none(),
+            "hiding to tray must evict active archive cache"
+        );
+        assert_eq!(
+            core.settings_save_seq.load(Ordering::SeqCst),
+            1,
+            "hiding to tray must flush pending excluded_apps edits"
+        );
+
+        // Without tray initialized, close_requested() allows closing and marks shutdown
+        assert!(app.close_requested(Window::MAIN));
+        assert!(core.shutting_down.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn settings_dialog_has_no_nested_scroll_and_renders_with_advanced_expanded() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_settings_single_scroll.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.open_settings_requested = true;
+        app.settings_show_advanced = true;
+
+        let mut target = Offscreen::new(980.0, 620.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_dark());
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // Static guard: render_settings_dialog relies on ui.dialog()'s built-in scroll layer
+        // and must never reintroduce a nested `ui.scroll()` (which caused double scrollbars).
+        let src = include_str!("main.rs");
+        let start = src
+            .find("fn render_settings_dialog(")
+            .expect("render_settings_dialog present");
+        let end = src[start..]
+            .find("fn render_pending_delete_bar(")
+            .expect("render_pending_delete_bar present");
+        let body = &src[start..start + end];
+        assert!(
+            !body.contains("ui.scroll("),
+            "render_settings_dialog must not nest ui.scroll() inside ui.dialog()"
+        );
+    }
+
+    #[test]
+    fn main_window_multipart_bar_and_all_icon_only_buttons_render_safely_without_popups_outside() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_icon_only_and_popups.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+        let item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/main.rs\n```rust\nfn main() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.selected_id = Some(item.id.clone());
+        app.multipart = Some(MultipartState {
+            archive_name: "demo.zip".to_string(),
+            parts: vec!["part-1".to_string(), "part-2".to_string()],
+            copied_parts: HashSet::from([0]),
+            last_copied_idx: 0,
+        });
+        app.pending_delete = Some((item.id, Instant::now()));
+
+        // Rendering with multipart bar, pending delete bar, and selected item exercises every
+        // icon_only button in debug mode (cpui panics if any icon_only button lacks .tooltip()).
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        for theme in [zinc_light(), zinc_dark()] {
+            let mut ctx = Context::new(theme);
+            ctx.frame(&mut target, &mut app);
+        }
+
+        let src = include_str!("main.rs");
+        assert!(
+            !src.contains(".popups_outside(true)"),
+            "relay-cpui must keep popups_outside disabled so tooltips stay anchored inside window"
+        );
+    }
+
+    #[test]
+    fn workspace_ui_crates_pin_matching_cpui_versions() {
+        fn extract_dep_version(toml: &str, dep: &str) -> String {
+            for line in toml.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix(&format!("{dep} =")) {
+                    let rest = rest.trim();
+                    if let Some(q) = rest.strip_prefix('"') {
+                        return q.split('"').next().unwrap_or("").to_string();
+                    }
+                    if let Some(idx) = rest.find("version = \"") {
+                        let after = &rest[idx + "version = \"".len()..];
+                        return after.split('"').next().unwrap_or("").to_string();
+                    }
+                }
+            }
+            panic!("dependency {dep} not found");
+        }
+
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let common_toml =
+            std::fs::read_to_string(manifest_dir.join("../relay-ui-common/Cargo.toml"))
+                .expect("read relay-ui-common Cargo.toml");
+        let cpui_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
+            .expect("read relay-cpui Cargo.toml");
+        let reader_toml = std::fs::read_to_string(manifest_dir.join("../relay-reader/Cargo.toml"))
+            .expect("read relay-reader Cargo.toml");
+
+        let v_common = extract_dep_version(&common_toml, "cpui");
+        let v_cpui = extract_dep_version(&cpui_toml, "cpui");
+        let v_reader = extract_dep_version(&reader_toml, "cpui");
+        assert_eq!(
+            v_common, v_cpui,
+            "relay-ui-common cpui version must match relay-cpui"
+        );
+        assert_eq!(
+            v_reader, v_cpui,
+            "relay-reader cpui version must match relay-cpui"
+        );
+
+        let d_cpui = extract_dep_version(&cpui_toml, "cpui-desktop");
+        let d_reader = extract_dep_version(&reader_toml, "cpui-desktop");
+        assert_eq!(
+            d_cpui, d_reader,
+            "relay-cpui and relay-reader must pin the same cpui-desktop version"
+        );
     }
 }

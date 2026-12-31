@@ -2215,7 +2215,7 @@ impl ClipRelayReaderApp {
                                         pal.card_border
                                     },
                                 )
-                                .hover(|s| s.bg(t.muted))
+                                .hover(|s| s.bg(pal.row_hover_bg))
                                 .children_with_response(|ui| {
                                     let mut chk = is_chk;
                                     if ui.checkbox(&mut chk, "").changed() {
@@ -2253,9 +2253,12 @@ impl ClipRelayReaderApp {
                                             .size(28, 28)
                                             .center()
                                             .rounded_sm()
-                                            .bg(pal.canvas_bg)
-                                            .border(1, pal.card_border)
-                                            .hover(|s| s.bg(t.muted))
+                                            .bg(pal.btn_bg)
+                                            .border(1, pal.btn_border)
+                                            .hover(|s| {
+                                                s.bg(pal.btn_hover_bg)
+                                                    .border(1, pal.btn_hover_border)
+                                            })
                                             .children_with_response(|ui| {
                                                 ui.icon(IconName::Copy)
                                                     .size(13)
@@ -2283,17 +2286,23 @@ impl ClipRelayReaderApp {
                                             .size(28, 28)
                                             .center()
                                             .rounded_sm()
-                                            .bg(if connected {
-                                                t.accent
-                                            } else {
-                                                pal.tile_gray_bg
-                                            })
-                                            .hover(|s| {
-                                                s.bg(if connected {
-                                                    t.accent_hover
+                                            .bg(if connected { t.accent } else { pal.btn_bg })
+                                            .border(
+                                                1,
+                                                if connected {
+                                                    t.accent
                                                 } else {
-                                                    t.muted
-                                                })
+                                                    pal.btn_border
+                                                },
+                                            )
+                                            .hover(|s| {
+                                                if connected {
+                                                    s.bg(t.accent_hover)
+                                                        .border(1, t.accent_hover)
+                                                } else {
+                                                    s.bg(pal.btn_hover_bg)
+                                                        .border(1, pal.btn_hover_border)
+                                                }
                                             })
                                             .children_with_response(|ui| {
                                                 ui.icon(IconName::Send).size(13).text_color(
@@ -5219,6 +5228,175 @@ mod tests {
         assert!(
             restored.contains(&readme_path),
             "undoing redaction must preserve manual uncheck of normal file src/readme.md"
+        );
+    }
+
+    fn color_dist(a: cpui::Color, b: cpui::Color) -> f32 {
+        let dr = a.r - b.r;
+        let dg = a.g - b.g;
+        let db = a.b - b.b;
+        (dr * dr + dg * dg + db * db).sqrt()
+    }
+
+    #[test]
+    fn mini_mode_action_button_hover_colors_stay_distinct_from_row_hover_in_light_and_dark() {
+        for (name, theme) in [
+            ("light", theme::macos_light()),
+            ("dark", theme::macos_dark()),
+        ] {
+            let pal = MacPalette::for_theme(&theme);
+            for (label, c) in [
+                ("row_hover_bg", pal.row_hover_bg),
+                ("btn_bg", pal.btn_bg),
+                ("btn_border", pal.btn_border),
+                ("btn_hover_bg", pal.btn_hover_bg),
+                ("btn_hover_border", pal.btn_hover_border),
+                ("accent", theme.accent),
+                ("accent_hover", theme.accent_hover),
+            ] {
+                assert!(
+                    c.a >= 0.99,
+                    "{name} {label} must be opaque to prevent hover alpha flash"
+                );
+            }
+            assert!(
+                color_dist(pal.btn_bg, pal.row_hover_bg) >= 0.04,
+                "{name} mini button bg must stay distinct from hovered row"
+            );
+            assert!(
+                color_dist(pal.btn_hover_bg, pal.row_hover_bg) >= 0.04,
+                "{name} mini button hover bg must not blend into hovered row"
+            );
+            assert!(
+                color_dist(pal.btn_hover_bg, theme.muted) >= 0.04,
+                "{name} mini button hover bg must not blend into theme.muted"
+            );
+            assert!(
+                color_dist(pal.btn_hover_border, pal.row_hover_bg) >= 0.12,
+                "{name} mini button hover border must stay clearly visible on hovered row"
+            );
+            assert!(
+                color_dist(theme.accent_hover, pal.row_hover_bg) >= 0.25,
+                "{name} connected AI inject button hover bg must stand out on hovered row"
+            );
+        }
+    }
+
+    #[test]
+    fn mini_mode_and_full_mode_render_cleanly_in_light_and_dark_themes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_render_regression.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let _ = ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/app.rs\n```rust\nfn main() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest archive");
+        let _ = ingest_text(&mut db, &mut ra, "plain text note".to_string(), &settings)
+            .expect("ingest text");
+        let items = db.list_item_summaries();
+        let stats = db.stats();
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.items = items;
+        app.stats = stats;
+        app.selected_id = app.items.first().map(|it| it.id.clone());
+
+        // 1. Render mini mode (both disconnected and connected) in dark & light themes
+        app.mini_mode = true;
+        let mut mini_target = Offscreen::new(390.0, 580.0, 1.0).expect("mini offscreen");
+        for connected in [false, true] {
+            app.bridge_clients = if connected { 1 } else { 0 };
+            let mut ctx_dark = Context::new(theme::macos_dark());
+            ctx_dark.frame(&mut mini_target, &mut app);
+            let mut ctx_light = Context::new(theme::macos_light());
+            ctx_light.frame(&mut mini_target, &mut app);
+        }
+
+        // 2. Render full mode across Overview / AllItems / Bridge / Preferences nav tabs in dark & light themes
+        app.mini_mode = false;
+        let mut full_target = Offscreen::new(1020.0, 680.0, 1.0).expect("full offscreen");
+        for nav in [
+            NavSection::Overview,
+            NavSection::AllItems,
+            NavSection::Bridge,
+            NavSection::Preferences,
+        ] {
+            app.nav = nav;
+            let mut ctx_dark = Context::new(theme::macos_dark());
+            ctx_dark.frame(&mut full_target, &mut app);
+            let mut ctx_light = Context::new(theme::macos_light());
+            ctx_light.frame(&mut full_target, &mut app);
+        }
+    }
+
+    #[test]
+    fn reader_close_to_tray_consumes_pending_hide_in_ui_and_disables_popups_outside() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_close_regression.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/lib.rs\n```rust\npub fn ok() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
+        let raw_bytes = db.get_blob_by_sha256(&blob_ref.blob_sha256).unwrap().unwrap();
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        // Seed active archive cache to verify hiding to tray clears it immediately
+        let _ = app
+            .archive_cache
+            .get_or_load(&blob_ref.blob_sha256, || {
+                relay_core::protocol::IndexedZipArchive::new(raw_bytes.clone())
+            })
+            .expect("seed cache");
+        assert_eq!(
+            app.archive_cache.cached_sha256().as_deref(),
+            Some(blob_ref.blob_sha256.as_str())
+        );
+
+        // When pending_hide_to_tray is flagged (e.g. close_requested -> false), next ui() frame
+        // must consume it immediately and clear archive_cache without waiting for App::update().
+        app.pending_hide_to_tray = true;
+        let mut target = Offscreen::new(900.0, 620.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(theme::macos_dark());
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            !app.pending_hide_to_tray,
+            "ui() must consume pending_hide_to_tray immediately"
+        );
+        assert!(
+            app.archive_cache.cached_sha256().is_none(),
+            "hiding to tray must evict cached archive immediately"
+        );
+
+        // Without tray initialized, close_requested() must allow immediate window close
+        assert!(app.close_requested(Window::MAIN));
+
+        // Guard against re-enabling popups_outside(true) which pushed tooltips far to the right
+        let src = include_str!("main.rs");
+        assert!(
+            !src.contains(".popups_outside(true)"),
+            "relay-reader must keep popups_outside disabled so tooltips stay anchored inside window"
         );
     }
 }
