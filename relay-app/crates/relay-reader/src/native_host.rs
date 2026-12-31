@@ -2946,6 +2946,42 @@ mod tests {
     }
 
     #[test]
+    fn build_paginated_items_response_clamps_zero_limit_to_one() {
+        let stats = StorageStats::default();
+        let make_summary = |id: &str| RelayItemSummary {
+            id: id.to_string(),
+            kind: ItemKind::Text,
+            title: format!("Title {id}"),
+            mime: "text/plain".to_string(),
+            raw_size: 16,
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 4,
+            pinned: false,
+            created_at: 1,
+            updated_at: 2,
+            preview_text: format!("Preview {id}"),
+            blob_sha256: "a".repeat(64),
+        };
+        let resp = build_paginated_items_response(
+            Some("req-limit-zero".to_string()),
+            Path::new("/tmp/relay.db"),
+            vec![make_summary("item-1"), make_summary("item-2")],
+            &stats,
+            Some(0),
+            Some(0),
+            LIST_PAGE_BUDGET_BYTES,
+        );
+        assert_eq!(resp["ok"], true);
+        let items = resp["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "item-1");
+        assert_eq!(resp["totalMatched"], 2);
+        assert_eq!(resp["nextOffset"], 1);
+        assert_eq!(resp["hasMore"], true);
+    }
+
+    #[test]
     fn get_item_detail_drops_thumb_first_and_errors_if_manifest_alone_exceeds_limit() {
         use relay_core::protocol::ArchiveEntryMeta;
         use relay_core::storage::NewItemInput;

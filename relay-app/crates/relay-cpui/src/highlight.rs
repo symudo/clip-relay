@@ -273,4 +273,38 @@ mod tests {
             .iter()
             .any(|(t, k)| t.contains("ui: &mut") && *k == TokenKind::String));
     }
+
+    #[test]
+    fn rust_adjacent_lifetimes_are_not_highlighted_as_strings() {
+        let tokens = tokenize_code_line("fn foo<'a>(x: &'a str) -> &'static str", "rust");
+        assert!(
+            !tokens.iter().any(|(_, k)| *k == TokenKind::String),
+            "adjacent Rust lifetimes must not produce string tokens: {tokens:?}"
+        );
+        assert!(tokens
+            .iter()
+            .any(|(t, k)| *t == "fn" && *k == TokenKind::Keyword));
+    }
+
+    #[test]
+    fn rust_char_literals_and_non_rust_single_quoted_strings_highlight_as_strings() {
+        for literal in ["'x'", r"'\n'", r"'\x7f'", r"'\u{1F600}'", "'中'"] {
+            let line = format!("let c = {literal};");
+            let tokens = tokenize_code_line(&line, "rust");
+            assert!(
+                tokens
+                    .iter()
+                    .any(|(t, k)| *t == literal && *k == TokenKind::String),
+                "expected Rust char literal {literal} to tokenize as String, got: {tokens:?}"
+            );
+        }
+
+        let ts_tokens = tokenize_code_line("const msg = 'hello world';", "ts");
+        assert!(
+            ts_tokens
+                .iter()
+                .any(|(t, k)| *t == "'hello world'" && *k == TokenKind::String),
+            "expected TS single-quoted string to tokenize as String, got: {ts_tokens:?}"
+        );
+    }
 }

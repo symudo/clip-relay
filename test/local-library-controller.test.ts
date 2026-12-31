@@ -244,6 +244,49 @@ describe('LocalLibraryQueryController', () => {
     assert.equal(userMessages.length, 1)
   })
 
+  it('clears stale stats to null when a subsequent refresh fails while still connected', async () => {
+    let shouldFail = false
+    const controller = new LocalLibraryQueryController(
+      {
+        getStatus: async (): Promise<LocalLibraryStatusResponse> => ({
+          ok: true,
+          status: { connected: true, dbExists: true }
+        }),
+        listItems: async () => {
+          if (shouldFail) {
+            return {
+              ok: false,
+              connected: true,
+              items: [],
+              error: 'SQLite database is locked'
+            }
+          }
+          return {
+            ok: true,
+            connected: true,
+            items: [makeItem('1', 'cached-item')],
+            stats: SAMPLE_STATS
+          }
+        }
+      },
+      {
+        onStateChange: () => {}
+      }
+    )
+
+    await controller.refresh({ trigger: 'tab', filter: { query: '', kind: 'all' } })
+    assert.deepEqual(controller.getSnapshot().stats, SAMPLE_STATS)
+
+    shouldFail = true
+    await controller.refresh({ trigger: 'manual', filter: { query: '', kind: 'all' }, silent: true })
+
+    const snap = controller.getSnapshot()
+    assert.equal(snap.connected, true)
+    assert.equal(snap.errorMessage, 'SQLite database is locked')
+    assert.equal(snap.stats, null)
+    assert.deepEqual(snap.items, [])
+  })
+
   it('ignores late external status from boot probe after a query has already started', async () => {
     const statusUpdates: NativeBridgeStatus[] = []
     const controller = new LocalLibraryQueryController(
