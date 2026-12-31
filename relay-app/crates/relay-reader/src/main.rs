@@ -47,7 +47,9 @@ use relay_ui_common::tree::{
     build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
 };
 use relay_ui_common::{
-    app_locale, decode_bitmap_from_bytes, format_short_time, SearchDebounceTimer,
+    app_locale, decode_bitmap_from_bytes, format_short_time, kind_icon, kind_label,
+    render_window_controls, MultipartState, PendingToast, SearchDebounceController,
+    SearchSyncOutcome, ThemeChoice, WindowControlAction,
 };
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
@@ -173,39 +175,6 @@ impl MiniFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ThemeChoice {
-    System,
-    Light,
-    Dark,
-}
-
-impl ThemeChoice {
-    fn from_str(s: &str) -> Self {
-        match s {
-            "light" => Self::Light,
-            "dark" => Self::Dark,
-            _ => Self::System,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    fn to_appearance(self) -> Appearance {
-        match self {
-            Self::System => Appearance::System,
-            Self::Light => Appearance::Light,
-            Self::Dark => Appearance::Dark,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 struct ItemDetail {
     manifest: Vec<ArchiveEntryMeta>,
@@ -224,18 +193,6 @@ struct PreviewLoaded {
     text: String,
     bitmap: Option<Bitmap>,
     byte_len: usize,
-}
-
-struct MultipartState {
-    archive_name: String,
-    parts: Vec<String>,
-    copied_parts: HashSet<usize>,
-    last_copied_idx: usize,
-}
-
-struct PendingToast {
-    text: String,
-    is_error: bool,
 }
 
 enum ReaderEvent {
@@ -480,11 +437,7 @@ struct ClipRelayReaderApp {
     selected_id: Option<String>,
     checked_ids: HashSet<String>,
     search_query: String,
-    last_dispatched_search: String,
-    pending_search_query: Option<String>,
-    pending_search_deadline: Option<Instant>,
-    search_debounce_timer: SearchDebounceTimer,
-    search_seq: u64,
+    search_debounce: SearchDebounceController,
     search_match_ids: Option<HashSet<String>>,
     detail_cache: HashMap<String, ItemDetail>,
     detail_seq: u64,
@@ -598,11 +551,7 @@ impl ClipRelayReaderApp {
             selected_id,
             checked_ids: HashSet::new(),
             search_query: String::new(),
-            last_dispatched_search: String::new(),
-            pending_search_query: None,
-            pending_search_deadline: None,
-            search_debounce_timer: SearchDebounceTimer::new(),
-            search_seq: 0,
+            search_debounce: SearchDebounceController::new(),
             search_match_ids: None,
             detail_cache: HashMap::new(),
             detail_seq: 0,
@@ -798,10 +747,7 @@ impl ClipRelayReaderApp {
         self.active_preview = None;
         self.selected_id = None;
         self.search_match_ids = None;
-        self.last_dispatched_search.clear();
-        self.pending_search_query = None;
-        self.pending_search_deadline = None;
-        self.search_debounce_timer.cancel();
+        self.search_debounce.reset();
         self.trigger_refresh(false);
     }
 
@@ -993,20 +939,7 @@ impl ClipRelayReaderApp {
         });
     }
 
-    const SEARCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(175);
-
-    fn dispatch_search_query(&mut self) {
-        let q = self.search_query.trim().to_string();
-        self.pending_search_query = None;
-        self.pending_search_deadline = None;
-        self.search_debounce_timer.cancel();
-        self.last_dispatched_search = q.clone();
-        self.search_seq = self.search_seq.wrapping_add(1);
-        let seq = self.search_seq;
-        self.search_match_ids = None;
-        if q.is_empty() {
-            return;
-        }
+    fn spawn_read_only_search(&self, seq: u64, q: String) {
         let db_path = self.db_path.clone();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -1025,54 +958,50 @@ impl ClipRelayReaderApp {
         });
     }
 
+    fn apply_search_sync_outcome(&mut self, outcome: SearchSyncOutcome) -> bool {
+        match outcome {
+            SearchSyncOutcome::Idle => false,
+            SearchSyncOutcome::Cleared | SearchSyncOutcome::Scheduled => {
+                self.search_match_ids = None;
+                false
+            }
+            SearchSyncOutcome::Dispatch { seq, query } => {
+                self.search_match_ids = None;
+                self.spawn_read_only_search(seq, query);
+                true
+            }
+        }
+    }
+
+    fn dispatch_search_query(&mut self) {
+        self.search_match_ids = None;
+        if let Some((seq, q)) = self.search_debounce.dispatch(&self.search_query) {
+            self.spawn_read_only_search(seq, q);
+        }
+    }
+
     fn sync_search_query(&mut self) {
         self.sync_search_query_at(Instant::now());
     }
 
     fn sync_search_query_at(&mut self, now: Instant) -> bool {
-        let q = self.search_query.trim().to_string();
-        if q.is_empty() {
-            self.pending_search_query = None;
-            self.pending_search_deadline = None;
-            self.search_debounce_timer.cancel();
-            if !self.last_dispatched_search.is_empty() || self.search_match_ids.is_some() {
-                self.last_dispatched_search.clear();
-                self.search_seq = self.search_seq.wrapping_add(1);
-                self.search_match_ids = None;
-            }
-            return false;
-        }
-        if q == self.last_dispatched_search {
-            self.pending_search_query = None;
-            self.pending_search_deadline = None;
-            self.search_debounce_timer.cancel();
-            return false;
-        }
-        if self.pending_search_query.as_deref() != Some(q.as_str()) {
-            let deadline = now + Self::SEARCH_DEBOUNCE_WINDOW;
-            self.pending_search_query = Some(q);
-            self.pending_search_deadline = Some(deadline);
-            self.search_match_ids = None;
-            if let Some(waker) = self.waker.clone() {
-                self.search_debounce_timer.schedule(deadline, waker);
-            }
-            return false;
-        }
-        if self
-            .pending_search_deadline
-            .map(|deadline| now >= deadline)
-            .unwrap_or(false)
-        {
-            self.dispatch_search_query();
-            return true;
-        }
-        false
+        let outcome = self.search_debounce.sync_at(
+            &self.search_query,
+            self.search_match_ids.is_some(),
+            now,
+            self.waker.clone(),
+        );
+        self.apply_search_sync_outcome(outcome)
     }
 
     fn flush_debounced_search_if_due(&mut self) {
-        if self.pending_search_deadline.is_some() {
-            self.sync_search_query();
-        }
+        let outcome = self.search_debounce.flush_if_due(
+            &self.search_query,
+            self.search_match_ids.is_some(),
+            Instant::now(),
+            self.waker.clone(),
+        );
+        self.apply_search_sync_outcome(outcome);
     }
 
     fn target_item_ids(&self) -> Vec<String> {
@@ -1526,7 +1455,7 @@ impl ClipRelayReaderApp {
                     query,
                     matched_ids,
                 } => {
-                    if seq == self.search_seq && query == self.search_query.trim() {
+                    if seq == self.search_debounce.seq() && query == self.search_query.trim() {
                         self.search_match_ids = Some(matched_ids.into_iter().collect());
                     }
                 }
@@ -1620,9 +1549,7 @@ impl ClipRelayReaderApp {
         let pal = MacPalette::for_theme(&t);
         let is_dark = t.is_dark();
         let maximized = ui.window_maximized();
-        let mut do_min = false;
-        let mut do_max = false;
-        let mut do_close = false;
+        let mut window_action = WindowControlAction::None;
 
         ui.row()
             .w_fill()
@@ -1776,89 +1703,41 @@ impl ClipRelayReaderApp {
                 ui.vertical_separator();
 
                 // Window controls
-                ui.row().gap(2).items_center().children(|ui| {
-                    let (_, min_resp) = ui
-                        .row()
-                        .size(34, 30)
-                        .center()
-                        .bg(t.muted.alpha(0.0))
-                        .rounded_sm()
-                        .hover(|s| s.bg(t.muted))
-                        .children_with_response(|ui| {
-                            ui.icon(IconName::Minus)
-                                .size(14)
-                                .text_color(t.muted_foreground);
-                        });
-                    ui.tooltip_with(&min_resp, "最小化").align(Align::Center);
-                    if min_resp.clicked() {
-                        do_min = true;
-                    }
-
-                    let (_, max_resp) = ui
-                        .row()
-                        .size(34, 30)
-                        .center()
-                        .bg(t.muted.alpha(0.0))
-                        .rounded_sm()
-                        .hover(|s| s.bg(t.muted))
-                        .children_with_response(|ui| {
-                            ui.icon(if maximized {
-                                IconName::WindowRestore
-                            } else {
-                                IconName::WindowMaximize
-                            })
-                            .size(13)
-                            .text_color(t.muted_foreground);
-                        });
-                    ui.tooltip_with(&max_resp, if maximized { "向下还原" } else { "最大化" })
-                        .align(Align::Center);
-                    if max_resp.clicked() {
-                        do_max = true;
-                    }
-
-                    let (_, close_resp) = ui
-                        .row()
-                        .size(34, 30)
-                        .center()
-                        .bg(pal.pill_danger_bg.alpha(0.0))
-                        .rounded_sm()
-                        .hover(|s| s.bg(pal.pill_danger_bg))
-                        .children_with_response(|ui| {
-                            ui.icon(IconName::Close)
-                                .size(14)
-                                .text_color(pal.pill_danger_fg);
-                        });
-                    ui.tooltip_with(
-                        &close_resp,
-                        if self.config.minimize_to_tray && self.tray.is_some() {
-                            "最小化到系统托盘（托盘右键可退出）"
-                        } else {
-                            "关闭（彻底退出）"
-                        },
-                    )
-                    .align(Align::End);
-                    if close_resp.clicked() {
-                        do_close = true;
-                    }
-                });
+                let close_tooltip = if self.config.minimize_to_tray && self.tray.is_some() {
+                    "最小化到系统托盘（托盘右键可退出）"
+                } else {
+                    "关闭（彻底退出）"
+                };
+                window_action = render_window_controls(
+                    ui,
+                    maximized,
+                    pal.pill_danger_bg,
+                    pal.pill_danger_fg,
+                    close_tooltip,
+                );
             });
         ui.separator();
 
-        if do_min {
-            self.archive_cache.clear();
-            ui.minimize_window();
-        } else if do_max {
-            ui.set_window_maximized(!maximized);
-        } else if do_close {
-            if !self.quit_requested.load(Ordering::SeqCst)
-                && self.config.minimize_to_tray
-                && self.tray.is_some()
-            {
+        match window_action {
+            WindowControlAction::Minimize => {
                 self.archive_cache.clear();
-                ui.hide_window();
-            } else {
-                ui.request_close();
+                ui.minimize_window();
             }
+            WindowControlAction::ToggleMaximize => {
+                ui.set_window_maximized(!maximized);
+            }
+            WindowControlAction::Close => {
+                if !self.quit_requested.load(Ordering::SeqCst)
+                    && self.config.minimize_to_tray
+                    && self.tray.is_some()
+                {
+                    self.archive_cache.clear();
+                    ui.hide_window();
+                } else {
+                    ui.request_close();
+                }
+            }
+            WindowControlAction::None => {}
         }
     }
 
@@ -4664,26 +4543,6 @@ fn kind_tile_colors(kind: ItemKind, pal: &MacPalette) -> (cpui::Color, cpui::Col
     }
 }
 
-fn kind_label(kind: ItemKind) -> &'static str {
-    match kind {
-        ItemKind::Archive => "归档",
-        ItemKind::Code => "代码",
-        ItemKind::Image => "图片",
-        ItemKind::File => "文件",
-        ItemKind::Text => "文本",
-    }
-}
-
-fn kind_icon(kind: ItemKind) -> IconName {
-    match kind {
-        ItemKind::Archive => IconName::Archive,
-        ItemKind::Code => IconName::Code,
-        ItemKind::Image => IconName::Image,
-        ItemKind::File => IconName::File,
-        ItemKind::Text => IconName::FileText,
-    }
-}
-
 fn main() -> Result<(), cpui::Error> {
     match parse_launch_mode_from(std::env::args()) {
         ReaderLaunchMode::QuitRunning => {
@@ -5028,17 +4887,17 @@ mod tests {
             app.search_query = partial.to_string();
             let dispatched = app.sync_search_query_at(t0 + Duration::from_millis((idx as u64) * 35));
             assert!(!dispatched, "should not dispatch during rapid typing at step {idx}");
-            assert_eq!(app.search_seq, 0);
+            assert_eq!(app.search_debounce.seq(), 0);
         }
 
         // Before 175ms elapsed from last keystroke (t0 + 105ms + 175ms = t0 + 280ms)
         assert!(!app.sync_search_query_at(t0 + Duration::from_millis(240)));
-        assert_eq!(app.search_seq, 0);
+        assert_eq!(app.search_debounce.seq(), 0);
 
         // After debounce window elapses, exactly one search is dispatched
         assert!(app.sync_search_query_at(t0 + Duration::from_millis(290)));
-        assert_eq!(app.search_seq, 1);
-        assert_eq!(app.last_dispatched_search, "reader_target_mod.rs");
+        assert_eq!(app.search_debounce.seq(), 1);
+        assert_eq!(app.search_debounce.last_dispatched(), "reader_target_mod.rs");
 
         // Wait for async read-only search result
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -5059,9 +4918,9 @@ mod tests {
         app.search_query.clear();
         assert!(!app.sync_search_query_at(t0 + Duration::from_millis(300)));
         assert!(app.search_match_ids.is_none());
-        assert!(app.last_dispatched_search.is_empty());
-        assert!(app.pending_search_query.is_none());
-        assert!(app.pending_search_deadline.is_none());
+        assert!(app.search_debounce.last_dispatched().is_empty());
+        assert!(app.search_debounce.pending_query().is_none());
+        assert!(app.search_debounce.pending_deadline().is_none());
     }
 
     #[test]

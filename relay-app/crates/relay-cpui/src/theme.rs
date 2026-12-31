@@ -1,48 +1,11 @@
 use cpui::{Appearance, Color, Theme};
-
-/// 界面字号档位（全部采用整数逻辑像素，最大化命中 Windows 100%/125%/150% TrueType Hinting）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FontScalePreset {
-    /// 紧凑：13 / 12 / 16 / 18（100% 屏全整像素）
-    Compact,
-    /// 标准（默认，对齐 CPUI Windows 规范）：14 / 12 / 16 / 20（100% / 150% 全整像素）
-    Standard,
-    /// 清晰（推荐 125% 办公屏）：16 / 12 / 18 / 20（100% / 125% / 150% 正文与小字均整像素）
-    Comfort,
-}
-
-impl FontScalePreset {
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "compact" => Self::Compact,
-            "comfort" => Self::Comfort,
-            _ => Self::Standard,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Compact => "compact",
-            Self::Standard => "standard",
-            Self::Comfort => "comfort",
-        }
-    }
-
-    fn metrics(self) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
-        // (font_size, font_size_sm, font_size_heading, font_size_title,
-        //  control_height_sm, control_height, control_height_lg, row_height)
-        match self {
-            Self::Compact => (13.0, 12.0, 16.0, 18.0, 26.0, 32.0, 36.0, 27.0),
-            Self::Standard => (14.0, 12.0, 16.0, 20.0, 28.0, 34.0, 38.0, 28.0),
-            Self::Comfort => (16.0, 12.0, 18.0, 20.0, 30.0, 36.0, 40.0, 30.0),
-        }
-    }
-}
+pub use relay_ui_common::FontScalePreset;
 
 /// shadcn/ui Zinc 亮色主题（针对 Windows 低中 DPI 屏幕清晰度调校）
 pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
     let base = Theme::light();
-    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) = preset.metrics();
+    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) =
+        preset.metrics_with_row_heights(27.0, 28.0, 30.0);
     Theme {
         background: Color::hex(0xffffff),
         foreground: Color::hex(0x09090b),
@@ -87,7 +50,8 @@ pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
 /// shadcn/ui Zinc 暗色主题（严格对齐 ui.nite07.com/cases/shadcn 暗色 Zinc 令牌：画布 #09090b / 侧栏 #18181b / 静音面 #27272a）
 pub fn zinc_dark_for(preset: FontScalePreset) -> Theme {
     let base = Theme::dark();
-    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) = preset.metrics();
+    let (fs, fs_sm, fs_h, fs_t, ch_sm, ch, ch_lg, rh) =
+        preset.metrics_with_row_heights(27.0, 28.0, 30.0);
     Theme {
         background: Color::hex(0x09090b),
         foreground: Color::hex(0xfafafa),

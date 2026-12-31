@@ -1,7 +1,14 @@
 pub mod debounce;
+pub mod primitives;
 pub mod tree;
 
-pub use debounce::SearchDebounceTimer;
+pub use debounce::{
+    SearchDebounceController, SearchDebounceTimer, SearchSyncOutcome, SEARCH_DEBOUNCE_WINDOW,
+};
+pub use primitives::{
+    kind_icon, kind_label, render_window_controls, FontScalePreset, MultipartState, PendingToast,
+    ThemeChoice, WindowControlAction,
+};
 
 use chrono::{Local, TimeZone};
 use cpui::{Bitmap, Locale};
