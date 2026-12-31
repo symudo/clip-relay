@@ -50,6 +50,7 @@ use worker::{
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
+const SEARCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(175);
 
 /// 6 项快捷筛选分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +196,8 @@ struct ClipRelayApp {
     checked_ids: HashSet<String>,
     search_query: String,
     last_dispatched_search: String,
+    pending_search_query: Option<String>,
+    pending_search_deadline: Option<Instant>,
     search_seq: u64,
     search_match_ids: Option<HashSet<String>>,
     search_version: u64,
@@ -307,6 +310,8 @@ impl ClipRelayApp {
             checked_ids: HashSet::new(),
             search_query: String::new(),
             last_dispatched_search: String::new(),
+            pending_search_query: None,
+            pending_search_deadline: None,
             search_seq: 0,
             search_match_ids: None,
             search_version: 0,
@@ -422,8 +427,10 @@ impl ClipRelayApp {
     }
 
     fn dispatch_search_query(&mut self) {
-        self.last_dispatched_search = self.search_query.clone();
         let trimmed = self.search_query.trim().to_string();
+        self.pending_search_query = None;
+        self.pending_search_deadline = None;
+        self.last_dispatched_search = trimmed.clone();
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_match_ids = None;
         self.search_version = self.search_version.wrapping_add(1);
@@ -440,8 +447,56 @@ impl ClipRelayApp {
     }
 
     fn sync_search_query(&mut self) {
-        if self.search_query != self.last_dispatched_search {
+        self.sync_search_query_at(Instant::now());
+    }
+
+    fn sync_search_query_at(&mut self, now: Instant) -> bool {
+        let trimmed = self.search_query.trim().to_string();
+        if trimmed.is_empty() {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            if !self.last_dispatched_search.is_empty() || self.search_match_ids.is_some() {
+                self.last_dispatched_search.clear();
+                self.search_seq = self.search_seq.wrapping_add(1);
+                self.search_match_ids = None;
+                self.search_version = self.search_version.wrapping_add(1);
+            }
+            return false;
+        }
+        if trimmed == self.last_dispatched_search {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            return false;
+        }
+        if self.pending_search_query.as_deref() != Some(trimmed.as_str()) {
+            self.pending_search_query = Some(trimmed);
+            self.pending_search_deadline = Some(now + SEARCH_DEBOUNCE_WINDOW);
+            if self.search_match_ids.take().is_some() {
+                self.search_version = self.search_version.wrapping_add(1);
+            }
+            if let Some(waker) = self.waker.clone() {
+                let wait = SEARCH_DEBOUNCE_WINDOW;
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    waker.wake();
+                });
+            }
+            return false;
+        }
+        if self
+            .pending_search_deadline
+            .map(|deadline| now >= deadline)
+            .unwrap_or(false)
+        {
             self.dispatch_search_query();
+            return true;
+        }
+        false
+    }
+
+    fn flush_debounced_search_if_due(&mut self) {
+        if self.pending_search_deadline.is_some() {
+            self.sync_search_query();
         }
     }
 
@@ -523,6 +578,7 @@ impl ClipRelayApp {
     }
 
     fn drain_events(&mut self) {
+        self.flush_debounced_search_if_due();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::Snapshot {
@@ -688,6 +744,8 @@ impl ClipRelayApp {
                     if !self.search_query.trim().is_empty() {
                         self.search_query.clear();
                         self.last_dispatched_search.clear();
+                        self.pending_search_query = None;
+                        self.pending_search_deadline = None;
                         self.search_seq = self.search_seq.wrapping_add(1);
                         self.search_match_ids = None;
                         self.search_version = self.search_version.wrapping_add(1);
@@ -4030,5 +4088,87 @@ mod tests {
             .unchecked_paths
             .is_empty());
         assert!(app.pending_toasts.iter().any(|t| t.is_error));
+    }
+
+    #[test]
+    fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
+        use relay_core::ingest::TextIngestOutcome;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_search_debounce.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let archive1 = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: crates/billing/src/invoice_calc.rs\n```rust\npub fn total() -> i32 { 42 }\n```\n"
+                .to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let _text = match ingest_text(
+            &mut db,
+            &mut ra,
+            "Unrelated plain note".to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        let t0 = Instant::now();
+
+        // Rapid keystrokes within debounce window must coalesce without dispatching
+        for (idx, partial) in ["i", "in", "inv", "invo", "invoice_calc.rs"]
+            .into_iter()
+            .enumerate()
+        {
+            app.search_query = partial.to_string();
+            let dispatched = app.sync_search_query_at(t0 + Duration::from_millis((idx as u64) * 30));
+            assert!(!dispatched, "should not dispatch during rapid typing at step {idx}");
+            assert_eq!(app.search_seq, 0);
+        }
+
+        // Still before debounce expiry (last edit was at t0 + 120ms, window is 175ms -> due at t0 + 295ms)
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(250)));
+        assert_eq!(app.search_seq, 0);
+
+        // Once debounce window elapses, exactly one search is dispatched
+        assert!(app.sync_search_query_at(t0 + Duration::from_millis(300)));
+        assert_eq!(app.search_seq, 1);
+        assert_eq!(app.last_dispatched_search, "invoice_calc.rs");
+
+        // Wait for worker result
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app
+            .search_match_ids
+            .as_ref()
+            .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
+            .unwrap_or(false));
+
+        // Clearing search resets results immediately without waiting for debounce
+        app.search_query.clear();
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+        assert!(app.search_match_ids.is_none());
+        assert!(app.last_dispatched_search.is_empty());
+        assert!(app.pending_search_query.is_none());
+        assert!(app.pending_search_deadline.is_none());
     }
 }

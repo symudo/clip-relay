@@ -138,6 +138,37 @@ fn manifest_paths_contain(manifest_json: &str, query_lower: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn extract_manifest_paths_from_entries(entries: &[ArchiveEntryMeta]) -> String {
+    entries
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn extract_manifest_paths_from_json(manifest_json: &str) -> String {
+    serde_json::from_str::<Vec<ManifestPathOnly>>(manifest_json)
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|e| e.path.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+fn kind_filter_sql(kind_filter: Option<&str>) -> Option<&'static str> {
+    match kind_filter {
+        Some("archive") => Some("kind IN ('archive', 'code')"),
+        Some("image") => Some("kind = 'image'"),
+        Some("file") => Some("kind = 'file'"),
+        Some("text") => Some("kind = 'text'"),
+        Some("pinned") => Some("pinned != 0"),
+        _ => None,
+    }
+}
+
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -274,6 +305,7 @@ pub struct RelayDb {
     conn: Connection,
     path: PathBuf,
     has_estimated_tokens_col: bool,
+    has_blob_stored_size_col: bool,
 }
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
@@ -318,6 +350,7 @@ impl RelayDb {
                 sha256 TEXT PRIMARY KEY,
                 compression TEXT NOT NULL,
                 raw_size INTEGER NOT NULL,
+                stored_size INTEGER NOT NULL DEFAULT 0,
                 data BLOB NOT NULL
             );
 
@@ -353,6 +386,12 @@ impl RelayDb {
                 body,
                 tokenize='trigram'
             );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS item_manifest_fts USING fts5(
+                item_id UNINDEXED,
+                paths,
+                tokenize='trigram'
+            );
             ",
         )
         .map_err(|e| format!("Failed initializing SQLite schema: {e}"))?;
@@ -365,12 +404,29 @@ impl RelayDb {
             .map_err(|e| format!("Failed migrating items.estimated_tokens column: {e}"))?;
         }
 
+        if !table_has_column(&conn, "blobs", "stored_size")? {
+            conn.execute(
+                "ALTER TABLE blobs ADD COLUMN stored_size INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating blobs.stored_size column: {e}"))?;
+            conn.execute("UPDATE blobs SET stored_size = LENGTH(data)", [])
+                .map_err(|e| format!("Failed backfilling blobs.stored_size: {e}"))?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_blobs_stored_size ON blobs(stored_size)",
+            [],
+        )
+        .map_err(|e| format!("Failed creating idx_blobs_stored_size index: {e}"))?;
+
         let mut db = Self {
             conn,
             path: path_buf,
             has_estimated_tokens_col: true,
+            has_blob_stored_size_col: true,
         };
         db.backfill_fts_text_items()?;
+        db.backfill_fts_manifest_items()?;
         Ok(db)
     }
 
@@ -384,6 +440,70 @@ impl RelayDb {
             .optional()
             .map_err(|e| format!("Check FTS table failed: {e}"))
             .map(|opt| opt.unwrap_or(false))
+    }
+
+    fn has_manifest_fts_table(&self) -> Result<bool, String> {
+        self.conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_manifest_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| format!("Check manifest FTS table failed: {e}"))
+            .map(|opt| opt.unwrap_or(false))
+    }
+
+    fn backfill_fts_manifest_items(&mut self) -> Result<(), String> {
+        let missing: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT i.id, i.manifest_json
+                     FROM items i
+                     WHERE i.manifest_json != '[]' AND i.manifest_json != ''
+                       AND NOT EXISTS (
+                           SELECT 1 FROM item_manifest_fts f WHERE f.item_id = i.id
+                       )",
+                )
+                .map_err(|e| format!("Prepare manifest FTS backfill query failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|e| format!("Query manifest FTS backfill rows failed: {e}"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| format!("Read manifest FTS backfill row failed: {e}"))?);
+            }
+            out
+        };
+
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin manifest FTS backfill transaction failed: {e}"))?;
+
+        {
+            let mut insert_stmt = tx
+                .prepare("INSERT INTO item_manifest_fts(item_id, paths) VALUES (?1, ?2)")
+                .map_err(|e| format!("Prepare manifest FTS backfill insert failed: {e}"))?;
+
+            for (item_id, manifest_json) in &missing {
+                let paths = extract_manifest_paths_from_json(manifest_json);
+                if !paths.is_empty() {
+                    insert_stmt
+                        .execute(params![item_id, paths])
+                        .map_err(|e| format!("Insert manifest FTS backfill row failed: {e}"))?;
+                }
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("Commit manifest FTS backfill failed: {e}"))?;
+        Ok(())
     }
 
     fn backfill_fts_text_items(&mut self) -> Result<(), String> {
@@ -490,11 +610,13 @@ impl RelayDb {
         }
 
         let has_estimated_tokens_col = table_has_column(&conn, "items", "estimated_tokens")?;
+        let has_blob_stored_size_col = table_has_column(&conn, "blobs", "stored_size")?;
 
         Ok(Self {
             conn,
             path: path_buf,
             has_estimated_tokens_col,
+            has_blob_stored_size_col,
         })
     }
 
@@ -599,8 +721,14 @@ impl RelayDb {
             };
 
             tx.execute(
-                "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, ?2, ?3, ?4)",
-                params![&sha256, compression, raw_size as i64, stored_bytes.as_ref()],
+                "INSERT INTO blobs(sha256, compression, raw_size, stored_size, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &sha256,
+                    compression,
+                    raw_size as i64,
+                    stored_bytes.len() as i64,
+                    stored_bytes.as_ref()
+                ],
             )
             .map_err(|e| format!("Insert blob failed: {e}"))?;
         }
@@ -642,6 +770,27 @@ impl RelayDb {
                             params![&eid, indexed],
                         )
                         .map_err(|e| format!("Insert FTS text failed: {e}"))?;
+                    }
+                }
+            }
+            if !input.manifest.is_empty() {
+                let manifest_fts_exists: bool = tx
+                    .query_row(
+                        "SELECT 1 FROM item_manifest_fts WHERE item_id = ?1 LIMIT 1",
+                        params![&eid],
+                        |_| Ok(true),
+                    )
+                    .optional()
+                    .map_err(|e| format!("Check existing manifest FTS row failed: {e}"))?
+                    .unwrap_or(false);
+                if !manifest_fts_exists {
+                    let paths = extract_manifest_paths_from_entries(&input.manifest);
+                    if !paths.is_empty() {
+                        tx.execute(
+                            "INSERT INTO item_manifest_fts(item_id, paths) VALUES (?1, ?2)",
+                            params![&eid, paths],
+                        )
+                        .map_err(|e| format!("Insert manifest FTS failed: {e}"))?;
                     }
                 }
             }
@@ -688,6 +837,16 @@ impl RelayDb {
                     .map_err(|e| format!("Insert FTS text failed: {e}"))?;
                 }
             }
+            if !input.manifest.is_empty() {
+                let paths = extract_manifest_paths_from_entries(&input.manifest);
+                if !paths.is_empty() {
+                    tx.execute(
+                        "INSERT INTO item_manifest_fts(item_id, paths) VALUES (?1, ?2)",
+                        params![&id, paths],
+                    )
+                    .map_err(|e| format!("Insert manifest FTS failed: {e}"))?;
+                }
+            }
             id
         };
 
@@ -717,32 +876,89 @@ impl RelayDb {
         Ok(row)
     }
 
-    pub fn list_item_summaries(&self) -> Result<Vec<RelayItemSummary>, String> {
-        let sql = if self.has_estimated_tokens_col {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, blob_sha256,
-                    estimated_tokens
-             FROM items
-             ORDER BY pinned DESC, updated_at DESC"
+    fn summary_select_columns(&self) -> &'static str {
+        if self.has_estimated_tokens_col {
+            "id, kind, title, mime, raw_size, file_count, media_count,
+             pinned, created_at, updated_at, preview_text, blob_sha256,
+             estimated_tokens"
         } else {
-            "SELECT id, kind, title, mime, raw_size, file_count, media_count,
-                    pinned, created_at, updated_at, preview_text, blob_sha256,
-                    0 AS estimated_tokens
-             FROM items
-             ORDER BY pinned DESC, updated_at DESC"
-        };
-        let mut stmt = self
-            .conn
-            .prepare(sql)
-            .map_err(|e| format!("Prepare list_item_summaries failed: {e}"))?;
+            "id, kind, title, mime, raw_size, file_count, media_count,
+             pinned, created_at, updated_at, preview_text, blob_sha256,
+             0 AS estimated_tokens"
+        }
+    }
 
-        let rows = stmt
-            .query_map([], Self::map_summary_row)
-            .map_err(|e| format!("Query list_item_summaries failed: {e}"))?;
+    pub fn list_item_summaries(&self) -> Result<Vec<RelayItemSummary>, String> {
+        self.search_item_summaries("", None)
+    }
 
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
+    pub fn search_item_summaries(
+        &self,
+        query: &str,
+        kind_filter: Option<&str>,
+    ) -> Result<Vec<RelayItemSummary>, String> {
+        let cols = self.summary_select_columns();
+        let kind_clause = kind_filter_sql(kind_filter);
+
+        if query.trim().is_empty() {
+            let sql = match kind_clause {
+                Some(cond) => format!(
+                    "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC"
+                ),
+                None => format!("SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC"),
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("Prepare search_item_summaries failed: {e}"))?;
+            let rows = stmt
+                .query_map([], Self::map_summary_row)
+                .map_err(|e| format!("Query search_item_summaries failed: {e}"))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
+            }
+            return Ok(out);
+        }
+
+        let matched_ids = self.search_item_ids(query)?;
+        if matched_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        const SQLITE_IN_CHUNK: usize = 500;
+        let mut out = Vec::with_capacity(matched_ids.len());
+        for chunk in matched_ids.chunks(SQLITE_IN_CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = match kind_clause {
+                Some(cond) => format!(
+                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) AND {cond} ORDER BY pinned DESC, updated_at DESC"
+                ),
+                None => format!(
+                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) ORDER BY pinned DESC, updated_at DESC"
+                ),
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("Prepare search_item_summaries(IN) failed: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_summary_row)
+                .map_err(|e| format!("Query search_item_summaries(IN) failed: {e}"))?;
+            for r in rows {
+                out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
+            }
+        }
+
+        if matched_ids.len() > SQLITE_IN_CHUNK {
+            out.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
         }
         Ok(out)
     }
@@ -773,33 +989,56 @@ impl RelayDb {
                 || c.to_lowercase().to_string() == c.to_uppercase().to_string()
         });
         let has_fts = self.has_fts_table()?;
+        let has_manifest_fts = self.has_manifest_fts_table()?;
         let char_count = q.chars().count();
 
         if sql_lower_exact && has_fts && !q.contains('\0') {
             let mut out = Vec::new();
             if char_count >= 3 {
                 let fts_query = fts5_quoted_literal(&q);
+                let sql = if has_manifest_fts {
+                    "WITH fts_hits(item_id) AS MATERIALIZED (
+                         SELECT item_id FROM item_text_fts WHERE body MATCH ?2
+                     ),
+                     manifest_hits(item_id) AS MATERIALIZED (
+                         SELECT item_id FROM item_manifest_fts WHERE paths MATCH ?2
+                     )
+                     SELECT i.id,
+                            CASE
+                                WHEN INSTR(LOWER(i.title), ?1) > 0
+                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                  OR i.id IN (SELECT item_id FROM fts_hits)
+                                THEN NULL
+                                ELSE i.manifest_json
+                            END AS manifest_json
+                     FROM items i
+                     WHERE INSTR(LOWER(i.title), ?1) > 0
+                        OR INSTR(LOWER(i.preview_text), ?1) > 0
+                        OR i.id IN (SELECT item_id FROM fts_hits)
+                        OR i.id IN (SELECT item_id FROM manifest_hits)
+                     ORDER BY i.pinned DESC, i.updated_at DESC"
+                } else {
+                    "WITH fts_hits(item_id) AS MATERIALIZED (
+                         SELECT item_id FROM item_text_fts WHERE body MATCH ?2
+                     )
+                     SELECT i.id,
+                            CASE
+                                WHEN INSTR(LOWER(i.title), ?1) > 0
+                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                  OR i.id IN (SELECT item_id FROM fts_hits)
+                                THEN NULL
+                                ELSE i.manifest_json
+                            END AS manifest_json
+                     FROM items i
+                     WHERE INSTR(LOWER(i.title), ?1) > 0
+                        OR INSTR(LOWER(i.preview_text), ?1) > 0
+                        OR i.id IN (SELECT item_id FROM fts_hits)
+                        OR INSTR(LOWER(i.manifest_json), ?1) > 0
+                     ORDER BY i.pinned DESC, i.updated_at DESC"
+                };
                 let mut stmt = self
                     .conn
-                    .prepare(
-                        "WITH fts_hits(item_id) AS MATERIALIZED (
-                             SELECT item_id FROM item_text_fts WHERE body MATCH ?2
-                         )
-                         SELECT i.id,
-                                CASE
-                                    WHEN INSTR(LOWER(i.title), ?1) > 0
-                                      OR INSTR(LOWER(i.preview_text), ?1) > 0
-                                      OR i.id IN (SELECT item_id FROM fts_hits)
-                                    THEN NULL
-                                    ELSE i.manifest_json
-                                END AS manifest_json
-                         FROM items i
-                         WHERE INSTR(LOWER(i.title), ?1) > 0
-                            OR INSTR(LOWER(i.preview_text), ?1) > 0
-                            OR i.id IN (SELECT item_id FROM fts_hits)
-                            OR INSTR(LOWER(i.manifest_json), ?1) > 0
-                         ORDER BY i.pinned DESC, i.updated_at DESC",
-                    )
+                    .prepare(sql)
                     .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
 
                 let rows = stmt
@@ -1098,6 +1337,11 @@ impl RelayDb {
             params![item_id],
         )
         .map_err(|e| format!("Delete FTS item failed: {e}"))?;
+        tx.execute(
+            "DELETE FROM item_manifest_fts WHERE item_id = ?1",
+            params![item_id],
+        )
+        .map_err(|e| format!("Delete manifest FTS item failed: {e}"))?;
         Self::gc_orphan_blobs(&tx)?;
         tx.commit().map_err(|e| format!("Commit delete failed: {e}"))?;
         self.reclaim_space();
@@ -1117,6 +1361,11 @@ impl RelayDb {
             [],
         )
         .map_err(|e| format!("Clear FTS unpinned failed: {e}"))?;
+        tx.execute(
+            "DELETE FROM item_manifest_fts WHERE item_id NOT IN (SELECT id FROM items)",
+            [],
+        )
+        .map_err(|e| format!("Clear manifest FTS unpinned failed: {e}"))?;
         Self::gc_orphan_blobs(&tx)?;
         tx.commit().map_err(|e| format!("Commit clear failed: {e}"))?;
         self.reclaim_space();
@@ -1210,6 +1459,11 @@ impl RelayDb {
                 .map_err(|e| format!("Retention delete failed: {e}"))?;
             tx.execute("DELETE FROM item_text_fts WHERE item_id = ?1", params![id])
                 .map_err(|e| format!("Retention FTS delete failed: {e}"))?;
+            tx.execute(
+                "DELETE FROM item_manifest_fts WHERE item_id = ?1",
+                params![id],
+            )
+            .map_err(|e| format!("Retention manifest FTS delete failed: {e}"))?;
         }
         Self::gc_orphan_blobs(&tx)?;
         tx.commit()
@@ -1268,13 +1522,14 @@ impl RelayDb {
             )
             .map_err(|e| format!("Query items stats failed: {e}"))?;
 
+        let blobs_sum_sql = if self.has_blob_stored_size_col {
+            "SELECT COALESCE(SUM(stored_size), 0) FROM blobs"
+        } else {
+            "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM blobs"
+        };
         let total_stored_bytes: i64 = self
             .conn
-            .query_row(
-                "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM blobs",
-                [],
-                |row| row.get(0),
-            )
+            .query_row(blobs_sum_sql, [], |row| row.get(0))
             .map_err(|e| format!("Query blobs stats failed: {e}"))?;
 
         Ok(StorageStats {
