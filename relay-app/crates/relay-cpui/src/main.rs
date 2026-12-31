@@ -251,6 +251,7 @@ struct ClipRelayApp {
     set_max_items: u32,
     set_max_total_mb: u32,
     set_excluded_apps_input: String,
+    settings_dialog_open: bool,
 
     // Unified browser connection pairing state (synchronized with reader-config.json)
     browser_reg_status: RegistrationStatus,
@@ -302,6 +303,7 @@ impl ClipRelayApp {
             set_max_items: initial_settings.max_items.clamp(10, 5000) as u32,
             set_max_total_mb: initial_settings.max_total_mb.clamp(50, 20_000) as u32,
             set_excluded_apps_input: initial_settings.excluded_apps.join(", "),
+            settings_dialog_open: false,
             settings: initial_settings,
             theme_choice,
             font_scale,
@@ -2684,6 +2686,7 @@ impl ClipRelayApp {
 
         let mut save_regular = false;
         let mut save_with_retention = false;
+        let mut excluded_apps_commit = false;
         let mut close_now = false;
         let mut do_browser_connect = false;
         let mut do_browser_recheck = false;
@@ -2984,11 +2987,11 @@ impl ClipRelayApp {
                             }
                             let parsed_excluded =
                                 parse_excluded_apps_input(&self.set_excluded_apps_input);
-                            if parsed_excluded != self.settings.excluded_apps {
-                                save_regular = true;
+                            if excluded_resp.submitted() || excluded_resp.lost_focus() {
+                                excluded_apps_commit = true;
                             }
                             ui.text(format!(
-                                "已配置 {} 个排除进程（不区分大小写；仅对自动捕获生效，手动粘贴不受影响）",
+                                "已配置 {} 个排除进程（回车、失焦或关闭设置后生效；仅对自动捕获生效）",
                                 parsed_excluded.len()
                             ))
                             .text_sm()
@@ -3113,6 +3116,16 @@ impl ClipRelayApp {
 
         if close_now {
             ui.close_dialog("settings");
+        }
+        let dialog_open_now = ui.is_dialog_open("settings");
+        let dialog_just_closed = self.settings_dialog_open && !dialog_open_now;
+        self.settings_dialog_open = dialog_open_now;
+
+        if (excluded_apps_commit || close_now || dialog_just_closed)
+            && parse_excluded_apps_input(&self.set_excluded_apps_input)
+                != self.settings.excluded_apps
+        {
+            save_regular = true;
         }
         if save_with_retention {
             self.save_settings_async(true);
@@ -4103,7 +4116,26 @@ mod tests {
         ctx_light.input.time = Some(t0 + Duration::from_millis(1200));
         ctx_light.frame(&mut target, &mut app);
 
-        // Frame render must have detected the changed excluded_apps and synced worker filter immediately
+        // Editing excluded_apps without blur/Enter/dialog-close must NOT spawn per-keystroke saves
+        assert_eq!(
+            core.settings_save_seq.load(Ordering::SeqCst),
+            0,
+            "typing in excluded_apps must not spawn SQLite saves on every frame/keystroke"
+        );
+
+        // Closing the settings dialog via Esc commits the edited excluded_apps once and syncs worker filter immediately
+        ctx_light.input.keys.push(Key::Escape);
+        ctx_light.input.time = Some(t0 + Duration::from_millis(1300));
+        ctx_light.frame(&mut target, &mut app);
+        ctx_light.input.keys.clear();
+        ctx_light.input.time = Some(t0 + Duration::from_millis(1400));
+        ctx_light.frame(&mut target, &mut app);
+
+        assert_eq!(
+            core.settings_save_seq.load(Ordering::SeqCst),
+            1,
+            "closing the settings dialog should persist excluded_apps exactly once"
+        );
         let live_filter = core.privacy_filter();
         assert!(!live_filter.respect_privacy_formats);
         assert_eq!(

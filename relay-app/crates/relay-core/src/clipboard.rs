@@ -42,6 +42,13 @@ pub fn is_windows_privacy_dword_zero(bytes: &[u8]) -> bool {
     bytes.len() >= 4 && u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) == 0
 }
 
+/// Decide whether a clipboard carrying DWORD privacy format(s)
+/// (`CanIncludeInClipboardHistory` / `CanUploadToCloudClipboard`) must be treated as sensitive.
+/// Fails closed (`true`) when the clipboard cannot be opened to inspect the DWORD value.
+pub fn is_dword_privacy_format_sensitive(opened: bool, any_dword_zero: bool) -> bool {
+    !opened || any_dword_zero
+}
+
 /// Normalize a process path or executable name to a lowercase executable basename
 /// (for example `C:\Program Files\KeePass\KeePass.exe` -> `keepass.exe`).
 pub fn normalize_executable_name(raw: &str) -> Option<String> {
@@ -129,17 +136,32 @@ fn register_clipboard_format_wide(name: &str) -> u32 {
 }
 
 #[cfg(windows)]
-fn open_clipboard_with_retry() -> bool {
-    use windows_sys::Win32::System::DataExchange::OpenClipboard;
-    for attempt in 0..3 {
-        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
-            return true;
+struct ClipboardGuard;
+
+#[cfg(windows)]
+impl ClipboardGuard {
+    fn open_with_retry() -> Option<Self> {
+        use windows_sys::Win32::System::DataExchange::OpenClipboard;
+        for attempt in 0..3 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return Some(Self);
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
         }
-        if attempt < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(15));
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::DataExchange::CloseClipboard;
+        unsafe {
+            CloseClipboard();
         }
     }
-    false
 }
 
 /// Checks whether the current Windows clipboard carries any standard privacy marker:
@@ -147,12 +169,13 @@ fn open_clipboard_with_retry() -> bool {
 /// - `Clipboard Viewer Ignore` (presence)
 /// - `CanIncludeInClipboardHistory` (DWORD == 0)
 /// - `CanUploadToCloudClipboard` (DWORD == 0)
+///
+/// Fails closed (`true`) if a DWORD privacy format is present but the clipboard cannot be opened
+/// or its format handle cannot be read (e.g., while a password manager briefly holds the lock).
 #[cfg(windows)]
 pub fn has_windows_privacy_format() -> bool {
     use std::sync::OnceLock;
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
-    };
+    use windows_sys::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     static FMT_EXCLUDE_MONITOR: OnceLock<u32> = OnceLock::new();
@@ -182,36 +205,38 @@ pub fn has_windows_privacy_format() -> bool {
             return false;
         }
 
-        if !open_clipboard_with_retry() {
-            return false;
-        }
+        let Some(_clipboard) = ClipboardGuard::open_with_retry() else {
+            return is_dword_privacy_format_sensitive(false, false);
+        };
 
-        let mut is_sensitive = false;
+        let mut any_dword_zero = false;
         for (should_check, fmt) in [(check_history, fmt_history), (check_cloud, fmt_cloud)] {
             if !should_check {
                 continue;
             }
             let handle = GetClipboardData(fmt);
-            if !handle.is_null() {
-                let size = GlobalSize(handle);
-                if size >= 4 {
-                    let locked = GlobalLock(handle);
-                    if !locked.is_null() {
-                        let bytes = std::slice::from_raw_parts(locked as *const u8, 4);
-                        if is_windows_privacy_dword_zero(bytes) {
-                            is_sensitive = true;
-                        }
-                        GlobalUnlock(handle);
-                    }
-                }
+            if handle.is_null() {
+                // Format was reported available but handle could not be retrieved; fail closed.
+                return true;
             }
-            if is_sensitive {
+            let size = GlobalSize(handle);
+            if size >= 4 {
+                let locked = GlobalLock(handle);
+                if locked.is_null() {
+                    return true;
+                }
+                let bytes = std::slice::from_raw_parts(locked as *const u8, 4);
+                if is_windows_privacy_dword_zero(bytes) {
+                    any_dword_zero = true;
+                }
+                GlobalUnlock(handle);
+            }
+            if any_dword_zero {
                 break;
             }
         }
 
-        CloseClipboard();
-        is_sensitive
+        is_dword_privacy_format_sensitive(true, any_dword_zero)
     }
 }
 
@@ -268,7 +293,8 @@ fn executable_name_for_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> Optio
         let mut len = buf.len() as u32;
         let ok = unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) };
         if ok != 0 && len > 0 {
-            let os = OsString::from_wide(&buf[..len as usize]);
+            let valid_len = (len as usize).min(buf.len());
+            let os = OsString::from_wide(&buf[..valid_len]);
             let lossy = os.to_string_lossy();
             return normalize_executable_name(&lossy);
         }
@@ -470,6 +496,12 @@ mod tests {
         assert!(!is_windows_privacy_dword_zero(&u32::MAX.to_le_bytes()));
         assert!(!is_windows_privacy_dword_zero(&[]));
         assert!(!is_windows_privacy_dword_zero(&[0, 0, 0]));
+
+        // Fail-closed when clipboard cannot be opened while DWORD privacy format is present
+        assert!(is_dword_privacy_format_sensitive(false, false));
+        assert!(is_dword_privacy_format_sensitive(false, true));
+        assert!(is_dword_privacy_format_sensitive(true, true));
+        assert!(!is_dword_privacy_format_sensitive(true, false));
     }
 
     #[test]

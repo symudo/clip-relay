@@ -16,7 +16,7 @@ use relay_core::storage::{
 };
 use relay_ui_common::decode_bitmap_from_bytes;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +29,7 @@ pub struct SharedCore {
     pub last_clip_seq: AtomicU32,
     pub auto_capture: AtomicBool,
     pub privacy_filter: Mutex<ClipboardPrivacyFilter>,
+    pub settings_save_seq: AtomicU64,
     pub shutting_down: AtomicBool,
 }
 
@@ -43,6 +44,7 @@ impl SharedCore {
             last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
             auto_capture: AtomicBool::new(initial_auto_capture),
             privacy_filter: Mutex::new(initial_filter),
+            settings_save_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
         })
     }
@@ -974,6 +976,7 @@ pub fn spawn_save_settings(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
+    let save_seq = core.settings_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
     core.set_privacy_filter(ClipboardPrivacyFilter::from_settings(&settings));
     let want_auto = settings.auto_capture;
     let turning_on_auto = want_auto && !core.auto_capture.load(Ordering::SeqCst);
@@ -990,9 +993,17 @@ pub fn spawn_save_settings(
             core.auto_capture.store(true, Ordering::SeqCst);
         }
         let res = core.with_db(|db| {
-            db.save_settings(&settings)?;
+            let is_latest = core.settings_save_seq.load(Ordering::SeqCst) == save_seq;
+            if is_latest {
+                db.save_settings(&settings)?;
+            }
             if enforce_retention {
-                let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
+                let latest = if is_latest {
+                    settings
+                } else {
+                    db.load_settings()
+                };
+                let evicted = db.enforce_retention(latest.max_items, latest.max_total_mb)?;
                 if evicted > 0 {
                     return build_snapshot(db, None, None, false, false).map(Some);
                 }
@@ -1334,14 +1345,46 @@ mod tests {
         }
 
         // 5. spawn_save_settings updates live privacy_filter immediately without restarting
+        //    and monotonic settings_save_seq prevents older writes from clobbering newer ones.
         let (tx, _rx) = mpsc::channel();
-        let mut new_settings = RelaySettings::default();
-        new_settings.respect_privacy_formats = false;
-        new_settings.excluded_apps = vec!["myvault.exe".to_string()];
-        spawn_save_settings(Arc::clone(&core), new_settings, false, tx, None);
+        let mut stale_settings = RelaySettings::default();
+        stale_settings.excluded_apps = vec!["stale-vault.exe".to_string()];
+
+        let mut final_settings = RelaySettings::default();
+        final_settings.respect_privacy_formats = false;
+        final_settings.excluded_apps = vec!["myvault.exe".to_string()];
+
+        // Hold DB lock while spawning both saves so both threads queue behind the mutex;
+        // once released, the stale save must see a newer settings_save_seq and skip writing.
+        {
+            let _hold_db = core.db.lock().expect("lock db");
+            spawn_save_settings(Arc::clone(&core), stale_settings, false, tx.clone(), None);
+            spawn_save_settings(Arc::clone(&core), final_settings, false, tx, None);
+        }
 
         let live = core.privacy_filter();
         assert!(!live.respect_privacy_formats);
         assert_eq!(live.excluded_apps, vec!["myvault.exe".to_string()]);
+
+        // Wait briefly for spawned threads to complete and verify SQLite has the latest settings
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let persisted = core.with_db(|db| Ok(db.load_settings())).expect("load");
+            if !persisted.respect_privacy_formats
+                && persisted.excluded_apps == vec!["myvault.exe".to_string()]
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for latest settings to persist: {persisted:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give any straggling stale thread a moment and confirm it did not overwrite newer settings
+        std::thread::sleep(Duration::from_millis(40));
+        let persisted = core.with_db(|db| Ok(db.load_settings())).expect("load");
+        assert!(!persisted.respect_privacy_formats);
+        assert_eq!(persisted.excluded_apps, vec!["myvault.exe".to_string()]);
     }
 }
