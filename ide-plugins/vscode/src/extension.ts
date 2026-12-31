@@ -20,6 +20,7 @@ import {
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { type IngestPipeEntry, type IngestPipeRequest, pushToRelayWithAutoStart } from './relayPipeClient'
+import { formatRelayPipeError } from './relayPipeMessages'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 import { findOpenDocument, readTextFileWithBudget } from './vscodeFileUtils'
 
@@ -1321,7 +1322,7 @@ export function activate(context: vscode.ExtensionContext) {
       await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: 'ClipRelay: 正在直推到桌面主软件…',
+          title: vscode.l10n.t('ClipRelay: Sending directly to desktop app...'),
           cancellable: false
         },
         async () => {
@@ -1333,16 +1334,25 @@ export function activate(context: vscode.ExtensionContext) {
               typeof r.estimatedTokens === 'number' && r.estimatedTokens > 0
                 ? ` · ~${r.estimatedTokens >= 1000 ? `${(r.estimatedTokens / 1000).toFixed(1)}K` : r.estimatedTokens} tokens`
                 : ''
-            const launchNote = pushRes.autoLaunched ? '（已静默拉起托盘）' : ''
+            const launchNote = pushRes.autoLaunched ? vscode.l10n.t(' (auto-started in tray)') : ''
+            const details = `${sizeLabel ? ` · ${sizeLabel}` : ''}${tokLabel}`
             vscode.window.showInformationMessage(
-              `✅ 已直推入 ClipRelay${launchNote}：${r.title || '新条目'} (${r.fileCount ?? 1} 文件${sizeLabel ? ` · ${sizeLabel}` : ''}${tokLabel})`
+              vscode.l10n.t(
+                'Sent directly to ClipRelay{0}: {1} ({2} file(s){3})',
+                launchNote,
+                r.title || vscode.l10n.t('New Item'),
+                r.fileCount ?? 1,
+                details
+              )
             )
           } else {
+            const fallbackLabel = vscode.l10n.t('Copy to Clipboard Instead')
+            const errorMessage = formatRelayPipeError(pushRes, (msg, ...args) => vscode.l10n.t(msg, ...args))
             const action = await vscode.window.showWarningMessage(
-              `直推 ClipRelay 失败：${pushRes.error || '无法连接主软件'}`,
-              '改为复制到剪贴板'
+              vscode.l10n.t('Failed to send directly to ClipRelay: {0}', errorMessage),
+              fallbackLabel
             )
-            if (action === '改为复制到剪贴板') {
+            if (action === fallbackLabel) {
               await vscode.commands.executeCommand(fallbackCommand, uri, uris)
             }
           }
@@ -1361,7 +1371,7 @@ export function activate(context: vscode.ExtensionContext) {
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
-        title: 'ClipRelay: 正在直推暂存栈到桌面主软件…',
+        title: vscode.l10n.t('ClipRelay: Sending clip stack directly to desktop app...'),
         cancellable: false
       },
       async () => {
@@ -1396,22 +1406,31 @@ export function activate(context: vscode.ExtensionContext) {
           method: 'ingestEntries',
           title: `clip_stack_${entries.length}_items`,
           entries,
-          source: 'VS Code 暂存栈'
+          source: vscode.l10n.t('VS Code Clip Stack')
         })
 
         if (pushRes.ok && pushRes.response) {
           const r = pushRes.response
           const sizeLabel = typeof r.totalBytes === 'number' ? formatBytes(r.totalBytes) : ''
-          const launchNote = pushRes.autoLaunched ? '（已静默拉起托盘）' : ''
+          const launchNote = pushRes.autoLaunched ? vscode.l10n.t(' (auto-started in tray)') : ''
+          const sizeSuffix = sizeLabel ? ` · ${sizeLabel}` : ''
           vscode.window.showInformationMessage(
-            `✅ 已直推暂存栈入 ClipRelay${launchNote}：${r.title || '暂存栈'} (${r.fileCount ?? entries.length} 项${sizeLabel ? ` · ${sizeLabel}` : ''})`
+            vscode.l10n.t(
+              'Sent clip stack directly to ClipRelay{0}: {1} ({2} item(s){3})',
+              launchNote,
+              r.title || vscode.l10n.t('Clip Stack'),
+              r.fileCount ?? entries.length,
+              sizeSuffix
+            )
           )
         } else {
+          const fallbackLabel = vscode.l10n.t('Copy Archive to Clipboard Instead')
+          const errorMessage = formatRelayPipeError(pushRes, (msg, ...args) => vscode.l10n.t(msg, ...args))
           const action = await vscode.window.showWarningMessage(
-            `直推暂存栈失败：${pushRes.error || '无法连接主软件'}`,
-            '改为复制归档到剪贴板'
+            vscode.l10n.t('Failed to send clip stack directly to ClipRelay: {0}', errorMessage),
+            fallbackLabel
           )
-          if (action === '改为复制归档到剪贴板') {
+          if (action === fallbackLabel) {
             await vscode.commands.executeCommand('copy-code-with-path.copyStackAsArchive')
           }
         }
