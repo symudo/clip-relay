@@ -10,12 +10,21 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 /// 512 KiB 原始二进制分片 -> Base64 编码后约 699 KB，加上 JSON 帧头严格低于 Chrome 1 MiB 单消息硬上限
 pub const NATIVE_CHUNK_RAW_BYTES: usize = 512 * 1024;
 /// 防御异常超大入站帧（Chrome 入站消息上限远高于 1 MiB，此处限制 16 MiB 防内存滥用）
 const MAX_INBOUND_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// 有界导出线程池并发度（避免多份 500 MiB 归档同时驻留内存导致 OOM）
+const EXPORT_WORKER_COUNT: usize = 2;
+/// 有界导出等待队列容量（超出后立即返回 ok:false，绝不阻塞 stdin 调度线程）
+const EXPORT_QUEUE_CAPACITY: usize = 4;
+
+static FALLBACK_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -201,6 +210,10 @@ fn prepare_export_bytes(
     build_raw_export_from_loaded(loaded, max_archive_mb)
 }
 
+fn is_shutdown(shutdown: Option<&AtomicBool>) -> bool {
+    shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_chunk_frames<W: Write>(
     writer: &Mutex<W>,
@@ -214,6 +227,42 @@ fn stream_chunk_frames<W: Write>(
     media_count: usize,
     restore_mode: Option<&str>,
 ) -> io::Result<usize> {
+    stream_chunk_frames_with_shutdown(
+        writer,
+        kind_prefix,
+        req_id,
+        transfer_id,
+        bytes,
+        archive_name,
+        is_plain_text,
+        file_count,
+        media_count,
+        restore_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_chunk_frames_with_shutdown<W: Write>(
+    writer: &Mutex<W>,
+    kind_prefix: &str,
+    req_id: Option<&str>,
+    transfer_id: &str,
+    bytes: &[u8],
+    archive_name: &str,
+    is_plain_text: bool,
+    file_count: usize,
+    media_count: usize,
+    restore_mode: Option<&str>,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<usize> {
+    if is_shutdown(shutdown) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native host shutting down",
+        ));
+    }
+
     let sha = sha256_hex(bytes);
     let total_chunks = if bytes.is_empty() {
         1
@@ -223,6 +272,13 @@ fn stream_chunk_frames<W: Write>(
     let max_b64_len = bytes.len().min(NATIVE_CHUNK_RAW_BYTES).div_ceil(3) * 4;
     let mut b64_buf = String::with_capacity(max_b64_len);
     let mut wire_buf = Vec::with_capacity(max_b64_len + 512);
+
+    if is_shutdown(shutdown) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native host shutting down",
+        ));
+    }
 
     let start_frame = ChunkStartFrame {
         id: req_id,
@@ -245,6 +301,12 @@ fn stream_chunk_frames<W: Write>(
 
     let chunk_event = format!("{kind_prefix}Chunk");
     for chunk_idx in 0..total_chunks {
+        if is_shutdown(shutdown) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "native host shutting down",
+            ));
+        }
         let start = chunk_idx * NATIVE_CHUNK_RAW_BYTES;
         let end = (start + NATIVE_CHUNK_RAW_BYTES).min(bytes.len());
         let slice = if start < bytes.len() {
@@ -267,6 +329,13 @@ fn stream_chunk_frames<W: Write>(
         send_payload_locked(writer, &wire_buf)?;
     }
 
+    if is_shutdown(shutdown) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native host shutting down",
+        ));
+    }
+
     let end_frame = ChunkEndFrame {
         id: req_id,
         frame_type: "event",
@@ -278,6 +347,210 @@ fn stream_chunk_frames<W: Write>(
     send_payload_locked(writer, &wire_buf)?;
 
     Ok(total_chunks)
+}
+
+struct ExportJob {
+    req: HostRequest,
+    cfg: ReaderConfig,
+}
+
+struct ExportWorkerPool {
+    tx: Option<SyncSender<ExportJob>>,
+    workers: Vec<JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ExportWorkerPool {
+    fn new<W: Write + Send + 'static>(
+        worker_count: usize,
+        queue_capacity: usize,
+        writer: Arc<Mutex<W>>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        let worker_count = worker_count.max(1);
+        let (tx, rx) = mpsc::sync_channel::<ExportJob>(queue_capacity);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(worker_count);
+
+        for idx in 0..worker_count {
+            let rx_worker = Arc::clone(&rx);
+            let writer_worker = Arc::clone(&writer);
+            let shutdown_worker = Arc::clone(&shutdown);
+            let handle = thread::Builder::new()
+                .name(format!("relay-export-worker-{idx}"))
+                .spawn(move || {
+                    loop {
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let job = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let resp = execute_export_request(
+                            job.req,
+                            &job.cfg,
+                            writer_worker.as_ref(),
+                            Some(shutdown_worker.as_ref()),
+                        );
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if send_locked(writer_worker.as_ref(), &resp).is_err() {
+                            shutdown_worker.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn export worker thread");
+            workers.push(handle);
+        }
+
+        Self {
+            tx: Some(tx),
+            workers,
+            shutdown,
+        }
+    }
+
+    fn submit(&self, req: HostRequest, cfg: ReaderConfig) -> Result<(), Value> {
+        let Some(tx) = self.tx.as_ref() else {
+            return Err(json!({
+                "id": req.id,
+                "type": "response",
+                "ok": false,
+                "error": "导出工作池已关闭",
+            }));
+        };
+        match tx.try_send(ExportJob { req, cfg }) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(job)) => Err(json!({
+                "id": job.req.id,
+                "type": "response",
+                "ok": false,
+                "error": "导出任务队列已满，请等待当前导出完成后重试",
+            })),
+            Err(TrySendError::Disconnected(job)) => Err(json!({
+                "id": job.req.id,
+                "type": "response",
+                "ok": false,
+                "error": "导出工作池不可用",
+            })),
+        }
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        drop(self.tx.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ExportWorkerPool {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        drop(self.tx.take());
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn execute_export_request<W: Write>(
+    req: HostRequest,
+    cfg: &ReaderConfig,
+    writer: &Mutex<W>,
+    shutdown: Option<&AtomicBool>,
+) -> Value {
+    let req_id = req.id.clone();
+    let wrap_err = |err: String| {
+        json!({
+            "id": req_id,
+            "type": "response",
+            "ok": false,
+            "error": err,
+        })
+    };
+
+    if is_shutdown(shutdown) {
+        return wrap_err("native host shutting down".to_string());
+    }
+
+    let db_path = match cfg.validated_db_path() {
+        Ok(p) => p,
+        Err(err) => return wrap_err(err),
+    };
+    let item_ids = req
+        .item_ids
+        .or_else(|| req.item_id.map(|id| vec![id]))
+        .unwrap_or_default();
+    let overrides = req.unchecked_overrides.unwrap_or_default();
+    match prepare_export_bytes(
+        &db_path,
+        &item_ids,
+        &overrides,
+        cfg.max_archive_mb.max(500),
+    ) {
+        Ok(payload) => {
+            if is_shutdown(shutdown) {
+                return wrap_err("native host shutting down".to_string());
+            }
+            let transfer_id = req_id.clone().unwrap_or_else(|| {
+                let seq = FALLBACK_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!(
+                    "exp-{}-{seq}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                )
+            });
+            let total_chunks = match stream_chunk_frames_with_shutdown(
+                writer,
+                "export",
+                req_id.as_deref(),
+                &transfer_id,
+                &payload.raw_bytes,
+                &payload.archive_name,
+                payload.is_plain_text,
+                payload.file_count,
+                payload.media_count,
+                req.restore_mode.as_deref(),
+                shutdown,
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    if let Some(flag) = shutdown {
+                        if err.kind() != io::ErrorKind::InvalidData {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                    return wrap_err(format!("发送分片失败: {err}"));
+                }
+            };
+            json!({
+                "id": req_id,
+                "type": "response",
+                "ok": true,
+                "transferId": transfer_id,
+                "archiveName": payload.archive_name,
+                "isPlainText": payload.is_plain_text,
+                "totalBytes": payload.raw_bytes.len(),
+                "totalChunks": total_chunks,
+            })
+        }
+        Err(err) => wrap_err(err),
+    }
 }
 
 /// 启动无头 Native Messaging 宿主主循环（严格零 GUI、零端口、绝不向 stdout 打印任何非协议字符）
@@ -361,7 +634,40 @@ pub fn run_native_host() -> i32 {
     });
 
     let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    let reader = stdin.lock();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    run_native_host_loop(
+        reader,
+        stdout,
+        shutdown,
+        EXPORT_WORKER_COUNT,
+        EXPORT_QUEUE_CAPACITY,
+        ReaderConfig::load,
+        |msg| pipe_client.send(&msg),
+    )
+}
+
+fn run_native_host_loop<R, W, FLoadConfig, FPushAck>(
+    mut reader: R,
+    writer: Arc<Mutex<W>>,
+    shutdown: Arc<AtomicBool>,
+    worker_count: usize,
+    queue_capacity: usize,
+    mut load_config: FLoadConfig,
+    mut send_push_ack: FPushAck,
+) -> i32
+where
+    R: Read,
+    W: Write + Send + 'static,
+    FLoadConfig: FnMut() -> ReaderConfig,
+    FPushAck: FnMut(HostToGuiMessage),
+{
+    let export_pool = ExportWorkerPool::new(
+        worker_count,
+        queue_capacity,
+        Arc::clone(&writer),
+        Arc::clone(&shutdown),
+    );
 
     loop {
         let msg = match read_native_message(&mut reader) {
@@ -373,34 +679,42 @@ pub fn run_native_host() -> i32 {
         let req: HostRequest = match serde_json::from_value(msg) {
             Ok(r) => r,
             Err(err) => {
-                let _ = send_locked(
-                    &stdout,
+                if send_locked(
+                    writer.as_ref(),
                     &json!({
                         "type": "response",
                         "ok": false,
                         "error": format!("无效请求格式: {err}"),
                     }),
-                );
+                )
+                .is_err()
+                {
+                    break;
+                }
                 continue;
             }
         };
 
-        let resp = handle_request(req, &stdout, &pipe_client);
-        if send_locked(&stdout, &resp).is_err() {
+        let cfg = load_config();
+        if req.method == "exportItems" {
+            if let Err(err_resp) = export_pool.submit(req, cfg) {
+                if send_locked(writer.as_ref(), &err_resp).is_err() {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let resp = handle_request_with_config(req, &cfg, writer.as_ref(), &mut send_push_ack);
+        if send_locked(writer.as_ref(), &resp).is_err() {
             break;
         }
     }
 
-    0
-}
+    shutdown.store(true, Ordering::Release);
+    export_pool.shutdown_and_join();
 
-fn handle_request(
-    req: HostRequest,
-    stdout: &Arc<Mutex<io::Stdout>>,
-    pipe_client: &PipeClientHandle,
-) -> Value {
-    let cfg = ReaderConfig::load();
-    handle_request_with_config(req, &cfg, stdout.as_ref(), |msg| pipe_client.send(&msg))
+    0
 }
 
 fn handle_request_with_config<W, FPushAck>(
@@ -527,61 +841,7 @@ where
                 Err(err) => wrap_err(err),
             }
         }
-        "exportItems" => {
-            let db_path = match cfg.validated_db_path() {
-                Ok(p) => p,
-                Err(err) => return wrap_err(err),
-            };
-            let item_ids = req
-                .item_ids
-                .or_else(|| req.item_id.map(|id| vec![id]))
-                .unwrap_or_default();
-            let overrides = req.unchecked_overrides.unwrap_or_default();
-            match prepare_export_bytes(
-                &db_path,
-                &item_ids,
-                &overrides,
-                cfg.max_archive_mb.max(500),
-            ) {
-                Ok(payload) => {
-                    let transfer_id = req_id.clone().unwrap_or_else(|| {
-                        format!(
-                            "exp-{}",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis()
-                        )
-                    });
-                    let total_chunks = match stream_chunk_frames(
-                        writer,
-                        "export",
-                        req_id.as_deref(),
-                        &transfer_id,
-                        &payload.raw_bytes,
-                        &payload.archive_name,
-                        payload.is_plain_text,
-                        payload.file_count,
-                        payload.media_count,
-                        req.restore_mode.as_deref(),
-                    ) {
-                        Ok(n) => n,
-                        Err(err) => return wrap_err(format!("发送分片失败: {err}")),
-                    };
-                    json!({
-                        "id": req_id,
-                        "type": "response",
-                        "ok": true,
-                        "transferId": transfer_id,
-                        "archiveName": payload.archive_name,
-                        "isPlainText": payload.is_plain_text,
-                        "totalBytes": payload.raw_bytes.len(),
-                        "totalChunks": total_chunks,
-                    })
-                }
-                Err(err) => wrap_err(err),
-            }
-        }
+        "exportItems" => execute_export_request(req, cfg, writer, None),
         "pushAck" => {
             send_push_ack(HostToGuiMessage::PushAck {
                 transfer_id: req.transfer_id.unwrap_or_default(),
@@ -1235,6 +1495,710 @@ mod tests {
             stats.first_chunk_elapsed_ms.unwrap_or(0.0),
             peak_mib,
             stats.bytes_written
+        );
+    }
+
+    struct MockPipeState {
+        buf: std::collections::VecDeque<u8>,
+        closed: bool,
+    }
+
+    struct MockPipeReader {
+        state: Arc<(Mutex<MockPipeState>, std::sync::Condvar)>,
+    }
+
+    struct MockPipeWriter {
+        state: Arc<(Mutex<MockPipeState>, std::sync::Condvar)>,
+    }
+
+    fn mock_pipe() -> (MockPipeWriter, MockPipeReader) {
+        let state = Arc::new((
+            Mutex::new(MockPipeState {
+                buf: std::collections::VecDeque::new(),
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        (
+            MockPipeWriter {
+                state: Arc::clone(&state),
+            },
+            MockPipeReader { state },
+        )
+    }
+
+    impl Read for MockPipeReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            while guard.buf.is_empty() && !guard.closed {
+                guard = cv.wait(guard).unwrap();
+            }
+            if guard.buf.is_empty() && guard.closed {
+                return Ok(0);
+            }
+            let n = out.len().min(guard.buf.len());
+            for byte in out.iter_mut().take(n) {
+                *byte = guard.buf.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for MockPipeWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            if guard.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mock pipe closed"));
+            }
+            guard.buf.extend(data);
+            cv.notify_all();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for MockPipeWriter {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            guard.closed = true;
+            cv.notify_all();
+        }
+    }
+
+    fn create_test_db_with_archive(path: &Path, size_bytes: usize) -> (String, Vec<u8>) {
+        use relay_core::storage::NewItemInput;
+
+        let mut raw_bytes = vec![0u8; size_bytes];
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        for chunk in raw_bytes.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+
+        let mut db = RelayDb::open_path(path).expect("open test db");
+        let meta = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Archive,
+                title: "large_export.zip".to_string(),
+                mime: "application/zip".to_string(),
+                raw_bytes: raw_bytes.clone(),
+                file_count: 4,
+                media_count: 1,
+                estimated_tokens: 0,
+                preview_text: "large archive".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert archive");
+        db.prepare_clean_close();
+        (meta.id, raw_bytes)
+    }
+
+    struct SlowChunkPipeWriter {
+        inner: MockPipeWriter,
+        pending_frame: Vec<u8>,
+        chunk_delay: std::time::Duration,
+    }
+
+    impl SlowChunkPipeWriter {
+        fn new(inner: MockPipeWriter, chunk_delay: std::time::Duration) -> Self {
+            Self {
+                inner,
+                pending_frame: Vec::new(),
+                chunk_delay,
+            }
+        }
+    }
+
+    impl Write for SlowChunkPipeWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.pending_frame.extend_from_slice(data);
+            self.inner.write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()?;
+            let is_chunk = self
+                .pending_frame
+                .get(4..)
+                .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+                .is_some_and(|v| v["event"] == "exportChunk");
+            self.pending_frame.clear();
+            if is_chunk {
+                thread::sleep(self.chunk_delay);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn concurrent_ping_and_list_items_complete_before_large_export_finishes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("concurrent.db");
+        let (archive_id, raw_bytes) = create_test_db_with_archive(&db_path, 12 * 1024 * 1024);
+        let expected_sha = sha256_hex(&raw_bytes);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let stdout_writer = Arc::new(Mutex::new(SlowChunkPipeWriter::new(
+            stdout_tx,
+            std::time::Duration::from_millis(5),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg_clone = cfg.clone();
+
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                stdout_writer,
+                shutdown,
+                EXPORT_WORKER_COUNT,
+                EXPORT_QUEUE_CAPACITY,
+                move || cfg_clone.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({
+                "id": "exp-1",
+                "method": "exportItems",
+                "itemIds": [archive_id],
+                "restoreMode": "zip",
+            }),
+        )
+        .expect("write exportItems");
+        write_native_message(&mut stdin_tx, &json!({ "id": "ping-1", "method": "ping" }))
+            .expect("write ping");
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "list-1", "method": "listItems", "kind": "all" }),
+        )
+        .expect("write listItems");
+
+        let mut ping_seq = None;
+        let mut list_seq = None;
+        let mut export_start_seq = None;
+        let mut export_end_seq = None;
+        let mut export_resp_seq = None;
+        let mut expected_chunk_idx = 0usize;
+        let mut reassembled = Vec::new();
+        let mut frame_seq = 0usize;
+
+        while ping_seq.is_none() || list_seq.is_none() || export_resp_seq.is_none() {
+            let msg = read_native_message(&mut stdout_rx)
+                .expect("read frame")
+                .expect("unexpected eof");
+            match (msg["type"].as_str(), msg["event"].as_str(), msg["id"].as_str()) {
+                (Some("response"), None, Some("ping-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    ping_seq = Some(frame_seq);
+                }
+                (Some("response"), None, Some("list-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    assert_eq!(msg["items"].as_array().unwrap().len(), 1);
+                    list_seq = Some(frame_seq);
+                }
+                (Some("event"), Some("exportStart"), Some("exp-1")) => {
+                    assert_eq!(msg["header"]["totalBytes"], raw_bytes.len());
+                    assert_eq!(msg["header"]["sha256"], expected_sha);
+                    export_start_seq = Some(frame_seq);
+                }
+                (Some("event"), Some("exportChunk"), Some("exp-1")) => {
+                    assert!(export_start_seq.is_some(), "exportChunk before exportStart");
+                    assert_eq!(msg["chunkIndex"], expected_chunk_idx);
+                    expected_chunk_idx += 1;
+                    let b64 = msg["dataBase64"].as_str().unwrap();
+                    reassembled.extend_from_slice(&BASE64.decode(b64).unwrap());
+                }
+                (Some("event"), Some("exportEnd"), Some("exp-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    export_end_seq = Some(frame_seq);
+                }
+                (Some("response"), None, Some("exp-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    assert_eq!(msg["totalBytes"], raw_bytes.len());
+                    assert_eq!(msg["totalChunks"], expected_chunk_idx);
+                    export_resp_seq = Some(frame_seq);
+                }
+                other => panic!("unexpected frame: {other:?} -> {msg}"),
+            }
+            frame_seq += 1;
+        }
+
+        drop(stdin_tx);
+        assert_eq!(host_handle.join().expect("join host"), 0);
+
+        let end_seq = export_end_seq.expect("exportEnd received");
+        let resp_seq = export_resp_seq.expect("export response received");
+        assert!(
+            ping_seq.unwrap() < end_seq,
+            "ping response ({ping_seq:?}) must arrive before exportEnd ({end_seq})"
+        );
+        assert!(
+            list_seq.unwrap() < end_seq,
+            "listItems response ({list_seq:?}) must arrive before exportEnd ({end_seq})"
+        );
+        assert!(
+            export_start_seq.unwrap() < end_seq && end_seq < resp_seq,
+            "export frame order must be exportStart -> exportChunk* -> exportEnd -> response"
+        );
+        assert_eq!(reassembled, raw_bytes);
+        assert_eq!(sha256_hex(&reassembled), expected_sha);
+    }
+
+    #[test]
+    fn export_items_does_not_execute_synchronously_on_stdin_thread() {
+        struct ThreadTrackingWriter {
+            inner: MockPipeWriter,
+            pending: Vec<u8>,
+            recorded: Arc<Mutex<Vec<(String, thread::ThreadId)>>>,
+        }
+
+        impl Write for ThreadTrackingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(data);
+                self.inner.write(data)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()?;
+                if let Some(body) = self.pending.get(4..) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+                        let label = if let Some(ev) = val["event"].as_str() {
+                            ev.to_string()
+                        } else {
+                            format!("response:{}", val["id"].as_str().unwrap_or(""))
+                        };
+                        self.recorded
+                            .lock()
+                            .unwrap()
+                            .push((label, thread::current().id()));
+                    }
+                }
+                self.pending.clear();
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("thread_check.db");
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 2 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::new(Mutex::new(ThreadTrackingWriter {
+            inner: stdout_tx,
+            pending: Vec::new(),
+            recorded: Arc::clone(&recorded),
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stdin_tid_slot = Arc::new(Mutex::new(None));
+        let stdin_tid_writer = Arc::clone(&stdin_tid_slot);
+
+        let host_handle = thread::spawn(move || {
+            *stdin_tid_writer.lock().unwrap() = Some(thread::current().id());
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown,
+                EXPORT_WORKER_COUNT,
+                EXPORT_QUEUE_CAPACITY,
+                move || cfg.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-tid", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+        write_native_message(&mut stdin_tx, &json!({ "id": "ping-tid", "method": "ping" }))
+            .unwrap();
+
+        let mut saw_export_resp = false;
+        let mut saw_ping_resp = false;
+        while !saw_export_resp || !saw_ping_resp {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["type"] == "response" && msg["id"] == "exp-tid" {
+                assert_eq!(msg["ok"], true);
+                saw_export_resp = true;
+            } else if msg["type"] == "response" && msg["id"] == "ping-tid" {
+                assert_eq!(msg["ok"], true);
+                saw_ping_resp = true;
+            }
+        }
+
+        drop(stdin_tx);
+        assert_eq!(host_handle.join().unwrap(), 0);
+
+        let stdin_tid = stdin_tid_slot.lock().unwrap().expect("stdin tid captured");
+        let events = recorded.lock().unwrap();
+        let ping_tid = events
+            .iter()
+            .find(|(label, _)| label == "response:ping-tid")
+            .map(|(_, tid)| *tid)
+            .expect("ping recorded");
+        assert_eq!(ping_tid, stdin_tid, "ping must execute on stdin thread");
+
+        for (label, tid) in events.iter() {
+            if matches!(
+                label.as_str(),
+                "exportStart" | "exportChunk" | "exportEnd" | "response:exp-tid"
+            ) {
+                assert_ne!(
+                    *tid, stdin_tid,
+                    "{label} must run on worker pool thread, not stdin reader thread"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn export_queue_saturation_rejects_excess_without_blocking_ping() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("saturation.db");
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 4 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let writer = Arc::new(Mutex::new(SlowChunkPipeWriter::new(
+            stdout_tx,
+            std::time::Duration::from_millis(15),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 1 worker + 1 queued job => 3rd concurrent export must be rejected immediately.
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown,
+                1,
+                1,
+                move || cfg.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-1", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+
+        // Wait until worker 1 has dequeued exp-1 and emitted exportStart.
+        loop {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["event"] == "exportStart" && msg["id"] == "exp-1" {
+                break;
+            }
+        }
+
+        // Fill the 1-slot queue with exp-2, overflow with exp-3, and immediately send ping.
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-2", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-3", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+        write_native_message(&mut stdin_tx, &json!({ "id": "ping-sat", "method": "ping" }))
+            .unwrap();
+
+        let mut exp3_rejected_before_exp1_done = false;
+        let mut ping_ok_before_exp1_done = false;
+        let mut exp1_done = false;
+        let mut exp2_done = false;
+
+        while !exp1_done || !exp2_done || !exp3_rejected_before_exp1_done || !ping_ok_before_exp1_done
+        {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["type"] == "response" {
+                match msg["id"].as_str() {
+                    Some("exp-3") => {
+                        assert_eq!(msg["ok"], false);
+                        assert!(msg["error"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(!exp1_done, "queue-full error should arrive before exp-1 ends");
+                        exp3_rejected_before_exp1_done = true;
+                    }
+                    Some("ping-sat") => {
+                        assert_eq!(msg["ok"], true);
+                        assert!(!exp1_done, "ping must not block behind saturated export queue");
+                        ping_ok_before_exp1_done = true;
+                    }
+                    Some("exp-1") => {
+                        assert_eq!(msg["ok"], true);
+                        exp1_done = true;
+                    }
+                    Some("exp-2") => {
+                        assert_eq!(msg["ok"], true);
+                        exp2_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        drop(stdin_tx);
+        assert_eq!(host_handle.join().unwrap(), 0);
+        assert!(exp3_rejected_before_exp1_done);
+        assert!(ping_ok_before_exp1_done);
+    }
+
+    #[test]
+    fn closing_stdin_mid_export_cancels_streaming_and_exits_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("shutdown.db");
+        // 16 MiB => 32 chunks
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 16 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let writer = Arc::new(Mutex::new(SlowChunkPipeWriter::new(
+            stdout_tx,
+            std::time::Duration::from_millis(20),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_check = Arc::clone(&shutdown);
+
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown,
+                EXPORT_WORKER_COUNT,
+                EXPORT_QUEUE_CAPACITY,
+                move || cfg.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-cancel", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+
+        let mut total_chunks = 0usize;
+        let mut observed_chunks = 0usize;
+        let mut saw_export_end = false;
+        let mut saw_ok_response = false;
+
+        // Wait for exportStart + first chunk, then close stdin to trigger shutdown.
+        loop {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["event"] == "exportStart" {
+                total_chunks = msg["header"]["totalChunks"].as_u64().unwrap() as usize;
+            } else if msg["event"] == "exportChunk" {
+                observed_chunks += 1;
+                if observed_chunks >= 1 {
+                    drop(stdin_tx);
+                    break;
+                }
+            }
+        }
+
+        // Drain any remaining buffered frames until stdout closes when host exits.
+        while let Ok(Some(msg)) = read_native_message(&mut stdout_rx) {
+            if msg["event"] == "exportChunk" {
+                observed_chunks += 1;
+            } else if msg["event"] == "exportEnd" {
+                saw_export_end = true;
+            } else if msg["type"] == "response" && msg["ok"] == true {
+                saw_ok_response = true;
+            }
+        }
+
+        assert_eq!(host_handle.join().expect("host exits cleanly"), 0);
+        assert!(shutdown_check.load(Ordering::Acquire));
+        assert_eq!(total_chunks, 32);
+        assert!(
+            observed_chunks < total_chunks,
+            "stream_chunk_frames must stop early on shutdown: observed {observed_chunks}/{total_chunks}"
+        );
+        assert!(!saw_export_end, "exportEnd should not be sent after cancellation");
+        assert!(!saw_ok_response, "ok response should not be sent after cancellation");
+    }
+
+    fn p95_ms(samples: &[f64]) -> f64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((sorted.len() as f64) * 0.95).ceil() as usize;
+        sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+    }
+
+    fn run_100mb_concurrent_rpc_bench(use_worker_pool: bool) -> (f64, f64, f64) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("bench_100mb.db");
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 100 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let iterations = 3usize;
+        let mut ping_latencies = Vec::with_capacity(iterations);
+        let mut list_latencies = Vec::with_capacity(iterations);
+        let mut export_durations = Vec::with_capacity(iterations);
+
+        for iter in 0..iterations {
+            let (mut stdin_tx, stdin_rx) = mock_pipe();
+            let (stdout_tx, mut stdout_rx) = mock_pipe();
+            let writer = Arc::new(Mutex::new(stdout_tx));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let cfg_clone = cfg.clone();
+
+            let host_handle = thread::spawn(move || {
+                if use_worker_pool {
+                    run_native_host_loop(
+                        stdin_rx,
+                        writer,
+                        shutdown,
+                        EXPORT_WORKER_COUNT,
+                        EXPORT_QUEUE_CAPACITY,
+                        move || cfg_clone.clone(),
+                        |_| {},
+                    )
+                } else {
+                    let mut reader = stdin_rx;
+                    while let Ok(Some(msg)) = read_native_message(&mut reader) {
+                        let req: HostRequest = serde_json::from_value(msg).unwrap();
+                        let resp =
+                            handle_request_with_config(req, &cfg_clone, writer.as_ref(), |_| {});
+                        if send_locked(writer.as_ref(), &resp).is_err() {
+                            break;
+                        }
+                    }
+                    0
+                }
+            });
+
+            let exp_id = format!("exp-{iter}");
+            let ping_id = format!("ping-{iter}");
+            let list_id = format!("list-{iter}");
+
+            let export_start = std::time::Instant::now();
+            write_native_message(
+                &mut stdin_tx,
+                &json!({ "id": exp_id, "method": "exportItems", "itemIds": [archive_id] }),
+            )
+            .unwrap();
+
+            // Send ping and listItems 50 ms after starting the 100 MiB export.
+            let ping_sent_at = Arc::new(Mutex::new(None));
+            let list_sent_at = Arc::new(Mutex::new(None));
+            let ping_sent_w = Arc::clone(&ping_sent_at);
+            let list_sent_w = Arc::clone(&list_sent_at);
+            let ping_id_w = ping_id.clone();
+            let list_id_w = list_id.clone();
+
+            let sender_handle = thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(50));
+                *ping_sent_w.lock().unwrap() = Some(std::time::Instant::now());
+                write_native_message(&mut stdin_tx, &json!({ "id": ping_id_w, "method": "ping" }))
+                    .unwrap();
+                *list_sent_w.lock().unwrap() = Some(std::time::Instant::now());
+                write_native_message(
+                    &mut stdin_tx,
+                    &json!({ "id": list_id_w, "method": "listItems", "kind": "all" }),
+                )
+                .unwrap();
+                stdin_tx
+            });
+
+            let mut got_ping = false;
+            let mut got_list = false;
+            let mut got_export = false;
+            while !got_ping || !got_list || !got_export {
+                let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+                if msg["type"] == "response" {
+                    let id = msg["id"].as_str().unwrap_or("");
+                    if id == ping_id {
+                        assert_eq!(msg["ok"], true);
+                        let t0 = ping_sent_at.lock().unwrap().unwrap();
+                        ping_latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        got_ping = true;
+                    } else if id == list_id {
+                        assert_eq!(msg["ok"], true);
+                        let t0 = list_sent_at.lock().unwrap().unwrap();
+                        list_latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        got_list = true;
+                    } else if id == exp_id {
+                        assert_eq!(msg["ok"], true);
+                        export_durations.push(export_start.elapsed().as_secs_f64() * 1000.0);
+                        got_export = true;
+                    }
+                }
+            }
+
+            let stdin_tx = sender_handle.join().unwrap();
+            drop(stdin_tx);
+            assert_eq!(host_handle.join().unwrap(), 0);
+        }
+
+        (
+            p95_ms(&ping_latencies),
+            p95_ms(&list_latencies),
+            p95_ms(&export_durations),
+        )
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_100mb_concurrent_rpc_baseline_sync() {
+        let (ping_p95, list_p95, export_p95) = run_100mb_concurrent_rpc_bench(false);
+        println!(
+            "[BENCH 100MiB baseline_sync] ping_p95_ms={ping_p95:.2} list_p95_ms={list_p95:.2} export_p95_ms={export_p95:.2}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_100mb_concurrent_rpc_worker_pool() {
+        let (ping_p95, list_p95, export_p95) = run_100mb_concurrent_rpc_bench(true);
+        println!(
+            "[BENCH 100MiB worker_pool] ping_p95_ms={ping_p95:.2} list_p95_ms={list_p95:.2} export_p95_ms={export_p95:.2}"
+        );
+        assert!(
+            ping_p95 < 50.0,
+            "concurrent ping p95 latency must stay under 50 ms, got {ping_p95:.2} ms"
         );
     }
 }
