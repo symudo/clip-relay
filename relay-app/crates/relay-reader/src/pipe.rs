@@ -446,6 +446,54 @@ mod win_security {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+const PIPE_READ_CHUNK_SIZE: usize = 4096;
+#[cfg_attr(not(windows), allow(dead_code))]
+const PIPE_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn take_buffered_line(buf: &mut Vec<u8>, scan_from: &mut usize) -> Option<String> {
+    let start = (*scan_from).min(buf.len());
+    if let Some(rel_pos) = buf[start..].iter().position(|&b| b == b'\n') {
+        let pos = start + rel_pos;
+        let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+        *scan_from = 0;
+        let line = String::from_utf8(line_bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+        return Some(line);
+    }
+    *scan_from = buf.len();
+    None
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn append_pipe_line_chunk(
+    buf: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+) -> std::io::Result<()> {
+    if buf.len().saturating_add(chunk.len()) > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "pipe NDJSON line exceeds maximum size",
+        ));
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn finish_pipe_line_eof(buf: &mut Vec<u8>, scan_from: &mut usize) -> Option<String> {
+    *scan_from = 0;
+    if buf.is_empty() {
+        return None;
+    }
+    let line_bytes = std::mem::take(buf);
+    let line = String::from_utf8(line_bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Some(line)
+}
+
 #[cfg(windows)]
 mod win_overlapped {
     use super::win_security;
@@ -465,9 +513,6 @@ mod win_overlapped {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
     };
-
-    const READ_CHUNK_SIZE: usize = 4096;
-    const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
     /// Manual-reset Win32 event wrapper safe to share across threads.
     pub struct WinEvent(HANDLE);
@@ -807,6 +852,7 @@ mod win_overlapped {
 
     pub struct OverlappedLineReader {
         buf: Vec<u8>,
+        scan_from: usize,
         chunk: Vec<u8>,
         read_event: WinEvent,
     }
@@ -814,8 +860,9 @@ mod win_overlapped {
     impl OverlappedLineReader {
         pub fn new() -> io::Result<Self> {
             Ok(Self {
-                buf: Vec::with_capacity(READ_CHUNK_SIZE),
-                chunk: vec![0u8; READ_CHUNK_SIZE],
+                buf: Vec::with_capacity(super::PIPE_READ_CHUNK_SIZE),
+                scan_from: 0,
+                chunk: vec![0u8; super::PIPE_READ_CHUNK_SIZE],
                 read_event: WinEvent::new_manual_reset()?,
             })
         }
@@ -826,31 +873,23 @@ mod win_overlapped {
             stop_events: &[HANDLE],
         ) -> io::Result<Option<String>> {
             loop {
-                if let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-                    let line_bytes: Vec<u8> = self.buf.drain(..=pos).collect();
-                    let line = String::from_utf8(line_bytes)
-                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                if let Some(line) = super::take_buffered_line(&mut self.buf, &mut self.scan_from) {
                     return Ok(Some(line));
                 }
 
                 match read_overlapped(handle, &mut self.chunk, &self.read_event, stop_events)? {
                     ReadOutcome::Bytes(n) => {
-                        if self.buf.len().saturating_add(n) > MAX_LINE_BYTES {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "pipe NDJSON line exceeds maximum size",
-                            ));
-                        }
-                        self.buf.extend_from_slice(&self.chunk[..n]);
+                        super::append_pipe_line_chunk(
+                            &mut self.buf,
+                            &self.chunk[..n],
+                            super::PIPE_MAX_LINE_BYTES,
+                        )?;
                     }
                     ReadOutcome::Eof => {
-                        if self.buf.is_empty() {
-                            return Ok(None);
-                        }
-                        let line_bytes = std::mem::take(&mut self.buf);
-                        let line = String::from_utf8(line_bytes)
-                            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-                        return Ok(Some(line));
+                        return Ok(super::finish_pipe_line_eof(
+                            &mut self.buf,
+                            &mut self.scan_from,
+                        ));
                     }
                     ReadOutcome::Cancelled => {
                         return Ok(None);
@@ -1367,6 +1406,109 @@ mod tests {
                 "expected invalid SID to be rejected for SDDL: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn pipe_line_framing_handles_chunks_multiline_crlf_eof_utf8_and_limits() {
+        // Multi-chunk single line
+        let mut buf = Vec::new();
+        let mut scan_from = 0usize;
+        assert_eq!(take_buffered_line(&mut buf, &mut scan_from), None);
+        assert_eq!(scan_from, 0);
+        append_pipe_line_chunk(&mut buf, b"{\"type\":", 1024).unwrap();
+        assert_eq!(take_buffered_line(&mut buf, &mut scan_from), None);
+        assert_eq!(scan_from, 8);
+        append_pipe_line_chunk(&mut buf, b"\"pong\"}\n", 1024).unwrap();
+        assert_eq!(
+            take_buffered_line(&mut buf, &mut scan_from),
+            Some("{\"type\":\"pong\"}\n".to_string())
+        );
+        assert_eq!(scan_from, 0);
+        assert!(buf.is_empty());
+
+        // Multi-line carryover in a single chunk resets scan_from to 0 after each drain
+        append_pipe_line_chunk(&mut buf, b"one\ntwo\r\nthree", 1024).unwrap();
+        assert_eq!(
+            take_buffered_line(&mut buf, &mut scan_from),
+            Some("one\n".to_string())
+        );
+        assert_eq!(scan_from, 0);
+        let second = take_buffered_line(&mut buf, &mut scan_from).expect("second line");
+        assert_eq!(second, "two\r\n");
+        assert_eq!(second.trim(), "two");
+        assert_eq!(scan_from, 0);
+        assert_eq!(take_buffered_line(&mut buf, &mut scan_from), None);
+        assert_eq!(scan_from, 5);
+
+        // EOF without newline returns leftover bytes and resets scan_from to 0
+        assert_eq!(
+            finish_pipe_line_eof(&mut buf, &mut scan_from),
+            Some("three".to_string())
+        );
+        assert_eq!(scan_from, 0);
+        assert!(buf.is_empty());
+        assert_eq!(finish_pipe_line_eof(&mut buf, &mut scan_from), None);
+        assert_eq!(scan_from, 0);
+
+        // Invalid UTF-8 is decoded lossily (both newline-terminated and EOF)
+        append_pipe_line_chunk(&mut buf, &[b'x', 0xff, b'\n', b'y', 0xfe], 1024).unwrap();
+        assert_eq!(
+            take_buffered_line(&mut buf, &mut scan_from),
+            Some("x\u{FFFD}\n".to_string())
+        );
+        assert_eq!(take_buffered_line(&mut buf, &mut scan_from), None);
+        assert_eq!(scan_from, 2);
+        assert_eq!(
+            finish_pipe_line_eof(&mut buf, &mut scan_from),
+            Some("y\u{FFFD}".to_string())
+        );
+        assert_eq!(scan_from, 0);
+
+        // Size limit: exact cap succeeds; cap + 1 returns InvalidData
+        append_pipe_line_chunk(&mut buf, b"1234", 8).unwrap();
+        assert_eq!(take_buffered_line(&mut buf, &mut scan_from), None);
+        assert_eq!(scan_from, 4);
+        let err = append_pipe_line_chunk(&mut buf, b"56789", 8).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(err.to_string(), "pipe NDJSON line exceeds maximum size");
+        // Buffer and scan_from remain intact after rejected append
+        assert_eq!(buf, b"1234");
+        assert_eq!(scan_from, 4);
+        append_pipe_line_chunk(&mut buf, b"567\n", 8).unwrap();
+        assert_eq!(
+            take_buffered_line(&mut buf, &mut scan_from),
+            Some("1234567\n".to_string())
+        );
+        assert_eq!(scan_from, 0);
+    }
+
+    #[test]
+    fn pipe_line_framing_advances_scan_cursor_linearly_on_multi_megabyte_payload() {
+        let payload_len = 4 * 1024 * 1024;
+        let mut payload = vec![b'a'; payload_len];
+        payload.push(b'\n');
+
+        let mut buf = Vec::with_capacity(PIPE_READ_CHUNK_SIZE);
+        let mut scan_from = 0usize;
+        let mut result = None;
+
+        for chunk in payload.chunks(PIPE_READ_CHUNK_SIZE) {
+            append_pipe_line_chunk(&mut buf, chunk, PIPE_MAX_LINE_BYTES)
+                .expect("chunk within 16 MiB limit");
+            if let Some(line) = take_buffered_line(&mut buf, &mut scan_from) {
+                result = Some(line);
+                break;
+            }
+            // Cursor must advance to the end of the buffer so prior bytes are never rescanned.
+            assert_eq!(scan_from, buf.len());
+        }
+
+        let line = result.expect("expected completed multi-megabyte line");
+        assert_eq!(scan_from, 0);
+        assert!(buf.is_empty());
+        assert_eq!(line.len(), payload_len + 1);
+        assert_eq!(line.as_bytes()[payload_len], b'\n');
+        assert!(line.as_bytes()[..payload_len].iter().all(|&b| b == b'a'));
     }
 
     #[cfg(windows)]
