@@ -4,7 +4,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use relay_core::ingest::{build_raw_export_from_loaded, LoadedRelayItem, RawExportPayload};
 use relay_core::protocol::sha256_hex;
-use relay_core::storage::{ItemKind, RelayDb};
+use relay_core::storage::{ItemKind, RelayDb, RelayItemSummary, StorageStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -14,6 +14,12 @@ use std::sync::{Arc, Mutex};
 
 /// 512 KiB 原始二进制分片 -> Base64 编码后约 699 KB，加上 JSON 帧头严格低于 Chrome 1 MiB 单消息硬上限
 pub const NATIVE_CHUNK_RAW_BYTES: usize = 512 * 1024;
+/// 浏览器 Native Messaging 宿主到扩展单帧硬上限（1 MiB），所有出站帧必须严格小于该值
+pub const MAX_OUTBOUND_FRAME_BYTES: usize = 1024 * 1024;
+/// listItems / searchItems 单页序列化字节预算（768 KiB，预留充足余量确保严格低于 1 MiB）
+const LIST_PAGE_BUDGET_BYTES: usize = 768 * 1024;
+/// getItemDetail 单帧上限（900 KiB，超出时先移除 thumbBase64，仍超出则返回结构化错误）
+const GET_ITEM_DETAIL_BUDGET_BYTES: usize = 900 * 1024;
 /// 防御异常超大入站帧（Chrome 入站消息上限远高于 1 MiB，此处限制 16 MiB 防内存滥用）
 const MAX_INBOUND_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -27,6 +33,10 @@ struct HostRequest {
     query: Option<String>,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
     #[serde(default)]
     item_id: Option<String>,
     #[serde(default)]
@@ -128,6 +138,16 @@ pub fn write_native_message<W: Write, T: Serialize + ?Sized>(
 }
 
 fn write_native_payload<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() >= MAX_OUTBOUND_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Native Messaging 响应帧过大: {} bytes (上限 {} bytes)",
+                bytes.len(),
+                MAX_OUTBOUND_FRAME_BYTES
+            ),
+        ));
+    }
     let len = u32::try_from(bytes.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -159,6 +179,26 @@ fn send_locked<W: Write, T: Serialize + ?Sized>(writer: &Mutex<W>, msg: &T) -> i
     let bytes = serde_json::to_vec(msg)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("JSON 序列化失败: {e}")))?;
     send_payload_locked(writer, &bytes)
+}
+
+fn send_response_with_fallback<W: Write>(
+    writer: &Mutex<W>,
+    req_id: Option<&str>,
+    resp: &Value,
+) -> io::Result<()> {
+    match send_locked(writer, resp) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let fallback = json!({
+                "id": req_id,
+                "type": "response",
+                "ok": false,
+                "error": err.to_string(),
+            });
+            send_locked(writer, &fallback)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn resolve_push_db_path(pipe_db_path: &str, cfg: &ReaderConfig) -> Result<PathBuf, String> {
@@ -385,8 +425,9 @@ pub fn run_native_host() -> i32 {
             }
         };
 
+        let req_id = req.id.clone();
         let resp = handle_request(req, &stdout, &pipe_client);
-        if send_locked(&stdout, &resp).is_err() {
+        if send_response_with_fallback(&stdout, req_id.as_deref(), &resp).is_err() {
             break;
         }
     }
@@ -450,14 +491,15 @@ where
                 items.retain(|it| matches_kind(it.kind, it.pinned, kind_filter));
                 Ok((items, stats))
             }) {
-                Ok((items, stats)) => json!({
-                    "id": req_id,
-                    "type": "response",
-                    "ok": true,
-                    "dbPath": db_path.to_string_lossy(),
-                    "items": items,
-                    "stats": stats,
-                }),
+                Ok((items, stats)) => build_paginated_items_response(
+                    req_id,
+                    &db_path,
+                    items,
+                    &stats,
+                    req.offset,
+                    req.limit,
+                    LIST_PAGE_BUDGET_BYTES,
+                ),
                 Err(err) => wrap_err(err),
             }
         }
@@ -478,14 +520,15 @@ where
                 });
                 Ok((items, stats))
             }) {
-                Ok((items, stats)) => json!({
-                    "id": req_id,
-                    "type": "response",
-                    "ok": true,
-                    "dbPath": db_path.to_string_lossy(),
-                    "items": items,
-                    "stats": stats,
-                }),
+                Ok((items, stats)) => build_paginated_items_response(
+                    req_id,
+                    &db_path,
+                    items,
+                    &stats,
+                    req.offset,
+                    req.limit,
+                    LIST_PAGE_BUDGET_BYTES,
+                ),
                 Err(err) => wrap_err(err),
             }
         }
@@ -500,7 +543,7 @@ where
             match RelayDb::with_read_only_retry(&db_path, |db| db.get_item_meta(item_id)) {
                 Ok(Some(meta)) => {
                     let thumb_base64 = meta.thumb_png.as_ref().map(|b| BASE64.encode(b));
-                    json!({
+                    let mut resp = json!({
                         "id": req_id,
                         "type": "response",
                         "ok": true,
@@ -521,7 +564,31 @@ where
                             "manifest": meta.manifest,
                             "uncheckedPaths": meta.unchecked_paths,
                         }
-                    })
+                    });
+                    match serde_json::to_vec(&resp) {
+                        Ok(bytes) if bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES => resp,
+                        Ok(_) => {
+                            if let Some(item_obj) =
+                                resp.get_mut("item").and_then(Value::as_object_mut)
+                            {
+                                item_obj.insert("thumbBase64".to_string(), Value::Null);
+                            }
+                            match serde_json::to_vec(&resp) {
+                                Ok(trimmed_bytes)
+                                    if trimmed_bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES =>
+                                {
+                                    resp
+                                }
+                                Ok(trimmed_bytes) => wrap_err(format!(
+                                    "记录详情响应超过单帧大小上限: {} bytes (上限 {} bytes)",
+                                    trimmed_bytes.len(),
+                                    GET_ITEM_DETAIL_BUDGET_BYTES
+                                )),
+                                Err(err) => wrap_err(format!("序列化记录详情失败: {err}")),
+                            }
+                        }
+                        Err(err) => wrap_err(format!("序列化记录详情失败: {err}")),
+                    }
                 }
                 Ok(None) => wrap_err("记录不存在或已被清理".to_string()),
                 Err(err) => wrap_err(err),
@@ -596,6 +663,114 @@ where
         }
         other => wrap_err(format!("未知 Native Messaging 方法: {other}")),
     }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+fn fit_oversized_summary(mut item: RelayItemSummary, max_item_bytes: usize) -> RelayItemSummary {
+    let fits = |it: &RelayItemSummary| {
+        serde_json::to_vec(it)
+            .map(|b| b.len() <= max_item_bytes)
+            .unwrap_or(false)
+    };
+    if fits(&item) {
+        return item;
+    }
+    item.preview_text = truncate_utf8_bytes(&item.preview_text, 4096);
+    if fits(&item) {
+        return item;
+    }
+    item.title = truncate_utf8_bytes(&item.title, 512);
+    if fits(&item) {
+        return item;
+    }
+    item.preview_text.clear();
+    item.mime = truncate_utf8_bytes(&item.mime, 256);
+    item
+}
+
+fn build_paginated_items_response(
+    req_id: Option<String>,
+    db_path: &Path,
+    items: Vec<RelayItemSummary>,
+    stats: &StorageStats,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    byte_budget: usize,
+) -> Value {
+    let total_matched = items.len();
+    let start = offset.unwrap_or(0).min(total_matched);
+    let max_count = limit.map(|n| n.max(1)).unwrap_or(usize::MAX);
+    let db_path_str = db_path.to_string_lossy();
+
+    let envelope_skeleton = json!({
+        "id": req_id,
+        "type": "response",
+        "ok": true,
+        "dbPath": db_path_str,
+        "items": [],
+        "stats": stats,
+        "totalMatched": total_matched,
+        "hasMore": true,
+        "nextOffset": total_matched,
+    });
+    let base_bytes = serde_json::to_vec(&envelope_skeleton)
+        .map(|b| b.len())
+        .unwrap_or(1024)
+        + 16;
+    let effective_budget = byte_budget
+        .min(MAX_OUTBOUND_FRAME_BYTES - 1)
+        .saturating_sub(base_bytes);
+
+    let mut page_items: Vec<RelayItemSummary> = Vec::new();
+    let mut used_bytes: usize = 0;
+
+    for item in items.into_iter().skip(start) {
+        if page_items.len() >= max_count {
+            break;
+        }
+        let item_len = serde_json::to_vec(&item)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        let added = if page_items.is_empty() {
+            item_len
+        } else {
+            item_len.saturating_add(1)
+        };
+        if used_bytes.saturating_add(added) > effective_budget {
+            if page_items.is_empty() {
+                let fitted = fit_oversized_summary(item, effective_budget);
+                page_items.push(fitted);
+            }
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(added);
+        page_items.push(item);
+    }
+
+    let next_offset = start + page_items.len();
+    let has_more = next_offset < total_matched;
+
+    json!({
+        "id": req_id,
+        "type": "response",
+        "ok": true,
+        "dbPath": db_path_str,
+        "items": page_items,
+        "stats": stats,
+        "totalMatched": total_matched,
+        "hasMore": has_more,
+        "nextOffset": next_offset,
+    })
 }
 
 fn matches_kind(kind: ItemKind, pinned: bool, filter: &str) -> bool {
@@ -1236,5 +1411,334 @@ mod tests {
             peak_mib,
             stats.bytes_written
         );
+    }
+
+    #[test]
+    fn write_native_payload_enforces_1mib_guard_and_fallback_keeps_port_open() {
+        // Exact 1 MiB payload must be rejected so every frame stays strictly below 1,048,576 bytes
+        let oversized = vec![b'a'; MAX_OUTBOUND_FRAME_BYTES];
+        let mut buf = Vec::new();
+        let err = write_native_payload(&mut buf, &oversized)
+            .expect_err("1 MiB payload must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(buf.is_empty(), "oversized payload must not partially write");
+
+        // Just under 1 MiB must succeed
+        let ok_payload = vec![b'b'; MAX_OUTBOUND_FRAME_BYTES - 1];
+        write_native_payload(&mut buf, &ok_payload).expect("payload < 1 MiB must succeed");
+        assert_eq!(buf.len(), 4 + MAX_OUTBOUND_FRAME_BYTES - 1);
+
+        // send_response_with_fallback converts oversized response into compact error frame
+        // and leaves the stream intact for subsequent responses
+        let sink = Mutex::new(Vec::<u8>::new());
+        let huge_resp = json!({
+            "id": "req-huge",
+            "type": "response",
+            "ok": true,
+            "blob": "x".repeat(MAX_OUTBOUND_FRAME_BYTES + 128),
+        });
+        send_response_with_fallback(&sink, Some("req-huge"), &huge_resp)
+            .expect("oversized response must degrade to compact error frame");
+
+        let next_resp = json!({
+            "id": "req-after",
+            "type": "response",
+            "ok": true,
+            "pong": true,
+        });
+        send_response_with_fallback(&sink, Some("req-after"), &next_resp)
+            .expect("subsequent response must succeed on same stream");
+
+        let frames = decode_all_frames(&sink.into_inner().unwrap());
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].0 < MAX_OUTBOUND_FRAME_BYTES);
+        assert_eq!(frames[0].1["id"], "req-huge");
+        assert_eq!(frames[0].1["type"], "response");
+        assert_eq!(frames[0].1["ok"], false);
+        assert!(frames[0].1["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("过大"));
+        assert_eq!(frames[1].1["id"], "req-after");
+        assert_eq!(frames[1].1["ok"], true);
+    }
+
+    #[test]
+    fn list_and_search_items_paginate_2600_items_strictly_under_1mib_per_frame() {
+        use relay_core::storage::NewItemInput;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("large-library.db");
+        let total_items = 2_600usize;
+        {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let preview_pad = "这是一个用于验证分页字节预算的中文预览文本内容".repeat(4);
+            for i in 0..total_items {
+                let title = format!("item-{i:04}-中文标题测试样例名称");
+                let preview = format!("row-{i:04} {preview_pad}");
+                db.insert_item(NewItemInput {
+                    kind: ItemKind::Text,
+                    title,
+                    mime: "text/plain".to_string(),
+                    raw_bytes: format!("payload-{i:04}").into_bytes(),
+                    file_count: 1,
+                    media_count: 0,
+                    estimated_tokens: 42,
+                    preview_text: preview,
+                    thumb_png: None,
+                    manifest: Vec::new(),
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert item");
+            }
+            db.prepare_clean_close();
+        }
+
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        // 1. Paginate listItems without explicit limit (pure 768 KiB byte budget)
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        let mut collected_ids = HashSet::new();
+        loop {
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": format!("list-p-{pages}"),
+                "method": "listItems",
+                "kind": "all",
+                "offset": offset,
+            }))
+            .expect("parse listItems");
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["totalMatched"].as_u64(), Some(total_items as u64));
+
+            let wire = serde_json::to_vec(&resp).expect("serialize page");
+            assert!(
+                wire.len() < MAX_OUTBOUND_FRAME_BYTES,
+                "listItems page {pages} exceeded 1 MiB: {} bytes",
+                wire.len()
+            );
+            assert!(
+                wire.len() <= LIST_PAGE_BUDGET_BYTES,
+                "listItems page {pages} exceeded 768 KiB budget: {} bytes",
+                wire.len()
+            );
+
+            let items = resp["items"].as_array().expect("items array");
+            assert!(!items.is_empty(), "non-terminal page must contain items");
+            for item in items {
+                collected_ids.insert(item["id"].as_str().unwrap().to_string());
+            }
+            pages += 1;
+
+            let has_more = resp["hasMore"].as_bool().expect("hasMore bool");
+            let next_offset = resp["nextOffset"].as_u64().expect("nextOffset u64") as usize;
+            assert_eq!(next_offset, offset + items.len());
+            if !has_more {
+                assert_eq!(next_offset, total_items);
+                break;
+            }
+            offset = next_offset;
+        }
+        assert!(
+            pages >= 2,
+            "2,600 CJK items must span multiple pages, got {pages}"
+        );
+        assert_eq!(collected_ids.len(), total_items);
+
+        // 2. Paginate searchItems with explicit limit and verify frames stay under 1 MiB
+        let mut search_offset = 0usize;
+        let mut search_pages = 0usize;
+        let mut search_ids = HashSet::new();
+        loop {
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": format!("search-p-{search_pages}"),
+                "method": "searchItems",
+                "query": "中文标题",
+                "kind": "all",
+                "offset": search_offset,
+                "limit": 500,
+            }))
+            .expect("parse searchItems");
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["totalMatched"].as_u64(), Some(total_items as u64));
+
+            let wire = serde_json::to_vec(&resp).expect("serialize search page");
+            assert!(
+                wire.len() < MAX_OUTBOUND_FRAME_BYTES,
+                "searchItems page {search_pages} exceeded 1 MiB: {} bytes",
+                wire.len()
+            );
+
+            let items = resp["items"].as_array().expect("items array");
+            assert!(items.len() <= 500);
+            for item in items {
+                search_ids.insert(item["id"].as_str().unwrap().to_string());
+            }
+            search_pages += 1;
+            let has_more = resp["hasMore"].as_bool().expect("hasMore bool");
+            let next_offset = resp["nextOffset"].as_u64().expect("nextOffset u64") as usize;
+            if !has_more {
+                break;
+            }
+            search_offset = next_offset;
+        }
+        assert!(search_pages >= 6, "2,600 items with limit 500 must span >= 6 pages");
+        assert_eq!(search_ids.len(), total_items);
+
+        // 3. Offset beyond totalMatched returns empty items with hasMore: false
+        let req: HostRequest = serde_json::from_value(json!({
+            "id": "list-oob",
+            "method": "listItems",
+            "offset": total_items + 100,
+            "limit": 500,
+        }))
+        .expect("parse oob listItems");
+        let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["items"].as_array().unwrap().len(), 0);
+        assert_eq!(resp["totalMatched"].as_u64(), Some(total_items as u64));
+        assert_eq!(resp["hasMore"], false);
+        assert_eq!(resp["nextOffset"].as_u64(), Some(total_items as u64));
+    }
+
+    #[test]
+    fn single_oversized_summary_row_still_fits_under_1mib_guard() {
+        let stats = StorageStats::default();
+        let huge_item = RelayItemSummary {
+            id: "huge-summary-1".to_string(),
+            kind: ItemKind::Text,
+            title: "长标题".repeat(100_000),
+            mime: "text/plain".to_string(),
+            raw_size: 2_000_000,
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 1000,
+            pinned: false,
+            created_at: 1,
+            updated_at: 2,
+            preview_text: "超长预览内容".repeat(200_000),
+            blob_sha256: "a".repeat(64),
+        };
+        let resp = build_paginated_items_response(
+            Some("req-single-huge".to_string()),
+            Path::new("/tmp/relay.db"),
+            vec![huge_item],
+            &stats,
+            Some(0),
+            Some(500),
+            LIST_PAGE_BUDGET_BYTES,
+        );
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["items"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["items"][0]["id"], "huge-summary-1");
+        assert_eq!(resp["hasMore"], false);
+        assert_eq!(resp["nextOffset"], 1);
+
+        let wire = serde_json::to_vec(&resp).expect("serialize response");
+        assert!(
+            wire.len() < MAX_OUTBOUND_FRAME_BYTES,
+            "single oversized summary must still fit under 1 MiB, got {} bytes",
+            wire.len()
+        );
+        let mut out = Vec::new();
+        write_native_payload(&mut out, &wire).expect("write_native_payload must accept trimmed row");
+    }
+
+    #[test]
+    fn get_item_detail_drops_thumb_first_and_errors_if_manifest_alone_exceeds_limit() {
+        use relay_core::protocol::ArchiveEntryMeta;
+        use relay_core::storage::NewItemInput;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("detail-guard.db");
+        let (big_thumb_id, big_manifest_id) = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+
+            // Case 1: 750 KiB raw PNG -> ~1,000 KiB Base64 -> exceeds 900 KiB with thumb, fits without thumb
+            let thumb_item = db
+                .insert_item(NewItemInput {
+                    kind: ItemKind::Image,
+                    title: "huge-thumb.png".to_string(),
+                    mime: "image/png".to_string(),
+                    raw_bytes: b"png-bytes".to_vec(),
+                    file_count: 1,
+                    media_count: 1,
+                    estimated_tokens: 0,
+                    preview_text: "image".to_string(),
+                    thumb_png: Some(vec![0x55u8; 750 * 1024]),
+                    manifest: Vec::new(),
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert big thumb item");
+
+            // Case 2: Huge manifest (> 950 KiB serialized) with no thumbnail -> must return structured error
+            let huge_manifest: Vec<ArchiveEntryMeta> = (0..6_000)
+                .map(|i| ArchiveEntryMeta {
+                    path: format!("packages/service-{i:04}/src/components/very-long-module-name-{i:04}.ts"),
+                    size: 1024,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/typescript".to_string(),
+                    language: "typescript".to_string(),
+                    estimated_tokens: 256,
+                })
+                .collect();
+            let manifest_item = db
+                .insert_item(NewItemInput {
+                    kind: ItemKind::Archive,
+                    title: "huge-manifest.zip".to_string(),
+                    mime: "application/zip".to_string(),
+                    raw_bytes: b"zip-bytes".to_vec(),
+                    file_count: huge_manifest.len(),
+                    media_count: 0,
+                    estimated_tokens: 1_000_000,
+                    preview_text: "archive".to_string(),
+                    thumb_png: None,
+                    manifest: huge_manifest,
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert huge manifest item");
+
+            db.prepare_clean_close();
+            (thumb_item.id, manifest_item.id)
+        };
+
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        // Case 1: omits thumbBase64 and succeeds strictly under 900 KiB / 1 MiB
+        let req1: HostRequest = serde_json::from_value(json!({
+            "id": "detail-thumb",
+            "method": "getItemDetail",
+            "itemId": big_thumb_id,
+        }))
+        .expect("parse detail-thumb");
+        let resp1 = handle_request_with_config(req1, &cfg, &sink, |_| {});
+        assert_eq!(resp1["ok"], true);
+        assert_eq!(resp1["item"]["id"], big_thumb_id);
+        assert!(resp1["item"]["thumbBase64"].is_null());
+        let wire1 = serde_json::to_vec(&resp1).expect("serialize resp1");
+        assert!(wire1.len() <= GET_ITEM_DETAIL_BUDGET_BYTES);
+        assert!(wire1.len() < MAX_OUTBOUND_FRAME_BYTES);
+
+        // Case 2: manifest alone exceeds 900 KiB -> returns structured error frame
+        let req2: HostRequest = serde_json::from_value(json!({
+            "id": "detail-manifest",
+            "method": "getItemDetail",
+            "itemId": big_manifest_id,
+        }))
+        .expect("parse detail-manifest");
+        let resp2 = handle_request_with_config(req2, &cfg, &sink, |_| {});
+        assert_eq!(resp2["ok"], false);
+        assert_eq!(resp2["id"], "detail-manifest");
+        assert!(resp2["error"].as_str().unwrap_or("").contains("上限"));
+        let wire2 = serde_json::to_vec(&resp2).expect("serialize resp2");
+        assert!(wire2.len() < MAX_OUTBOUND_FRAME_BYTES);
     }
 }
