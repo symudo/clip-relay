@@ -659,11 +659,14 @@ export async function restoreZipBytesToAttachments(
 
   if (mode === 'zip' && fitsZipLimit) {
     const manifest = readZipManifest(zipBytes)
-    const filteredManifest = excludeSensitive ? manifest.filter((e) => !e.isSensitive) : manifest
-    if (filteredManifest.length === 0) {
-      throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入工作台手动勾选）')
-    }
-    if (filteredManifest.length === manifest.length) {
+    if (excludeSensitive) {
+      const nonPathSensitive = manifest.filter((e) => !e.isSensitive)
+      if (nonPathSensitive.length === 0) {
+        throw new Error('归档中没有可注入的非敏感文件（请在侧边栏读入工作台手动勾选）')
+      }
+      // When sensitive protection is enabled, bypass the uninflated fast path so
+      // non-binary entries undergo content secret scanning in readZipArchive.
+    } else {
       const { fileName: baseZipName } = inferArchiveFileName(
         manifest.map((e) => e.relativePath),
         '.zip',

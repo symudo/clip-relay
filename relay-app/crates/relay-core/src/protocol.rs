@@ -1,3 +1,4 @@
+use crate::secret_scanner::scan_bytes_for_secrets;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,10 @@ pub struct ArchiveEntryMeta {
     pub language: String,
     #[serde(default)]
     pub estimated_tokens: usize,
+    #[serde(default)]
+    pub secret_match_count: usize,
+    #[serde(default)]
+    pub secret_rules: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -535,20 +540,26 @@ pub fn build_zip_from_entries(entries: &[ZipBuildEntry]) -> Result<(Vec<u8>, Vec
                     m
                 }
             };
-            let estimated_tokens = if is_binary || is_media {
-                0
+            let (estimated_tokens, secret_scan) = if is_binary || is_media {
+                (0, Default::default())
             } else {
-                estimate_tokens_from_bytes(&entry.bytes)
+                (
+                    estimate_tokens_from_bytes(&entry.bytes),
+                    scan_bytes_for_secrets(&entry.bytes),
+                )
             };
+            let is_sensitive = is_sensitive_path(&clean) || secret_scan.match_count > 0;
             metas.push(ArchiveEntryMeta {
                 path: clean.clone(),
                 size: entry.bytes.len(),
                 is_binary,
                 is_media,
-                is_sensitive: is_sensitive_path(&clean),
+                is_sensitive,
                 mime: mime.to_string(),
                 language: infer_language(&clean),
                 estimated_tokens,
+                secret_match_count: secret_scan.match_count,
+                secret_rules: secret_scan.rules,
             });
         }
         writer
@@ -591,8 +602,8 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
                 m
             }
         };
-        let estimated_tokens = if is_binary || is_media {
-            0
+        let (estimated_tokens, secret_scan) = if is_binary || is_media {
+            (0, Default::default())
         } else {
             let cap = size.min(DEFAULT_MAX_EXTRACT_BYTES).min(1024 * 1024);
             let mut full = Vec::with_capacity(cap.max(n));
@@ -601,17 +612,23 @@ pub fn inspect_zip_bytes(zip_bytes: &[u8]) -> Result<Vec<ArchiveEntryMeta>, Stri
             if remaining > 0 {
                 let _ = file.take(remaining).read_to_end(&mut full);
             }
-            estimate_tokens_from_bytes(&full)
+            (
+                estimate_tokens_from_bytes(&full),
+                scan_bytes_for_secrets(&full),
+            )
         };
+        let is_sensitive = is_sensitive_path(&clean) || secret_scan.match_count > 0;
         metas.push(ArchiveEntryMeta {
             path: clean.clone(),
             size,
             is_binary,
             is_media,
-            is_sensitive: is_sensitive_path(&clean),
+            is_sensitive,
             mime: mime.to_string(),
             language: infer_language(&clean),
             estimated_tokens,
+            secret_match_count: secret_scan.match_count,
+            secret_rules: secret_scan.rules,
         });
     }
     Ok(metas)

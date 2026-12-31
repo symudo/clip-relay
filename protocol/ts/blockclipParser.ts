@@ -1,3 +1,5 @@
+import { scanTextForSecrets } from './secretScanner'
+
 export interface ParsedBlockFile {
   relativePath: string
   lineRange?: string
@@ -13,6 +15,8 @@ export interface MergedBlockFile {
   isBinary: boolean
   isSensitive: boolean
   snippetCount: number
+  secretMatchCount?: number
+  secretRules?: string[]
 }
 
 export interface BlockClipProbeResult {
@@ -457,13 +461,18 @@ export function mergeParsedFiles(files: ParsedBlockFile[]): MergedBlockFile[] {
         .join('\n\n')
     }
 
+    const secretScan = entry.isBinary ? { matchCount: 0, rules: [] as string[] } : scanTextForSecrets(content)
+    const isSensitive = isSensitivePath(relativePath) || secretScan.matchCount > 0
+
     merged.push({
       relativePath,
       language: entry.language,
       content,
       isBinary: entry.isBinary,
-      isSensitive: isSensitivePath(relativePath),
-      snippetCount: entry.snippets.length
+      isSensitive,
+      snippetCount: entry.snippets.length,
+      secretMatchCount: secretScan.matchCount,
+      secretRules: secretScan.rules
     })
   }
   return merged

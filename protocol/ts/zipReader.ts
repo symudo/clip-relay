@@ -1,4 +1,5 @@
 import { isSensitivePath, normalizePath } from './blockclipParser'
+import { scanTextForSecrets } from './secretScanner'
 import { computeCrc32 } from './zipBuilder'
 
 export interface ExtractedZipFile {
@@ -10,6 +11,8 @@ export interface ExtractedZipFile {
   mimeType: string
   language: string
   textContent?: string
+  secretMatchCount?: number
+  secretRules?: string[]
 }
 
 export interface ZipManifestEntry {
@@ -480,15 +483,22 @@ export async function readZipArchive(zipBytes: Uint8Array, options: ZipReadOptio
     const isMedia = isMediaPath(relativePath) || isBinary
     const mimeType = inferMimeFromPath(relativePath)
     const language = inferLanguageFromPath(relativePath)
+    const secretScan =
+      !isBinary && decodedText !== undefined
+        ? scanTextForSecrets(decodedText)
+        : { matchCount: 0, rules: [] as string[] }
+    const isSensitive = isSensitivePath(relativePath) || secretScan.matchCount > 0
 
     out.push({
       relativePath,
       bytes: rawBytes,
       isBinary,
       isMedia,
-      isSensitive: isSensitivePath(relativePath),
+      isSensitive,
       mimeType: isBinary ? mimeType : mimeType === 'application/octet-stream' ? 'text/plain' : mimeType,
       language,
+      secretMatchCount: secretScan.matchCount,
+      secretRules: secretScan.rules,
       ...(!isBinary && decodedText !== undefined ? { textContent: decodedText } : {})
     })
   }

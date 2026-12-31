@@ -44,8 +44,8 @@ use worker::{
     persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
     spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
     spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
-    spawn_save_item, spawn_save_settings, spawn_search_items, AppEvent, ItemDetail, PreviewLoaded,
-    SharedCore, SnapshotPayload,
+    spawn_redact_item, spawn_save_item, spawn_save_settings, spawn_search_items, AppEvent,
+    ItemDetail, PreviewLoaded, SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -583,6 +583,38 @@ impl ClipRelayApp {
                         self.multipart = None;
                     }
                 }
+                AppEvent::ItemRedacted {
+                    item_id,
+                    detail,
+                    redacted_count,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.tree_version = self.tree_version.wrapping_add(1);
+                    if self.selected_id.as_deref() == Some(item_id.as_str()) {
+                        let preview_path = self
+                            .active_preview
+                            .as_ref()
+                            .filter(|p| p.item_id == item_id)
+                            .map(|p| p.entry_path.clone());
+                        if let Some(path) = preview_path {
+                            self.request_preview(item_id.clone(), path);
+                        } else {
+                            self.request_default_preview_for_selected();
+                        }
+                    }
+                    let msg = if redacted_count > 0 {
+                        format!("已一键脱敏 {redacted_count} 处密钥（仅作用于发送副本，原文件不受影响）")
+                    } else {
+                        "当前条目未检测到可脱敏的密钥".to_string()
+                    };
+                    self.status_text = msg.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
                 AppEvent::Preview(preview) => {
                     if preview.seq == self.preview_seq
                         && self.selected_id.as_deref() == Some(preview.item_id.as_str())
@@ -801,9 +833,10 @@ impl ClipRelayApp {
                 self.request_preview(item.id, item.title);
             }
             ItemKind::Text => {
-                self.detail_seq = self.detail_seq.wrapping_add(1);
-                self.detail_loading_id = None;
-                self.request_preview(item.id, "text".to_string());
+                self.request_preview(item.id.clone(), "text".to_string());
+                if !self.detail_cache.contains_key(&item.id) {
+                    self.request_item_detail(item.id);
+                }
             }
             ItemKind::Archive | ItemKind::Code => {
                 if let Some(detail) = self.detail_cache.get(&item.id) {
@@ -926,6 +959,7 @@ impl ClipRelayApp {
     }
 
     fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
+        self.core.update_redacted_unchecked(item_id, &next);
         if let Some(detail) = self.detail_cache.get_mut(item_id) {
             let prev = detail.unchecked_paths.clone();
             detail.unchecked_paths = next.clone();
@@ -2060,6 +2094,64 @@ impl ClipRelayApp {
                         self.tree_pane_height = pane_h;
                     }
                     ItemKind::Image | ItemKind::Text => {
+                        if item.kind == ItemKind::Text {
+                            let text_secret_info = self.detail_cache.get(&item.id).and_then(|d| {
+                                let count: usize = d.manifest.iter().map(|m| m.secret_match_count).sum();
+                                if count > 0 {
+                                    let mut rules: Vec<String> = Vec::new();
+                                    for m in &d.manifest {
+                                        for r in &m.secret_rules {
+                                            if !rules.contains(r) {
+                                                rules.push(r.clone());
+                                            }
+                                        }
+                                    }
+                                    Some((count, rules))
+                                } else {
+                                    None
+                                }
+                            });
+                            if let Some((secret_count, rules)) = text_secret_info {
+                                let t = ui.theme();
+                                let sem = SemanticPalette::for_theme(&t);
+                                let rules_label = rules.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                                let mut trigger_redact = false;
+                                ui.row()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(8)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(sem.red_bg)
+                                    .border(1, sem.red_border)
+                                    .rounded_lg()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Shield)
+                                            .size(14)
+                                            .text_color(sem.red_fg);
+                                        ui.text(format!(
+                                            "检测到 {secret_count} 处敏感密钥（{rules_label}），发送前建议一键脱敏"
+                                        ))
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(sem.red_fg)
+                                        .truncate()
+                                        .w_fill();
+                                        if ui.button("一键脱敏").outline().small().clicked() {
+                                            trigger_redact = true;
+                                        }
+                                    });
+                                if trigger_redact {
+                                    self.busy_count += 1;
+                                    spawn_redact_item(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                }
+                            }
+                        }
                         self.render_preview_card(ui, any_input_focused);
                     }
                     ItemKind::File => {
@@ -2126,9 +2218,15 @@ impl ClipRelayApp {
             .filter(|m| !unchecked_set.contains(m.path.as_str()))
             .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens));
         let sensitive_count = detail.manifest.iter().filter(|m| m.is_sensitive).count();
+        let secret_match_total: usize = detail
+            .manifest
+            .iter()
+            .map(|m| m.secret_match_count)
+            .sum();
         let has_collapsed = !self.collapsed_dirs.is_empty();
 
         let mut next_unchecked: Option<Vec<String>> = None;
+        let mut trigger_redact = false;
         let mut toggle_collapse_dir: Option<String> = None;
         let mut preview_file_path: Option<String> = None;
 
@@ -2195,6 +2293,30 @@ impl ClipRelayApp {
                                     self.collapsed_dirs = collect_all_dir_paths(&detail.manifest);
                                 }
                                 self.tree_version = self.tree_version.wrapping_add(1);
+                            }
+                            if secret_match_total > 0 {
+                                let (_, redact_resp) = ui
+                                    .row()
+                                    .h(26)
+                                    .px(9)
+                                    .gap(5)
+                                    .items_center()
+                                    .bg(sem.red_bg)
+                                    .border(1, sem.red_border)
+                                    .rounded_sm()
+                                    .hover(|s| s.bg(sem.red_hover))
+                                    .children_with_response(|ui| {
+                                        ui.icon(IconName::Shield)
+                                            .size(12)
+                                            .text_color(sem.red_fg);
+                                        ui.text(format!("一键脱敏 ({secret_match_total})"))
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(sem.red_fg);
+                                    });
+                                if redact_resp.clicked() {
+                                    trigger_redact = true;
+                                }
                             }
                             if sensitive_count > 0 {
                                 let (_, sens_resp) = ui
@@ -2348,6 +2470,8 @@ impl ClipRelayApp {
                                     is_binary,
                                     is_media,
                                     is_sensitive,
+                                    secret_match_count,
+                                    secret_rules,
                                 } => {
                                     let is_active = active_preview_path == full_path;
                                     let row_bg = if is_active {
@@ -2398,6 +2522,15 @@ impl ClipRelayApp {
 
                                             ui.text(&row.name).truncate().w_fill();
                                             if *is_sensitive {
+                                                let badge_label = if *secret_match_count > 0 {
+                                                    let rule = secret_rules
+                                                        .first()
+                                                        .map(String::as_str)
+                                                        .unwrap_or("SECRET");
+                                                    format!("密钥 {secret_match_count} · {rule}")
+                                                } else {
+                                                    "敏感".to_string()
+                                                };
                                                 ui.row()
                                                     .px(6)
                                                     .py(1)
@@ -2405,7 +2538,7 @@ impl ClipRelayApp {
                                                     .border(1, sem.red_border)
                                                     .rounded_sm()
                                                     .children(|ui| {
-                                                        ui.text("敏感")
+                                                        ui.text(badge_label)
                                                             .text_sm()
                                                             .font_medium()
                                                             .text_color(sem.red_fg);
@@ -2431,6 +2564,15 @@ impl ClipRelayApp {
                 }
             });
 
+        if trigger_redact {
+            self.busy_count += 1;
+            spawn_redact_item(
+                Arc::clone(&self.core),
+                item.id.clone(),
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
         if let Some(next) = next_unchecked {
             self.update_unchecked(&item.id, next);
         }

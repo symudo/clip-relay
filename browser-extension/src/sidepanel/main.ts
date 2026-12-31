@@ -13,6 +13,7 @@ import {
 } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
 import { buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
+import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { estimateEntryTokens, estimateTokens, formatTokens } from '../../../protocol/ts/tokenEstimator'
 import {
   type ExtractedZipFile,
@@ -71,6 +72,8 @@ interface WorkbenchItem {
   textContent?: string
   snippetCount: number
   estimatedTokens: number
+  secretMatchCount?: number
+  secretRules?: string[]
 }
 
 const DEMO_ITEMS: WorkbenchItem[] = [
@@ -184,13 +187,28 @@ function updatePlainTextControls(): void {
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
   const text = pasteInput.value
   const controls = $('plain-text-controls')
+  const secretBanner = document.getElementById('plain-text-secret-banner')
   if (!text.trim() || probeArchiveEnvelope(text).match || estimateBlockClipForChat(text, 1).match) {
     controls.classList.add('hidden')
+    secretBanner?.classList.add('hidden')
     return
   }
   const bytes = utf8ByteLength(text)
   const lines = text.split('\n').length
   $('text-stats').textContent = `${text.length.toLocaleString()} 字符 · ${lines} 行 · ${formatBytes(bytes)}`
+  if (secretBanner) {
+    const scan = scanTextForSecrets(text)
+    if (scan.matchCount > 0) {
+      const secretText = document.getElementById('plain-text-secret-text')
+      if (secretText) {
+        const rulesLabel = scan.rules.slice(0, 3).join(', ')
+        secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
+      }
+      secretBanner.classList.remove('hidden')
+    } else {
+      secretBanner.classList.add('hidden')
+    }
+  }
   controls.classList.remove('hidden')
 }
 
@@ -295,7 +313,9 @@ async function loadZipBytesIntoWorkbench(zipBytes: Uint8Array, name: string): Pr
     language: f.language,
     textContent: f.textContent,
     snippetCount: 1,
-    estimatedTokens: estimateEntryTokens(f.textContent, f.isBinary, f.isMedia)
+    estimatedTokens: estimateEntryTokens(f.textContent, f.isBinary, f.isMedia),
+    secretMatchCount: f.secretMatchCount ?? 0,
+    secretRules: f.secretRules ?? []
   }))
 
   const wasEmpty = items.length === 0
@@ -388,10 +408,19 @@ function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
   for (const next of incoming) {
     const clean = normalizePath(next.relativePath)
     if (!clean) continue
+    let secretMatchCount = next.secretMatchCount
+    let secretRules = next.secretRules
+    if (secretMatchCount === undefined && !next.isBinary && next.textContent !== undefined) {
+      const scan = scanTextForSecrets(next.textContent)
+      secretMatchCount = scan.matchCount
+      secretRules = scan.rules
+    }
     const normalized: WorkbenchItem = {
       ...next,
       relativePath: clean,
-      isSensitive: isSensitivePath(clean)
+      secretMatchCount: secretMatchCount ?? 0,
+      secretRules: secretRules ?? [],
+      isSensitive: isSensitivePath(clean) || (secretMatchCount ?? 0) > 0
     }
     const existingIdx = byPath.get(clean)
     if (existingIdx !== undefined) {
@@ -435,7 +464,9 @@ function importBlockClipText(rawText: string): number {
     language: m.language,
     textContent: m.content,
     snippetCount: m.snippetCount,
-    estimatedTokens: estimateEntryTokens(m.content, m.isBinary, m.isBinary)
+    estimatedTokens: estimateEntryTokens(m.content, m.isBinary, m.isBinary),
+    secretMatchCount: m.secretMatchCount ?? 0,
+    secretRules: m.secretRules ?? []
   }))
   lastArchiveSource = null
   mergeIntoWorkbench(incoming)
@@ -450,6 +481,7 @@ function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
   const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
   const { fileName } = makeTextFileName(rawText, customName, ext, settings.smartFileName)
   const bytes = new TextEncoder().encode(rawText)
+  const scan = scanTextForSecrets(rawText)
   lastArchiveSource = null
   mergeIntoWorkbench([
     {
@@ -458,12 +490,14 @@ function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
       bytes,
       isBinary: false,
       isMedia: false,
-      isSensitive: isSensitivePath(fileName),
+      isSensitive: isSensitivePath(fileName) || scan.matchCount > 0,
       mimeType: inferMimeFromPath(fileName),
       language: inferLanguageFromPath(fileName),
       textContent: rawText,
       snippetCount: 1,
-      estimatedTokens: estimateTokens(rawText)
+      estimatedTokens: estimateTokens(rawText),
+      secretMatchCount: scan.matchCount,
+      secretRules: scan.rules
     }
   ])
   $<HTMLTextAreaElement>('bc-paste-input').value = ''
@@ -697,10 +731,30 @@ function syncWorkbenchSummary(): void {
     `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` · 含 ${mediaCount} 媒体` : ''} · ${formatBytes(totalBytes)}${hasAnyTokens ? ` · ${formatTokens(totalTokens)}` : ''}`
 
   const sensitiveChecked = checked.filter((it) => it.isSensitive)
+  const itemsWithSecrets = items.filter((it) => (it.secretMatchCount ?? 0) > 0)
   const banner = $('sensitive-banner')
-  if (sensitiveChecked.length > 0) {
+  const redactBtn = document.getElementById('btn-redact-sensitive')
+  const excludeBtn = document.getElementById('btn-exclude-sensitive')
+  if (sensitiveChecked.length > 0 || itemsWithSecrets.length > 0) {
     banner.classList.remove('hidden')
-    $('sensitive-text').textContent = `包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
+    const ruleSet = new Set<string>()
+    let totalSecretMatches = 0
+    for (const it of itemsWithSecrets) {
+      totalSecretMatches += it.secretMatchCount ?? 0
+      for (const r of it.secretRules ?? []) ruleSet.add(r)
+    }
+    const rulesSummary = Array.from(ruleSet).slice(0, 3).join(', ')
+    if (sensitiveChecked.length > 0 && totalSecretMatches > 0) {
+      $('sensitive-text').textContent =
+        `包含 ${sensitiveChecked.length} 个敏感文件（检测到 ${totalSecretMatches} 处密钥：${rulesSummary}）`
+    } else if (sensitiveChecked.length > 0) {
+      $('sensitive-text').textContent = `包含 ${sensitiveChecked.length} 个敏感文件（如 .env / 密钥）`
+    } else {
+      $('sensitive-text').textContent =
+        `已拦截 ${itemsWithSecrets.length} 个含密钥文件（${totalSecretMatches} 处：${rulesSummary}），可一键脱敏后发送`
+    }
+    redactBtn?.classList.toggle('hidden', totalSecretMatches === 0)
+    excludeBtn?.classList.toggle('hidden', sensitiveChecked.length === 0)
   } else {
     banner.classList.add('hidden')
   }
@@ -788,7 +842,12 @@ function renderFileList(): void {
     if (item.snippetCount > 1) addTag(`${item.snippetCount} 切片`)
     addTag(formatBytes(item.bytes.byteLength))
     if (item.estimatedTokens > 0) addTag(formatTokens(item.estimatedTokens))
-    if (item.isSensitive) addTag('敏感', 'sensitive-tag')
+    if (item.secretMatchCount && item.secretMatchCount > 0) {
+      const ruleTag = (item.secretRules ?? []).slice(0, 2).join(', ')
+      addTag(`密钥 ${item.secretMatchCount} (${ruleTag})`, 'sensitive-tag')
+    } else if (item.isSensitive) {
+      addTag('敏感', 'sensitive-tag')
+    }
 
     meta.append(pathEl, sub)
     mainLabel.append(cb, tile, meta)
@@ -1028,7 +1087,18 @@ async function handleClipboardQuickInject(): Promise<void> {
       }
     }
 
-    // 3. Plain text fallback -> file attachment(s) respecting single-attachment size limit
+    // 3. Plain text fallback -> check for secrets before silent injection when protection is enabled
+    const plainScan = scanTextForSecrets(txt)
+    if (settings.excludeSensitiveByDefault && plainScan.matchCount > 0) {
+      setManualPasteExpanded(true, false)
+      $<HTMLTextAreaElement>('bc-paste-input').value = txt
+      updatePlainTextControls()
+      const rulesLabel = plainScan.rules.slice(0, 3).join(', ')
+      setStatus(
+        `⚠️ 检测到纯文本包含 ${plainScan.matchCount} 处密钥（${rulesLabel}），已拦截自动注入，可点击「一键脱敏」后发送`
+      )
+      return
+    }
     const { fileName } = makeTextFileName(txt, '', settings.defaultTextExt, settings.smartFileName)
     const attachments = splitPlainTextAttachment(txt, fileName, getMaxAttachmentBytes())
     const summary =
@@ -1635,6 +1705,13 @@ function bindEvents(): void {
     $('plain-text-controls').classList.add('hidden')
   })
   $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
+  $('btn-redact-plain-text').addEventListener('click', () => {
+    const res = redactSecretsInText(pasteInput.value)
+    if (res.matchCount === 0) return
+    pasteInput.value = res.redactedText
+    updatePlainTextControls()
+    setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，本地文件不受影响）`)
+  })
   $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(false))
   $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(true))
 
@@ -1648,6 +1725,33 @@ function bindEvents(): void {
       else uncheckedIds.add(it.id)
     }
     renderFileList()
+  })
+  $('btn-redact-sensitive').addEventListener('click', () => {
+    const encoder = new TextEncoder()
+    let totalRedacted = 0
+    let redactedFiles = 0
+    for (const it of items) {
+      if (it.isBinary || it.textContent === undefined || (it.secretMatchCount ?? 0) === 0) continue
+      const res = redactSecretsInText(it.textContent)
+      if (res.matchCount > 0) {
+        totalRedacted += res.matchCount
+        redactedFiles++
+        it.textContent = res.redactedText
+        it.bytes = encoder.encode(res.redactedText)
+        it.estimatedTokens = estimateTokens(res.redactedText)
+        it.secretMatchCount = 0
+        it.secretRules = []
+        it.isSensitive = isSensitivePath(it.relativePath)
+        if (!it.isSensitive) {
+          uncheckedIds.delete(it.id)
+        }
+      }
+    }
+    if (totalRedacted > 0) {
+      lastArchiveSource = null
+      renderFileList()
+      setStatus(`✅ 已一键脱敏 ${redactedFiles} 个文件中的 ${totalRedacted} 处密钥（仅修改发送副本）`)
+    }
   })
   $('btn-exclude-sensitive').addEventListener('click', () => {
     for (const it of items) {

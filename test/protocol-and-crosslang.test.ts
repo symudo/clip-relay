@@ -631,8 +631,8 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
       throw new Error('inflateRaw must not be called on zip pass-through path')
     }
 
-    // 1. Clean archive in zip mode within limit -> zero decompression calls, identical zipBytes reference
-    const restored = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'zip', true, '', {
+    // 1. Clean archive in zip mode with excludeSensitive: false -> zero decompression calls, identical zipBytes reference
+    const restored = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'zip', false, '', {
       maxAttachmentBytes: 0,
       zipReadOptions: { inflateRaw: failingInflateSpy }
     })
@@ -646,7 +646,7 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
     assert.equal(restored.splitPartCount, 1)
     assert.equal(restored.summary, '完整目录树 ZIP (4 文件，含 3 媒体/非文本)')
 
-    // Also verify DecompressionStream is not called when zipReadOptions is omitted
+    // Also verify DecompressionStream is not called when excludeSensitive is false and zipReadOptions is omitted
     const prevDecompressionStream = globalThis.DecompressionStream
     let dsCalls = 0
     ;(globalThis as unknown as { DecompressionStream: unknown }).DecompressionStream = class {
@@ -656,13 +656,27 @@ describe('Browser Extension Adapters, Manifests & Settings', () => {
       }
     }
     try {
-      const restoredDefault = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'zip', true, 'custom.md')
+      const restoredDefault = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'zip', false, 'custom.md')
       assert.equal(dsCalls, 0)
       assert.equal(restoredDefault.attachments[0].bytes, cleanZip.bytes)
       assert.equal(restoredDefault.attachments[0].fileName, 'custom.zip')
     } finally {
       ;(globalThis as unknown as { DecompressionStream: unknown }).DecompressionStream = prevDecompressionStream
     }
+
+    // With excludeSensitive: true, clean archive inflates to content-scan text entries, then reuses clean zipBytes
+    let cleanScanInflateCalls = 0
+    const cleanScanned = await restoreZipBytesToAttachments(cleanZip.bytes, 'demo.zip', 'zip', true, '', {
+      maxAttachmentBytes: 0,
+      zipReadOptions: {
+        inflateRaw: (bytes) => {
+          cleanScanInflateCalls++
+          return nodeInflate(bytes)
+        }
+      }
+    })
+    assert.ok(cleanScanInflateCalls > 0)
+    assert.equal(cleanScanned.attachments[0].bytes, cleanZip.bytes)
 
     // 2. Archive containing only sensitive entries (excludeSensitive: true) -> throws without inflating
     const onlySensitiveZip = await buildZipArchive([{ relativePath: 'demo/.env', content: envBytes }], {

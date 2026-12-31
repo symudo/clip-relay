@@ -1822,3 +1822,207 @@ fn legacy_sqlite_db_without_estimated_tokens_column_opens_in_read_only_and_read_
         new_item.estimated_tokens
     );
 }
+
+#[test]
+fn verifies_cross_language_secret_vectors_and_redaction() {
+    #[derive(serde::Deserialize)]
+    struct SecretVectorCase {
+        name: String,
+        #[serde(rename = "inputParts")]
+        input_parts: Vec<String>,
+        #[serde(rename = "expectedMatchCount")]
+        expected_match_count: usize,
+        #[serde(rename = "expectedRules")]
+        expected_rules: Vec<String>,
+        #[serde(rename = "expectedRedacted")]
+        expected_redacted: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct SecretVectorFile {
+        cases: Vec<SecretVectorCase>,
+    }
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let vec_path = manifest_dir.join("../../../protocol/vectors/secret-vectors.json");
+    let raw = std::fs::read_to_string(&vec_path).expect("read secret-vectors.json");
+    let parsed: SecretVectorFile = serde_json::from_str(&raw).expect("parse secret-vectors.json");
+    assert!(parsed.cases.len() >= 15);
+
+    for tc in parsed.cases {
+        let input = tc.input_parts.concat();
+        let scan = relay_core::secret_scanner::scan_text_for_secrets(&input);
+        assert_eq!(
+            scan.match_count, tc.expected_match_count,
+            "match_count mismatch for {}",
+            tc.name
+        );
+        assert_eq!(
+            scan.rules, tc.expected_rules,
+            "rules mismatch for {}",
+            tc.name
+        );
+
+        let redacted = relay_core::secret_scanner::redact_secrets_in_text(&input);
+        assert_eq!(
+            redacted.redacted_text, tc.expected_redacted,
+            "redacted_text mismatch for {}",
+            tc.name
+        );
+        assert_eq!(redacted.match_count, tc.expected_match_count);
+
+        let rescan = relay_core::secret_scanner::scan_text_for_secrets(&redacted.redacted_text);
+        assert_eq!(
+            rescan.match_count, 0,
+            "rescan after redaction should be clean for {}",
+            tc.name
+        );
+    }
+}
+
+#[test]
+fn detects_and_redacts_secrets_in_source_files_archives_and_plain_text_without_touching_disk() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let project_dir = dir.path().join("myproj");
+    std::fs::create_dir_all(project_dir.join("src")).unwrap();
+
+    let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+    let gh_tok = ["ghp_", "9kLmN2pQ5rS8tV1wX4yZ0aB3cD6eF9gH2jK4"].concat();
+    let config_src = format!(
+        "export const cfg = {{\n  aws: \"{aws_key}\",\n  gh: \"{gh_tok}\"\n}};\n"
+    );
+    let config_path = project_dir.join("src/config.ts");
+    std::fs::write(&config_path, &config_src).unwrap();
+    std::fs::write(project_dir.join("src/app.ts"), "export const ok = true;\n").unwrap();
+
+    let db_path = dir.path().join("relay.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+    let settings = RelaySettings::default(); // exclude_sensitive_by_default = true
+
+    // 1. Folder ingest flags src/config.ts as sensitive and unchecks it by default
+    let (item, _) = ingest_paths(&mut db, &[project_dir.clone()], &settings).unwrap();
+    let cfg_meta = item
+        .manifest
+        .iter()
+        .find(|m| m.path.ends_with("src/config.ts"))
+        .expect("config.ts in manifest");
+    assert!(cfg_meta.is_sensitive);
+    assert_eq!(cfg_meta.secret_match_count, 2);
+    assert_eq!(
+        cfg_meta.secret_rules,
+        vec!["AWS_ACCESS_KEY".to_string(), "GITHUB_TOKEN".to_string()]
+    );
+    assert!(item.unchecked_paths.iter().any(|p| p.ends_with("src/config.ts")));
+
+    // inspect_zip_bytes produces identical content-based sensitivity metadata
+    let raw_zip = db.get_item_bytes(&item.id).unwrap();
+    let inspected = inspect_zip_bytes(&raw_zip).unwrap();
+    let inspected_cfg = inspected
+        .iter()
+        .find(|m| m.path.ends_with("src/config.ts"))
+        .unwrap();
+    assert!(inspected_cfg.is_sensitive);
+    assert_eq!(inspected_cfg.secret_match_count, 2);
+
+    // 2. One-click redaction replaces matched spans in outbound copy, clears warning, re-checks file,
+    //    and leaves original file on disk untouched.
+    let loaded = relay_core::ingest::LoadedRelayItem {
+        meta: item.clone(),
+        raw_bytes: raw_zip,
+    };
+    let (redacted, count) = relay_core::ingest::redact_loaded_item(&loaded).unwrap();
+    assert_eq!(count, 2);
+    let redacted_cfg_meta = redacted
+        .meta
+        .manifest
+        .iter()
+        .find(|m| m.path.ends_with("src/config.ts"))
+        .unwrap();
+    assert!(!redacted_cfg_meta.is_sensitive);
+    assert_eq!(redacted_cfg_meta.secret_match_count, 0);
+    assert!(redacted_cfg_meta.secret_rules.is_empty());
+    assert!(redacted.meta.unchecked_paths.is_empty());
+
+    let redacted_cfg_bytes =
+        relay_core::protocol::extract_zip_entry(&redacted.raw_bytes, &redacted_cfg_meta.path)
+            .unwrap();
+    let redacted_cfg_text = String::from_utf8(redacted_cfg_bytes).unwrap();
+    assert!(redacted_cfg_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(redacted_cfg_text.contains("[REDACTED:GITHUB_TOKEN]"));
+    assert!(!redacted_cfg_text.contains(&aws_key));
+    assert!(!redacted_cfg_text.contains(&gh_tok));
+    // Original file on disk must be untouched
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config_src);
+
+    // 3. Plain-text log with Bearer token triggers sensitive metadata and never stores raw token in SQLite metadata
+    let bearer_tok = [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+        "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkFsaWNlIn0.",
+        "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    ]
+    .concat();
+    let log_line = format!("Authorization: Bearer {bearer_tok}\nstatus=401\n");
+    let mut ra = ArchiveReassembler::default();
+    let text_item = match ingest_text(&mut db, &mut ra, log_line, &settings).unwrap() {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored text item"),
+    };
+    assert_eq!(text_item.manifest.len(), 1);
+    assert!(text_item.manifest[0].is_sensitive);
+    assert_eq!(text_item.manifest[0].secret_match_count, 1);
+    assert_eq!(
+        text_item.manifest[0].secret_rules,
+        vec!["BEARER_TOKEN".to_string()]
+    );
+    assert!(!text_item.title.contains(&bearer_tok));
+    assert!(!text_item.preview_text.contains(&bearer_tok));
+    let manifest_json = serde_json::to_string(&text_item.manifest).unwrap();
+    assert!(!manifest_json.contains(&bearer_tok));
+
+    let text_raw = db.get_item_bytes(&text_item.id).unwrap();
+    let (redacted_text_item, text_redacted_count) =
+        relay_core::ingest::redact_loaded_item(&relay_core::ingest::LoadedRelayItem {
+            meta: text_item,
+            raw_bytes: text_raw,
+        })
+        .unwrap();
+    assert_eq!(text_redacted_count, 1);
+    let redacted_str = String::from_utf8(redacted_text_item.raw_bytes).unwrap();
+    assert!(redacted_str.contains("Authorization: Bearer [REDACTED:BEARER_TOKEN]"));
+    assert!(!redacted_str.contains(&bearer_tok));
+    assert!(!redacted_text_item.meta.manifest[0].is_sensitive);
+}
+
+#[test]
+fn secret_scanner_meets_50_file_performance_budget_and_skips_oversized() {
+    let oversized = format!(
+        "{}{}",
+        "a".repeat(relay_core::secret_scanner::MAX_SECRET_SCAN_BYTES + 16),
+        ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat()
+    );
+    assert_eq!(
+        relay_core::secret_scanner::scan_text_for_secrets(&oversized).match_count,
+        0
+    );
+
+    let sample_file: String = (0..80)
+        .map(|i| {
+            format!(
+                "export function helper{i}(input: string): string {{ return input.trim() + \"_{i}\"; }}\n"
+            )
+        })
+        .collect();
+    let bundle: Vec<&str> = (0..50).map(|_| sample_file.as_str()).collect();
+
+    let start = std::time::Instant::now();
+    let mut total = 0usize;
+    for content in &bundle {
+        total += relay_core::secret_scanner::scan_text_for_secrets(content).match_count;
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(total, 0);
+    assert!(
+        elapsed_ms < 50.0,
+        "Expected 50-file scan < 50ms, took {elapsed_ms:.2}ms"
+    );
+}
+

@@ -5,7 +5,7 @@ use relay_core::clipboard::{
 };
 use relay_core::ingest::{
     build_outbound_payload_from_loaded, commit_prepared_item, load_entry_preview_from_bytes,
-    prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest,
+    prepare_clipboard_image_ingest, prepare_paths_ingest, prepare_text_ingest, redact_loaded_item,
     save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest, MAX_TEXT_PREVIEW_BYTES,
 };
 use relay_core::protocol::{
@@ -15,6 +15,7 @@ use relay_core::storage::{
     ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
 };
 use relay_ui_common::decode_bitmap_from_bytes;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
@@ -29,6 +30,7 @@ pub struct SharedCore {
     pub last_clip_seq: AtomicU32,
     pub auto_capture: AtomicBool,
     pub shutting_down: AtomicBool,
+    pub redacted_copies: Mutex<HashMap<String, LoadedRelayItem>>,
 }
 
 impl SharedCore {
@@ -41,7 +43,38 @@ impl SharedCore {
             last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
             auto_capture: AtomicBool::new(initial_auto_capture),
             shutting_down: AtomicBool::new(false),
+            redacted_copies: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn get_redacted_copy(&self, item_id: &str) -> Option<LoadedRelayItem> {
+        self.redacted_copies
+            .lock()
+            .ok()
+            .and_then(|map| map.get(item_id).map(|it| LoadedRelayItem {
+                meta: it.meta.clone(),
+                raw_bytes: it.raw_bytes.clone(),
+            }))
+    }
+
+    pub fn update_redacted_unchecked(&self, item_id: &str, unchecked: &[String]) {
+        if let Ok(mut map) = self.redacted_copies.lock() {
+            if let Some(entry) = map.get_mut(item_id) {
+                entry.meta.unchecked_paths = unchecked.to_vec();
+            }
+        }
+    }
+
+    pub fn remove_redacted_copy(&self, item_id: &str) {
+        if let Ok(mut map) = self.redacted_copies.lock() {
+            map.remove(item_id);
+        }
+    }
+
+    pub fn clear_redacted_copies(&self) {
+        if let Ok(mut map) = self.redacted_copies.lock() {
+            map.clear();
+        }
     }
 
     pub fn with_db<F, R>(&self, f: F) -> Result<R, String>
@@ -126,6 +159,11 @@ pub enum AppEvent {
         clears_busy: bool,
     },
     ItemDetail(ItemDetailLoaded),
+    ItemRedacted {
+        item_id: String,
+        detail: ItemDetail,
+        redacted_count: usize,
+    },
     SearchResults(SearchResultsLoaded),
     ExportDone(ExportOutcome),
     Preview(PreviewLoaded),
@@ -425,7 +463,9 @@ pub fn spawn_export_ai(
                 let settings = db.load_settings();
                 let mut targets = Vec::with_capacity(item_ids.len());
                 for id in &item_ids {
-                    if let Some(meta) = db.get_item_meta(id)? {
+                    if let Some(redacted) = core.get_redacted_copy(id) {
+                        targets.push(redacted);
+                    } else if let Some(meta) = db.get_item_meta(id)? {
                         let raw_bytes = db.get_item_bytes(&meta.id)?;
                         targets.push(LoadedRelayItem { meta, raw_bytes });
                     }
@@ -560,18 +600,27 @@ pub fn spawn_copy_native(
             Text(String, String),
         }
         let res = (|| -> Result<String, String> {
-            let (item, raw_bytes, settings) = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw_bytes = db.get_item_bytes(&item.id)?;
-                let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+            let (item, raw_bytes, settings) = if let Some(redacted) = core.get_redacted_copy(&item_id) {
+                let settings = if matches!(redacted.meta.kind, ItemKind::Image | ItemKind::Text) {
                     None
                 } else {
-                    Some(db.load_settings())
+                    Some(core.with_db(|db| Ok(db.load_settings()))?)
                 };
-                Ok((item, raw_bytes, settings))
-            })?;
+                (redacted.meta, redacted.raw_bytes, settings)
+            } else {
+                core.with_db(|db| {
+                    let item = db
+                        .get_item_meta(&item_id)?
+                        .ok_or_else(|| "条目不存在".to_string())?;
+                    let raw_bytes = db.get_item_bytes(&item.id)?;
+                    let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+                        None
+                    } else {
+                        Some(db.load_settings())
+                    };
+                    Ok((item, raw_bytes, settings))
+                })?
+            };
             let data = match item.kind {
                 ItemKind::Image => NativeData::Image(
                     raw_bytes,
@@ -699,6 +748,21 @@ pub fn spawn_load_item_detail(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
+        if let Some(redacted) = core.get_redacted_copy(&item_id) {
+            send_event(
+                &tx,
+                &waker,
+                AppEvent::ItemDetail(ItemDetailLoaded {
+                    seq,
+                    item_id,
+                    detail: ItemDetail {
+                        manifest: redacted.meta.manifest,
+                        unchecked_paths: redacted.meta.unchecked_paths,
+                    },
+                }),
+            );
+            return;
+        }
         let res = core.with_db(|db| {
             let meta = db
                 .get_item_meta(&item_id)?
@@ -722,6 +786,59 @@ pub fn spawn_load_item_detail(
                     is_error: true,
                     toast: false,
                     clears_busy: false,
+                },
+            ),
+        }
+    });
+}
+
+pub fn spawn_redact_item(
+    core: Arc<SharedCore>,
+    item_id: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(ItemDetail, usize), String> {
+            let loaded = if let Some(existing) = core.get_redacted_copy(&item_id) {
+                existing
+            } else {
+                core.with_db(|db| {
+                    let meta = db
+                        .get_item_meta(&item_id)?
+                        .ok_or_else(|| "条目不存在".to_string())?;
+                    let raw_bytes = db.get_item_bytes(&meta.id)?;
+                    Ok(LoadedRelayItem { meta, raw_bytes })
+                })?
+            };
+            let (redacted, count) = redact_loaded_item(&loaded)?;
+            let detail = ItemDetail {
+                manifest: redacted.meta.manifest.clone(),
+                unchecked_paths: redacted.meta.unchecked_paths.clone(),
+            };
+            if let Ok(mut map) = core.redacted_copies.lock() {
+                map.insert(item_id.clone(), redacted);
+            }
+            Ok((detail, count))
+        })();
+        match res {
+            Ok((detail, redacted_count)) => send_event(
+                &tx,
+                &waker,
+                AppEvent::ItemRedacted {
+                    item_id,
+                    detail,
+                    redacted_count,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                    clears_busy: true,
                 },
             ),
         }
@@ -771,13 +888,17 @@ pub fn spawn_load_preview(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<PreviewLoaded, String> {
-            let (item, raw_bytes) = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw_bytes = db.get_item_bytes(&item.id)?;
-                Ok((item, raw_bytes))
-            })?;
+            let (item, raw_bytes) = if let Some(redacted) = core.get_redacted_copy(&item_id) {
+                (redacted.meta, redacted.raw_bytes)
+            } else {
+                core.with_db(|db| {
+                    let item = db
+                        .get_item_meta(&item_id)?
+                        .ok_or_else(|| "条目不存在".to_string())?;
+                    let raw_bytes = db.get_item_bytes(&item.id)?;
+                    Ok((item, raw_bytes))
+                })?
+            };
             let loaded = load_entry_preview_from_bytes(&item, raw_bytes, &entry_path)?;
             if loaded.is_image {
                 let decoded = decode_bitmap_from_bytes(&loaded.bytes);
@@ -860,6 +981,7 @@ pub fn spawn_delete_item(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
+        core.remove_redacted_copy(&item_id);
         let res = core.with_db(|db| {
             db.delete_item(&item_id)?;
             build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
@@ -889,6 +1011,7 @@ pub fn spawn_delete_item(
 
 pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
     std::thread::spawn(move || {
+        core.clear_redacted_copies();
         let res = core.with_db(|db| {
             let n = db.clear_unpinned()?;
             build_snapshot(

@@ -27,6 +27,8 @@ pub enum FlatTreeRowKind {
         is_binary: bool,
         is_media: bool,
         is_sensitive: bool,
+        secret_match_count: usize,
+        secret_rules: Vec<String>,
     },
 }
 
@@ -127,6 +129,8 @@ impl<'a> DirNode<'a> {
                     is_binary: meta.is_binary,
                     is_media: meta.is_media,
                     is_sensitive: meta.is_sensitive,
+                    secret_match_count: meta.secret_match_count,
+                    secret_rules: meta.secret_rules.clone(),
                 },
             });
         }
@@ -236,6 +240,8 @@ mod tests {
             mime: "text/plain".to_string(),
             language: "ts".to_string(),
             estimated_tokens: tokens,
+            secret_match_count: 0,
+            secret_rules: Vec::new(),
         }
     }
 

@@ -1,10 +1,11 @@
 use crate::protocol::{
     build_zip_from_entries, detect_binary, encode_archive_parts, estimate_tokens,
-    extract_all_zip_entries_filtered, extract_zip_entry, extract_zip_entry_limited,
-    filter_zip_raw_copy, format_bytes, infer_language, infer_mime, inspect_zip_bytes,
-    is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
+    extract_all_zip_entries, extract_all_zip_entries_filtered, extract_zip_entry,
+    extract_zip_entry_limited, filter_zip_raw_copy, format_bytes, infer_language, infer_mime,
+    inspect_zip_bytes, is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
     probe_archive_envelope, ArchiveEntryMeta, ArchiveReassembler, ZipBuildEntry,
 };
+use crate::secret_scanner::{redact_secrets_in_text, scan_text_for_secrets};
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
 use chrono::Local;
 use ignore::WalkBuilder;
@@ -316,6 +317,8 @@ pub fn prepare_paths_ingest(
                     mime: mime.clone(),
                     language: "plaintext".to_string(),
                     estimated_tokens: 0,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
                 };
                 return Ok((
                     NewItemInput {
@@ -381,6 +384,8 @@ pub fn prepare_paths_ingest(
                 mime: mime.clone(),
                 language: "plaintext".to_string(),
                 estimated_tokens: 0,
+                secret_match_count: 0,
+                secret_rules: Vec::new(),
             };
             return Ok((
                 NewItemInput {
@@ -580,13 +585,19 @@ pub fn prepare_text_ingest(
 
     // 3. Plain text / logs / JSON / Markdown
     let estimated_tokens = estimate_tokens(&raw_text);
-    let first_line = raw_text
+    let secret_scan = scan_text_for_secrets(&raw_text);
+    let safe_meta_source = if secret_scan.match_count > 0 {
+        redact_secrets_in_text(&raw_text).redacted_text
+    } else {
+        raw_text.clone()
+    };
+    let first_line = safe_meta_source
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("文本片段");
     let title: String = first_line.chars().take(48).collect();
-    let preview: String = raw_text
+    let preview: String = safe_meta_source
         .lines()
         .take(3)
         .collect::<Vec<_>>()
@@ -595,6 +606,28 @@ pub fn prepare_text_ingest(
         .take(140)
         .collect();
     let raw_bytes = raw_text.into_bytes();
+    let (manifest, unchecked_paths) = if secret_scan.match_count > 0 {
+        let entry = ArchiveEntryMeta {
+            path: title.clone(),
+            size: raw_bytes.len(),
+            is_binary: false,
+            is_media: false,
+            is_sensitive: true,
+            mime: "text/plain".to_string(),
+            language: "plaintext".to_string(),
+            estimated_tokens,
+            secret_match_count: secret_scan.match_count,
+            secret_rules: secret_scan.rules,
+        };
+        let unchecked = if settings.exclude_sensitive_by_default {
+            vec![title.clone()]
+        } else {
+            Vec::new()
+        };
+        (vec![entry], unchecked)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     Ok(PreparedTextIngest::Ready(NewItemInput {
         kind: ItemKind::Text,
         title,
@@ -605,8 +638,8 @@ pub fn prepare_text_ingest(
         estimated_tokens,
         preview_text: preview,
         thumb_png: None,
-        manifest: Vec::new(),
-        unchecked_paths: Vec::new(),
+        manifest,
+        unchecked_paths,
     }))
 }
 
@@ -659,6 +692,8 @@ pub fn prepare_clipboard_image_ingest(
         mime: "image/png".to_string(),
         language: "plaintext".to_string(),
         estimated_tokens: 0,
+        secret_match_count: 0,
+        secret_rules: Vec::new(),
     };
     Ok(NewItemInput {
         kind: ItemKind::Image,
@@ -740,6 +775,88 @@ fn strip_zip_suffix(title: &str) -> &str {
 pub struct LoadedRelayItem {
     pub meta: RelayItemMeta,
     pub raw_bytes: Vec<u8>,
+}
+
+/// Produce an in-memory redacted copy of a loaded relay item (without modifying any files on disk).
+/// Replaces matched secret spans with `[REDACTED:RULE]`, clears content-secret flags in the copy's
+/// manifest, and re-checks entries that were only flagged due to content secrets.
+pub fn redact_loaded_item(item: &LoadedRelayItem) -> Result<(LoadedRelayItem, usize), String> {
+    match item.meta.kind {
+        ItemKind::Text => {
+            let text = String::from_utf8_lossy(&item.raw_bytes);
+            let res = redact_secrets_in_text(&text);
+            let mut next_meta = item.meta.clone();
+            let redacted_bytes = res.redacted_text.into_bytes();
+            next_meta.raw_size = redacted_bytes.len();
+            next_meta.estimated_tokens = estimate_tokens(
+                std::str::from_utf8(&redacted_bytes).unwrap_or_default(),
+            );
+            for entry in &mut next_meta.manifest {
+                entry.size = redacted_bytes.len();
+                entry.estimated_tokens = next_meta.estimated_tokens;
+                entry.secret_match_count = 0;
+                entry.secret_rules.clear();
+                entry.is_sensitive = false;
+            }
+            next_meta.unchecked_paths.clear();
+            Ok((
+                LoadedRelayItem {
+                    meta: next_meta,
+                    raw_bytes: redacted_bytes,
+                },
+                res.match_count,
+            ))
+        }
+        ItemKind::Archive | ItemKind::Code => {
+            let entries = extract_all_zip_entries(&item.raw_bytes)?;
+            let mut total_redacted = 0usize;
+            let mut rebuilt: Vec<ZipBuildEntry> = Vec::with_capacity(entries.len());
+            let mut newly_clean_paths: HashSet<String> = HashSet::new();
+
+            for ent in entries {
+                let is_bin = detect_binary(&ent.relative_path, &ent.bytes);
+                if !is_bin {
+                    let text = String::from_utf8_lossy(&ent.bytes);
+                    let res = redact_secrets_in_text(&text);
+                    if res.match_count > 0 {
+                        total_redacted += res.match_count;
+                        if !is_sensitive_path(&ent.relative_path) {
+                            newly_clean_paths.insert(ent.relative_path.clone());
+                        }
+                        rebuilt.push(ZipBuildEntry {
+                            relative_path: ent.relative_path,
+                            bytes: res.redacted_text.into_bytes(),
+                        });
+                        continue;
+                    }
+                }
+                rebuilt.push(ent);
+            }
+
+            let (new_zip, new_manifest) = build_zip_from_entries(&rebuilt)?;
+            let mut next_meta = item.meta.clone();
+            next_meta.raw_size = new_zip.len();
+            next_meta.estimated_tokens = sum_manifest_tokens(&new_manifest);
+            next_meta.manifest = new_manifest;
+            next_meta
+                .unchecked_paths
+                .retain(|p| !newly_clean_paths.contains(p));
+            Ok((
+                LoadedRelayItem {
+                    meta: next_meta,
+                    raw_bytes: new_zip,
+                },
+                total_redacted,
+            ))
+        }
+        ItemKind::Image | ItemKind::File => Ok((
+            LoadedRelayItem {
+                meta: item.meta.clone(),
+                raw_bytes: item.raw_bytes.clone(),
+            },
+            0,
+        )),
+    }
 }
 
 /// Build the raw outbound payload (UTF-8 text bytes for single plain text, or raw ZIP bytes)
