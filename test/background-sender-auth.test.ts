@@ -121,6 +121,20 @@ async function makeArchivePartText(fileName = 'hello.txt', content = 'hello from
   return encoded.parts[0]
 }
 
+async function makeMultiPartArchiveTexts(name: string): Promise<string[]> {
+  // Deterministic incompressible bytes (> 64 KiB) so encodeArchiveParts produces at least 2 parts
+  const payload = new Uint8Array(96 * 1024)
+  let state = 0x12345678
+  for (let i = 0; i < payload.length; i++) {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    payload[i] = state >>> 24
+  }
+  const zip = await buildZipArchive([{ relativePath: 'blob.bin', content: payload }])
+  const encoded = await encodeArchiveParts(zip.bytes, { name, files: 1, partRawBytes: 64 * 1024 })
+  assert.ok(encoded.parts.length >= 2, `expected multi-part archive for ${name}`)
+  return encoded.parts
+}
+
 describe('Background sender privilege validation helpers', () => {
   it('accepts Chrome sidepanel and Firefox sidebar privileged senders', () => {
     const chromeRuntime = {
@@ -200,7 +214,12 @@ describe('Background sender privilege validation helpers', () => {
 })
 
 describe('Background message dispatch sender privilege enforcement', () => {
-  afterEach(() => {
+  afterEach(async () => {
+    installMockExtensionRuntime('chrome', CHROME_EXT_ID, `chrome-extension://${CHROME_EXT_ID}/`)
+    await handleBgRequest(
+      { type: 'bg:clearPendingArchive' },
+      { id: CHROME_EXT_ID, url: `chrome-extension://${CHROME_EXT_ID}/sidepanel/index.html` }
+    )
     resetGlobals()
   })
 
@@ -248,8 +267,7 @@ describe('Background message dispatch sender privilege enforcement', () => {
     for (const req of privilegedRequests) {
       const res = await handleBgRequest(req, contentScriptSender)
       assert.equal(res.ok, false, `expected ${req.type} to be rejected for content-script sender`)
-      assert.equal(typeof res.error, 'string')
-      assert.ok(res.error.length > 0)
+      assert.equal(res.error, 'Privileged extension origin required', `unexpected error for ${req.type}`)
       assert.ok(!res.error.includes('\n'), `error for ${req.type} must not leak stack traces`)
       assert.ok(!/[\\/]/.test(res.error), `error for ${req.type} must not leak filesystem paths`)
     }
@@ -285,9 +303,11 @@ describe('Background message dispatch sender privilege enforcement', () => {
     for (const sender of untrustedSenders) {
       const settingsRes = await handleBgRequest({ type: 'bg:getSettings' }, sender)
       assert.equal(settingsRes.ok, false)
+      assert.equal(settingsRes.error, 'Unauthorized sender')
 
       const archiveRes = await handleBgRequest({ type: 'bg:pushArchivePart', rawText, intent: 'quick_inject' }, sender)
       assert.equal(archiveRes.ok, false)
+      assert.equal(archiveRes.error, 'Unauthorized sender')
     }
 
     assert.equal(env.tabMessages.length, 0)
@@ -353,8 +373,83 @@ describe('Background message dispatch sender privilege enforcement', () => {
       badTabSender
     )
     assert.equal(res.ok, false)
+    assert.equal(res.error, 'Missing sender tab')
     assert.equal(env.tabQueries.length, 0)
     assert.equal(env.tabMessages.length, 0)
+  })
+
+  it('omits cross-tab pending archive metadata from content-script bg:pushArchivePart responses', async () => {
+    installMockExtensionRuntime('chrome', CHROME_EXT_ID, `chrome-extension://${CHROME_EXT_ID}/`)
+
+    const sidepanelSender: RuntimeSenderLike = {
+      id: CHROME_EXT_ID,
+      url: `chrome-extension://${CHROME_EXT_ID}/sidepanel/index.html`
+    }
+    const contentScriptSender: RuntimeSenderLike = {
+      id: CHROME_EXT_ID,
+      tab: { id: 42, url: 'https://chatgpt.com/' },
+      url: 'https://chatgpt.com/',
+      origin: 'https://chatgpt.com'
+    }
+
+    // Seed a pending multi-part archive from a privileged sidepanel session targeting another tab
+    const secretParts = await makeMultiPartArchiveTexts('secret-other-tab.zip')
+    const seedRes = await handleBgRequest(
+      {
+        type: 'bg:pushArchivePart',
+        rawText: secretParts[0],
+        intent: 'workbench_load',
+        customName: 'confidential-bundle',
+        tabId: 99
+      },
+      sidepanelSender
+    )
+    assert.equal(seedRes.ok, true)
+    assert.equal(seedRes.complete, false)
+    assert.equal(seedRes.pending?.name, 'secret-other-tab.zip')
+    assert.equal(seedRes.pending?.tabId, 99)
+
+    // 1) Content script completes its own single-part archive -> must not receive pending metadata
+    const probeSinglePart = await makeArchivePartText('probe.txt', 'probe')
+    const completeRes = await handleBgRequest(
+      { type: 'bg:pushArchivePart', rawText: probeSinglePart, intent: 'quick_inject' },
+      contentScriptSender
+    )
+    assert.equal(completeRes.ok, true)
+    assert.equal(completeRes.complete, true)
+    assert.equal('pending' in completeRes, false)
+    assert.equal(completeRes.pending, undefined)
+
+    // 2) Content script pushes a partial archive -> progress is returned for its own archive, but pending is omitted
+    const ownMultiParts = await makeMultiPartArchiveTexts('own-partial.zip')
+    const partialRes = await handleBgRequest(
+      { type: 'bg:pushArchivePart', rawText: ownMultiParts[0], intent: 'quick_inject' },
+      contentScriptSender
+    )
+    assert.equal(partialRes.ok, true)
+    assert.equal(partialRes.complete, false)
+    assert.equal(partialRes.progress?.name, 'own-partial.zip')
+    assert.equal('pending' in partialRes, false)
+    assert.equal(partialRes.pending, undefined)
+
+    // 3) Content script triggers parse error -> error response must not leak pending metadata
+    const errRes = await handleBgRequest(
+      { type: 'bg:pushArchivePart', rawText: 'not-a-valid-cr-archive', intent: 'quick_inject' },
+      contentScriptSender
+    )
+    assert.equal(errRes.ok, false)
+    assert.equal('pending' in errRes, false)
+    assert.equal(errRes.pending, undefined)
+
+    // Privileged sidepanel still receives pending metadata when completing an archive
+    const privilegedCompleteRes = await handleBgRequest(
+      { type: 'bg:pushArchivePart', rawText: probeSinglePart, intent: 'workbench_load' },
+      sidepanelSender
+    )
+    assert.equal(privilegedCompleteRes.ok, true)
+    assert.equal(privilegedCompleteRes.complete, true)
+    assert.equal('pending' in privilegedCompleteRes, true)
+    assert.ok(privilegedCompleteRes.pending !== null && privilegedCompleteRes.pending !== undefined)
   })
 
   it('allows privileged Chrome sidepanel and Firefox sidebar senders to invoke privileged handlers', async () => {
@@ -426,6 +521,14 @@ describe('Background message dispatch sender privilege enforcement', () => {
       const tabInfoRes = await handleBgRequest({ type: 'bg:getActiveTabInfo' }, sidepanelSender)
       assert.equal(tabInfoRes.ok, true, tc.label)
       assert.equal(tabInfoRes.tab?.id, 99, tc.label)
+
+      // Verify runtime.connectNative spy is dynamically reachable for privileged callers (prevents false-positive auth tests)
+      const nativeListRes = await handleBgRequest(
+        { type: 'bg:nativeListItems', kind: 'all', query: '' },
+        sidepanelSender
+      )
+      assert.equal(nativeListRes.ok, false, tc.label)
+      assert.equal(env.nativeConnectCalls, 1, tc.label)
     }
   })
 })

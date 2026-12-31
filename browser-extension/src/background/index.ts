@@ -8,6 +8,7 @@ import {
 } from '../shared/archiveRestore'
 import {
   extApi,
+  getExtApi,
   getTabById,
   isFirefoxRuntime,
   queryActiveTab,
@@ -49,12 +50,8 @@ export interface RuntimeIdentityLike {
 
 const CONTENT_SCRIPT_ALLOWED_BG_TYPES = new Set<BgRequest['type']>(['bg:getSettings', 'bg:pushArchivePart'])
 
-function getExtensionApi(): any {
-  return extApi ?? (globalThis as any).browser ?? (globalThis as any).chrome
-}
-
 function getRuntimeIdentity(): RuntimeIdentityLike | undefined {
-  return getExtensionApi()?.runtime
+  return getExtApi()?.runtime
 }
 
 export function isSameExtensionSender(
@@ -129,7 +126,7 @@ function attachZipPayloadToResponse(
 
 function broadcastSidepanelEvent(event: SidepanelEvent): void {
   try {
-    const api = getExtensionApi()
+    const api = getExtApi()
     if (isFirefoxRuntime()) {
       Promise.resolve(api?.runtime?.sendMessage?.(event)).catch(() => {})
       return
@@ -252,7 +249,7 @@ async function ensureContentScriptOnTab(tabId: number, tabUrl?: string): Promise
     throw new Error(restricted)
   }
 
-  const scriptingApi = getExtensionApi()?.scripting
+  const scriptingApi = getExtApi()?.scripting
   if (!scriptingApi?.executeScript) {
     throw new Error('当前浏览器环境不支持动态注入脚本，请刷新目标 AI 网页后重试')
   }
@@ -483,7 +480,7 @@ export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike
             complete: false,
             intent: result.summary.intent,
             progress: result.summary,
-            pending: result.summary
+            ...(privileged ? { pending: result.summary } : {})
           }
           return partialRes
         }
@@ -534,7 +531,7 @@ export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike
               complete: true,
               intent: 'quick_inject',
               progress: result.summary,
-              pending: nextPending,
+              ...(privileged ? { pending: nextPending } : {}),
               ...(privileged && !injectResult.ok ? attachZipPayloadToResponse(result.zipBytes, 'qi') : {}),
               injectResult
             }
@@ -549,7 +546,7 @@ export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike
               complete: true,
               intent: 'quick_inject',
               progress: result.summary,
-              pending: nextPending,
+              ...(privileged ? { pending: nextPending } : {}),
               ...(privileged ? attachZipPayloadToResponse(result.zipBytes, 'qi') : {}),
               injectResult
             }
@@ -572,7 +569,7 @@ export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike
         broadcastPendingArchive(pending)
         const errRes: BgPushArchivePartResponse = {
           ok: false,
-          pending,
+          ...(privileged ? { pending } : {}),
           error: err instanceof Error ? err.message : String(err)
         }
         return errRes
@@ -885,7 +882,7 @@ const activeTabStatusCoordinator = new ActiveTabStatusCoordinator(({ status, win
 async function queryActiveTabForWindow(windowId?: number): Promise<TabLike | null> {
   if (typeof windowId === 'number' && windowId >= 0) {
     try {
-      const tabs = await getExtensionApi()?.tabs?.query?.({ active: true, windowId })
+      const tabs = await getExtApi()?.tabs?.query?.({ active: true, windowId })
       return tabs?.[0] ?? null
     } catch {
       return null

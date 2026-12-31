@@ -6,7 +6,7 @@ function getRawChrome(): any {
   return (globalThis as any).chrome
 }
 
-function getExtApi(): any {
+export function getExtApi(): any {
   return getRawBrowser() ?? getRawChrome()
 }
 
