@@ -1,19 +1,20 @@
 use cpui::{Bitmap, Waker};
 use relay_core::clipboard::{
-    clipboard_sequence_number, read_system_clipboard, write_clipboard_png_as_image,
-    write_clipboard_text, ClipboardPayload,
+    clipboard_sequence_number, read_system_clipboard, should_skip_auto_capture,
+    write_clipboard_png_as_image, write_clipboard_text, ClipboardPayload, ClipboardPrivacyFilter,
 };
 use relay_core::ingest::{
     apply_redacted_manifest_view, build_outbound_payload_from_loaded,
     collect_redaction_auto_recheck_paths, commit_prepared_item, is_plain_text_excluded,
-    load_entry_preview_from_bytes, prepare_clipboard_image_ingest, prepare_entries_ingest,
+    load_non_archive_preview_from_bytes, prepare_clipboard_image_ingest, prepare_entries_ingest,
     prepare_paths_ingest, prepare_paths_ingest_with_overrides, prepare_text_ingest,
     redact_loaded_item, save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest,
     MAX_TEXT_PREVIEW_BYTES,
 };
 use relay_core::ingest_pipe::{decode_pipe_entries, IngestPipeRequest, IngestPipeResponse};
 use relay_core::protocol::{
-    format_bytes, format_tokens, truncate_utf8_preview, ArchiveEntryMeta, ArchiveReassembler,
+    format_bytes, format_tokens, truncate_utf8_preview, ActiveArchiveCache, ArchiveEntryMeta,
+    ArchiveReassembler, IndexedZipArchive,
 };
 use relay_core::secret_scanner::redact_secrets_in_text;
 use relay_core::storage::{
@@ -22,7 +23,7 @@ use relay_core::storage::{
 use relay_ui_common::decode_bitmap_from_bytes;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,9 +32,12 @@ pub struct SharedCore {
     pub db_path: PathBuf,
     pub db: Mutex<Option<RelayDb>>,
     pub reassembler: Mutex<ArchiveReassembler>,
+    pub archive_cache: ActiveArchiveCache,
     pub clip_io_lock: Mutex<()>,
     pub last_clip_seq: AtomicU32,
     pub auto_capture: AtomicBool,
+    pub privacy_filter: Mutex<ClipboardPrivacyFilter>,
+    pub settings_save_seq: AtomicU64,
     pub shutting_down: AtomicBool,
     /// Export-time opt-in redaction flags by item ID (zero blob memory overhead).
     pub redacted_items: Mutex<HashSet<String>>,
@@ -44,13 +48,17 @@ pub struct SharedCore {
 
 impl SharedCore {
     pub fn new(db_path: PathBuf, db: RelayDb, initial_auto_capture: bool) -> Arc<Self> {
+        let initial_filter = ClipboardPrivacyFilter::from_settings(&db.load_settings());
         Arc::new(Self {
             db_path,
             db: Mutex::new(Some(db)),
             reassembler: Mutex::new(ArchiveReassembler::default()),
+            archive_cache: ActiveArchiveCache::new(),
             clip_io_lock: Mutex::new(()),
             last_clip_seq: AtomicU32::new(clipboard_sequence_number()),
             auto_capture: AtomicBool::new(initial_auto_capture),
+            privacy_filter: Mutex::new(initial_filter),
+            settings_save_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             redacted_items: Mutex::new(HashSet::new()),
             auto_rechecked_by_redaction: Mutex::new(HashMap::new()),
@@ -126,6 +134,75 @@ impl SharedCore {
         }
     }
 
+    /// Computes the effective in-memory `unchecked_paths` view by subtracting
+    /// session-only `auto_rechecked_by_redaction` paths from the authoritative DB list.
+    /// `relay.db` itself is never weakened by toggling redaction.
+    pub fn effective_unchecked_paths(&self, item_id: &str, db_unchecked: &[String]) -> Vec<String> {
+        if !self.is_item_redacted(item_id) {
+            return db_unchecked.to_vec();
+        }
+        let auto_rechecked = self
+            .auto_rechecked_by_redaction
+            .lock()
+            .ok()
+            .and_then(|map| map.get(item_id).cloned())
+            .unwrap_or_default();
+        if auto_rechecked.is_empty() {
+            return db_unchecked.to_vec();
+        }
+        let recheck_set: HashSet<&str> = auto_rechecked.iter().map(String::as_str).collect();
+        db_unchecked
+            .iter()
+            .filter(|p| !recheck_set.contains(p.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// Merges session-only `auto_rechecked_by_redaction` paths back into `ui_unchecked`
+    /// before persisting a user's manual checkbox change to `relay.db`, ensuring
+    /// default-excluded secret paths stay protected in SQLite across processes & restarts.
+    pub fn merge_auto_rechecked_for_db_persist(
+        &self,
+        item_id: &str,
+        ui_unchecked: &[String],
+    ) -> Vec<String> {
+        let mut db_unchecked = ui_unchecked.to_vec();
+        if !self.is_item_redacted(item_id) {
+            return db_unchecked;
+        }
+        let auto_rechecked = self
+            .auto_rechecked_by_redaction
+            .lock()
+            .ok()
+            .and_then(|map| map.get(item_id).cloned())
+            .unwrap_or_default();
+        if auto_rechecked.is_empty() {
+            return db_unchecked;
+        }
+        let mut existing: HashSet<String> = db_unchecked.iter().cloned().collect();
+        for p in auto_rechecked {
+            if existing.insert(p.clone()) {
+                db_unchecked.push(p);
+            }
+        }
+        db_unchecked
+    }
+
+    pub fn privacy_filter(&self) -> ClipboardPrivacyFilter {
+        self.privacy_filter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_privacy_filter(&self, filter: ClipboardPrivacyFilter) {
+        let mut guard = self
+            .privacy_filter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = filter;
+    }
+
     pub fn with_db<F, R>(&self, f: F) -> Result<R, String>
     where
         F: FnOnce(&mut RelayDb) -> Result<R, String>,
@@ -142,6 +219,7 @@ impl SharedCore {
 
     pub fn close_cleanly(&self, final_settings: RelaySettings) {
         self.mark_shutting_down();
+        self.archive_cache.clear();
         if let Ok(mut guard) = self.db.lock() {
             if let Some(db) = guard.take() {
                 let _ = db.save_settings(&final_settings);
@@ -254,25 +332,52 @@ fn build_snapshot(
     })
 }
 
-/// Atomically read the system clipboard under `clip_io_lock` and update `last_clip_seq`.
-/// When `only_if_changed` is true (auto-capture thread), returns `Ok(None)` if sequence didn't advance.
-fn read_clipboard_locked(
+fn read_clipboard_locked_with<FSeq, FSkip, FRead>(
     core: &SharedCore,
     only_if_changed: bool,
-) -> Result<Option<ClipboardPayload>, String> {
+    seq_fn: FSeq,
+    skip_fn: FSkip,
+    read_fn: FRead,
+) -> Result<Option<ClipboardPayload>, String>
+where
+    FSeq: FnOnce() -> u32,
+    FSkip: FnOnce(&ClipboardPrivacyFilter) -> bool,
+    FRead: FnOnce() -> Result<ClipboardPayload, String>,
+{
     let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let seq = clipboard_sequence_number();
+    let seq = seq_fn();
     if only_if_changed {
         let prev = core.last_clip_seq.load(Ordering::SeqCst);
         if seq == 0 || seq == prev {
             return Ok(None);
         }
+        let filter = core.privacy_filter();
+        if skip_fn(&filter) {
+            core.last_clip_seq.store(seq, Ordering::SeqCst);
+            return Ok(None);
+        }
     }
-    let payload = read_system_clipboard()?;
+    let payload = read_fn()?;
     if seq != 0 {
         core.last_clip_seq.store(seq, Ordering::SeqCst);
     }
     Ok(Some(payload))
+}
+
+/// Atomically read the system clipboard under `clip_io_lock` and update `last_clip_seq`.
+/// When `only_if_changed` is true (auto-capture thread), returns `Ok(None)` if sequence didn't advance
+/// or if the clipboard matches the privacy filter (still advancing `last_clip_seq`).
+fn read_clipboard_locked(
+    core: &SharedCore,
+    only_if_changed: bool,
+) -> Result<Option<ClipboardPayload>, String> {
+    read_clipboard_locked_with(
+        core,
+        only_if_changed,
+        clipboard_sequence_number,
+        should_skip_auto_capture,
+        read_system_clipboard,
+    )
 }
 
 pub fn ingest_clipboard_payload(
@@ -385,6 +490,7 @@ pub fn spawn_auto_capture_thread(
             if core.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
+            core.archive_cache.evict_if_idle();
             if !core.auto_capture.load(Ordering::SeqCst) {
                 continue;
             }
@@ -530,6 +636,8 @@ pub fn spawn_export_ai(
             })?;
             for item in &mut loaded_items {
                 if core.is_item_redacted(&item.meta.id) {
+                    item.meta.unchecked_paths =
+                        core.effective_unchecked_paths(&item.meta.id, &item.meta.unchecked_paths);
                     let (redacted, _) = redact_loaded_item(item)?;
                     *item = redacted;
                 }
@@ -667,6 +775,8 @@ pub fn spawn_copy_native(
                 Ok((item, raw_bytes, settings))
             })?;
             if core.is_item_redacted(&item_id) {
+                item.unchecked_paths =
+                    core.effective_unchecked_paths(&item_id, &item.unchecked_paths);
                 let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
                     meta: item,
                     raw_bytes,
@@ -772,6 +882,8 @@ pub fn spawn_save_item(
                 Ok((item, raw_bytes))
             })?;
             if core.is_item_redacted(&item_id) {
+                item.unchecked_paths =
+                    core.effective_unchecked_paths(&item_id, &item.unchecked_paths);
                 let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
                     meta: item,
                     raw_bytes,
@@ -821,6 +933,8 @@ pub fn spawn_load_item_detail(
                 .ok_or_else(|| "条目不存在".to_string())?;
             if core.is_item_redacted(&item_id) {
                 apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
+                meta.unchecked_paths =
+                    core.effective_unchecked_paths(&item_id, &meta.unchecked_paths);
             }
             Ok(ItemDetailLoaded {
                 seq,
@@ -867,30 +981,12 @@ pub fn spawn_set_item_redacted(
                     &meta.manifest,
                     &meta.unchecked_paths,
                 );
-                if !recheck.is_empty() {
-                    let recheck_set: HashSet<&str> = recheck.iter().map(String::as_str).collect();
-                    meta.unchecked_paths
-                        .retain(|p| !recheck_set.contains(p.as_str()));
-                    db.set_unchecked_paths(&item_id, &meta.unchecked_paths)?;
-                }
                 core.record_auto_rechecked_paths(&item_id, recheck);
+                meta.unchecked_paths =
+                    core.effective_unchecked_paths(&item_id, &meta.unchecked_paths);
                 apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
             } else {
-                let prev_rechecked = core.take_auto_rechecked_paths(&item_id);
-                if !prev_rechecked.is_empty() {
-                    let mut existing: HashSet<String> =
-                        meta.unchecked_paths.iter().cloned().collect();
-                    let mut changed = false;
-                    for p in prev_rechecked {
-                        if existing.insert(p.clone()) {
-                            meta.unchecked_paths.push(p);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        db.set_unchecked_paths(&item_id, &meta.unchecked_paths)?;
-                    }
-                }
+                let _ = core.take_auto_rechecked_paths(&item_id);
             }
             Ok((
                 ItemDetail {
@@ -968,14 +1064,22 @@ pub fn spawn_load_preview(
 ) {
     std::thread::spawn(move || {
         let res = (|| -> Result<PreviewLoaded, String> {
-            let (item, raw_bytes) = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw_bytes = db.get_item_bytes(&item.id)?;
-                Ok((item, raw_bytes))
-            })?;
-            let loaded = load_entry_preview_from_bytes(&item, raw_bytes, &entry_path)?;
+            let blob_ref = core
+                .with_db(|db| db.get_item_blob_ref(&item_id))?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let loaded = if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) {
+                let sha = blob_ref.blob_sha256;
+                let cached = core.archive_cache.get_or_load(&sha, || {
+                    let raw_bytes = core.with_db(|db| db.get_blob_by_sha256(&sha))?;
+                    IndexedZipArchive::new(raw_bytes)
+                })?;
+                let mut archive = cached.lock().map_err(|_| "归档缓存锁异常".to_string())?;
+                archive.extract_preview(blob_ref.kind, &entry_path)?
+            } else {
+                let raw_bytes =
+                    core.with_db(|db| db.get_blob_by_sha256(&blob_ref.blob_sha256))?;
+                load_non_archive_preview_from_bytes(blob_ref.kind, raw_bytes, &entry_path)
+            };
             if loaded.is_image {
                 let decoded = decode_bitmap_from_bytes(&loaded.bytes);
                 let (bitmap, image_dims) = match decoded {
@@ -1064,7 +1168,15 @@ pub fn spawn_delete_item(
     std::thread::spawn(move || {
         core.remove_redacted_item(&item_id);
         let res = core.with_db(|db| {
+            let deleted_sha = db
+                .get_item_blob_ref(&item_id)
+                .ok()
+                .flatten()
+                .map(|r| r.blob_sha256);
             db.delete_item(&item_id)?;
+            if let Some(sha) = deleted_sha {
+                core.archive_cache.evict_sha256(&sha);
+            }
             build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
         });
         match res {
@@ -1094,6 +1206,7 @@ pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: 
     std::thread::spawn(move || {
         let res = core.with_db(|db| {
             let n = db.clear_unpinned()?;
+            core.archive_cache.clear();
             let snap = build_snapshot(
                 db,
                 None,
@@ -1136,6 +1249,8 @@ pub fn spawn_save_settings(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
+    let save_seq = core.settings_save_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    core.set_privacy_filter(ClipboardPrivacyFilter::from_settings(&settings));
     let want_auto = settings.auto_capture;
     let turning_on_auto = want_auto && !core.auto_capture.load(Ordering::SeqCst);
     if !want_auto {
@@ -1151,10 +1266,19 @@ pub fn spawn_save_settings(
             core.auto_capture.store(true, Ordering::SeqCst);
         }
         let res = core.with_db(|db| {
-            db.save_settings(&settings)?;
+            let is_latest = core.settings_save_seq.load(Ordering::SeqCst) == save_seq;
+            if is_latest {
+                db.save_settings(&settings)?;
+            }
             if enforce_retention {
-                let evicted = db.enforce_retention(settings.max_items, settings.max_total_mb)?;
+                let latest = if is_latest {
+                    settings
+                } else {
+                    db.load_settings()
+                };
+                let evicted = db.enforce_retention(latest.max_items, latest.max_total_mb)?;
                 if evicted > 0 {
+                    core.archive_cache.clear();
                     return build_snapshot(db, None, None, false, false).map(Some);
                 }
             }
@@ -1238,7 +1362,8 @@ pub fn persist_unchecked_async(
     waker: Option<Waker>,
 ) {
     std::thread::spawn(move || {
-        let res = core.with_db(|db| match db.set_unchecked_paths(&item_id, &unchecked) {
+        let db_unchecked = core.merge_auto_rechecked_for_db_persist(&item_id, &unchecked);
+        let res = core.with_db(|db| match db.set_unchecked_paths(&item_id, &db_unchecked) {
             Ok(()) => {
                 core.prune_auto_rechecked_paths(&item_id, &unchecked);
                 Ok(None)
@@ -1249,7 +1374,7 @@ pub fn persist_unchecked_async(
                     .get_item_meta(&item_id)
                     .ok()
                     .flatten()
-                    .map(|meta| meta.unchecked_paths)
+                    .map(|meta| core.effective_unchecked_paths(&item_id, &meta.unchecked_paths))
                     .unwrap_or_else(|| prev_unchecked.clone());
                 Ok(Some((authoritative, msg)))
             }
@@ -1709,6 +1834,471 @@ mod tests {
         assert!(
             !core.is_item_redacted(&unpinned_id),
             "cleared unpinned item must be dropped from redaction state"
+        );
+    }
+
+    #[test]
+    fn redaction_never_mutates_db_unchecked_paths_and_manual_edits_preserve_isolation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_redaction_db_isolation.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let (tx, rx) = mpsc::channel();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let src_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(src_dir.join("src")).expect("mkdir");
+        std::fs::write(
+            src_dir.join("src/config.ts"),
+            format!("export const key = \"{aws_key}\";\n"),
+        )
+        .expect("write secret file");
+        std::fs::write(src_dir.join("src/readme.md"), "# hello\n").expect("write clean file");
+
+        let settings = RelaySettings::default();
+        let (input, _) = prepare_paths_ingest(&[src_dir], &settings).expect("prepare archive");
+        let item_id = core
+            .with_db(|db| Ok(commit_prepared_item(db, input, &settings)?.id))
+            .expect("commit archive");
+
+        let initial_db_unchecked = core
+            .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().unchecked_paths))
+            .expect("initial db unchecked");
+        assert!(
+            initial_db_unchecked.iter().any(|p| p.ends_with("src/config.ts")),
+            "secret file must be excluded in DB by default"
+        );
+
+        // Enable session-only redaction in relay-cpui
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("redact on") {
+            AppEvent::ItemRedactionUpdated { detail, enabled, .. } => {
+                assert!(enabled);
+                assert!(
+                    !detail.unchecked_paths.iter().any(|p| p.ends_with("src/config.ts")),
+                    "in-memory UI view should auto-recheck the redacted secret file"
+                );
+            }
+            _ => panic!("expected ItemRedactionUpdated(true)"),
+        }
+
+        // CRITICAL P0: relay.db must STILL keep src/config.ts in unchecked_paths so
+        // cross-process readers (native host / extension) and restarted sessions stay fail-closed!
+        let db_after_redact = core
+            .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().unchecked_paths))
+            .expect("db unchecked after redact");
+        assert_eq!(
+            db_after_redact, initial_db_unchecked,
+            "enabling redaction must NEVER remove secret paths from relay.db"
+        );
+
+        // Simulate user manually unchecking a clean file while redaction is active:
+        // DB must persist the manual uncheck AND still keep src/config.ts excluded.
+        let readme_path = core
+            .with_db(|db| {
+                Ok(db
+                    .get_item_meta(&item_id)?
+                    .unwrap()
+                    .manifest
+                    .into_iter()
+                    .find(|m| m.path.ends_with("src/readme.md"))
+                    .unwrap()
+                    .path)
+            })
+            .expect("readme path");
+        persist_unchecked_async(
+            Arc::clone(&core),
+            item_id.clone(),
+            vec![readme_path.clone()],
+            Vec::new(),
+            1,
+            tx.clone(),
+            None,
+        );
+        // Wait for persist_unchecked_async worker thread to commit the DB update
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let db_after_manual_edit = loop {
+            let current = core
+                .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().unchecked_paths))
+                .expect("db unchecked after manual edit");
+            if current.iter().any(|p| p == &readme_path) {
+                break current;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for persist_unchecked_async to write manual uncheck"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            db_after_manual_edit.iter().any(|p| p == &readme_path),
+            "manual uncheck must be persisted to DB"
+        );
+        assert!(
+            db_after_manual_edit.iter().any(|p| p.ends_with("src/config.ts")),
+            "manual checkbox edit while redacted must preserve DB-level secret exclusion"
+        );
+
+        spawn_load_item_detail(Arc::clone(&core), 1, item_id.clone(), tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("detail after manual edit") {
+            AppEvent::ItemDetail(loaded) => {
+                assert_eq!(loaded.detail.unchecked_paths, vec![readme_path.clone()]);
+            }
+            _ => panic!("expected ItemDetail"),
+        }
+
+        // Simulate restart / separate process opening relay.db with fresh SharedCore:
+        let reopened_db = RelayDb::open_path(&db_path).expect("reopen db");
+        let fresh_core = SharedCore::new(db_path, reopened_db, false);
+        assert!(!fresh_core.is_item_redacted(&item_id));
+        let fresh_unchecked = fresh_core
+            .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().unchecked_paths))
+            .expect("fresh db unchecked");
+        assert!(
+            fresh_unchecked.iter().any(|p| p.ends_with("src/config.ts")),
+            "restarted session must still have secret file excluded by default"
+        );
+    }
+
+    #[test]
+    fn archive_cache_hit_preview_applies_on_demand_redaction() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_cache_hit_redact_preview.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+        let (tx, rx) = mpsc::channel();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let src_dir = tmp.path().join("cached_proj");
+        std::fs::create_dir_all(src_dir.join("src")).expect("mkdir");
+        std::fs::write(
+            src_dir.join("src/secret.rs"),
+            format!("pub const KEY: &str = \"{aws_key}\";\n"),
+        )
+        .expect("write secret");
+
+        let settings = RelaySettings::default();
+        let (input, _) =
+            prepare_paths_ingest(&[src_dir], &settings).expect("prepare archive");
+        let item_id = core
+            .with_db(|db| Ok(commit_prepared_item(db, input, &settings)?.id))
+            .expect("commit archive");
+        let entry_path = core
+            .with_db(|db| Ok(db.get_item_meta(&item_id)?.unwrap().manifest[0].path.clone()))
+            .expect("entry path");
+
+        // 1. Cold preview warms ActiveArchiveCache (miss = 1, hit = 0) and shows raw secret
+        spawn_load_preview(
+            Arc::clone(&core),
+            1,
+            item_id.clone(),
+            entry_path.clone(),
+            tx.clone(),
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("cold preview") {
+            AppEvent::Preview(p) => {
+                assert!(p.text.contains(&aws_key));
+                assert!(!p.text.contains("[REDACTED:"));
+            }
+            _ => panic!("expected cold Preview"),
+        }
+        assert_eq!(
+            core.archive_cache.stats(),
+            ActiveArchiveCacheStats { hits: 0, misses: 1 }
+        );
+
+        // 2. Enable redaction, then reload preview -> MUST hit ActiveArchiveCache AND still redact!
+        spawn_set_item_redacted(Arc::clone(&core), item_id.clone(), true, tx.clone(), None);
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("redact on");
+
+        spawn_load_preview(
+            Arc::clone(&core),
+            2,
+            item_id.clone(),
+            entry_path,
+            tx,
+            None,
+        );
+        match rx.recv_timeout(Duration::from_secs(5)).expect("warm redacted preview") {
+            AppEvent::Preview(p) => {
+                assert!(p.text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+                assert!(
+                    !p.text.contains(&aws_key),
+                    "cached archive preview must never leak raw secret when redacted"
+                );
+            }
+            _ => panic!("expected warm redacted Preview"),
+        }
+        assert_eq!(
+            core.archive_cache.stats(),
+            ActiveArchiveCacheStats { hits: 1, misses: 1 }
+        );
+    }
+
+    #[test]
+    fn auto_capture_skips_sensitive_clips_advances_seq_and_preserves_manual_capture() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("privacy_worker_test.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, true);
+        core.last_clip_seq.store(10, Ordering::SeqCst);
+
+        // 1. Sensitive clip on auto-capture: must NOT read clipboard, MUST advance last_clip_seq
+        let mut read_called = false;
+        let skipped = read_clipboard_locked_with(
+            &core,
+            true,
+            || 11,
+            |filter| {
+                assert!(filter.respect_privacy_formats);
+                true
+            },
+            || {
+                read_called = true;
+                Ok(ClipboardPayload::Text("top-secret-password".to_string()))
+            },
+        )
+        .expect("skip ok");
+        assert!(skipped.is_none());
+        assert!(!read_called, "sensitive clipboard payload must never be read");
+        assert_eq!(core.last_clip_seq.load(Ordering::SeqCst), 11);
+
+        // 2. Polling same sequence 11 again does not re-evaluate skip or read clipboard
+        let mut skip_called = false;
+        let repeated = read_clipboard_locked_with(
+            &core,
+            true,
+            || 11,
+            |_| {
+                skip_called = true;
+                true
+            },
+            || {
+                read_called = true;
+                Ok(ClipboardPayload::Text("should-not-read".to_string()))
+            },
+        )
+        .expect("repeat ok");
+        assert!(repeated.is_none());
+        assert!(!skip_called);
+        assert!(!read_called);
+
+        // 3. Next non-sensitive clip (seq 12) resumes normal capture
+        let captured = read_clipboard_locked_with(
+            &core,
+            true,
+            || 12,
+            |_| false,
+            || Ok(ClipboardPayload::Text("normal note".to_string())),
+        )
+        .expect("capture ok");
+        match captured {
+            Some(ClipboardPayload::Text(t)) => assert_eq!(t, "normal note"),
+            other => panic!("expected Text payload, got {other:?}"),
+        }
+        assert_eq!(core.last_clip_seq.load(Ordering::SeqCst), 12);
+
+        // 4. Manual capture (only_if_changed = false) bypasses privacy filter
+        let mut manual_skip_called = false;
+        let manual = read_clipboard_locked_with(
+            &core,
+            false,
+            || 12,
+            |_| {
+                manual_skip_called = true;
+                true
+            },
+            || Ok(ClipboardPayload::Text("explicit manual copy".to_string())),
+        )
+        .expect("manual ok");
+        assert!(!manual_skip_called);
+        match manual {
+            Some(ClipboardPayload::Text(t)) => assert_eq!(t, "explicit manual copy"),
+            other => panic!("expected manual Text payload, got {other:?}"),
+        }
+
+        // 5. spawn_save_settings updates live privacy_filter immediately without restarting
+        //    and monotonic settings_save_seq prevents older writes from clobbering newer ones.
+        let (tx, _rx) = mpsc::channel();
+        let mut stale_settings = RelaySettings::default();
+        stale_settings.excluded_apps = vec!["stale-vault.exe".to_string()];
+
+        let mut final_settings = RelaySettings::default();
+        final_settings.respect_privacy_formats = false;
+        final_settings.excluded_apps = vec!["myvault.exe".to_string()];
+
+        // Hold DB lock while spawning both saves so both threads queue behind the mutex;
+        // once released, the stale save must see a newer settings_save_seq and skip writing.
+        {
+            let _hold_db = core.db.lock().expect("lock db");
+            spawn_save_settings(Arc::clone(&core), stale_settings, false, tx.clone(), None);
+            spawn_save_settings(Arc::clone(&core), final_settings, false, tx, None);
+        }
+
+        let live = core.privacy_filter();
+        assert!(!live.respect_privacy_formats);
+        assert_eq!(live.excluded_apps, vec!["myvault.exe".to_string()]);
+
+        // Wait briefly for spawned threads to complete and verify SQLite has the latest settings
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let persisted = core.with_db(|db| Ok(db.load_settings())).expect("load");
+            if !persisted.respect_privacy_formats
+                && persisted.excluded_apps == vec!["myvault.exe".to_string()]
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for latest settings to persist: {persisted:?}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give any straggling stale thread a moment and confirm it did not overwrite newer settings
+        std::thread::sleep(Duration::from_millis(40));
+        let persisted = core.with_db(|db| Ok(db.load_settings())).expect("load");
+        assert!(!persisted.respect_privacy_formats);
+        assert_eq!(persisted.excluded_apps, vec!["myvault.exe".to_string()]);
+    }
+
+    #[test]
+    fn spawn_load_preview_caches_active_archive_and_evicts_on_delete_and_clear() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+        use std::sync::mpsc;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cache_worker.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        let folder = tmp.path().join("bundle");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        for i in 0..10 {
+            std::fs::write(
+                folder.join(format!("src/file_{i}.rs")),
+                format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        spawn_ingest_paths(Arc::clone(&core), vec![folder.clone()], tx.clone(), None);
+        let item_id = match rx.recv_timeout(Duration::from_secs(5)).expect("ingest") {
+            AppEvent::Snapshot { payload, .. } => payload.select_id.expect("item id"),
+            _ => panic!("expected Snapshot event"),
+        };
+
+        // 10 different file previews in the same archive -> 1 miss + 9 cache hits
+        for i in 0..10 {
+            spawn_load_preview(
+                Arc::clone(&core),
+                (i + 1) as u64,
+                item_id.clone(),
+                format!("bundle/src/file_{i}.rs"),
+                tx.clone(),
+                None,
+            );
+            match rx.recv_timeout(Duration::from_secs(5)).expect("preview") {
+                AppEvent::Preview(p) => {
+                    assert!(p.text.contains(&format!("f_{i}()")));
+                }
+                AppEvent::Message { text, .. } => panic!("preview {i} failed: {text}"),
+                _ => panic!("expected Preview"),
+            }
+        }
+        assert_eq!(
+            core.archive_cache.stats(),
+            ActiveArchiveCacheStats { hits: 9, misses: 1 }
+        );
+        assert!(core.archive_cache.cached_bytes() > 0);
+
+        // Deleting the item evicts its cached archive buffer
+        spawn_delete_item(Arc::clone(&core), item_id, tx.clone(), None);
+        match rx.recv_timeout(Duration::from_secs(5)).expect("delete") {
+            AppEvent::Snapshot { .. } => {}
+            _ => panic!("expected Snapshot after delete"),
+        }
+        assert!(core.archive_cache.cached_sha256().is_none());
+        assert_eq!(core.archive_cache.cached_bytes(), 0);
+
+        // Re-ingest, warm cache, and verify spawn_clear_unpinned clears cache
+        spawn_ingest_paths(Arc::clone(&core), vec![folder], tx.clone(), None);
+        let item_id_2 = match rx.recv_timeout(Duration::from_secs(5)).expect("re-ingest") {
+            AppEvent::Snapshot { payload, .. } => payload.select_id.expect("item id 2"),
+            _ => panic!("expected Snapshot"),
+        };
+        spawn_load_preview(
+            Arc::clone(&core),
+            11,
+            item_id_2,
+            "bundle/src/file_0.rs".to_string(),
+            tx.clone(),
+            None,
+        );
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("preview 2");
+        assert!(core.archive_cache.cached_sha256().is_some());
+
+        spawn_clear_unpinned(Arc::clone(&core), tx, None);
+        let _ = rx.recv_timeout(Duration::from_secs(5)).expect("clear");
+        assert!(core.archive_cache.cached_sha256().is_none());
+        assert_eq!(core.archive_cache.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn spawn_load_preview_coalesces_concurrent_misses_for_same_archive() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("concurrent_worker.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        let folder = tmp.path().join("burst");
+        std::fs::create_dir_all(folder.join("src")).unwrap();
+        for i in 0..8 {
+            std::fs::write(
+                folder.join(format!("src/m_{i}.rs")),
+                format!("pub const V_{i}: usize = {i};\n{}", "// pad\n".repeat(200)),
+            )
+            .unwrap();
+        }
+
+        let (tx, rx) = mpsc::channel();
+        spawn_ingest_paths(Arc::clone(&core), vec![folder], tx.clone(), None);
+        let item_id = match rx.recv_timeout(Duration::from_secs(5)).expect("ingest") {
+            AppEvent::Snapshot { payload, .. } => payload.select_id.expect("item id"),
+            _ => panic!("expected Snapshot"),
+        };
+
+        // Fire 8 concurrent preview requests against a cold cache for the same archive
+        for i in 0..8 {
+            spawn_load_preview(
+                Arc::clone(&core),
+                (i + 1) as u64,
+                item_id.clone(),
+                format!("burst/src/m_{i}.rs"),
+                tx.clone(),
+                None,
+            );
+        }
+        let mut received = 0usize;
+        for _ in 0..8 {
+            match rx.recv_timeout(Duration::from_secs(5)).expect("preview") {
+                AppEvent::Preview(p) => {
+                    assert!(p.text.contains("pub const V_"));
+                    received += 1;
+                }
+                AppEvent::Message { text, .. } => panic!("concurrent preview failed: {text}"),
+                _ => panic!("expected Preview"),
+            }
+        }
+        assert_eq!(received, 8);
+        assert_eq!(
+            core.archive_cache.stats(),
+            ActiveArchiveCacheStats { hits: 7, misses: 1 }
         );
     }
 }

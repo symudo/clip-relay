@@ -2302,6 +2302,403 @@ fn pem_scanner_is_linear_on_repeated_unclosed_begin_markers() {
 }
 
 #[test]
+fn indexed_zip_archive_matches_load_entry_preview_and_handles_duplicates_dirs_and_truncation() {
+    use relay_core::ingest::{load_entry_preview_from_bytes, MAX_TEXT_PREVIEW_BYTES};
+    use relay_core::protocol::IndexedZipArchive;
+    use relay_core::storage::RelayItemMeta;
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    let png = sample_png_bytes();
+    let long_text = "0123456789abcdef".repeat((MAX_TEXT_PREVIEW_BYTES / 16) + 20);
+    assert!(long_text.len() > MAX_TEXT_PREVIEW_BYTES + 64);
+    let binary_bytes = vec![0x7f, b'E', b'L', b'F', 0x00, 0x01, 0x02, 0x03];
+
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut w = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        // Directory entry that must be ignored
+        w.add_directory("src/", opts).expect("add dir");
+        // Duplicate normalized paths: first non-directory match must win
+        w.start_file("./src/dup.txt", opts).expect("dup 1");
+        w.write_all(b"first-match-content").expect("write dup 1");
+        w.start_file("src/dup.txt", opts).expect("dup 2");
+        w.write_all(b"second-duplicate-should-lose")
+            .expect("write dup 2");
+        // Backslash separator path
+        w.start_file(r"nested\code.rs", opts).expect("backslash");
+        w.write_all(b"pub fn answer() -> u32 { 42 }\n")
+            .expect("write rs");
+        // Oversized text entry to verify MAX_TEXT_PREVIEW_BYTES + 64 truncation
+        w.start_file("logs/big.log", opts).expect("big log");
+        w.write_all(long_text.as_bytes()).expect("write big log");
+        // Binary entry
+        w.start_file("bin/tool.dat", opts).expect("bin");
+        w.write_all(&binary_bytes).expect("write bin");
+        // Image entry
+        w.start_file("assets/icon.png", opts).expect("png");
+        w.write_all(&png).expect("write png");
+        w.finish().expect("finish zip");
+    }
+    let zip_bytes = buf.into_inner();
+
+    let dummy_meta = RelayItemMeta {
+        id: "item-1".to_string(),
+        kind: ItemKind::Archive,
+        title: "test.zip".to_string(),
+        mime: "application/zip".to_string(),
+        raw_size: zip_bytes.len(),
+        file_count: 6,
+        media_count: 1,
+        estimated_tokens: 0,
+        pinned: false,
+        created_at: 0,
+        updated_at: 0,
+        preview_text: String::new(),
+        thumb_png: None,
+        blob_sha256: sha256_hex(&zip_bytes),
+        manifest: Vec::new(),
+        unchecked_paths: Vec::new(),
+    };
+
+    let mut indexed = IndexedZipArchive::new(zip_bytes.clone()).expect("build index");
+    assert_eq!(indexed.indexed_entry_count(), 5);
+    assert!(indexed.entry_index_for("src/").is_none());
+
+    let probe_paths = [
+        "src/dup.txt",
+        "./src/dup.txt",
+        "nested/code.rs",
+        r"nested\code.rs",
+        "logs/big.log",
+        "bin/tool.dat",
+        "assets/icon.png",
+    ];
+    for path in probe_paths {
+        let baseline =
+            load_entry_preview_from_bytes(&dummy_meta, zip_bytes.clone(), path).expect("baseline");
+        let fast = indexed
+            .extract_preview(ItemKind::Archive, path)
+            .expect("indexed preview");
+        assert_eq!(fast.bytes, baseline.bytes, "bytes mismatch for {path}");
+        assert_eq!(fast.is_image, baseline.is_image, "is_image mismatch for {path}");
+        assert_eq!(fast.is_binary, baseline.is_binary, "is_binary mismatch for {path}");
+        assert_eq!(fast.truncated, baseline.truncated, "truncated mismatch for {path}");
+        assert_eq!(fast.lang, baseline.lang, "lang mismatch for {path}");
+        assert_eq!(fast.mime, baseline.mime, "mime mismatch for {path}");
+    }
+
+    // Verify specific semantics
+    let dup = indexed
+        .extract_preview(ItemKind::Archive, "src/dup.txt")
+        .unwrap();
+    assert_eq!(dup.bytes, b"first-match-content");
+
+    let big = indexed
+        .extract_preview(ItemKind::Archive, "logs/big.log")
+        .unwrap();
+    assert!(big.truncated);
+    assert_eq!(big.bytes.len(), MAX_TEXT_PREVIEW_BYTES + 64);
+
+    let bin = indexed
+        .extract_preview(ItemKind::Archive, "bin/tool.dat")
+        .unwrap();
+    assert!(bin.is_binary);
+    assert!(!bin.is_image);
+
+    let img = indexed
+        .extract_preview(ItemKind::Archive, "assets/icon.png")
+        .unwrap();
+    assert!(img.is_image);
+    assert_eq!(img.bytes, png);
+
+    // Missing entry error message matches exactly
+    let base_err =
+        load_entry_preview_from_bytes(&dummy_meta, zip_bytes, "missing/file.txt").err().unwrap();
+    let fast_err = indexed
+        .extract_preview(ItemKind::Archive, "missing/file.txt")
+        .err()
+        .unwrap();
+    assert_eq!(fast_err, base_err);
+}
+
+#[test]
+fn get_item_blob_ref_and_active_archive_cache_eviction_and_generation_guard() {
+    use relay_core::protocol::{ActiveArchiveCache, ActiveArchiveCacheStats, IndexedZipArchive};
+    use relay_core::storage::ItemBlobRef;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("blob_ref.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let settings = RelaySettings::default();
+
+    let dir_a = tmp.path().join("proj_a");
+    let dir_b = tmp.path().join("proj_b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_a.join("a.txt"), "hello archive A\n").unwrap();
+    std::fs::write(dir_b.join("b.txt"), "hello archive B with more bytes\n").unwrap();
+
+    let (item_a, _) = ingest_paths(&mut db, &[dir_a], &settings).expect("ingest a");
+    let (item_b, _) = ingest_paths(&mut db, &[dir_b], &settings).expect("ingest b");
+
+    assert_eq!(
+        db.get_item_blob_ref(&item_a.id).expect("ref a"),
+        Some(ItemBlobRef {
+            kind: item_a.kind,
+            blob_sha256: item_a.blob_sha256.clone(),
+        })
+    );
+    assert_eq!(db.get_item_blob_ref("nonexistent").expect("ref none"), None);
+
+    let bytes_a = db.get_blob_by_sha256(&item_a.blob_sha256).expect("blob a");
+    let bytes_b = db.get_blob_by_sha256(&item_b.blob_sha256).expect("blob b");
+    let len_a = bytes_a.len();
+    let len_b = bytes_b.len();
+
+    let cache = ActiveArchiveCache::new();
+    assert!(cache.get(&item_a.blob_sha256).is_none());
+    let gen0 = cache.generation();
+    let idx_a = IndexedZipArchive::new(bytes_a.clone()).expect("index a");
+    let _ = cache.insert_if_generation(gen0, item_a.blob_sha256.clone(), idx_a);
+    assert_eq!(cache.cached_sha256().as_deref(), Some(item_a.blob_sha256.as_str()));
+    assert_eq!(cache.cached_bytes(), len_a);
+    assert!(cache.get(&item_a.blob_sha256).is_some());
+    assert_eq!(
+        cache.stats(),
+        ActiveArchiveCacheStats { hits: 1, misses: 1 }
+    );
+
+    // Switching to archive B replaces A immediately (capacity = 1)
+    let idx_b = IndexedZipArchive::new(bytes_b).expect("index b");
+    let _ = cache.insert(item_b.blob_sha256.clone(), idx_b);
+    assert_eq!(cache.cached_sha256().as_deref(), Some(item_b.blob_sha256.as_str()));
+    assert_eq!(cache.cached_bytes(), len_b);
+
+    // Evicting unrelated sha keeps B; evicting B drops it
+    cache.evict_sha256(&item_a.blob_sha256);
+    assert_eq!(cache.cached_sha256().as_deref(), Some(item_b.blob_sha256.as_str()));
+    cache.evict_sha256(&item_b.blob_sha256);
+    assert!(cache.cached_sha256().is_none());
+    assert_eq!(cache.cached_bytes(), 0);
+
+    // Stale generation guard: an in-flight load started before clear/evict must not repopulate cache
+    let stale_gen = cache.generation();
+    cache.clear();
+    let stale_idx = IndexedZipArchive::new(bytes_a).expect("index a again");
+    let _ = cache.insert_if_generation(stale_gen, item_a.blob_sha256.clone(), stale_idx);
+    assert!(cache.cached_sha256().is_none());
+    assert_eq!(cache.cached_bytes(), 0);
+}
+
+#[test]
+fn active_archive_cache_enforces_byte_limit_idle_ttl_and_singleflight() {
+    use relay_core::protocol::{
+        ActiveArchiveCache, ActiveArchiveCacheStats, IndexedZipArchive,
+        DEFAULT_ARCHIVE_CACHE_IDLE_TTL, DEFAULT_ARCHIVE_CACHE_MAX_BYTES,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("cache_limits.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let settings = RelaySettings::default();
+
+    let dir = tmp.path().join("pkg");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..8 {
+        std::fs::write(
+            dir.join(format!("f_{i}.txt")),
+            format!("content for file {i}\n{}", "x".repeat(512)),
+        )
+        .unwrap();
+    }
+    let (item, _) = ingest_paths(&mut db, &[dir], &settings).expect("ingest pkg");
+    let zip_bytes = db.get_blob_by_sha256(&item.blob_sha256).expect("blob");
+    let zip_len = zip_bytes.len();
+    assert!(zip_len > 128);
+
+    // 0. Verify defaults match documented desktop low-memory guardrails
+    let default_cache = ActiveArchiveCache::new();
+    assert_eq!(default_cache.max_cached_bytes(), DEFAULT_ARCHIVE_CACHE_MAX_BYTES);
+    assert_eq!(default_cache.idle_ttl(), DEFAULT_ARCHIVE_CACHE_IDLE_TTL);
+
+    // 1. Hard max byte ceiling: oversized archives are served on demand but never retained in cache
+    let tiny_limit_cache = ActiveArchiveCache::with_limits(zip_len - 1, Duration::from_secs(60));
+    let oversized_handle = tiny_limit_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .expect("oversized load succeeds on demand");
+    {
+        let mut archive = oversized_handle.lock().unwrap();
+        let (raw, truncated) = archive
+            .extract_entry_limited("pkg/f_0.txt", 1024)
+            .expect("extract from oversized handle");
+        assert!(!truncated);
+        assert!(String::from_utf8_lossy(&raw).starts_with("content for file 0"));
+    }
+    assert!(tiny_limit_cache.cached_sha256().is_none());
+    assert_eq!(tiny_limit_cache.cached_bytes(), 0);
+
+    // 2. Idle TTL eviction: cache evicts after idle_ttl elapses
+    let ttl_cache = ActiveArchiveCache::with_limits(zip_len + 1024, Duration::from_millis(60));
+    let _ = ttl_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .expect("populate ttl cache");
+    assert_eq!(ttl_cache.cached_bytes(), zip_len);
+    assert!(!ttl_cache.evict_if_idle());
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(ttl_cache.evict_if_idle());
+    assert!(ttl_cache.cached_sha256().is_none());
+    assert_eq!(ttl_cache.cached_bytes(), 0);
+
+    // Also verify get() lazily evicts expired entries without needing background tick
+    let _ = ttl_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .expect("repopulate ttl cache");
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(ttl_cache.get(&item.blob_sha256).is_none());
+    assert_eq!(ttl_cache.cached_bytes(), 0);
+
+    // 3. Singleflight thundering-herd protection on cache miss (normal size)
+    let sf_cache = Arc::new(ActiveArchiveCache::with_limits(
+        zip_len + 1024,
+        Duration::from_secs(60),
+    ));
+    let loader_calls = Arc::new(AtomicUsize::new(0));
+    let threads = 8usize;
+    let start_barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::with_capacity(threads);
+    for i in 0..threads {
+        let cache_c = Arc::clone(&sf_cache);
+        let calls_c = Arc::clone(&loader_calls);
+        let barrier_c = Arc::clone(&start_barrier);
+        let sha_c = item.blob_sha256.clone();
+        let bytes_c = zip_bytes.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier_c.wait();
+            let handle = cache_c
+                .get_or_load(&sha_c, || {
+                    calls_c.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    IndexedZipArchive::new(bytes_c)
+                })
+                .expect("singleflight load");
+            {
+                let mut archive = handle.lock().unwrap();
+                let (raw, _) = archive
+                    .extract_entry_limited(&format!("pkg/f_{i}.txt"), 1024)
+                    .expect("extract");
+                assert!(String::from_utf8_lossy(&raw).starts_with(&format!("content for file {i}")));
+            }
+            handle
+        }));
+    }
+    let returned: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        loader_calls.load(Ordering::SeqCst),
+        1,
+        "concurrent misses for the same sha256 must execute loader exactly once"
+    );
+    for h in &returned[1..] {
+        assert!(Arc::ptr_eq(&returned[0], h));
+    }
+    assert_eq!(
+        sf_cache.stats(),
+        ActiveArchiveCacheStats { hits: 7, misses: 1 }
+    );
+    assert_eq!(sf_cache.cached_bytes(), zip_len);
+
+    // 4. Singleflight on oversized archive: still deduplicates concurrent loads, but drops after use
+    let oversized_sf = Arc::new(ActiveArchiveCache::with_limits(
+        zip_len - 1,
+        Duration::from_secs(60),
+    ));
+    let oversized_calls = Arc::new(AtomicUsize::new(0));
+    let oversized_barrier = Arc::new(Barrier::new(threads));
+    let mut oversized_threads = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let cache_c = Arc::clone(&oversized_sf);
+        let calls_c = Arc::clone(&oversized_calls);
+        let barrier_c = Arc::clone(&oversized_barrier);
+        let sha_c = item.blob_sha256.clone();
+        let bytes_c = zip_bytes.clone();
+        oversized_threads.push(std::thread::spawn(move || {
+            barrier_c.wait();
+            cache_c
+                .get_or_load(&sha_c, || {
+                    calls_c.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    IndexedZipArchive::new(bytes_c)
+                })
+                .expect("oversized singleflight")
+        }));
+    }
+    for h in oversized_threads {
+        let _ = h.join().unwrap();
+    }
+    assert_eq!(oversized_calls.load(Ordering::SeqCst), 1);
+    assert!(oversized_sf.cached_sha256().is_none());
+    assert_eq!(oversized_sf.cached_bytes(), 0);
+
+    // 5. Leader error propagates to followers, cleans up in-flight, and allows subsequent retry
+    let err_cache = Arc::new(ActiveArchiveCache::new());
+    let err_barrier = Arc::new(Barrier::new(4));
+    let mut err_threads = Vec::new();
+    for _ in 0..4 {
+        let cache_c = Arc::clone(&err_cache);
+        let barrier_c = Arc::clone(&err_barrier);
+        let sha_c = item.blob_sha256.clone();
+        err_threads.push(std::thread::spawn(move || {
+            barrier_c.wait();
+            cache_c.get_or_load(&sha_c, || {
+                std::thread::sleep(Duration::from_millis(30));
+                Err("simulated sqlite read error".to_string())
+            })
+        }));
+    }
+    for h in err_threads {
+        let err = h.join().unwrap().err().expect("expected error");
+        assert_eq!(err, "simulated sqlite read error");
+    }
+    // Retry after failed flight succeeds cleanly
+    assert!(err_cache
+        .get_or_load(&item.blob_sha256, || IndexedZipArchive::new(zip_bytes.clone()))
+        .is_ok());
+    assert_eq!(err_cache.cached_bytes(), zip_len);
+
+    // 6. Evicting an in-flight sha256 prevents stale population when leader finishes
+    let race_cache = Arc::new(ActiveArchiveCache::new());
+    let entered = Arc::new(Barrier::new(2));
+    let proceed = Arc::new(Barrier::new(2));
+    let cache_bg = Arc::clone(&race_cache);
+    let entered_bg = Arc::clone(&entered);
+    let proceed_bg = Arc::clone(&proceed);
+    let sha_bg = item.blob_sha256.clone();
+    let bytes_bg = zip_bytes;
+    let loader_thread = std::thread::spawn(move || {
+        cache_bg
+            .get_or_load(&sha_bg, || {
+                entered_bg.wait();
+                proceed_bg.wait();
+                IndexedZipArchive::new(bytes_bg)
+            })
+            .expect("in-flight load still returns handle to caller")
+    });
+    entered.wait();
+    race_cache.evict_sha256(&item.blob_sha256);
+    proceed.wait();
+    let _ = loader_thread.join().unwrap();
+    assert!(
+        race_cache.cached_sha256().is_none(),
+        "evict_sha256 during in-flight load must invalidate generation and prevent caching"
+    );
+}
+
+#[test]
 fn blobs_stored_size_backfill_insert_gc_and_read_only_fallback() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_file = tmp.path().join("legacy_blobs_no_stored_size.db");
@@ -2420,6 +2817,161 @@ fn blobs_stored_size_backfill_insert_gc_and_read_only_fallback() {
         db.stats().expect("stats after gc").total_stored_bytes,
         legacy_compressed.len()
     );
+}
+
+#[test]
+fn benchmark_cached_indexed_archive_preview_50mb_1000_entries() {
+    use relay_core::ingest::load_entry_preview_from_bytes;
+    use relay_core::protocol::{ActiveArchiveCache, ActiveArchiveCacheStats, IndexedZipArchive};
+    use relay_core::storage::NewItemInput;
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    // Build a genuine ~50 MB ZIP archive with 1,000 entries (999 source files + 1 PNG image).
+    // Stored compression keeps construction fast while producing a real ~50 MB SQLite blob.
+    let entry_count = 1_000usize;
+    let payload_per_file = 52 * 1024; // ~52 KB * 999 ~= 51.9 MB
+    let png = sample_png_bytes();
+    let line = b"export const sampleLine = 'clip-relay-benchmark-payload-0123456789abcdef';\n";
+    let mut base_text = Vec::with_capacity(payload_per_file);
+    while base_text.len() < payload_per_file {
+        base_text.extend_from_slice(line);
+    }
+    base_text.truncate(payload_per_file);
+
+    let mut zip_buf = Cursor::new(Vec::with_capacity(54 * 1024 * 1024));
+    {
+        let mut w = ZipWriter::new(&mut zip_buf);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for i in 0..(entry_count - 1) {
+            let path = format!("src/mod_{:02}/file_{:04}.ts", i / 100, i);
+            w.start_file(&path, opts).expect("start file");
+            let header = format!("// entry #{i}\n");
+            w.write_all(header.as_bytes()).expect("write header");
+            w.write_all(&base_text[header.len()..]).expect("write body");
+        }
+        w.start_file("assets/logo.png", opts).expect("start png");
+        w.write_all(&png).expect("write png");
+        w.finish().expect("finish 50mb zip");
+    }
+    let zip_bytes = zip_buf.into_inner();
+    assert!(
+        zip_bytes.len() >= 50 * 1024 * 1024,
+        "expected >= 50 MB archive, got {} bytes",
+        zip_bytes.len()
+    );
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("bench_50mb.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let item = db
+        .insert_item(NewItemInput {
+            kind: ItemKind::Archive,
+            title: "big_repo.zip".to_string(),
+            mime: "application/zip".to_string(),
+            preview_text: "50 MB benchmark archive".to_string(),
+            thumb_png: None,
+            raw_bytes: zip_bytes.clone(),
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+            file_count: entry_count,
+            media_count: 1,
+            estimated_tokens: 0,
+        })
+        .expect("insert 50mb archive");
+
+    // 10 preview targets distributed across the 1,000 entries (including near the tail + image)
+    let targets = [
+        "src/mod_00/file_0000.ts",
+        "src/mod_01/file_0123.ts",
+        "src/mod_02/file_0250.ts",
+        "src/mod_04/file_0499.ts",
+        "src/mod_06/file_0640.ts",
+        "src/mod_07/file_0777.ts",
+        "src/mod_08/file_0888.ts",
+        "src/mod_09/file_0950.ts",
+        "src/mod_09/file_0998.ts",
+        "assets/logo.png",
+    ];
+
+    // Baseline: full get_item_meta + get_item_bytes + ZipArchive::new linear scan per click
+    let mut baseline_blob_reads = 0usize;
+    let mut baseline_bytes_read = 0usize;
+    let mut baseline_outputs = Vec::with_capacity(targets.len());
+    let t_base = Instant::now();
+    for path in &targets {
+        let meta = db.get_item_meta(&item.id).expect("meta").expect("exists");
+        let raw = db.get_item_bytes(&meta.id).expect("bytes");
+        baseline_blob_reads += 1;
+        baseline_bytes_read += raw.len();
+        let preview = load_entry_preview_from_bytes(&meta, raw, path).expect("baseline preview");
+        baseline_outputs.push(preview);
+    }
+    let baseline_elapsed = t_base.elapsed();
+
+    // Optimized: ActiveArchiveCache + get_item_blob_ref + IndexedZipArchive O(1) lookup
+    let cache = ActiveArchiveCache::new();
+    let mut cached_blob_reads = 0usize;
+    let mut cached_bytes_read = 0usize;
+    let mut cached_index_builds = 0usize;
+    let mut cached_outputs = Vec::with_capacity(targets.len());
+    let t_opt = Instant::now();
+    for path in &targets {
+        let blob_ref = db
+            .get_item_blob_ref(&item.id)
+            .expect("blob ref")
+            .expect("exists");
+        let handle = match cache.get(&blob_ref.blob_sha256) {
+            Some(hit) => hit,
+            None => {
+                let raw = db.get_blob_by_sha256(&blob_ref.blob_sha256).expect("blob");
+                cached_blob_reads += 1;
+                cached_bytes_read += raw.len();
+                let indexed = IndexedZipArchive::new(raw).expect("index zip");
+                cached_index_builds += 1;
+                cache.insert(blob_ref.blob_sha256, indexed)
+            }
+        };
+        let mut archive = handle.lock().unwrap();
+        let preview = archive
+            .extract_preview(blob_ref.kind, path)
+            .expect("cached preview");
+        cached_outputs.push(preview);
+    }
+    let cached_elapsed = t_opt.elapsed();
+
+    println!(
+        "BENCHMARK 50MB/1000-entry (10 previews): baseline={:?} ({} blob reads, {} MB read) vs cached={:?} ({} blob read, {} MB read, {} index build)",
+        baseline_elapsed,
+        baseline_blob_reads,
+        baseline_bytes_read / (1024 * 1024),
+        cached_elapsed,
+        cached_blob_reads,
+        cached_bytes_read / (1024 * 1024),
+        cached_index_builds
+    );
+
+    assert_eq!(baseline_blob_reads, 10);
+    assert_eq!(cached_blob_reads, 1, "expected exactly 1 SQLite blob read");
+    assert_eq!(cached_index_builds, 1, "expected exactly 1 ZIP index build");
+    assert_eq!(
+        cache.stats(),
+        ActiveArchiveCacheStats { hits: 9, misses: 1 }
+    );
+    assert!(
+        cached_elapsed < baseline_elapsed,
+        "expected cached previews ({cached_elapsed:?}) to be faster than baseline ({baseline_elapsed:?})"
+    );
+
+    for (i, (b, c)) in baseline_outputs.iter().zip(cached_outputs.iter()).enumerate() {
+        assert_eq!(c.bytes, b.bytes, "preview bytes mismatch at index {i}");
+        assert_eq!(c.is_image, b.is_image);
+        assert_eq!(c.is_binary, b.is_binary);
+        assert_eq!(c.truncated, b.truncated);
+        assert_eq!(c.lang, b.lang);
+        assert_eq!(c.mime, b.mime);
+    }
 }
 
 #[test]

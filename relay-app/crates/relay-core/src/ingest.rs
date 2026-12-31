@@ -6,7 +6,7 @@ use crate::protocol::{
     filter_zip_raw_copy_with_cancel, format_bytes, infer_language, infer_mime, inspect_zip_bytes,
     is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
     probe_archive_envelope, redact_zip_streaming_with_cancel, ArchiveEntryMeta, ArchiveReassembler,
-    ZipBuildEntry,
+    IndexedZipArchive, ZipBuildEntry,
 };
 use crate::secret_scanner::{redact_secrets_in_text, scan_text_for_secrets};
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
@@ -1377,6 +1377,65 @@ pub struct EntryPreviewData {
 }
 
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 80_000;
+
+impl IndexedZipArchive {
+    /// Extract a preview directly from the pre-indexed archive using `O(1)` path lookup.
+    /// Reads at most `MAX_TEXT_PREVIEW_BYTES + 64` bytes for non-image entries and up to
+    /// `DEFAULT_MAX_EXTRACT_BYTES` for image entries, preserving exact functional equivalence
+    /// with `load_entry_preview_from_bytes`.
+    pub fn extract_preview(
+        &mut self,
+        kind: ItemKind,
+        entry_path: &str,
+    ) -> Result<EntryPreviewData, String> {
+        let is_img = kind == ItemKind::Image || is_image_path(entry_path);
+        let lang = infer_language(entry_path);
+        let mime = infer_mime(entry_path).to_string();
+
+        if is_img {
+            let bytes = self.extract_entry(entry_path)?;
+            return Ok(EntryPreviewData {
+                bytes,
+                is_image: true,
+                is_binary: true,
+                truncated: false,
+                lang,
+                mime,
+            });
+        }
+        // Stream only up to MAX_TEXT_PREVIEW_BYTES + 64 so giant log/binary entries open instantly
+        let (bytes, truncated) =
+            self.extract_entry_limited(entry_path, MAX_TEXT_PREVIEW_BYTES + 64)?;
+        let is_bin = detect_binary(entry_path, &bytes);
+        Ok(EntryPreviewData {
+            bytes,
+            is_image: false,
+            is_binary: is_bin,
+            truncated,
+            lang,
+            mime,
+        })
+    }
+}
+
+pub fn load_non_archive_preview_from_bytes(
+    kind: ItemKind,
+    raw_bytes: Vec<u8>,
+    entry_path: &str,
+) -> EntryPreviewData {
+    let is_img = kind == ItemKind::Image || is_image_path(entry_path);
+    let lang = infer_language(entry_path);
+    let mime = infer_mime(entry_path).to_string();
+    let is_bin = !is_img && kind != ItemKind::Text && detect_binary(entry_path, &raw_bytes);
+    EntryPreviewData {
+        bytes: raw_bytes,
+        is_image: is_img,
+        is_binary: is_bin,
+        truncated: false,
+        lang,
+        mime,
+    }
+}
 
 pub fn load_entry_preview_from_bytes(
     item: &RelayItemMeta,

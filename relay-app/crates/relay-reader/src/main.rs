@@ -22,8 +22,9 @@ use register::{
 use relay_core::clipboard::{write_clipboard_png_as_image, write_clipboard_text};
 use relay_core::ingest::{
     apply_redacted_manifest_view, build_outbound_payload_from_loaded,
-    collect_redaction_auto_recheck_paths, is_plain_text_excluded, load_entry_preview_from_bytes,
-    redact_loaded_item, save_item_bytes_to_disk, LoadedRelayItem,
+    collect_redaction_auto_recheck_paths, is_plain_text_excluded,
+    load_non_archive_preview_from_bytes, redact_loaded_item, save_item_bytes_to_disk,
+    EntryPreviewData, LoadedRelayItem,
 };
 use relay_core::secret_scanner::redact_secrets_in_text;
 use relay_core::ipc::{
@@ -31,11 +32,12 @@ use relay_core::ipc::{
     QuitSignalGuard,
 };
 use relay_core::protocol::{
-    format_bytes, format_tokens, is_image_path, sanitize_suggested_filename, ArchiveEntryMeta,
+    format_bytes, format_tokens, is_image_path, sanitize_suggested_filename, ActiveArchiveCache,
+    ArchiveEntryMeta, IndexedZipArchive,
 };
 use relay_core::storage::{default_db_path, ItemKind, RelayDb, RelayItemSummary, StorageStats};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -290,11 +292,151 @@ fn send_ev(tx: &Sender<ReaderEvent>, waker: &Option<Waker>, ev: ReaderEvent) {
     wake_ui(waker);
 }
 
+#[derive(Debug)]
+enum ReaderPreviewError {
+    Db(String),
+    Preview(String),
+}
+
+fn load_preview_with_cache(
+    db_path: &Path,
+    archive_cache: &ActiveArchiveCache,
+    item_id: &str,
+    item_hint: Option<(ItemKind, String)>,
+    entry_path: &str,
+) -> Result<EntryPreviewData, ReaderPreviewError> {
+    const DB_ERR_PREFIX: &str = "\x00db:";
+
+    let load_archive_via_cache =
+        |kind: ItemKind, sha: &str| -> Result<EntryPreviewData, ReaderPreviewError> {
+            let cached = archive_cache
+                .get_or_load(sha, || {
+                    let raw = RelayDb::with_read_only_retry(db_path, |db| {
+                        db.get_blob_by_sha256(sha)
+                    })
+                    .map_err(|e| format!("{DB_ERR_PREFIX}{e}"))?;
+                    IndexedZipArchive::new(raw)
+                })
+                .map_err(|e| {
+                    if let Some(db_err) = e.strip_prefix(DB_ERR_PREFIX) {
+                        ReaderPreviewError::Db(db_err.to_string())
+                    } else {
+                        ReaderPreviewError::Preview(e)
+                    }
+                })?;
+            let mut archive = cached
+                .lock()
+                .map_err(|_| ReaderPreviewError::Preview("归档缓存锁异常".to_string()))?;
+            archive
+                .extract_preview(kind, entry_path)
+                .map_err(ReaderPreviewError::Preview)
+        };
+
+    if let Some((kind, ref sha)) = item_hint {
+        if matches!(kind, ItemKind::Archive | ItemKind::Code) {
+            return load_archive_via_cache(kind, sha);
+        }
+    }
+
+    enum NonHintOutcome {
+        ArchiveRef(ItemKind, String),
+        NonArchiveRaw(ItemKind, Vec<u8>),
+    }
+
+    let outcome = RelayDb::with_read_only_retry(db_path, |db| {
+        let blob_ref = db
+            .get_item_blob_ref(item_id)?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) {
+            Ok(NonHintOutcome::ArchiveRef(
+                blob_ref.kind,
+                blob_ref.blob_sha256,
+            ))
+        } else {
+            let raw = db.get_blob_by_sha256(&blob_ref.blob_sha256)?;
+            Ok(NonHintOutcome::NonArchiveRaw(blob_ref.kind, raw))
+        }
+    })
+    .map_err(ReaderPreviewError::Db)?;
+
+    match outcome {
+        NonHintOutcome::ArchiveRef(kind, sha) => load_archive_via_cache(kind, &sha),
+        NonHintOutcome::NonArchiveRaw(kind, raw) => {
+            Ok(load_non_archive_preview_from_bytes(kind, raw, entry_path))
+        }
+    }
+}
+
+fn format_reader_preview_text(data: &EntryPreviewData, is_redacted: bool) -> String {
+    if data.is_image || data.is_binary {
+        return String::new();
+    }
+    let raw_text = String::from_utf8_lossy(&data.bytes).into_owned();
+    if is_redacted {
+        redact_secrets_in_text(&raw_text).redacted_text
+    } else {
+        raw_text
+    }
+}
+
+enum NativeCopyPayload {
+    Image { bytes: Vec<u8>, title: String },
+    Text { text: String, title: String },
+}
+
+fn prepare_native_copy_payload(
+    db_path: &Path,
+    item_id: &str,
+    override_unchecked: Option<&[String]>,
+    is_redacted: bool,
+) -> Result<NativeCopyPayload, String> {
+    let (mut meta, mut bytes) = RelayDb::with_read_only_retry(db_path, |db| {
+        let mut meta = db
+            .get_item_meta(item_id)?
+            .ok_or_else(|| "记录不存在".to_string())?;
+        if let Some(ov) = override_unchecked {
+            meta.unchecked_paths = ov.to_vec();
+        }
+        let bytes = db.get_item_bytes(item_id)?;
+        Ok((meta, bytes))
+    })
+    .map_err(|err| format!("读取记录失败: {err}"))?;
+
+    if is_redacted {
+        let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
+            meta,
+            raw_bytes: bytes,
+        })
+        .map_err(|err| format!("脱敏处理失败: {err}"))?;
+        meta = redacted.meta;
+        bytes = redacted.raw_bytes;
+    }
+
+    if meta.kind == ItemKind::Image {
+        Ok(NativeCopyPayload::Image {
+            bytes,
+            title: meta.title,
+        })
+    } else if meta.kind == ItemKind::Text {
+        if is_plain_text_excluded(&meta) {
+            Err("当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再复制".to_string())
+        } else {
+            Ok(NativeCopyPayload::Text {
+                text: String::from_utf8_lossy(&bytes).into_owned(),
+                title: meta.title,
+            })
+        }
+    } else {
+        Err("归档与二进制文件请使用「发送到浏览器」或「复制送入 AI」".to_string())
+    }
+}
+
 struct ClipRelayReaderApp {
     config: ReaderConfig,
     db_path: PathBuf,
     shared_watch_path: Arc<Mutex<PathBuf>>,
     auto_refresh_flag: Arc<AtomicBool>,
+    archive_cache: Arc<ActiveArchiveCache>,
     tx: Sender<ReaderEvent>,
     rx: Receiver<ReaderEvent>,
     waker: Option<Waker>,
@@ -418,6 +560,7 @@ impl ClipRelayReaderApp {
             db_path,
             shared_watch_path,
             auto_refresh_flag,
+            archive_cache: Arc::new(ActiveArchiveCache::new()),
             tx,
             rx,
             waker: None,
@@ -529,6 +672,7 @@ impl ClipRelayReaderApp {
         let guard = spawn_db_watcher(
             Arc::clone(&self.shared_watch_path),
             Arc::clone(&self.auto_refresh_flag),
+            Arc::clone(&self.archive_cache),
             move |path, _fp| {
                 let w = waker_watch.lock().ok().and_then(|g| g.clone());
                 match read_db_snapshot(&path) {
@@ -583,6 +727,7 @@ impl ClipRelayReaderApp {
         self.mini_mode = enable;
         self.config.mini_mode = enable;
         if enable {
+            self.archive_cache.clear();
             self.pending_unmaximize_for_mini = true;
             let mw = self.config.mini_window_width.clamp(320.0, 720.0);
             let mh = self.config.mini_window_height.clamp(420.0, 1200.0);
@@ -624,6 +769,7 @@ impl ClipRelayReaderApp {
     }
 
     fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.archive_cache.clear();
         self.tray.take();
         self.single_instance.take();
         self.pipe_server.take();
@@ -644,6 +790,7 @@ impl ClipRelayReaderApp {
         };
         self.save_config();
         self.detail_cache.clear();
+        self.archive_cache.clear();
         self.temp_unchecked_overrides.clear();
         self.redacted_items.clear();
         self.redaction_auto_rechecked.clear();
@@ -710,7 +857,18 @@ impl ClipRelayReaderApp {
         self.collapsed_dirs.clear();
         self.tree_version = self.tree_version.wrapping_add(1);
         self.active_preview = None;
+        self.sync_archive_cache_for_selection();
         self.load_item_detail_async(item_id);
+    }
+
+    fn sync_archive_cache_for_selection(&self) {
+        let active_sha = self
+            .selected_id
+            .as_deref()
+            .and_then(|id| self.items.iter().find(|it| it.id == id))
+            .filter(|it| matches!(it.kind, ItemKind::Archive | ItemKind::Code))
+            .map(|it| it.blob_sha256.as_str());
+        self.archive_cache.retain_sha256(active_sha);
     }
 
     fn load_item_detail_async(&mut self, item_id: String) {
@@ -770,65 +928,59 @@ impl ClipRelayReaderApp {
         let seq = self.preview_seq;
         let db_path = self.db_path.clone();
         let is_redacted = self.redacted_items.contains(&item_id);
+        let archive_cache = Arc::clone(&self.archive_cache);
+        let item_hint = self
+            .items
+            .iter()
+            .find(|it| it.id == item_id)
+            .map(|it| (it.kind, it.blob_sha256.clone()));
         let tx = self.tx.clone();
         let waker = self.waker.clone();
 
         std::thread::spawn(move || {
-            let res = RelayDb::with_read_only_retry(&db_path, |db| {
-                let meta = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw = db.get_item_bytes(&item_id)?;
-                Ok((meta, raw))
-            });
-            match res {
-                Ok((meta, raw)) => match load_entry_preview_from_bytes(&meta, raw, &entry_path) {
-                    Ok(data) => {
-                        let byte_len = data.bytes.len();
-                        let bitmap = if data.is_image {
-                            decode_bitmap_from_bytes(&data.bytes).map(|(bmp, _)| bmp)
-                        } else {
-                            None
-                        };
-                        let text = if !data.is_image && !data.is_binary {
-                            let raw_text = String::from_utf8_lossy(&data.bytes).into_owned();
-                            if is_redacted {
-                                redact_secrets_in_text(&raw_text).redacted_text
-                            } else {
-                                raw_text
-                            }
-                        } else {
-                            String::new()
-                        };
-                        send_ev(
-                            &tx,
-                            &waker,
-                            ReaderEvent::PreviewLoaded(PreviewLoaded {
-                                seq,
-                                item_id,
-                                entry_path,
-                                is_image: data.is_image,
-                                is_binary: data.is_binary,
-                                truncated: data.truncated,
-                                lang: data.lang,
-                                mime: data.mime,
-                                text,
-                                bitmap,
-                                byte_len,
-                            }),
-                        );
-                    }
-                    Err(err) => send_ev(
+            match load_preview_with_cache(
+                &db_path,
+                &archive_cache,
+                &item_id,
+                item_hint,
+                &entry_path,
+            ) {
+                Ok(data) => {
+                    let byte_len = data.bytes.len();
+                    let bitmap = if data.is_image {
+                        decode_bitmap_from_bytes(&data.bytes).map(|(bmp, _)| bmp)
+                    } else {
+                        None
+                    };
+                    let text = format_reader_preview_text(&data, is_redacted);
+                    send_ev(
                         &tx,
                         &waker,
-                        ReaderEvent::Status {
-                            text: format!("预览失败: {err}"),
-                            is_error: true,
-                            toast: false,
-                        },
-                    ),
-                },
-                Err(err) => send_ev(
+                        ReaderEvent::PreviewLoaded(PreviewLoaded {
+                            seq,
+                            item_id,
+                            entry_path,
+                            is_image: data.is_image,
+                            is_binary: data.is_binary,
+                            truncated: data.truncated,
+                            lang: data.lang,
+                            mime: data.mime,
+                            text,
+                            bitmap,
+                            byte_len,
+                        }),
+                    );
+                }
+                Err(ReaderPreviewError::Preview(err)) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: format!("预览失败: {err}"),
+                        is_error: true,
+                        toast: false,
+                    },
+                ),
+                Err(ReaderPreviewError::Db(err)) => send_ev(
                     &tx,
                     &waker,
                     ReaderEvent::Status {
@@ -1105,87 +1257,42 @@ impl ClipRelayReaderApp {
 
     fn trigger_copy_native(&mut self, item_id: String) {
         let db_path = self.db_path.clone();
+        let override_unchecked = self.temp_unchecked_overrides.get(&item_id).cloned();
         let is_redacted = self.redacted_items.contains(&item_id);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.busy_count += 1;
 
         std::thread::spawn(move || {
-            let res = RelayDb::with_read_only_retry(&db_path, |db| {
-                let meta = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "记录不存在".to_string())?;
-                let bytes = db.get_item_bytes(&item_id)?;
-                Ok((meta, bytes))
-            });
-            match res {
-                Ok((mut meta, mut bytes)) => {
-                    if is_redacted {
-                        match redact_loaded_item(&LoadedRelayItem {
-                            meta,
-                            raw_bytes: bytes,
-                        }) {
-                            Ok((redacted, _)) => {
-                                meta = redacted.meta;
-                                bytes = redacted.raw_bytes;
-                            }
-                            Err(err) => {
-                                send_ev(
-                                    &tx,
-                                    &waker,
-                                    ReaderEvent::Status {
-                                        text: format!("脱敏处理失败: {err}"),
-                                        is_error: true,
-                                        toast: true,
-                                    },
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    let copy_res = if meta.kind == ItemKind::Image {
-                        write_clipboard_png_as_image(&bytes)
-                            .map(|_| format!("已原生复制图片「{}」到剪贴板", meta.title))
-                    } else if meta.kind == ItemKind::Text {
-                        if is_plain_text_excluded(&meta) {
-                            Err(
-                                "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再复制"
-                                    .to_string(),
-                            )
-                        } else {
-                            let s = String::from_utf8_lossy(&bytes);
-                            write_clipboard_text(&s)
-                                .map(|_| format!("已原生复制文本「{}」到剪贴板", meta.title))
-                        }
-                    } else {
-                        Err("归档与二进制文件请使用「发送到浏览器」或「复制送入 AI」".to_string())
-                    };
-                    match copy_res {
-                        Ok(msg) => send_ev(
-                            &tx,
-                            &waker,
-                            ReaderEvent::Status {
-                                text: msg,
-                                is_error: false,
-                                toast: true,
-                            },
-                        ),
-                        Err(err) => send_ev(
-                            &tx,
-                            &waker,
-                            ReaderEvent::Status {
-                                text: err,
-                                is_error: true,
-                                toast: true,
-                            },
-                        ),
-                    }
+            let copy_res = match prepare_native_copy_payload(
+                &db_path,
+                &item_id,
+                override_unchecked.as_deref(),
+                is_redacted,
+            ) {
+                Ok(NativeCopyPayload::Image { bytes, title }) => {
+                    write_clipboard_png_as_image(&bytes)
+                        .map(|_| format!("已原生复制图片「{title}」到剪贴板"))
                 }
+                Ok(NativeCopyPayload::Text { text, title }) => write_clipboard_text(&text)
+                    .map(|_| format!("已原生复制文本「{title}」到剪贴板")),
+                Err(err) => Err(err),
+            };
+            match copy_res {
+                Ok(msg) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::Status {
+                        text: msg,
+                        is_error: false,
+                        toast: true,
+                    },
+                ),
                 Err(err) => send_ev(
                     &tx,
                     &waker,
                     ReaderEvent::Status {
-                        text: format!("读取记录失败: {err}"),
+                        text: err,
                         is_error: true,
                         toast: true,
                     },
@@ -1331,6 +1438,7 @@ impl ClipRelayReaderApp {
                             self.load_item_detail_async(sel);
                         }
                     }
+                    self.sync_archive_cache_for_selection();
 
                     if !self.search_query.trim().is_empty() {
                         self.dispatch_search_query();
@@ -1383,7 +1491,21 @@ impl ClipRelayReaderApp {
                     self.tree_version = self.tree_version.wrapping_add(1);
 
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
-                        let entry = first_entry.or_else(|| {
+                        let preserved_entry = self
+                            .active_preview
+                            .as_ref()
+                            .filter(|p| p.item_id == item_id)
+                            .map(|p| p.entry_path.clone())
+                            .filter(|ep| {
+                                self.detail_cache
+                                    .get(&item_id)
+                                    .map(|d| {
+                                        d.manifest.is_empty()
+                                            || d.manifest.iter().any(|m| m.path == *ep)
+                                    })
+                                    .unwrap_or(false)
+                            });
+                        let entry = preserved_entry.or(first_entry).or_else(|| {
                             self.items
                                 .iter()
                                 .find(|i| i.id == item_id)
@@ -1717,6 +1839,7 @@ impl ClipRelayReaderApp {
         ui.separator();
 
         if do_min {
+            self.archive_cache.clear();
             ui.minimize_window();
         } else if do_max {
             ui.set_window_maximized(!maximized);
@@ -2275,6 +2398,7 @@ impl ClipRelayReaderApp {
             self.set_mini_mode(false);
         }
         if do_min {
+            self.archive_cache.clear();
             ui.minimize_window();
         } else if do_close {
             ui.request_close();
@@ -4129,6 +4253,7 @@ impl App for ClipRelayReaderApp {
 
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
+            self.archive_cache.clear();
             app.hide_window(Window::MAIN);
         }
 
@@ -4140,6 +4265,7 @@ impl App for ClipRelayReaderApp {
                         if app.is_window_visible(Window::MAIN)
                             && !app.is_window_minimized(Window::MAIN)
                         {
+                            self.archive_cache.clear();
                             app.hide_window(Window::MAIN);
                         } else {
                             app.focus_window(Window::MAIN);
@@ -4153,6 +4279,7 @@ impl App for ClipRelayReaderApp {
                             if app.is_window_visible(Window::MAIN)
                                 && !app.is_window_minimized(Window::MAIN)
                             {
+                                self.archive_cache.clear();
                                 app.hide_window(Window::MAIN);
                             } else {
                                 app.focus_window(Window::MAIN);
@@ -4195,6 +4322,7 @@ impl App for ClipRelayReaderApp {
             self.pending_hide_to_tray = true;
             return false;
         }
+        self.archive_cache.clear();
         self.save_config();
         true
     }
@@ -4641,6 +4769,179 @@ mod tests {
     }
 
     #[test]
+    fn reader_preview_cache_bypasses_sqlite_on_hits_and_evicts_on_switch() {
+        use relay_core::ingest::ingest_paths;
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_cache.db");
+        let db_path_other = tmp.path().join("reader_other.db");
+        let dir_a = tmp.path().join("repo_a");
+        let dir_b = tmp.path().join("repo_b");
+        std::fs::create_dir_all(dir_a.join("src")).unwrap();
+        std::fs::create_dir_all(dir_b.join("src")).unwrap();
+        for i in 0..10 {
+            std::fs::write(
+                dir_a.join(format!("src/a_{i}.ts")),
+                format!("export const a = {i};\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(dir_b.join("src/b_0.ts"), "export const b = 99;\n").unwrap();
+
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        let (item_a, _) = ingest_paths(&mut db, &[dir_a], &settings).expect("ingest a");
+        let (item_b, _) = ingest_paths(&mut db, &[dir_b], &settings).expect("ingest b");
+        db.prepare_clean_close();
+        drop(db);
+
+        let cache = ActiveArchiveCache::new();
+        let hint_a = Some((item_a.kind, item_a.blob_sha256.clone()));
+
+        // First preview opens SQLite read-only once and populates cache
+        let first = load_preview_with_cache(
+            &db_path,
+            &cache,
+            &item_a.id,
+            hint_a.clone(),
+            "repo_a/src/a_0.ts",
+        )
+        .expect("first preview");
+        assert_eq!(String::from_utf8_lossy(&first.bytes), "export const a = 0;\n");
+        assert_eq!(
+            cache.stats(),
+            ActiveArchiveCacheStats { hits: 0, misses: 1 }
+        );
+
+        // Temporarily move DB file away so any SQLite open_read_only call would fail!
+        let moved_db = tmp.path().join("reader_cache_hidden.db");
+        std::fs::rename(&db_path, &moved_db).expect("rename db away");
+
+        // Next 9 previews on different files inside Archive A must succeed from cache alone
+        for i in 1..10 {
+            let data = load_preview_with_cache(
+                &db_path,
+                &cache,
+                &item_a.id,
+                hint_a.clone(),
+                &format!("repo_a/src/a_{i}.ts"),
+            )
+            .expect("cached preview without sqlite");
+            assert_eq!(
+                String::from_utf8_lossy(&data.bytes),
+                format!("export const a = {i};\n")
+            );
+        }
+        assert_eq!(
+            cache.stats(),
+            ActiveArchiveCacheStats { hits: 9, misses: 1 }
+        );
+
+        // Restore DB file and verify app-level eviction on item switch and DB switch
+        std::fs::rename(&moved_db, &db_path).expect("restore db");
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path.clone()));
+        app.bg_started = true;
+        let _ = load_preview_with_cache(
+            &db_path,
+            &app.archive_cache,
+            &item_a.id,
+            hint_a.clone(),
+            "repo_a/src/a_0.ts",
+        )
+        .expect("warm app cache");
+        assert_eq!(
+            app.archive_cache.cached_sha256().as_deref(),
+            Some(item_a.blob_sha256.as_str())
+        );
+
+        // Switching selected item to Archive B immediately evicts Archive A
+        app.select_item(item_b.id.clone());
+        assert!(app.archive_cache.cached_sha256().is_none());
+
+        // Warm with Archive B, then switch DB path -> clears cache
+        let _ = load_preview_with_cache(
+            &db_path,
+            &app.archive_cache,
+            &item_b.id,
+            Some((item_b.kind, item_b.blob_sha256.clone())),
+            "repo_b/src/b_0.ts",
+        )
+        .expect("warm b");
+        assert_eq!(
+            app.archive_cache.cached_sha256().as_deref(),
+            Some(item_b.blob_sha256.as_str())
+        );
+        app.switch_db_path(db_path_other, false);
+        assert!(app.archive_cache.cached_sha256().is_none());
+        assert_eq!(app.archive_cache.cached_bytes(), 0);
+
+        // Concurrent cache misses on the same archive coalesce to a single load
+        let sf_cache = Arc::new(ActiveArchiveCache::new());
+        let barrier = Arc::new(std::sync::Barrier::new(6));
+        let mut handles = Vec::new();
+        for i in 0..6 {
+            let db_p = db_path.clone();
+            let cache_c = Arc::clone(&sf_cache);
+            let barrier_c = Arc::clone(&barrier);
+            let id_c = item_a.id.clone();
+            let hint_c = Some((item_a.kind, item_a.blob_sha256.clone()));
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                let data = load_preview_with_cache(
+                    &db_p,
+                    &cache_c,
+                    &id_c,
+                    hint_c,
+                    &format!("repo_a/src/a_{i}.ts"),
+                )
+                .expect("concurrent reader preview");
+                assert_eq!(
+                    String::from_utf8_lossy(&data.bytes),
+                    format!("export const a = {i};\n")
+                );
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            sf_cache.stats(),
+            ActiveArchiveCacheStats { hits: 5, misses: 1 }
+        );
+
+        // Entering mini mode has no preview pane and must release cached archive memory.
+        let _ = load_preview_with_cache(
+            &db_path,
+            &app.archive_cache,
+            &item_a.id,
+            hint_a.clone(),
+            "repo_a/src/a_0.ts",
+        )
+        .expect("repopulate cache before mini mode");
+        assert_eq!(
+            app.archive_cache.cached_sha256().as_deref(),
+            Some(item_a.blob_sha256.as_str())
+        );
+        app.set_mini_mode(true);
+        assert!(app.archive_cache.cached_sha256().is_none());
+        assert_eq!(app.archive_cache.cached_bytes(), 0);
+
+        // Content-addressed singleflight load by blob_sha256 must not fail with "条目不存在"
+        // when the leader's item_id was deleted while the shared blob still exists.
+        let shared_cache = ActiveArchiveCache::new();
+        let loaded = load_preview_with_cache(
+            &db_path,
+            &shared_cache,
+            "deleted-leader-item-id",
+            hint_a,
+            "repo_a/src/a_3.ts",
+        )
+        .expect("content-addressed blob load should succeed despite stale leader item_id");
+        assert_eq!(String::from_utf8_lossy(&loaded.bytes), "export const a = 3;\n");
+    }
+
+    #[test]
     fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("reader_search_debounce.db");
@@ -4709,5 +5010,96 @@ mod tests {
         assert!(app.last_dispatched_search.is_empty());
         assert!(app.pending_search_query.is_none());
         assert!(app.pending_search_deadline.is_none());
+    }
+
+    #[test]
+    fn native_copy_applies_temp_unchecked_overrides_for_redacted_plain_text() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_native_copy_redact.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let secret_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
+        let item = match ingest_text(&mut db, &mut ra, secret_text, &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored plain text"),
+        };
+        assert!(!item.unchecked_paths.is_empty());
+        db.prepare_clean_close();
+        drop(db);
+
+        // Before redaction (no override): native copy must refuse excluded secret plain text
+        let err = prepare_native_copy_payload(&db_path, &item.id, None, false)
+            .err()
+            .expect("excluded plain text must fail native copy before redaction");
+        assert!(err.contains("一键脱敏"));
+
+        // After one-click redaction in read-only reader: relay.db is untouched,
+        // temp_unchecked_overrides clears the plain-text exclusion in memory, and native copy succeeds!
+        let empty_override: Vec<String> = Vec::new();
+        match prepare_native_copy_payload(&db_path, &item.id, Some(&empty_override), true)
+            .expect("redacted plain text with temp_unchecked_overrides must succeed")
+        {
+            NativeCopyPayload::Text { text, .. } => {
+                assert!(text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+                assert!(!text.contains(&aws_key));
+            }
+            _ => panic!("expected NativeCopyPayload::Text"),
+        }
+
+        // After undo (override restored to DB default): native copy is blocked again
+        assert!(prepare_native_copy_payload(
+            &db_path,
+            &item.id,
+            Some(&item.unchecked_paths),
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cached_archive_preview_still_applies_redaction_on_cache_hit() {
+        use relay_core::protocol::ActiveArchiveCacheStats;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_cache_hit_redact_preview.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let blockclip = format!(
+            "File: src/config.ts\n```ts\nexport const AWS_KEY = \"{aws_key}\";\n```\n"
+        );
+        let item = match ingest_text(&mut db, &mut ra, blockclip, &settings).unwrap() {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored archive"),
+        };
+        let entry_path = item.manifest[0].path.clone();
+        let hint = Some((item.kind, item.blob_sha256.clone()));
+        db.prepare_clean_close();
+        drop(db);
+
+        let cache = ActiveArchiveCache::new();
+
+        // 1. Cold load warms cache (miss = 1, hit = 0), unredacted preview contains raw secret
+        let cold = load_preview_with_cache(&db_path, &cache, &item.id, hint.clone(), &entry_path)
+            .expect("cold load");
+        let cold_text = format_reader_preview_text(&cold, false);
+        assert!(cold_text.contains(&aws_key));
+        assert_eq!(cache.stats(), ActiveArchiveCacheStats { hits: 0, misses: 1 });
+
+        // 2. Warm load hits cache (miss = 1, hit = 1) and with is_redacted=true must redact!
+        let warm = load_preview_with_cache(&db_path, &cache, &item.id, hint, &entry_path)
+            .expect("warm load");
+        let warm_text = format_reader_preview_text(&warm, true);
+        assert!(warm_text.contains("[REDACTED:AWS_ACCESS_KEY]"));
+        assert!(
+            !warm_text.contains(&aws_key),
+            "cache-hit reader preview must not leak raw secret when redacted"
+        );
+        assert_eq!(cache.stats(), ActiveArchiveCacheStats { hits: 1, misses: 1 });
     }
 }
