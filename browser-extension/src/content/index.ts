@@ -126,9 +126,13 @@ export function initContentScript(): void {
     }
   }
 
+  function getActiveExtApi(): any {
+    return (globalThis as any).browser ?? (globalThis as any).chrome ?? extApi
+  }
+
   function isExtensionContextAlive(): boolean {
     try {
-      return Boolean(extApi?.runtime?.id)
+      return Boolean(getActiveExtApi()?.runtime?.id)
     } catch {
       return false
     }
@@ -358,7 +362,7 @@ export function initContentScript(): void {
 
   void loadFreshSettings()
 
-  extApi?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
+  getActiveExtApi()?.storage?.onChanged?.addListener?.((changes: Record<string, any>, areaName?: string) => {
     if (areaName && areaName !== 'local') return
     const next = changes?.[SETTINGS_STORAGE_KEY]?.newValue
     if (next) {
@@ -372,6 +376,7 @@ export function initContentScript(): void {
       window.removeEventListener('paste', onPaste, true)
       return
     }
+    if (!e.isTrusted) return
     if (isDispatchingSyntheticEvent()) return
     const cd = e.clipboardData
     if (!cd) return
@@ -467,7 +472,8 @@ export function initContentScript(): void {
 
   // Handle commands from Background / Side Panel
   const useFirefoxPromise = typeof (globalThis as any).browser !== 'undefined'
-  extApi?.runtime?.onMessage?.addListener?.((msg: ContentRequest, _sender: any, sendResponse: (resp: any) => void) => {
+  const api = getActiveExtApi()
+  api?.runtime?.onMessage?.addListener?.((msg: ContentRequest, _sender: any, sendResponse: (resp: any) => void) => {
     if (!msg || typeof msg.type !== 'string' || !msg.type.startsWith('cs:')) return false
 
     if (msg.type === 'cs:ping') {
@@ -612,4 +618,6 @@ export function initContentScript(): void {
   })
 }
 
-initContentScript()
+if (typeof window !== 'undefined') {
+  initContentScript()
+}
