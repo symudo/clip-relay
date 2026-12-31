@@ -9,9 +9,11 @@ use cpui::{
     App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Shortcut,
     Style, Ui, Waker, Window,
 };
+use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
+use relay_core::ingest_pipe::IngestPipeServer;
 use relay_core::ipc::{
-    parse_cli_action, signal_graceful_quit_and_wait, spawn_quit_listener, CliAction,
-    QuitSignalGuard,
+    parse_cli_action, should_start_hidden, should_start_hidden_from, signal_graceful_quit_and_wait,
+    spawn_quit_listener, CliAction, QuitSignalGuard,
 };
 use relay_core::protocol::{
     format_bytes, format_tokens, is_image_path, sanitize_suggested_filename,
@@ -39,17 +41,20 @@ use relay_ui_common::tree::{
     build_flat_tree_rows, collect_all_dir_paths, toggle_dir_unchecked, CheckState, FlatTreeRow,
     FlatTreeRowKind,
 };
-use relay_ui_common::{app_locale, format_short_time};
+use relay_ui_common::{app_locale, format_short_time, SearchDebounceTimer};
 use worker::{
-    persist_pinned_async, persist_unchecked_async, spawn_auto_capture_thread,
-    spawn_clear_unpinned, spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
-    spawn_save_item, spawn_save_settings, spawn_search_items, AppEvent, ItemDetail, PreviewLoaded,
-    SharedCore, SnapshotPayload,
+    handle_ingest_pipe_request, persist_pinned_async, persist_unchecked_async,
+    spawn_auto_capture_thread, spawn_clear_unpinned, spawn_copy_native, spawn_copy_part,
+    spawn_delete_item, spawn_export_ai, spawn_ingest_clipboard, spawn_ingest_paths,
+    spawn_load_item_detail, spawn_load_preview, spawn_save_item, spawn_save_settings,
+    spawn_search_items, AppEvent, ItemDetail, PreviewLoaded, SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
+const TRAY_APP_ID: &str = "io.cliprelay.main";
+const SINGLE_INSTANCE_ID: &str = "io.cliprelay.main.instance";
 const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
+const SEARCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(175);
 
 /// 6 项快捷筛选分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +184,12 @@ struct ClipRelayApp {
     // Kept alive until ClipRelayApp drops on process exit so `--quit` callers wait until
     // SQLite WAL and the EXE file lock are cleanly released.
     _quit_guard: Option<QuitSignalGuard>,
+    single_instance: Option<SingleInstance>,
+    tray: Option<Tray>,
+    tray_init_attempted: bool,
+    tray_menu_dirty: bool,
+    pending_hide_to_tray: bool,
+    ingest_pipe: Option<IngestPipeServer>,
     watcher_started: bool,
     initial_preview_requested: bool,
 
@@ -195,6 +206,9 @@ struct ClipRelayApp {
     checked_ids: HashSet<String>,
     search_query: String,
     last_dispatched_search: String,
+    pending_search_query: Option<String>,
+    pending_search_deadline: Option<Instant>,
+    search_debounce_timer: SearchDebounceTimer,
     search_seq: u64,
     search_match_ids: Option<HashSet<String>>,
     search_version: u64,
@@ -291,6 +305,12 @@ impl ClipRelayApp {
             shared_waker: Arc::new(Mutex::new(None)),
             quit_requested: Arc::new(AtomicBool::new(false)),
             _quit_guard: None,
+            single_instance: None,
+            tray: None,
+            tray_init_attempted: false,
+            tray_menu_dirty: false,
+            pending_hide_to_tray: false,
+            ingest_pipe: None,
             watcher_started: false,
             initial_preview_requested: false,
             items,
@@ -307,6 +327,9 @@ impl ClipRelayApp {
             checked_ids: HashSet::new(),
             search_query: String::new(),
             last_dispatched_search: String::new(),
+            pending_search_query: None,
+            pending_search_deadline: None,
+            search_debounce_timer: SearchDebounceTimer::new(),
             search_seq: 0,
             search_match_ids: None,
             search_version: 0,
@@ -366,6 +389,41 @@ impl ClipRelayApp {
         }
     }
 
+    fn build_tray_menu(&self) -> TrayMenu {
+        TrayMenu::new()
+            .item(TrayItem::new("show", "显示主窗口"))
+            .item(TrayItem::new("toggle", "显示 / 隐藏窗口"))
+            .separator()
+            .item(
+                TrayItem::new("pin", "窗口始终置顶")
+                    .checked(self.settings.always_on_top),
+            )
+            .item(
+                TrayItem::new("auto_capture", "自动监听剪贴板")
+                    .checked(self.settings.auto_capture),
+            )
+            .separator()
+            .item(TrayItem::new("clear_unpinned", "清空未置顶记录…"))
+            .separator()
+            .item(TrayItem::new("quit", "退出 ClipRelay"))
+    }
+
+    fn sync_tray_menu(&mut self) {
+        if let Some(tray) = &self.tray {
+            tray.set_menu(&self.build_tray_menu());
+            self.tray_menu_dirty = false;
+        }
+    }
+
+    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.ingest_pipe.take();
+        self.tray.take();
+        self.single_instance.take();
+        self.flush_pending_delete_sync();
+        self.core.close_cleanly(self.current_persisted_settings());
+        app.quit();
+    }
+
     fn push_toast(&mut self, text: impl Into<String>, is_error: bool) {
         self.pending_toasts.push(PendingToast {
             text: text.into(),
@@ -422,8 +480,11 @@ impl ClipRelayApp {
     }
 
     fn dispatch_search_query(&mut self) {
-        self.last_dispatched_search = self.search_query.clone();
         let trimmed = self.search_query.trim().to_string();
+        self.pending_search_query = None;
+        self.pending_search_deadline = None;
+        self.search_debounce_timer.cancel();
+        self.last_dispatched_search = trimmed.clone();
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_match_ids = None;
         self.search_version = self.search_version.wrapping_add(1);
@@ -440,8 +501,55 @@ impl ClipRelayApp {
     }
 
     fn sync_search_query(&mut self) {
-        if self.search_query != self.last_dispatched_search {
+        self.sync_search_query_at(Instant::now());
+    }
+
+    fn sync_search_query_at(&mut self, now: Instant) -> bool {
+        let trimmed = self.search_query.trim().to_string();
+        if trimmed.is_empty() {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
+            if !self.last_dispatched_search.is_empty() || self.search_match_ids.is_some() {
+                self.last_dispatched_search.clear();
+                self.search_seq = self.search_seq.wrapping_add(1);
+                self.search_match_ids = None;
+                self.search_version = self.search_version.wrapping_add(1);
+            }
+            return false;
+        }
+        if trimmed == self.last_dispatched_search {
+            self.pending_search_query = None;
+            self.pending_search_deadline = None;
+            self.search_debounce_timer.cancel();
+            return false;
+        }
+        if self.pending_search_query.as_deref() != Some(trimmed.as_str()) {
+            let deadline = now + SEARCH_DEBOUNCE_WINDOW;
+            self.pending_search_query = Some(trimmed);
+            self.pending_search_deadline = Some(deadline);
+            if self.search_match_ids.take().is_some() {
+                self.search_version = self.search_version.wrapping_add(1);
+            }
+            if let Some(waker) = self.waker.clone() {
+                self.search_debounce_timer.schedule(deadline, waker);
+            }
+            return false;
+        }
+        if self
+            .pending_search_deadline
+            .map(|deadline| now >= deadline)
+            .unwrap_or(false)
+        {
             self.dispatch_search_query();
+            return true;
+        }
+        false
+    }
+
+    fn flush_debounced_search_if_due(&mut self) {
+        if self.pending_search_deadline.is_some() {
+            self.sync_search_query();
         }
     }
 
@@ -523,6 +631,7 @@ impl ClipRelayApp {
     }
 
     fn drain_events(&mut self) {
+        self.flush_debounced_search_if_due();
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::Snapshot {
@@ -688,6 +797,9 @@ impl ClipRelayApp {
                     if !self.search_query.trim().is_empty() {
                         self.search_query.clear();
                         self.last_dispatched_search.clear();
+                        self.pending_search_query = None;
+                        self.pending_search_deadline = None;
+                        self.search_debounce_timer.cancel();
                         self.search_seq = self.search_seq.wrapping_add(1);
                         self.search_match_ids = None;
                         self.search_version = self.search_version.wrapping_add(1);
@@ -1202,6 +1314,7 @@ impl ClipRelayApp {
                 if pin_btn.clicked() {
                     self.settings.always_on_top = !self.settings.always_on_top;
                     self.pending_always_on_top = Some(self.settings.always_on_top);
+                    self.tray_menu_dirty = true;
                     self.save_settings_async(false);
                 }
 
@@ -1294,7 +1407,14 @@ impl ClipRelayApp {
                                 .size(14)
                                 .text_color(sem.red_fg);
                         });
-                    ui.tooltip(&close_resp, "关闭（彻底退出）");
+                    ui.tooltip(
+                        &close_resp,
+                        if self.settings.minimize_to_tray && self.tray.is_some() {
+                            "最小化到系统托盘（托盘右键可彻底退出）"
+                        } else {
+                            "关闭（彻底退出）"
+                        },
+                    );
                     if close_resp.clicked() {
                         do_close = true;
                     }
@@ -1573,7 +1693,7 @@ impl ClipRelayApp {
                                             ui.column().w_fill().gap(3).children(|ui| {
                                                 ui.text(&item.title)
                                                     .font_semibold()
-                                                    .truncate()
+                                                    .truncate_middle()
                                                     .w_fill();
                                                 ui.text(sub_meta)
                                                     .text_sm()
@@ -1593,7 +1713,8 @@ impl ClipRelayApp {
                                                     .border(1, t.border)
                                                     .rounded_sm()
                                                     .hover(|s| {
-                                                        s.bg(t.muted).border(1, t.border_strong)
+                                                        s.bg(sem.btn_hover_bg)
+                                                            .border(1, sem.btn_hover_border)
                                                     })
                                                     .children_with_response(|ui| {
                                                         ui.icon(IconName::Zap)
@@ -1615,6 +1736,16 @@ impl ClipRelayApp {
                                                 } else {
                                                     t.border
                                                 };
+                                                let pin_hover_bg = if item.pinned {
+                                                    sem.amber_hover
+                                                } else {
+                                                    sem.btn_hover_bg
+                                                };
+                                                let pin_hover_border = if item.pinned {
+                                                    sem.amber_hover_border
+                                                } else {
+                                                    sem.btn_hover_border
+                                                };
                                                 let (_, pin_resp) = ui
                                                     .row()
                                                     .size(28, 28)
@@ -1622,7 +1753,10 @@ impl ClipRelayApp {
                                                     .bg(pin_bg)
                                                     .border(1, pin_border)
                                                     .rounded_sm()
-                                                    .hover(|s| s.bg(t.muted))
+                                                    .hover(|s| {
+                                                        s.bg(pin_hover_bg)
+                                                            .border(1, pin_hover_border)
+                                                    })
                                                     .children_with_response(|ui| {
                                                         ui.icon(IconName::Star)
                                                             .size(14)
@@ -1813,6 +1947,10 @@ impl ClipRelayApp {
                     });
                 if toggle_auto {
                     self.settings.auto_capture = !self.settings.auto_capture;
+                    self.core
+                        .auto_capture
+                        .store(self.settings.auto_capture, Ordering::SeqCst);
+                    self.tray_menu_dirty = true;
                     self.save_settings_async(false);
                 }
             });
@@ -2982,6 +3120,16 @@ impl ClipRelayApp {
                             save_regular = true;
                         }
 
+                        if ui
+                            .switch(
+                                &mut self.settings.minimize_to_tray,
+                                "点击关闭按钮 (×) 时最小化到系统托盘常驻（托盘右键可退出）",
+                            )
+                            .changed()
+                        {
+                            save_regular = true;
+                        }
+
                         // Expandable Advanced details (collapsed by default)
                         ui.column()
                             .w_fill()
@@ -3261,15 +3409,37 @@ impl ClipRelayApp {
 
 impl App for ClipRelayApp {
     fn update(&mut self, app: &mut AppControl<'_>) {
-        // Handle external CLI `--quit` graceful shutdown OR normal window close.
+        // Handle external CLI `--quit` graceful shutdown OR normal window close (when not tray-resident).
         // Leave `_quit_guard` intact until process teardown releases the named event handle.
         if self.quit_requested.load(Ordering::SeqCst) || app.windows().is_empty() {
-            self.flush_pending_delete_sync();
-            self.core.close_cleanly(self.current_persisted_settings());
-            app.quit();
+            self.perform_clean_shutdown(app);
             return;
         }
         self.register_waker(app.waker());
+        if !self.tray_init_attempted {
+            self.tray_init_attempted = true;
+            if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
+                if let Ok(tray) = Tray::new(TRAY_APP_ID, &icon_bmp) {
+                    tray.wake_with(app.waker());
+                    tray.set_tooltip("ClipRelay — 全媒体高速中转站");
+                    tray.set_menu(&self.build_tray_menu());
+                    self.tray = Some(tray);
+                }
+            }
+        }
+        if let Some(inst) = &self.single_instance {
+            inst.wake_with(app.waker());
+            let activations: Vec<_> = inst.activations().collect();
+            for act in activations {
+                let start_hidden = should_start_hidden_from(
+                    std::iter::once("clip-relay".to_string())
+                        .chain(act.args().iter().map(|s| s.to_string_lossy().into_owned())),
+                );
+                if !start_hidden {
+                    app.focus_window_with_token(Window::MAIN, act.activation_token());
+                }
+            }
+        }
         if !self.watcher_started {
             self.watcher_started = true;
             spawn_auto_capture_thread(
@@ -3278,11 +3448,94 @@ impl App for ClipRelayApp {
                 self.waker.clone(),
             );
         }
+        if self.ingest_pipe.is_none() {
+            let core_bg = Arc::clone(&self.core);
+            let tx_bg = self.tx.clone();
+            let waker_bg = Arc::clone(&self.shared_waker);
+            self.ingest_pipe = Some(IngestPipeServer::start(move |req| {
+                handle_ingest_pipe_request(&core_bg, req, &tx_bg, &waker_bg)
+            }));
+        }
+
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.core.archive_cache.clear();
+            app.hide_window(Window::MAIN);
+        }
+
+        if let Some(tray) = &self.tray {
+            let events: Vec<TrayEvent> = tray.events().collect();
+            for event in events {
+                match event {
+                    TrayEvent::Clicked => {
+                        if app.is_window_visible(Window::MAIN)
+                            && !app.is_window_minimized(Window::MAIN)
+                        {
+                            self.core.archive_cache.clear();
+                            app.hide_window(Window::MAIN);
+                        } else {
+                            app.focus_window(Window::MAIN);
+                        }
+                    }
+                    TrayEvent::Menu(id) => match id.as_str() {
+                        "show" => {
+                            app.focus_window(Window::MAIN);
+                        }
+                        "toggle" => {
+                            if app.is_window_visible(Window::MAIN)
+                                && !app.is_window_minimized(Window::MAIN)
+                            {
+                                self.core.archive_cache.clear();
+                                app.hide_window(Window::MAIN);
+                            } else {
+                                app.focus_window(Window::MAIN);
+                            }
+                        }
+                        "pin" => {
+                            self.settings.always_on_top = !self.settings.always_on_top;
+                            self.pending_always_on_top = Some(self.settings.always_on_top);
+                            self.tray_menu_dirty = true;
+                            self.save_settings_async(false);
+                        }
+                        "auto_capture" => {
+                            self.settings.auto_capture = !self.settings.auto_capture;
+                            self.core
+                                .auto_capture
+                                .store(self.settings.auto_capture, Ordering::SeqCst);
+                            self.tray_menu_dirty = true;
+                            self.save_settings_async(false);
+                        }
+                        "clear_unpinned" => {
+                            self.open_confirm_clear_requested = true;
+                            app.focus_window(Window::MAIN);
+                        }
+                        "quit" => {
+                            self.quit_requested.store(true, Ordering::SeqCst);
+                            self.perform_clean_shutdown(app);
+                            return;
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        if self.tray_menu_dirty {
+            self.sync_tray_menu();
+        }
+
         self.check_pending_delete_expiry();
         self.drain_events();
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        if !self.quit_requested.load(Ordering::SeqCst)
+            && self.settings.minimize_to_tray
+            && self.tray.is_some()
+        {
+            self.pending_hide_to_tray = true;
+            return false;
+        }
         // Only signal background workers here so the OS window hides/destroys immediately;
         // actual SQLite flush + WAL truncate runs right after in `update()` once no window is open.
         self.core.mark_shutting_down();
@@ -3534,6 +3787,13 @@ fn main() -> Result<(), cpui::Error> {
         }
     }
 
+    let single_instance = match SingleInstance::acquire(SINGLE_INSTANCE_ID) {
+        Ok(Acquired::Held(inst)) => Some(inst),
+        Ok(Acquired::Forwarded) => return Ok(()),
+        Err(_) => None,
+    };
+
+    let start_hidden = should_start_hidden();
     let db_path = default_db_path();
     let db = RelayDb::open_path(&db_path).expect("failed to open ClipRelay SQLite database");
     let initial_settings = db.load_settings();
@@ -3553,6 +3813,9 @@ fn main() -> Result<(), cpui::Error> {
         .centered()
         .decorations(false)
         .always_on_top(initial_settings.always_on_top)
+        .popups_outside(true)
+        .pause_loading_when_unfocused(true)
+        .visible(!start_hidden)
         .themes(zinc_light_for(font_scale), zinc_dark_for(font_scale))
         .appearance(appearance)
         .locale(app_locale());
@@ -3562,6 +3825,7 @@ fn main() -> Result<(), cpui::Error> {
     }
 
     let mut app = ClipRelayApp::new(core, initial_settings);
+    app.single_instance = single_instance;
     let quit_flag = Arc::clone(&app.quit_requested);
     let quit_waker = Arc::clone(&app.shared_waker);
     app._quit_guard = spawn_quit_listener(move || {
@@ -4056,5 +4320,87 @@ mod tests {
             .unchecked_paths
             .is_empty());
         assert!(app.pending_toasts.iter().any(|t| t.is_error));
+    }
+
+    #[test]
+    fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
+        use relay_core::ingest::TextIngestOutcome;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_search_debounce.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let archive1 = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: crates/billing/src/invoice_calc.rs\n```rust\npub fn total() -> i32 { 42 }\n```\n"
+                .to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let _text = match ingest_text(
+            &mut db,
+            &mut ra,
+            "Unrelated plain note".to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        let t0 = Instant::now();
+
+        // Rapid keystrokes within debounce window must coalesce without dispatching
+        for (idx, partial) in ["i", "in", "inv", "invo", "invoice_calc.rs"]
+            .into_iter()
+            .enumerate()
+        {
+            app.search_query = partial.to_string();
+            let dispatched = app.sync_search_query_at(t0 + Duration::from_millis((idx as u64) * 30));
+            assert!(!dispatched, "should not dispatch during rapid typing at step {idx}");
+            assert_eq!(app.search_seq, 0);
+        }
+
+        // Still before debounce expiry (last edit was at t0 + 120ms, window is 175ms -> due at t0 + 295ms)
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(250)));
+        assert_eq!(app.search_seq, 0);
+
+        // Once debounce window elapses, exactly one search is dispatched
+        assert!(app.sync_search_query_at(t0 + Duration::from_millis(300)));
+        assert_eq!(app.search_seq, 1);
+        assert_eq!(app.last_dispatched_search, "invoice_calc.rs");
+
+        // Wait for worker result
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app
+            .search_match_ids
+            .as_ref()
+            .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
+            .unwrap_or(false));
+
+        // Clearing search resets results immediately without waiting for debounce
+        app.search_query.clear();
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+        assert!(app.search_match_ids.is_none());
+        assert!(app.last_dispatched_search.is_empty());
+        assert!(app.pending_search_query.is_none());
+        assert!(app.pending_search_deadline.is_none());
     }
 }

@@ -2221,6 +2221,127 @@ fn active_archive_cache_enforces_byte_limit_idle_ttl_and_singleflight() {
 }
 
 #[test]
+fn blobs_stored_size_backfill_insert_gc_and_read_only_fallback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("legacy_blobs_no_stored_size.db");
+
+    let legacy_raw = b"Legacy compressible payload ".repeat(64);
+    let legacy_sha = sha256_hex(&legacy_raw);
+    let legacy_compressed = zstd::bulk::compress(&legacy_raw, 3).expect("zstd compress");
+
+    {
+        let conn = rusqlite::Connection::open(&db_file).expect("create legacy db");
+        conn.execute_batch(
+            "
+            CREATE TABLE blobs (
+                sha256 TEXT PRIMARY KEY,
+                compression TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_count INTEGER NOT NULL DEFAULT 1,
+                media_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                thumb_png BLOB,
+                blob_sha256 TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '[]',
+                unchecked_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )
+        .expect("init legacy schema");
+
+        conn.execute(
+            "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, 'zstd', ?2, ?3)",
+            rusqlite::params![&legacy_sha, legacy_raw.len() as i64, &legacy_compressed],
+        )
+        .expect("insert legacy blob");
+        conn.execute(
+            "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json, unchecked_json)
+             VALUES ('legacy-blob-item', 'text', 'Legacy blob', 'text/plain', ?1, 1, 0, 0, 1000, 1000, 'preview', NULL, ?2, '[]', '[]')",
+            rusqlite::params![legacy_raw.len() as i64, &legacy_sha],
+        )
+        .expect("insert legacy item");
+    }
+
+    // 1. Read-only open on unmigrated DB must succeed, use SUM(LENGTH(data)) fallback, and NOT write
+    let ro = RelayDb::open_read_only(&db_file).expect("open unmigrated read-only");
+    let ro_stats = ro.stats().expect("ro stats");
+    assert_eq!(ro_stats.total_items, 1);
+    assert_eq!(ro_stats.total_stored_bytes, legacy_compressed.len());
+    drop(ro);
+
+    {
+        let raw_conn = rusqlite::Connection::open(&db_file).expect("raw sqlite");
+        let has_col: bool = raw_conn
+            .prepare("PRAGMA table_info(blobs)")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .any(|c| c.unwrap() == "stored_size");
+        assert!(!has_col, "open_read_only must not migrate blobs.stored_size");
+    }
+
+    // 2. Read-write open adds blobs.stored_size, backfills existing rows, and creates covering index
+    let mut db = RelayDb::open_path(&db_file).expect("open_path migrates blobs.stored_size");
+    assert_eq!(
+        db.stats().expect("migrated stats").total_stored_bytes,
+        legacy_compressed.len()
+    );
+
+    // 3. Insert new item -> stored_size matches LENGTH(data)
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+    let new_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "Fresh text payload for stored_size accuracy check ".repeat(20),
+        &settings,
+    )
+    .expect("ingest new text")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    {
+        let raw_conn = rusqlite::Connection::open(&db_file).expect("raw sqlite");
+        let mismatched: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM blobs WHERE stored_size != LENGTH(data)",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check stored_size accuracy");
+        assert_eq!(mismatched, 0);
+        let sum_len: i64 = raw_conn
+            .query_row("SELECT COALESCE(SUM(LENGTH(data)), 0) FROM blobs", [], |r| r.get(0))
+            .expect("sum length");
+        assert_eq!(db.stats().unwrap().total_stored_bytes as i64, sum_len);
+    }
+
+    // 4. Delete unpinned item -> orphan blob GC removes blob and stats() reflects reduction
+    db.delete_item(&new_item.id).expect("delete new item");
+    assert_eq!(
+        db.stats().expect("stats after gc").total_stored_bytes,
+        legacy_compressed.len()
+    );
+}
+
+#[test]
 fn benchmark_cached_indexed_archive_preview_50mb_1000_entries() {
     use relay_core::ingest::load_entry_preview_from_bytes;
     use relay_core::protocol::{ActiveArchiveCache, ActiveArchiveCacheStats, IndexedZipArchive};
@@ -2375,3 +2496,464 @@ fn benchmark_cached_indexed_archive_preview_50mb_1000_entries() {
     }
 }
 
+#[test]
+fn manifest_fts5_lifecycle_backfill_delete_clear_retention_and_read_only_fallback() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("manifest_fts_lifecycle.db");
+
+    // 1. Create legacy DB without item_manifest_fts
+    {
+        let conn = rusqlite::Connection::open(&db_file).expect("create legacy db");
+        conn.execute_batch(
+            "
+            CREATE TABLE blobs (
+                sha256 TEXT PRIMARY KEY,
+                compression TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                data BLOB NOT NULL
+            );
+            CREATE TABLE items (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                raw_size INTEGER NOT NULL,
+                file_count INTEGER NOT NULL DEFAULT 1,
+                media_count INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                preview_text TEXT NOT NULL DEFAULT '',
+                thumb_png BLOB,
+                blob_sha256 TEXT NOT NULL,
+                manifest_json TEXT NOT NULL DEFAULT '[]',
+                unchecked_json TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE app_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            ",
+        )
+        .expect("init legacy schema");
+
+        let sha = sha256_hex(b"arch-bytes");
+        conn.execute(
+            "INSERT INTO blobs(sha256, compression, raw_size, data) VALUES (?1, 'none', 10, ?2)",
+            rusqlite::params![&sha, b"arch-bytes".as_slice()],
+        )
+        .expect("insert blob");
+        conn.execute(
+            "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json, unchecked_json)
+             VALUES ('legacy-arch', 'archive', 'LegacyArchive.zip', 'application/zip', 10, 2, 0, 1, 1000, 1000, 'legacy', NULL, ?1,
+             '[{\"path\":\"services/auth/TokenVerifier.rs\",\"size\":5,\"is_binary\":false,\"is_sensitive\":false},{\"path\":\"docs/说明文档.md\",\"size\":5,\"is_binary\":false,\"is_sensitive\":false}]', '[]')",
+            rusqlite::params![&sha],
+        )
+        .expect("insert legacy archive");
+    }
+
+    // Read-only fallback works without creating item_manifest_fts
+    let ro = RelayDb::open_read_only(&db_file).expect("open ro");
+    assert_eq!(
+        ro.search_item_ids("tokenverifier.rs").unwrap(),
+        vec!["legacy-arch".to_string()]
+    );
+    assert_eq!(
+        ro.search_item_ids("说明文档").unwrap(),
+        vec!["legacy-arch".to_string()]
+    );
+    assert!(ro.search_item_ids("is_sensitive").unwrap().is_empty());
+    drop(ro);
+
+    {
+        let raw_conn = rusqlite::Connection::open(&db_file).expect("raw sqlite");
+        let tbl_count: i64 = raw_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'item_manifest_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tbl_count, 0);
+    }
+
+    // 2. Open with open_path -> creates & backfills item_manifest_fts
+    let mut db = RelayDb::open_path(&db_file).expect("open_path migrates manifest fts");
+    assert_eq!(
+        db.search_item_ids("TOKENVERIFIER.RS").unwrap(),
+        vec!["legacy-arch".to_string()]
+    );
+    assert_eq!(
+        db.search_item_ids("说明文档").unwrap(),
+        vec!["legacy-arch".to_string()]
+    );
+    assert!(db.search_item_ids("is_sensitive").unwrap().is_empty());
+
+    // 3. Insert additional code archives and verify insert / delete / clear_unpinned / retention cleanup
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+    let a1 = match ingest_text(
+        &mut db,
+        &mut ra,
+        "File: crates/delete_me/src/alpha_target.rs\n```rust\nfn a() {}\n```\n".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    let a2 = match ingest_text(
+        &mut db,
+        &mut ra,
+        "File: crates/clear_me/src/beta_target.rs\n```rust\nfn b() {}\n```\n".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    let _plain = match ingest_text(
+        &mut db,
+        &mut ra,
+        "Plain text item without manifest".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    assert_eq!(db.search_item_ids("alpha_target.rs").unwrap(), vec![a1.id.clone()]);
+    assert_eq!(db.search_item_ids("beta_target.rs").unwrap(), vec![a2.id.clone()]);
+
+    // Delete single item
+    db.delete_item(&a1.id).expect("delete a1");
+    assert!(db.search_item_ids("alpha_target.rs").unwrap().is_empty());
+
+    // Clear unpinned (legacy-arch is pinned, a2 is unpinned)
+    db.clear_unpinned().expect("clear unpinned");
+    assert!(db.search_item_ids("beta_target.rs").unwrap().is_empty());
+    assert_eq!(
+        db.search_item_ids("tokenverifier.rs").unwrap(),
+        vec!["legacy-arch".to_string()]
+    );
+
+    // Retention eviction cleanup
+    let r1 = match ingest_text(
+        &mut db,
+        &mut ra,
+        "File: crates/retain/old_evict.rs\n```rust\nfn old() {}\n```\n".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let r2 = match ingest_text(
+        &mut db,
+        &mut ra,
+        "File: crates/retain/new_keep.rs\n```rust\nfn keep() {}\n```\n".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    let evicted = db.enforce_retention(2, 500).expect("retention");
+    assert_eq!(evicted, 1);
+    assert!(db.search_item_ids("old_evict.rs").unwrap().is_empty());
+    assert_eq!(db.search_item_ids("new_keep.rs").unwrap(), vec![r2.id.clone()]);
+    let _ = r1;
+
+    // Confirm item_manifest_fts has exactly 2 rows (legacy-arch + r2) with no orphans
+    let raw_conn = rusqlite::Connection::open(&db_file).expect("raw sqlite");
+    let manifest_fts_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM item_manifest_fts", [], |r| r.get(0))
+        .expect("count manifest fts");
+    assert_eq!(manifest_fts_count, 2);
+}
+
+#[test]
+fn explain_query_plan_verifies_blob_stored_size_index_and_manifest_fts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("eqp_verify.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    let _ = ingest_text(
+        &mut db,
+        &mut ra,
+        "File: src/payments/reconcile_job.rs\n```rust\npub fn run() {}\n```\n".to_string(),
+        &settings,
+    )
+    .expect("ingest code");
+    let _ = ingest_text(
+        &mut db,
+        &mut ra,
+        "Sample diagnostic text body".to_string(),
+        &settings,
+    )
+    .expect("ingest text");
+    drop(db);
+
+    let conn = rusqlite::Connection::open(&db_file).expect("open raw sqlite");
+
+    // 1. stats() blob query must use covering index on blobs(stored_size)
+    let mut stmt = conn
+        .prepare("EXPLAIN QUERY PLAN SELECT COALESCE(SUM(stored_size), 0) FROM blobs")
+        .expect("prepare eqp stats");
+    let stats_plan: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(
+        stats_plan
+            .iter()
+            .any(|detail| detail.contains("idx_blobs_stored_size")),
+        "expected blobs(stored_size) covering index in EXPLAIN QUERY PLAN, got: {stats_plan:?}"
+    );
+
+    // 2. 3+ char search_item_ids query must use item_manifest_fts virtual table index (no manifest_json scan)
+    let search_sql = "EXPLAIN QUERY PLAN
+        WITH fts_hits(item_id) AS MATERIALIZED (
+            SELECT item_id FROM item_text_fts WHERE body MATCH ?2
+        ),
+        manifest_hits(item_id) AS MATERIALIZED (
+            SELECT item_id FROM item_manifest_fts WHERE paths MATCH ?2
+        )
+        SELECT i.id,
+               CASE
+                   WHEN INSTR(LOWER(i.title), ?1) > 0
+                     OR INSTR(LOWER(i.preview_text), ?1) > 0
+                     OR i.id IN (SELECT item_id FROM fts_hits)
+                   THEN NULL
+                   ELSE i.manifest_json
+               END AS manifest_json
+        FROM items i
+        WHERE INSTR(LOWER(i.title), ?1) > 0
+           OR INSTR(LOWER(i.preview_text), ?1) > 0
+           OR i.id IN (SELECT item_id FROM fts_hits)
+           OR i.id IN (SELECT item_id FROM manifest_hits)
+        ORDER BY i.pinned DESC, i.updated_at DESC";
+    let mut stmt = conn.prepare(search_sql).expect("prepare eqp search");
+    let search_plan: Vec<String> = stmt
+        .query_map(rusqlite::params!["reconcile_job", "\"reconcile_job\""], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(
+        search_plan
+            .iter()
+            .any(|detail| detail.contains("item_manifest_fts") && detail.contains("VIRTUAL TABLE INDEX")),
+        "expected item_manifest_fts virtual table index in EXPLAIN QUERY PLAN, got: {search_plan:?}"
+    );
+    assert!(
+        !search_plan
+            .iter()
+            .any(|detail| detail.contains("manifest_json")),
+        "unexpected manifest_json scan in EXPLAIN QUERY PLAN: {search_plan:?}"
+    );
+}
+
+#[test]
+fn search_item_summaries_filters_by_query_and_kind_in_sql_with_ordering() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_file = tmp.path().join("sql_filter_summaries.db");
+    let mut db = RelayDb::open_path(&db_file).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    let code_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "File: src/shared_token_handler.rs\n```rust\npub const SHARED_TOKEN: &str = \"x\";\n```\n"
+            .to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let text_item = match ingest_text(
+        &mut db,
+        &mut ra,
+        "Notes about shared_token_handler usage".to_string(),
+        &settings,
+    )
+    .unwrap()
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let img_item = ingest_clipboard_image(&mut db, 2, 2, vec![128; 16], &settings).unwrap();
+    db.set_pinned(&code_item.id, true).unwrap();
+
+    // Empty query + kind filters
+    let all = db.search_item_summaries("", Some("all")).unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].id, code_item.id, "pinned item must come first");
+
+    let archives = db.search_item_summaries("", Some("archive")).unwrap();
+    assert_eq!(archives.len(), 1);
+    assert_eq!(archives[0].id, code_item.id);
+
+    let images = db.search_item_summaries("", Some("image")).unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].id, img_item.id);
+
+    let pinned = db.search_item_summaries("", Some("pinned")).unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].id, code_item.id);
+
+    // Non-empty query + kind filters
+    let both = db
+        .search_item_summaries("shared_token_handler", Some("all"))
+        .unwrap();
+    assert_eq!(
+        both.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        vec![code_item.id.as_str(), text_item.id.as_str()]
+    );
+
+    let only_text = db
+        .search_item_summaries("shared_token_handler", Some("text"))
+        .unwrap();
+    assert_eq!(only_text.len(), 1);
+    assert_eq!(only_text[0].id, text_item.id);
+
+    let only_archive = db
+        .search_item_summaries("shared_token_handler", Some("archive"))
+        .unwrap();
+    assert_eq!(only_archive.len(), 1);
+    assert_eq!(only_archive[0].id, code_item.id);
+
+    let no_match = db
+        .search_item_summaries("shared_token_handler", Some("image"))
+        .unwrap();
+    assert!(no_match.is_empty());
+}
+
+#[test]
+fn blobs_stored_size_repairs_interrupted_zero_values_idempotently() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("interrupted_migration.db");
+
+    let expected_stored_bytes = {
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        let mut ra = ArchiveReassembler::default();
+        let _ = ingest_text(
+            &mut db,
+            &mut ra,
+            "Sample payload to verify interrupted stored_size repair".to_string(),
+            &settings,
+        )
+        .expect("ingest text");
+        let _ = ingest_clipboard_image(&mut db, 4, 4, vec![0xAB; 64], &settings)
+            .expect("ingest image");
+        let bytes = db.stats().expect("stats").total_stored_bytes;
+        assert!(bytes > 0);
+        db.prepare_clean_close();
+        bytes
+    };
+
+    // Simulate an interrupted migration where the stored_size column already exists
+    // but historical non-empty blobs still have stored_size = 0.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        raw_conn
+            .execute("UPDATE blobs SET stored_size = 0", [])
+            .expect("zero stored_size");
+    }
+
+    let db = RelayDb::open_path(&db_path).expect("reopen with idempotent repair");
+    let repaired_stats = db.stats().expect("repaired stats");
+    assert_eq!(repaired_stats.total_stored_bytes, expected_stored_bytes);
+}
+
+#[test]
+fn manifest_fts_batched_backfill_handles_multiple_batches_and_malformed_json() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("batched_manifest_backfill.db");
+
+    let mut target_id = String::new();
+    let total_archives = 140usize;
+    {
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        for i in 0..total_archives {
+            let path = if i == 135 {
+                "services/batch_tail/src/unique_tail_marker.rs".to_string()
+            } else {
+                format!("packages/batch_{i:03}/src/mod_{i:03}.rs")
+            };
+            let item = db
+                .insert_item(relay_core::storage::NewItemInput {
+                    kind: ItemKind::Archive,
+                    title: format!("batch_archive_{i:03}.zip"),
+                    mime: "application/zip".to_string(),
+                    raw_bytes: format!("zip-placeholder-{i:03}").into_bytes(),
+                    file_count: 1,
+                    media_count: 0,
+                    estimated_tokens: 10,
+                    preview_text: format!("Archive {i}"),
+                    thumb_png: None,
+                    manifest: vec![relay_core::protocol::ArchiveEntryMeta {
+                        path,
+                        size: 128,
+                        is_binary: false,
+                        is_media: false,
+                        is_sensitive: false,
+                        mime: "text/x-rust".to_string(),
+                        language: "rust".to_string(),
+                        estimated_tokens: 32,
+                    }],
+                    unchecked_paths: vec![],
+                })
+                .expect("insert archive");
+            if i == 135 {
+                target_id = item.id;
+            }
+        }
+        db.prepare_clean_close();
+    }
+
+    // Clear item_manifest_fts and inject a malformed manifest_json row to confirm
+    // cursor-based batching advances cleanly across multiple 64-row batches without looping.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        raw_conn
+            .execute("DELETE FROM item_manifest_fts", [])
+            .expect("clear manifest fts");
+        raw_conn
+            .execute(
+                "INSERT INTO items(id, kind, title, mime, raw_size, file_count, media_count, pinned, created_at, updated_at, preview_text, thumb_png, blob_sha256, manifest_json, unchecked_json, estimated_tokens)
+                 VALUES ('bad-manifest-row', 'archive', 'broken.zip', 'application/zip', 4, 0, 0, 0, 1, 1, 'broken', NULL, 'deadbeef', 'not-valid-json', '[]', 0)",
+                [],
+            )
+            .expect("insert malformed manifest row");
+    }
+
+    let db = RelayDb::open_path(&db_path).expect("reopen with batched backfill");
+    let hits = db
+        .search_item_ids("unique_tail_marker.rs")
+        .expect("search tail batch item");
+    assert_eq!(hits, vec![target_id]);
+
+    let raw_conn = rusqlite::Connection::open(&db_path).expect("verify fts count");
+    let fts_count: i64 = raw_conn
+        .query_row("SELECT COUNT(*) FROM item_manifest_fts", [], |r| r.get(0))
+        .expect("count fts rows");
+    assert_eq!(fts_count as usize, total_archives);
+}

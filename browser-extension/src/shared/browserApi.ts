@@ -42,12 +42,27 @@ export async function storageSet(key: string, value: unknown): Promise<void> {
   }
 }
 
-export async function queryActiveTab(): Promise<{ id?: number; url?: string; title?: string } | null> {
+export async function queryActiveTab(): Promise<{
+  id?: number
+  windowId?: number
+  url?: string
+  pendingUrl?: string
+  title?: string
+} | null> {
   try {
     const tabs = await getExtApi()?.tabs?.query?.({ active: true, currentWindow: true })
     return tabs?.[0] ?? null
   } catch {
     return null
+  }
+}
+
+export async function getCurrentWindowId(): Promise<number | undefined> {
+  try {
+    const win = await getExtApi()?.windows?.getCurrent?.()
+    return typeof win?.id === 'number' && win.id >= 0 ? win.id : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -60,7 +75,13 @@ export async function queryAllHttpTabs(): Promise<Array<{ id?: number; url?: str
   }
 }
 
-export async function getTabById(tabId: number): Promise<{ id?: number; url?: string; title?: string } | null> {
+export async function getTabById(tabId: number): Promise<{
+  id?: number
+  windowId?: number
+  url?: string
+  pendingUrl?: string
+  title?: string
+} | null> {
   try {
     return (await getExtApi()?.tabs?.get?.(tabId)) ?? null
   } catch {

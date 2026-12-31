@@ -2,20 +2,37 @@ use crate::config::{validate_local_db_path, ReaderConfig};
 use crate::pipe::{GuiToHostMessage, HostToGuiMessage, PipeClientHandle};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use relay_core::ingest::{build_raw_export_from_loaded, LoadedRelayItem, RawExportPayload};
+use relay_core::ingest::{
+    build_raw_export_from_loaded_with_cancel, LoadedRelayItem, RawExportPayload,
+};
 use relay_core::protocol::sha256_hex;
-use relay_core::storage::{ItemKind, RelayDb};
+use relay_core::storage::{RelayDb, RelayItemSummary, StorageStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 /// 512 KiB 原始二进制分片 -> Base64 编码后约 699 KB，加上 JSON 帧头严格低于 Chrome 1 MiB 单消息硬上限
 pub const NATIVE_CHUNK_RAW_BYTES: usize = 512 * 1024;
+/// 浏览器 Native Messaging 宿主到扩展单帧硬上限（1 MiB），所有出站帧必须严格小于该值
+pub const MAX_OUTBOUND_FRAME_BYTES: usize = 1024 * 1024;
+/// listItems / searchItems 单页序列化字节预算（768 KiB，预留充足余量确保严格低于 1 MiB）
+const LIST_PAGE_BUDGET_BYTES: usize = 768 * 1024;
+/// getItemDetail 单帧上限（900 KiB，超出时先移除 thumbBase64，仍超出则返回结构化错误）
+const GET_ITEM_DETAIL_BUDGET_BYTES: usize = 900 * 1024;
 /// 防御异常超大入站帧（Chrome 入站消息上限远高于 1 MiB，此处限制 16 MiB 防内存滥用）
 const MAX_INBOUND_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// 有界导出线程池并发度（避免多份 500 MiB 归档同时驻留内存导致 OOM）
+const EXPORT_WORKER_COUNT: usize = 2;
+/// 有界导出等待队列容量（超出后立即返回 ok:false，绝不阻塞 stdin 调度线程）
+const EXPORT_QUEUE_CAPACITY: usize = 4;
+
+static FALLBACK_TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +44,10 @@ struct HostRequest {
     query: Option<String>,
     #[serde(default)]
     kind: Option<String>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    limit: Option<usize>,
     #[serde(default)]
     item_id: Option<String>,
     #[serde(default)]
@@ -128,6 +149,16 @@ pub fn write_native_message<W: Write, T: Serialize + ?Sized>(
 }
 
 fn write_native_payload<W: Write>(writer: &mut W, bytes: &[u8]) -> io::Result<()> {
+    if bytes.len() >= MAX_OUTBOUND_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "Native Messaging 响应帧过大: {} bytes (上限 {} bytes)",
+                bytes.len(),
+                MAX_OUTBOUND_FRAME_BYTES
+            ),
+        ));
+    }
     let len = u32::try_from(bytes.len()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -161,6 +192,52 @@ fn send_locked<W: Write, T: Serialize + ?Sized>(writer: &Mutex<W>, msg: &T) -> i
     send_payload_locked(writer, &bytes)
 }
 
+fn send_response_with_fallback<W: Write>(
+    writer: &Mutex<W>,
+    req_id: Option<&str>,
+    resp: &Value,
+) -> io::Result<()> {
+    match send_locked(writer, resp) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let fallback = json!({
+                "id": req_id,
+                "type": "response",
+                "ok": false,
+                "error": err.to_string(),
+            });
+            send_locked(writer, &fallback)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn send_push_error_with_fallback<W: Write>(
+    writer: &Mutex<W>,
+    transfer_id: &str,
+    error: &str,
+) -> io::Result<()> {
+    let event = json!({
+        "type": "event",
+        "event": "pushError",
+        "transferId": transfer_id,
+        "error": error,
+    });
+    match send_locked(writer, &event) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let fallback = json!({
+                "type": "event",
+                "event": "pushError",
+                "transferId": transfer_id,
+                "error": err.to_string(),
+            });
+            send_locked(writer, &fallback)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn resolve_push_db_path(pipe_db_path: &str, cfg: &ReaderConfig) -> Result<PathBuf, String> {
     let configured = cfg.validated_db_path()?;
     let requested = validate_local_db_path(Path::new(pipe_db_path.trim()))?;
@@ -174,33 +251,73 @@ fn resolve_push_db_path(pipe_db_path: &str, cfg: &ReaderConfig) -> Result<PathBu
     Ok(configured)
 }
 
+#[cfg(test)]
 fn prepare_export_bytes(
     db_path: &Path,
     item_ids: &[String],
     unchecked_overrides: &HashMap<String, Vec<String>>,
     max_archive_mb: usize,
 ) -> Result<RawExportPayload, String> {
+    prepare_export_bytes_with_shutdown(
+        db_path,
+        item_ids,
+        unchecked_overrides,
+        max_archive_mb,
+        None,
+    )
+}
+
+fn prepare_export_bytes_with_shutdown(
+    db_path: &Path,
+    item_ids: &[String],
+    unchecked_overrides: &HashMap<String, Vec<String>>,
+    max_archive_mb: usize,
+    shutdown: Option<&AtomicBool>,
+) -> Result<RawExportPayload, String> {
+    if is_shutdown(shutdown) {
+        return Err("native host shutting down".to_string());
+    }
     if item_ids.is_empty() {
         return Err("请至少选择 1 条记录".to_string());
     }
     let loaded: Vec<LoadedRelayItem> = RelayDb::with_read_only_retry(db_path, |db| {
+        if is_shutdown(shutdown) {
+            return Err("native host shutting down".to_string());
+        }
         let mut out = Vec::with_capacity(item_ids.len());
         for id in item_ids {
+            if is_shutdown(shutdown) {
+                return Err("native host shutting down".to_string());
+            }
             let mut meta = db
                 .get_item_meta(id)?
                 .ok_or_else(|| format!("记录不存在或已被清理: {id}"))?;
             if let Some(override_unchecked) = unchecked_overrides.get(id) {
                 meta.unchecked_paths = override_unchecked.clone();
             }
+            if is_shutdown(shutdown) {
+                return Err("native host shutting down".to_string());
+            }
             let raw_bytes = db.get_item_bytes(id)?;
+            if is_shutdown(shutdown) {
+                return Err("native host shutting down".to_string());
+            }
             out.push(LoadedRelayItem { meta, raw_bytes });
         }
         Ok(out)
     })?;
 
-    build_raw_export_from_loaded(loaded, max_archive_mb)
+    if is_shutdown(shutdown) {
+        return Err("native host shutting down".to_string());
+    }
+    build_raw_export_from_loaded_with_cancel(loaded, max_archive_mb, shutdown)
 }
 
+fn is_shutdown(shutdown: Option<&AtomicBool>) -> bool {
+    shutdown.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn stream_chunk_frames<W: Write>(
     writer: &Mutex<W>,
@@ -214,6 +331,42 @@ fn stream_chunk_frames<W: Write>(
     media_count: usize,
     restore_mode: Option<&str>,
 ) -> io::Result<usize> {
+    stream_chunk_frames_with_shutdown(
+        writer,
+        kind_prefix,
+        req_id,
+        transfer_id,
+        bytes,
+        archive_name,
+        is_plain_text,
+        file_count,
+        media_count,
+        restore_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_chunk_frames_with_shutdown<W: Write>(
+    writer: &Mutex<W>,
+    kind_prefix: &str,
+    req_id: Option<&str>,
+    transfer_id: &str,
+    bytes: &[u8],
+    archive_name: &str,
+    is_plain_text: bool,
+    file_count: usize,
+    media_count: usize,
+    restore_mode: Option<&str>,
+    shutdown: Option<&AtomicBool>,
+) -> io::Result<usize> {
+    if is_shutdown(shutdown) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native host shutting down",
+        ));
+    }
+
     let sha = sha256_hex(bytes);
     let total_chunks = if bytes.is_empty() {
         1
@@ -223,6 +376,13 @@ fn stream_chunk_frames<W: Write>(
     let max_b64_len = bytes.len().min(NATIVE_CHUNK_RAW_BYTES).div_ceil(3) * 4;
     let mut b64_buf = String::with_capacity(max_b64_len);
     let mut wire_buf = Vec::with_capacity(max_b64_len + 512);
+
+    if is_shutdown(shutdown) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native host shutting down",
+        ));
+    }
 
     let start_frame = ChunkStartFrame {
         id: req_id,
@@ -245,6 +405,12 @@ fn stream_chunk_frames<W: Write>(
 
     let chunk_event = format!("{kind_prefix}Chunk");
     for chunk_idx in 0..total_chunks {
+        if is_shutdown(shutdown) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "native host shutting down",
+            ));
+        }
         let start = chunk_idx * NATIVE_CHUNK_RAW_BYTES;
         let end = (start + NATIVE_CHUNK_RAW_BYTES).min(bytes.len());
         let slice = if start < bytes.len() {
@@ -267,6 +433,13 @@ fn stream_chunk_frames<W: Write>(
         send_payload_locked(writer, &wire_buf)?;
     }
 
+    if is_shutdown(shutdown) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "native host shutting down",
+        ));
+    }
+
     let end_frame = ChunkEndFrame {
         id: req_id,
         frame_type: "event",
@@ -280,23 +453,349 @@ fn stream_chunk_frames<W: Write>(
     Ok(total_chunks)
 }
 
-/// 启动无头 Native Messaging 宿主主循环（严格零 GUI、零端口、绝不向 stdout 打印任何非协议字符）
-pub fn run_native_host() -> i32 {
-    let stdout = Arc::new(Mutex::new(io::stdout()));
-    let stdout_pipe = Arc::clone(&stdout);
+enum ExportJob {
+    ExportItems {
+        req: HostRequest,
+        cfg: ReaderConfig,
+    },
+    PushToBrowser {
+        transfer_id: String,
+        db_path: String,
+        item_ids: Vec<String>,
+        unchecked_overrides: HashMap<String, Vec<String>>,
+        restore_mode: Option<String>,
+        cfg: ReaderConfig,
+    },
+}
 
-    // 连接 GUI 侧的 Named Pipe（若 GUI 未启动则后台静默重连，完全不影响浏览器直接读 relay.db）
-    let pipe_client = PipeClientHandle::spawn(move |gui_msg| match gui_msg {
+#[derive(Clone)]
+struct ExportPoolSubmitter {
+    tx: Arc<Mutex<Option<SyncSender<ExportJob>>>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ExportPoolSubmitter {
+    fn submit_export(&self, req: HostRequest, cfg: ReaderConfig) -> Result<(), Value> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err(json!({
+                "id": req.id,
+                "type": "response",
+                "ok": false,
+                "error": "导出工作池已关闭",
+            }));
+        }
+        let guard = match self.tx.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return Err(json!({
+                    "id": req.id,
+                    "type": "response",
+                    "ok": false,
+                    "error": "导出工作池不可用",
+                }));
+            }
+        };
+        let Some(tx) = guard.as_ref() else {
+            return Err(json!({
+                "id": req.id,
+                "type": "response",
+                "ok": false,
+                "error": "导出工作池已关闭",
+            }));
+        };
+        match tx.try_send(ExportJob::ExportItems { req, cfg }) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(ExportJob::ExportItems { req, .. })) => Err(json!({
+                "id": req.id,
+                "type": "response",
+                "ok": false,
+                "error": "导出任务队列已满，请等待当前导出完成后重试",
+            })),
+            Err(TrySendError::Disconnected(ExportJob::ExportItems { req, .. })) => Err(json!({
+                "id": req.id,
+                "type": "response",
+                "ok": false,
+                "error": "导出工作池不可用",
+            })),
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => Err(json!({
+                "type": "response",
+                "ok": false,
+                "error": "导出工作池不可用",
+            })),
+        }
+    }
+
+    fn submit_push(
+        &self,
+        transfer_id: String,
+        db_path: String,
+        item_ids: Vec<String>,
+        unchecked_overrides: HashMap<String, Vec<String>>,
+        restore_mode: Option<String>,
+        cfg: ReaderConfig,
+    ) -> Result<(), String> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return Err("native host shutting down".to_string());
+        }
+        let guard = self
+            .tx
+            .lock()
+            .map_err(|_| "导出工作池不可用".to_string())?;
+        let Some(tx) = guard.as_ref() else {
+            return Err("导出工作池已关闭".to_string());
+        };
+        match tx.try_send(ExportJob::PushToBrowser {
+            transfer_id,
+            db_path,
+            item_ids,
+            unchecked_overrides,
+            restore_mode,
+            cfg,
+        }) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                Err("导出任务队列已满，请等待当前导出完成后重试".to_string())
+            }
+            Err(TrySendError::Disconnected(_)) => Err("导出工作池不可用".to_string()),
+        }
+    }
+
+    fn close(&self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+    }
+}
+
+struct ExportWorkerPool {
+    submitter: ExportPoolSubmitter,
+    workers: Vec<JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl ExportWorkerPool {
+    fn new<W: Write + Send + 'static>(
+        worker_count: usize,
+        queue_capacity: usize,
+        writer: Arc<Mutex<W>>,
+        shutdown: Arc<AtomicBool>,
+    ) -> Self {
+        let worker_count = worker_count.max(1);
+        let (tx, rx) = mpsc::sync_channel::<ExportJob>(queue_capacity);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut workers = Vec::with_capacity(worker_count);
+
+        for idx in 0..worker_count {
+            let rx_worker = Arc::clone(&rx);
+            let writer_worker = Arc::clone(&writer);
+            let shutdown_worker = Arc::clone(&shutdown);
+            let handle = thread::Builder::new()
+                .name(format!("relay-export-worker-{idx}"))
+                .spawn(move || {
+                    loop {
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let job = {
+                            let Ok(guard) = rx_worker.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        let Ok(job) = job else {
+                            break;
+                        };
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match job {
+                            ExportJob::ExportItems { req, cfg } => {
+                                let req_id = req.id.clone();
+                                let resp = execute_export_request(
+                                    req,
+                                    &cfg,
+                                    writer_worker.as_ref(),
+                                    Some(shutdown_worker.as_ref()),
+                                );
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if send_response_with_fallback(
+                                    writer_worker.as_ref(),
+                                    req_id.as_deref(),
+                                    &resp,
+                                )
+                                .is_err()
+                                {
+                                    shutdown_worker.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            ExportJob::PushToBrowser {
+                                transfer_id,
+                                db_path,
+                                item_ids,
+                                unchecked_overrides,
+                                restore_mode,
+                                cfg,
+                            } => {
+                                execute_push_job(
+                                    transfer_id,
+                                    db_path,
+                                    item_ids,
+                                    unchecked_overrides,
+                                    restore_mode,
+                                    &cfg,
+                                    writer_worker.as_ref(),
+                                    shutdown_worker.as_ref(),
+                                );
+                            }
+                        }
+                    }
+                })
+                .expect("spawn export worker thread");
+            workers.push(handle);
+        }
+
+        let submitter = ExportPoolSubmitter {
+            tx: Arc::new(Mutex::new(Some(tx))),
+            shutdown: Arc::clone(&shutdown),
+        };
+
+        Self {
+            submitter,
+            workers,
+            shutdown,
+        }
+    }
+
+    fn submitter(&self) -> ExportPoolSubmitter {
+        self.submitter.clone()
+    }
+
+    fn submit_export(&self, req: HostRequest, cfg: ReaderConfig) -> Result<(), Value> {
+        self.submitter.submit_export(req, cfg)
+    }
+
+    fn shutdown_and_join(mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.submitter.close();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ExportWorkerPool {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.submitter.close();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_push_job<W: Write>(
+    transfer_id: String,
+    db_path: String,
+    item_ids: Vec<String>,
+    unchecked_overrides: HashMap<String, Vec<String>>,
+    restore_mode: Option<String>,
+    cfg: &ReaderConfig,
+    writer: &Mutex<W>,
+    shutdown: &AtomicBool,
+) {
+    if shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    let path = match resolve_push_db_path(&db_path, cfg) {
+        Ok(p) => p,
+        Err(err) => {
+            if !shutdown.load(Ordering::Acquire)
+                && send_push_error_with_fallback(writer, &transfer_id, &err).is_err()
+            {
+                shutdown.store(true, Ordering::Release);
+            }
+            return;
+        }
+    };
+    match prepare_export_bytes_with_shutdown(
+        &path,
+        &item_ids,
+        &unchecked_overrides,
+        cfg.max_archive_mb.max(500),
+        Some(shutdown),
+    ) {
+        Ok(payload) => {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(err) = stream_chunk_frames_with_shutdown(
+                writer,
+                "push",
+                None,
+                &transfer_id,
+                &payload.raw_bytes,
+                &payload.archive_name,
+                payload.is_plain_text,
+                payload.file_count,
+                payload.media_count,
+                restore_mode.as_deref(),
+                Some(shutdown),
+            ) {
+                if err.kind() != io::ErrorKind::InvalidData {
+                    shutdown.store(true, Ordering::Release);
+                } else if !shutdown.load(Ordering::Acquire)
+                    && send_push_error_with_fallback(
+                        writer,
+                        &transfer_id,
+                        &format!("发送分片失败: {err}"),
+                    )
+                    .is_err()
+                {
+                    shutdown.store(true, Ordering::Release);
+                }
+            }
+        }
+        Err(err) => {
+            if !shutdown.load(Ordering::Acquire)
+                && send_push_error_with_fallback(writer, &transfer_id, &err).is_err()
+            {
+                shutdown.store(true, Ordering::Release);
+            }
+        }
+    }
+}
+
+fn handle_gui_message<W: Write, FLoadConfig>(
+    gui_msg: GuiToHostMessage,
+    writer: &Mutex<W>,
+    submitter: &ExportPoolSubmitter,
+    shutdown: &AtomicBool,
+    load_config: FLoadConfig,
+) where
+    FLoadConfig: FnOnce() -> ReaderConfig,
+{
+    if shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    match gui_msg {
         GuiToHostMessage::DbChanged { db_path, revision } => {
-            let _ = send_locked(
-                &stdout_pipe,
+            if send_locked(
+                writer,
                 &json!({
                     "type": "event",
                     "event": "dbChanged",
                     "dbPath": db_path,
                     "revision": revision,
                 }),
-            );
+            )
+            .is_err()
+            {
+                shutdown.store(true, Ordering::Release);
+            }
         }
         GuiToHostMessage::PushToBrowser {
             transfer_id,
@@ -305,102 +804,251 @@ pub fn run_native_host() -> i32 {
             unchecked_overrides,
             restore_mode,
         } => {
-            let stdout_bg = Arc::clone(&stdout_pipe);
-            std::thread::spawn(move || {
-                let cfg = ReaderConfig::load();
-                let path = match resolve_push_db_path(&db_path, &cfg) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let _ = send_locked(
-                            &stdout_bg,
-                            &json!({
-                                "type": "event",
-                                "event": "pushError",
-                                "transferId": transfer_id,
-                                "error": err,
-                            }),
-                        );
-                        return;
-                    }
-                };
-                match prepare_export_bytes(
-                    &path,
-                    &item_ids,
-                    &unchecked_overrides,
-                    cfg.max_archive_mb.max(500),
-                ) {
-                    Ok(payload) => {
-                        let _ = stream_chunk_frames(
-                            stdout_bg.as_ref(),
-                            "push",
-                            None,
-                            &transfer_id,
-                            &payload.raw_bytes,
-                            &payload.archive_name,
-                            payload.is_plain_text,
-                            payload.file_count,
-                            payload.media_count,
-                            restore_mode.as_deref(),
-                        );
-                    }
-                    Err(err) => {
-                        let _ = send_locked(
-                            &stdout_bg,
-                            &json!({
-                                "type": "event",
-                                "event": "pushError",
-                                "transferId": transfer_id,
-                                "error": err,
-                            }),
-                        );
-                    }
+            let cfg = load_config();
+            if let Err(err) = submitter.submit_push(
+                transfer_id.clone(),
+                db_path,
+                item_ids,
+                unchecked_overrides,
+                restore_mode,
+                cfg,
+            ) {
+                if !shutdown.load(Ordering::Acquire)
+                    && send_push_error_with_fallback(writer, &transfer_id, &err).is_err()
+                {
+                    shutdown.store(true, Ordering::Release);
                 }
-            });
+            }
         }
         GuiToHostMessage::Pong => {}
+    }
+}
+
+fn execute_export_request<W: Write>(
+    req: HostRequest,
+    cfg: &ReaderConfig,
+    writer: &Mutex<W>,
+    shutdown: Option<&AtomicBool>,
+) -> Value {
+    let req_id = req.id.clone();
+    let wrap_err = |err: String| {
+        json!({
+            "id": req_id,
+            "type": "response",
+            "ok": false,
+            "error": err,
+        })
+    };
+
+    if is_shutdown(shutdown) {
+        return wrap_err("native host shutting down".to_string());
+    }
+
+    let db_path = match cfg.validated_db_path() {
+        Ok(p) => p,
+        Err(err) => return wrap_err(err),
+    };
+    let item_ids = req
+        .item_ids
+        .or_else(|| req.item_id.map(|id| vec![id]))
+        .unwrap_or_default();
+    let overrides = req.unchecked_overrides.unwrap_or_default();
+    match prepare_export_bytes_with_shutdown(
+        &db_path,
+        &item_ids,
+        &overrides,
+        cfg.max_archive_mb.max(500),
+        shutdown,
+    ) {
+        Ok(payload) => {
+            if is_shutdown(shutdown) {
+                return wrap_err("native host shutting down".to_string());
+            }
+            let transfer_id = req_id.clone().unwrap_or_else(|| {
+                let seq = FALLBACK_TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
+                format!(
+                    "exp-{}-{seq}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                )
+            });
+            let total_chunks = match stream_chunk_frames_with_shutdown(
+                writer,
+                "export",
+                req_id.as_deref(),
+                &transfer_id,
+                &payload.raw_bytes,
+                &payload.archive_name,
+                payload.is_plain_text,
+                payload.file_count,
+                payload.media_count,
+                req.restore_mode.as_deref(),
+                shutdown,
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    if let Some(flag) = shutdown {
+                        if err.kind() != io::ErrorKind::InvalidData {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                    return wrap_err(format!("发送分片失败: {err}"));
+                }
+            };
+            json!({
+                "id": req_id,
+                "type": "response",
+                "ok": true,
+                "transferId": transfer_id,
+                "archiveName": payload.archive_name,
+                "isPlainText": payload.is_plain_text,
+                "totalBytes": payload.raw_bytes.len(),
+                "totalChunks": total_chunks,
+            })
+        }
+        Err(err) => wrap_err(err),
+    }
+}
+
+/// 启动无头 Native Messaging 宿主主循环（严格零 GUI、零端口、绝不向 stdout 打印任何非协议字符）
+pub fn run_native_host() -> i32 {
+    let stdout = Arc::new(Mutex::new(io::stdout()));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let export_pool = ExportWorkerPool::new(
+        EXPORT_WORKER_COUNT,
+        EXPORT_QUEUE_CAPACITY,
+        Arc::clone(&stdout),
+        Arc::clone(&shutdown),
+    );
+    let stdout_pipe = Arc::clone(&stdout);
+    let shutdown_pipe = Arc::clone(&shutdown);
+    let push_submitter = export_pool.submitter();
+
+    // 连接 GUI 侧的 Named Pipe（若 GUI 未启动则后台静默重连，完全不影响浏览器直接读 relay.db）
+    // PushToBrowser 与 exportItems 共享同一有界工作池及 shutdown 协作取消标志
+    let pipe_client = PipeClientHandle::spawn(move |gui_msg| {
+        handle_gui_message(
+            gui_msg,
+            stdout_pipe.as_ref(),
+            &push_submitter,
+            shutdown_pipe.as_ref(),
+            ReaderConfig::load,
+        );
     });
 
     let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    let reader = stdin.lock();
+    let exit_code = run_native_host_loop_with_pool(
+        reader,
+        stdout,
+        shutdown,
+        export_pool,
+        ReaderConfig::load,
+        |msg| pipe_client.send(&msg),
+    );
+    drop(pipe_client);
+    exit_code
+}
 
+#[cfg(test)]
+fn run_native_host_loop<R, W, FLoadConfig, FPushAck>(
+    reader: R,
+    writer: Arc<Mutex<W>>,
+    shutdown: Arc<AtomicBool>,
+    worker_count: usize,
+    queue_capacity: usize,
+    load_config: FLoadConfig,
+    send_push_ack: FPushAck,
+) -> i32
+where
+    R: Read,
+    W: Write + Send + 'static,
+    FLoadConfig: FnMut() -> ReaderConfig,
+    FPushAck: FnMut(HostToGuiMessage),
+{
+    let export_pool = ExportWorkerPool::new(
+        worker_count,
+        queue_capacity,
+        Arc::clone(&writer),
+        Arc::clone(&shutdown),
+    );
+    run_native_host_loop_with_pool(
+        reader,
+        writer,
+        shutdown,
+        export_pool,
+        load_config,
+        send_push_ack,
+    )
+}
+
+fn run_native_host_loop_with_pool<R, W, FLoadConfig, FPushAck>(
+    mut reader: R,
+    writer: Arc<Mutex<W>>,
+    shutdown: Arc<AtomicBool>,
+    export_pool: ExportWorkerPool,
+    mut load_config: FLoadConfig,
+    mut send_push_ack: FPushAck,
+) -> i32
+where
+    R: Read,
+    W: Write + Send + 'static,
+    FLoadConfig: FnMut() -> ReaderConfig,
+    FPushAck: FnMut(HostToGuiMessage),
+{
     loop {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         let msg = match read_native_message(&mut reader) {
             Ok(Some(v)) => v,
             Ok(None) => break,
             Err(_) => break,
         };
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
 
         let req: HostRequest = match serde_json::from_value(msg) {
             Ok(r) => r,
             Err(err) => {
-                let _ = send_locked(
-                    &stdout,
-                    &json!({
-                        "type": "response",
-                        "ok": false,
-                        "error": format!("无效请求格式: {err}"),
-                    }),
-                );
+                let err_resp = json!({
+                    "type": "response",
+                    "ok": false,
+                    "error": format!("无效请求格式: {err}"),
+                });
+                if send_response_with_fallback(writer.as_ref(), None, &err_resp).is_err() {
+                    break;
+                }
                 continue;
             }
         };
 
-        let resp = handle_request(req, &stdout, &pipe_client);
-        if send_locked(&stdout, &resp).is_err() {
+        let req_id = req.id.clone();
+        let cfg = load_config();
+        if req.method == "exportItems" {
+            if let Err(err_resp) = export_pool.submit_export(req, cfg) {
+                if send_response_with_fallback(writer.as_ref(), req_id.as_deref(), &err_resp)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        let resp = handle_request_with_config(req, &cfg, writer.as_ref(), &mut send_push_ack);
+        if send_response_with_fallback(writer.as_ref(), req_id.as_deref(), &resp).is_err() {
             break;
         }
     }
 
-    0
-}
+    shutdown.store(true, Ordering::Release);
+    export_pool.shutdown_and_join();
 
-fn handle_request(
-    req: HostRequest,
-    stdout: &Arc<Mutex<io::Stdout>>,
-    pipe_client: &PipeClientHandle,
-) -> Value {
-    let cfg = ReaderConfig::load();
-    handle_request_with_config(req, &cfg, stdout.as_ref(), |msg| pipe_client.send(&msg))
+    0
 }
 
 fn handle_request_with_config<W, FPushAck>(
@@ -445,19 +1093,19 @@ where
             };
             let kind_filter = req.kind.as_deref().unwrap_or("all");
             match RelayDb::with_read_only_retry(&db_path, |db| {
-                let mut items = db.list_item_summaries()?;
+                let items = db.search_item_summaries("", Some(kind_filter))?;
                 let stats = db.stats()?;
-                items.retain(|it| matches_kind(it.kind, it.pinned, kind_filter));
                 Ok((items, stats))
             }) {
-                Ok((items, stats)) => json!({
-                    "id": req_id,
-                    "type": "response",
-                    "ok": true,
-                    "dbPath": db_path.to_string_lossy(),
-                    "items": items,
-                    "stats": stats,
-                }),
+                Ok((items, stats)) => build_paginated_items_response(
+                    req_id,
+                    &db_path,
+                    items,
+                    &stats,
+                    req.offset,
+                    req.limit,
+                    LIST_PAGE_BUDGET_BYTES,
+                ),
                 Err(err) => wrap_err(err),
             }
         }
@@ -469,23 +1117,19 @@ where
             let query = req.query.as_deref().unwrap_or("");
             let kind_filter = req.kind.as_deref().unwrap_or("all");
             match RelayDb::with_read_only_retry(&db_path, |db| {
-                let matched_ids: HashSet<String> =
-                    db.search_item_ids(query)?.into_iter().collect();
-                let mut items = db.list_item_summaries()?;
+                let items = db.search_item_summaries(query, Some(kind_filter))?;
                 let stats = db.stats()?;
-                items.retain(|it| {
-                    matched_ids.contains(&it.id) && matches_kind(it.kind, it.pinned, kind_filter)
-                });
                 Ok((items, stats))
             }) {
-                Ok((items, stats)) => json!({
-                    "id": req_id,
-                    "type": "response",
-                    "ok": true,
-                    "dbPath": db_path.to_string_lossy(),
-                    "items": items,
-                    "stats": stats,
-                }),
+                Ok((items, stats)) => build_paginated_items_response(
+                    req_id,
+                    &db_path,
+                    items,
+                    &stats,
+                    req.offset,
+                    req.limit,
+                    LIST_PAGE_BUDGET_BYTES,
+                ),
                 Err(err) => wrap_err(err),
             }
         }
@@ -500,7 +1144,7 @@ where
             match RelayDb::with_read_only_retry(&db_path, |db| db.get_item_meta(item_id)) {
                 Ok(Some(meta)) => {
                     let thumb_base64 = meta.thumb_png.as_ref().map(|b| BASE64.encode(b));
-                    json!({
+                    let mut resp = json!({
                         "id": req_id,
                         "type": "response",
                         "ok": true,
@@ -521,67 +1165,37 @@ where
                             "manifest": meta.manifest,
                             "uncheckedPaths": meta.unchecked_paths,
                         }
-                    })
+                    });
+                    match serde_json::to_vec(&resp) {
+                        Ok(bytes) if bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES => resp,
+                        Ok(_) => {
+                            if let Some(item_obj) =
+                                resp.get_mut("item").and_then(Value::as_object_mut)
+                            {
+                                item_obj.insert("thumbBase64".to_string(), Value::Null);
+                            }
+                            match serde_json::to_vec(&resp) {
+                                Ok(trimmed_bytes)
+                                    if trimmed_bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES =>
+                                {
+                                    resp
+                                }
+                                Ok(trimmed_bytes) => wrap_err(format!(
+                                    "记录详情响应超过单帧大小上限: {} bytes (上限 {} bytes)",
+                                    trimmed_bytes.len(),
+                                    GET_ITEM_DETAIL_BUDGET_BYTES
+                                )),
+                                Err(err) => wrap_err(format!("序列化记录详情失败: {err}")),
+                            }
+                        }
+                        Err(err) => wrap_err(format!("序列化记录详情失败: {err}")),
+                    }
                 }
                 Ok(None) => wrap_err("记录不存在或已被清理".to_string()),
                 Err(err) => wrap_err(err),
             }
         }
-        "exportItems" => {
-            let db_path = match cfg.validated_db_path() {
-                Ok(p) => p,
-                Err(err) => return wrap_err(err),
-            };
-            let item_ids = req
-                .item_ids
-                .or_else(|| req.item_id.map(|id| vec![id]))
-                .unwrap_or_default();
-            let overrides = req.unchecked_overrides.unwrap_or_default();
-            match prepare_export_bytes(
-                &db_path,
-                &item_ids,
-                &overrides,
-                cfg.max_archive_mb.max(500),
-            ) {
-                Ok(payload) => {
-                    let transfer_id = req_id.clone().unwrap_or_else(|| {
-                        format!(
-                            "exp-{}",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis()
-                        )
-                    });
-                    let total_chunks = match stream_chunk_frames(
-                        writer,
-                        "export",
-                        req_id.as_deref(),
-                        &transfer_id,
-                        &payload.raw_bytes,
-                        &payload.archive_name,
-                        payload.is_plain_text,
-                        payload.file_count,
-                        payload.media_count,
-                        req.restore_mode.as_deref(),
-                    ) {
-                        Ok(n) => n,
-                        Err(err) => return wrap_err(format!("发送分片失败: {err}")),
-                    };
-                    json!({
-                        "id": req_id,
-                        "type": "response",
-                        "ok": true,
-                        "transferId": transfer_id,
-                        "archiveName": payload.archive_name,
-                        "isPlainText": payload.is_plain_text,
-                        "totalBytes": payload.raw_bytes.len(),
-                        "totalChunks": total_chunks,
-                    })
-                }
-                Err(err) => wrap_err(err),
-            }
-        }
+        "exportItems" => execute_export_request(req, cfg, writer, None),
         "pushAck" => {
             send_push_ack(HostToGuiMessage::PushAck {
                 transfer_id: req.transfer_id.unwrap_or_default(),
@@ -598,20 +1212,119 @@ where
     }
 }
 
-fn matches_kind(kind: ItemKind, pinned: bool, filter: &str) -> bool {
-    match filter {
-        "archive" => matches!(kind, ItemKind::Archive | ItemKind::Code),
-        "image" => kind == ItemKind::Image,
-        "file" => kind == ItemKind::File,
-        "text" => kind == ItemKind::Text,
-        "pinned" => pinned,
-        _ => true,
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
     }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
+fn fit_oversized_summary(mut item: RelayItemSummary, max_item_bytes: usize) -> RelayItemSummary {
+    let fits = |it: &RelayItemSummary| {
+        serde_json::to_vec(it)
+            .map(|b| b.len() <= max_item_bytes)
+            .unwrap_or(false)
+    };
+    if fits(&item) {
+        return item;
+    }
+    item.preview_text = truncate_utf8_bytes(&item.preview_text, 4096);
+    if fits(&item) {
+        return item;
+    }
+    item.title = truncate_utf8_bytes(&item.title, 512);
+    if fits(&item) {
+        return item;
+    }
+    item.preview_text.clear();
+    item.mime = truncate_utf8_bytes(&item.mime, 256);
+    item
+}
+
+fn build_paginated_items_response(
+    req_id: Option<String>,
+    db_path: &Path,
+    items: Vec<RelayItemSummary>,
+    stats: &StorageStats,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    byte_budget: usize,
+) -> Value {
+    let total_matched = items.len();
+    let start = offset.unwrap_or(0).min(total_matched);
+    let max_count = limit.map(|n| n.max(1)).unwrap_or(usize::MAX);
+    let db_path_str = db_path.to_string_lossy();
+
+    let envelope_skeleton = json!({
+        "id": req_id,
+        "type": "response",
+        "ok": true,
+        "dbPath": db_path_str,
+        "items": [],
+        "stats": stats,
+        "totalMatched": total_matched,
+        "hasMore": true,
+        "nextOffset": total_matched,
+    });
+    let base_bytes = serde_json::to_vec(&envelope_skeleton)
+        .map(|b| b.len())
+        .unwrap_or(1024)
+        + 16;
+    let effective_budget = byte_budget
+        .min(MAX_OUTBOUND_FRAME_BYTES - 1)
+        .saturating_sub(base_bytes);
+
+    let mut page_items: Vec<RelayItemSummary> = Vec::new();
+    let mut used_bytes: usize = 0;
+
+    for item in items.into_iter().skip(start) {
+        if page_items.len() >= max_count {
+            break;
+        }
+        let item_len = serde_json::to_vec(&item)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        let added = if page_items.is_empty() {
+            item_len
+        } else {
+            item_len.saturating_add(1)
+        };
+        if used_bytes.saturating_add(added) > effective_budget {
+            if page_items.is_empty() {
+                let fitted = fit_oversized_summary(item, effective_budget);
+                page_items.push(fitted);
+            }
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(added);
+        page_items.push(item);
+    }
+
+    let next_offset = start + page_items.len();
+    let has_more = next_offset < total_matched;
+
+    json!({
+        "id": req_id,
+        "type": "response",
+        "ok": true,
+        "dbPath": db_path_str,
+        "items": page_items,
+        "stats": stats,
+        "totalMatched": total_matched,
+        "hasMore": has_more,
+        "nextOffset": next_offset,
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use relay_core::ingest::build_raw_export_from_loaded;
+    use relay_core::storage::ItemKind;
+    use std::collections::HashSet;
     use std::io::Cursor;
 
     #[test]
@@ -1236,5 +1949,1821 @@ mod tests {
             peak_mib,
             stats.bytes_written
         );
+    }
+
+    struct MockPipeState {
+        buf: std::collections::VecDeque<u8>,
+        closed: bool,
+    }
+
+    struct MockPipeReader {
+        state: Arc<(Mutex<MockPipeState>, std::sync::Condvar)>,
+    }
+
+    struct MockPipeWriter {
+        state: Arc<(Mutex<MockPipeState>, std::sync::Condvar)>,
+    }
+
+    fn mock_pipe() -> (MockPipeWriter, MockPipeReader) {
+        let state = Arc::new((
+            Mutex::new(MockPipeState {
+                buf: std::collections::VecDeque::new(),
+                closed: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        (
+            MockPipeWriter {
+                state: Arc::clone(&state),
+            },
+            MockPipeReader { state },
+        )
+    }
+
+    impl Read for MockPipeReader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            while guard.buf.is_empty() && !guard.closed {
+                guard = cv.wait(guard).unwrap();
+            }
+            if guard.buf.is_empty() && guard.closed {
+                return Ok(0);
+            }
+            let n = out.len().min(guard.buf.len());
+            for byte in out.iter_mut().take(n) {
+                *byte = guard.buf.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for MockPipeWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            if guard.closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "mock pipe closed"));
+            }
+            guard.buf.extend(data);
+            cv.notify_all();
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for MockPipeWriter {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.state;
+            let mut guard = lock.lock().unwrap();
+            guard.closed = true;
+            cv.notify_all();
+        }
+    }
+
+    fn create_test_db_with_archive(path: &Path, size_bytes: usize) -> (String, Vec<u8>) {
+        use relay_core::storage::NewItemInput;
+
+        let mut raw_bytes = vec![0u8; size_bytes];
+        let mut state: u64 = 0x517c_c1b7_2722_0a95;
+        for chunk in raw_bytes.chunks_exact_mut(8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+
+        let mut db = RelayDb::open_path(path).expect("open test db");
+        let meta = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Archive,
+                title: "large_export.zip".to_string(),
+                mime: "application/zip".to_string(),
+                raw_bytes: raw_bytes.clone(),
+                file_count: 4,
+                media_count: 1,
+                estimated_tokens: 0,
+                preview_text: "large archive".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert archive");
+        db.prepare_clean_close();
+        (meta.id, raw_bytes)
+    }
+
+    struct SlowChunkPipeWriter {
+        inner: MockPipeWriter,
+        pending_frame: Vec<u8>,
+        chunk_delay: std::time::Duration,
+    }
+
+    impl SlowChunkPipeWriter {
+        fn new(inner: MockPipeWriter, chunk_delay: std::time::Duration) -> Self {
+            Self {
+                inner,
+                pending_frame: Vec::new(),
+                chunk_delay,
+            }
+        }
+    }
+
+    impl Write for SlowChunkPipeWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.pending_frame.extend_from_slice(data);
+            self.inner.write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()?;
+            let is_chunk = self
+                .pending_frame
+                .get(4..)
+                .and_then(|body| serde_json::from_slice::<Value>(body).ok())
+                .is_some_and(|v| v["event"] == "exportChunk");
+            self.pending_frame.clear();
+            if is_chunk {
+                thread::sleep(self.chunk_delay);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn concurrent_ping_and_list_items_complete_before_large_export_finishes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("concurrent.db");
+        let (archive_id, raw_bytes) = create_test_db_with_archive(&db_path, 12 * 1024 * 1024);
+        let expected_sha = sha256_hex(&raw_bytes);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let stdout_writer = Arc::new(Mutex::new(SlowChunkPipeWriter::new(
+            stdout_tx,
+            std::time::Duration::from_millis(5),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg_clone = cfg.clone();
+
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                stdout_writer,
+                shutdown,
+                EXPORT_WORKER_COUNT,
+                EXPORT_QUEUE_CAPACITY,
+                move || cfg_clone.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({
+                "id": "exp-1",
+                "method": "exportItems",
+                "itemIds": [archive_id],
+                "restoreMode": "zip",
+            }),
+        )
+        .expect("write exportItems");
+        write_native_message(&mut stdin_tx, &json!({ "id": "ping-1", "method": "ping" }))
+            .expect("write ping");
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "list-1", "method": "listItems", "kind": "all" }),
+        )
+        .expect("write listItems");
+
+        let mut ping_seq = None;
+        let mut list_seq = None;
+        let mut export_start_seq = None;
+        let mut export_end_seq = None;
+        let mut export_resp_seq = None;
+        let mut expected_chunk_idx = 0usize;
+        let mut reassembled = Vec::new();
+        let mut frame_seq = 0usize;
+
+        while ping_seq.is_none() || list_seq.is_none() || export_resp_seq.is_none() {
+            let msg = read_native_message(&mut stdout_rx)
+                .expect("read frame")
+                .expect("unexpected eof");
+            match (msg["type"].as_str(), msg["event"].as_str(), msg["id"].as_str()) {
+                (Some("response"), None, Some("ping-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    ping_seq = Some(frame_seq);
+                }
+                (Some("response"), None, Some("list-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    assert_eq!(msg["items"].as_array().unwrap().len(), 1);
+                    list_seq = Some(frame_seq);
+                }
+                (Some("event"), Some("exportStart"), Some("exp-1")) => {
+                    assert_eq!(msg["header"]["totalBytes"], raw_bytes.len());
+                    assert_eq!(msg["header"]["sha256"], expected_sha);
+                    export_start_seq = Some(frame_seq);
+                }
+                (Some("event"), Some("exportChunk"), Some("exp-1")) => {
+                    assert!(export_start_seq.is_some(), "exportChunk before exportStart");
+                    assert_eq!(msg["chunkIndex"], expected_chunk_idx);
+                    expected_chunk_idx += 1;
+                    let b64 = msg["dataBase64"].as_str().unwrap();
+                    reassembled.extend_from_slice(&BASE64.decode(b64).unwrap());
+                }
+                (Some("event"), Some("exportEnd"), Some("exp-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    export_end_seq = Some(frame_seq);
+                }
+                (Some("response"), None, Some("exp-1")) => {
+                    assert_eq!(msg["ok"], true);
+                    assert_eq!(msg["totalBytes"], raw_bytes.len());
+                    assert_eq!(msg["totalChunks"], expected_chunk_idx);
+                    export_resp_seq = Some(frame_seq);
+                }
+                other => panic!("unexpected frame: {other:?} -> {msg}"),
+            }
+            frame_seq += 1;
+        }
+
+        drop(stdin_tx);
+        assert_eq!(host_handle.join().expect("join host"), 0);
+
+        let end_seq = export_end_seq.expect("exportEnd received");
+        let resp_seq = export_resp_seq.expect("export response received");
+        assert!(
+            ping_seq.unwrap() < end_seq,
+            "ping response ({ping_seq:?}) must arrive before exportEnd ({end_seq})"
+        );
+        assert!(
+            list_seq.unwrap() < end_seq,
+            "listItems response ({list_seq:?}) must arrive before exportEnd ({end_seq})"
+        );
+        assert!(
+            export_start_seq.unwrap() < end_seq && end_seq < resp_seq,
+            "export frame order must be exportStart -> exportChunk* -> exportEnd -> response"
+        );
+        assert_eq!(reassembled, raw_bytes);
+        assert_eq!(sha256_hex(&reassembled), expected_sha);
+    }
+
+    #[test]
+    fn export_items_does_not_execute_synchronously_on_stdin_thread() {
+        struct ThreadTrackingWriter {
+            inner: MockPipeWriter,
+            pending: Vec<u8>,
+            recorded: Arc<Mutex<Vec<(String, thread::ThreadId)>>>,
+        }
+
+        impl Write for ThreadTrackingWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.pending.extend_from_slice(data);
+                self.inner.write(data)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()?;
+                if let Some(body) = self.pending.get(4..) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+                        let label = if let Some(ev) = val["event"].as_str() {
+                            ev.to_string()
+                        } else {
+                            format!("response:{}", val["id"].as_str().unwrap_or(""))
+                        };
+                        self.recorded
+                            .lock()
+                            .unwrap()
+                            .push((label, thread::current().id()));
+                    }
+                }
+                self.pending.clear();
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("thread_check.db");
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 2 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::new(Mutex::new(ThreadTrackingWriter {
+            inner: stdout_tx,
+            pending: Vec::new(),
+            recorded: Arc::clone(&recorded),
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stdin_tid_slot = Arc::new(Mutex::new(None));
+        let stdin_tid_writer = Arc::clone(&stdin_tid_slot);
+
+        let host_handle = thread::spawn(move || {
+            *stdin_tid_writer.lock().unwrap() = Some(thread::current().id());
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown,
+                EXPORT_WORKER_COUNT,
+                EXPORT_QUEUE_CAPACITY,
+                move || cfg.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-tid", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+        write_native_message(&mut stdin_tx, &json!({ "id": "ping-tid", "method": "ping" }))
+            .unwrap();
+
+        let mut saw_export_resp = false;
+        let mut saw_ping_resp = false;
+        while !saw_export_resp || !saw_ping_resp {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["type"] == "response" && msg["id"] == "exp-tid" {
+                assert_eq!(msg["ok"], true);
+                saw_export_resp = true;
+            } else if msg["type"] == "response" && msg["id"] == "ping-tid" {
+                assert_eq!(msg["ok"], true);
+                saw_ping_resp = true;
+            }
+        }
+
+        drop(stdin_tx);
+        assert_eq!(host_handle.join().unwrap(), 0);
+
+        let stdin_tid = stdin_tid_slot.lock().unwrap().expect("stdin tid captured");
+        let events = recorded.lock().unwrap();
+        let ping_tid = events
+            .iter()
+            .find(|(label, _)| label == "response:ping-tid")
+            .map(|(_, tid)| *tid)
+            .expect("ping recorded");
+        assert_eq!(ping_tid, stdin_tid, "ping must execute on stdin thread");
+
+        for (label, tid) in events.iter() {
+            if matches!(
+                label.as_str(),
+                "exportStart" | "exportChunk" | "exportEnd" | "response:exp-tid"
+            ) {
+                assert_ne!(
+                    *tid, stdin_tid,
+                    "{label} must run on worker pool thread, not stdin reader thread"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn export_queue_saturation_rejects_excess_without_blocking_ping() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("saturation.db");
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 4 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let writer = Arc::new(Mutex::new(SlowChunkPipeWriter::new(
+            stdout_tx,
+            std::time::Duration::from_millis(15),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // 1 worker + 1 queued job => 3rd concurrent export must be rejected immediately.
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown,
+                1,
+                1,
+                move || cfg.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-1", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+
+        // Wait until worker 1 has dequeued exp-1 and emitted exportStart.
+        loop {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["event"] == "exportStart" && msg["id"] == "exp-1" {
+                break;
+            }
+        }
+
+        // Fill the 1-slot queue with exp-2, overflow with exp-3, and immediately send ping.
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-2", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-3", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+        write_native_message(&mut stdin_tx, &json!({ "id": "ping-sat", "method": "ping" }))
+            .unwrap();
+
+        let mut exp3_rejected_before_exp1_done = false;
+        let mut ping_ok_before_exp1_done = false;
+        let mut exp1_done = false;
+        let mut exp2_done = false;
+
+        while !exp1_done || !exp2_done || !exp3_rejected_before_exp1_done || !ping_ok_before_exp1_done
+        {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["type"] == "response" {
+                match msg["id"].as_str() {
+                    Some("exp-3") => {
+                        assert_eq!(msg["ok"], false);
+                        assert!(msg["error"].as_str().is_some_and(|s| !s.is_empty()));
+                        assert!(!exp1_done, "queue-full error should arrive before exp-1 ends");
+                        exp3_rejected_before_exp1_done = true;
+                    }
+                    Some("ping-sat") => {
+                        assert_eq!(msg["ok"], true);
+                        assert!(!exp1_done, "ping must not block behind saturated export queue");
+                        ping_ok_before_exp1_done = true;
+                    }
+                    Some("exp-1") => {
+                        assert_eq!(msg["ok"], true);
+                        exp1_done = true;
+                    }
+                    Some("exp-2") => {
+                        assert_eq!(msg["ok"], true);
+                        exp2_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        drop(stdin_tx);
+        assert_eq!(host_handle.join().unwrap(), 0);
+        assert!(exp3_rejected_before_exp1_done);
+        assert!(ping_ok_before_exp1_done);
+    }
+
+    #[test]
+    fn closing_stdin_mid_export_cancels_streaming_and_exits_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("shutdown.db");
+        // 16 MiB => 32 chunks
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 16 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let writer = Arc::new(Mutex::new(SlowChunkPipeWriter::new(
+            stdout_tx,
+            std::time::Duration::from_millis(20),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_check = Arc::clone(&shutdown);
+
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown,
+                EXPORT_WORKER_COUNT,
+                EXPORT_QUEUE_CAPACITY,
+                move || cfg.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "exp-cancel", "method": "exportItems", "itemIds": [archive_id] }),
+        )
+        .unwrap();
+
+        let mut total_chunks = 0usize;
+        let mut observed_chunks = 0usize;
+        let mut saw_export_end = false;
+        let mut saw_ok_response = false;
+
+        // Wait for exportStart + first chunk, then close stdin to trigger shutdown.
+        loop {
+            let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+            if msg["event"] == "exportStart" {
+                total_chunks = msg["header"]["totalChunks"].as_u64().unwrap() as usize;
+            } else if msg["event"] == "exportChunk" {
+                observed_chunks += 1;
+                if observed_chunks >= 1 {
+                    drop(stdin_tx);
+                    break;
+                }
+            }
+        }
+
+        // Drain any remaining buffered frames until stdout closes when host exits.
+        while let Ok(Some(msg)) = read_native_message(&mut stdout_rx) {
+            if msg["event"] == "exportChunk" {
+                observed_chunks += 1;
+            } else if msg["event"] == "exportEnd" {
+                saw_export_end = true;
+            } else if msg["type"] == "response" && msg["ok"] == true {
+                saw_ok_response = true;
+            }
+        }
+
+        assert_eq!(host_handle.join().expect("host exits cleanly"), 0);
+        assert!(shutdown_check.load(Ordering::Acquire));
+        assert_eq!(total_chunks, 32);
+        assert!(
+            observed_chunks < total_chunks,
+            "stream_chunk_frames must stop early on shutdown: observed {observed_chunks}/{total_chunks}"
+        );
+        assert!(!saw_export_end, "exportEnd should not be sent after cancellation");
+        assert!(!saw_ok_response, "ok response should not be sent after cancellation");
+    }
+
+    fn p95_ms(samples: &[f64]) -> f64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let idx = ((sorted.len() as f64) * 0.95).ceil() as usize;
+        sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+    }
+
+    fn run_100mb_concurrent_rpc_bench(use_worker_pool: bool) -> (f64, f64, f64) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("bench_100mb.db");
+        let (archive_id, _) = create_test_db_with_archive(&db_path, 100 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let iterations = 3usize;
+        let mut ping_latencies = Vec::with_capacity(iterations);
+        let mut list_latencies = Vec::with_capacity(iterations);
+        let mut export_durations = Vec::with_capacity(iterations);
+
+        for iter in 0..iterations {
+            let (mut stdin_tx, stdin_rx) = mock_pipe();
+            let (stdout_tx, mut stdout_rx) = mock_pipe();
+            let writer = Arc::new(Mutex::new(stdout_tx));
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let cfg_clone = cfg.clone();
+
+            let host_handle = thread::spawn(move || {
+                if use_worker_pool {
+                    run_native_host_loop(
+                        stdin_rx,
+                        writer,
+                        shutdown,
+                        EXPORT_WORKER_COUNT,
+                        EXPORT_QUEUE_CAPACITY,
+                        move || cfg_clone.clone(),
+                        |_| {},
+                    )
+                } else {
+                    let mut reader = stdin_rx;
+                    while let Ok(Some(msg)) = read_native_message(&mut reader) {
+                        let req: HostRequest = serde_json::from_value(msg).unwrap();
+                        let resp =
+                            handle_request_with_config(req, &cfg_clone, writer.as_ref(), |_| {});
+                        if send_locked(writer.as_ref(), &resp).is_err() {
+                            break;
+                        }
+                    }
+                    0
+                }
+            });
+
+            let exp_id = format!("exp-{iter}");
+            let ping_id = format!("ping-{iter}");
+            let list_id = format!("list-{iter}");
+
+            let export_start = std::time::Instant::now();
+            write_native_message(
+                &mut stdin_tx,
+                &json!({ "id": exp_id, "method": "exportItems", "itemIds": [archive_id] }),
+            )
+            .unwrap();
+
+            // Send ping and listItems 50 ms after starting the 100 MiB export.
+            let ping_sent_at = Arc::new(Mutex::new(None));
+            let list_sent_at = Arc::new(Mutex::new(None));
+            let ping_sent_w = Arc::clone(&ping_sent_at);
+            let list_sent_w = Arc::clone(&list_sent_at);
+            let ping_id_w = ping_id.clone();
+            let list_id_w = list_id.clone();
+
+            let sender_handle = thread::spawn(move || {
+                thread::sleep(std::time::Duration::from_millis(50));
+                *ping_sent_w.lock().unwrap() = Some(std::time::Instant::now());
+                write_native_message(&mut stdin_tx, &json!({ "id": ping_id_w, "method": "ping" }))
+                    .unwrap();
+                *list_sent_w.lock().unwrap() = Some(std::time::Instant::now());
+                write_native_message(
+                    &mut stdin_tx,
+                    &json!({ "id": list_id_w, "method": "listItems", "kind": "all" }),
+                )
+                .unwrap();
+                stdin_tx
+            });
+
+            let mut got_ping = false;
+            let mut got_list = false;
+            let mut got_export = false;
+            while !got_ping || !got_list || !got_export {
+                let msg = read_native_message(&mut stdout_rx).unwrap().unwrap();
+                if msg["type"] == "response" {
+                    let id = msg["id"].as_str().unwrap_or("");
+                    if id == ping_id {
+                        assert_eq!(msg["ok"], true);
+                        let t0 = ping_sent_at.lock().unwrap().unwrap();
+                        ping_latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        got_ping = true;
+                    } else if id == list_id {
+                        assert_eq!(msg["ok"], true);
+                        let t0 = list_sent_at.lock().unwrap().unwrap();
+                        list_latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        got_list = true;
+                    } else if id == exp_id {
+                        assert_eq!(msg["ok"], true);
+                        export_durations.push(export_start.elapsed().as_secs_f64() * 1000.0);
+                        got_export = true;
+                    }
+                }
+            }
+
+            let stdin_tx = sender_handle.join().unwrap();
+            drop(stdin_tx);
+            assert_eq!(host_handle.join().unwrap(), 0);
+        }
+
+        (
+            p95_ms(&ping_latencies),
+            p95_ms(&list_latencies),
+            p95_ms(&export_durations),
+        )
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_100mb_concurrent_rpc_baseline_sync() {
+        let (ping_p95, list_p95, export_p95) = run_100mb_concurrent_rpc_bench(false);
+        println!(
+            "[BENCH 100MiB baseline_sync] ping_p95_ms={ping_p95:.2} list_p95_ms={list_p95:.2} export_p95_ms={export_p95:.2}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_100mb_concurrent_rpc_worker_pool() {
+        let (ping_p95, list_p95, export_p95) = run_100mb_concurrent_rpc_bench(true);
+        println!(
+            "[BENCH 100MiB worker_pool] ping_p95_ms={ping_p95:.2} list_p95_ms={list_p95:.2} export_p95_ms={export_p95:.2}"
+        );
+        assert!(
+            ping_p95 < 50.0,
+            "concurrent ping p95 latency must stay under 50 ms, got {ping_p95:.2} ms"
+        );
+    }
+
+    #[test]
+    fn write_native_payload_enforces_1mib_guard_and_fallback_keeps_port_open() {
+        // Exact 1 MiB payload must be rejected so every frame stays strictly below 1,048,576 bytes
+        let oversized = vec![b'a'; MAX_OUTBOUND_FRAME_BYTES];
+        let mut buf = Vec::new();
+        let err = write_native_payload(&mut buf, &oversized)
+            .expect_err("1 MiB payload must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(buf.is_empty(), "oversized payload must not partially write");
+
+        // Just under 1 MiB must succeed
+        let ok_payload = vec![b'b'; MAX_OUTBOUND_FRAME_BYTES - 1];
+        write_native_payload(&mut buf, &ok_payload).expect("payload < 1 MiB must succeed");
+        assert_eq!(buf.len(), 4 + MAX_OUTBOUND_FRAME_BYTES - 1);
+
+        // send_response_with_fallback converts oversized response into compact error frame
+        // and leaves the stream intact for subsequent responses
+        let sink = Mutex::new(Vec::<u8>::new());
+        let huge_resp = json!({
+            "id": "req-huge",
+            "type": "response",
+            "ok": true,
+            "blob": "x".repeat(MAX_OUTBOUND_FRAME_BYTES + 128),
+        });
+        send_response_with_fallback(&sink, Some("req-huge"), &huge_resp)
+            .expect("oversized response must degrade to compact error frame");
+
+        let next_resp = json!({
+            "id": "req-after",
+            "type": "response",
+            "ok": true,
+            "pong": true,
+        });
+        send_response_with_fallback(&sink, Some("req-after"), &next_resp)
+            .expect("subsequent response must succeed on same stream");
+
+        let frames = decode_all_frames(&sink.into_inner().unwrap());
+        assert_eq!(frames.len(), 2);
+        assert!(frames[0].0 < MAX_OUTBOUND_FRAME_BYTES);
+        assert_eq!(frames[0].1["id"], "req-huge");
+        assert_eq!(frames[0].1["type"], "response");
+        assert_eq!(frames[0].1["ok"], false);
+        assert!(frames[0].1["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("过大"));
+        assert_eq!(frames[1].1["id"], "req-after");
+        assert_eq!(frames[1].1["ok"], true);
+    }
+
+    #[test]
+    fn list_and_search_items_paginate_2600_items_strictly_under_1mib_per_frame() {
+        use relay_core::storage::NewItemInput;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("large-library.db");
+        let total_items = 2_600usize;
+        {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let preview_pad = "这是一个用于验证分页字节预算的中文预览文本内容".repeat(4);
+            for i in 0..total_items {
+                let title = format!("item-{i:04}-中文标题测试样例名称");
+                let preview = format!("row-{i:04} {preview_pad}");
+                db.insert_item(NewItemInput {
+                    kind: ItemKind::Text,
+                    title,
+                    mime: "text/plain".to_string(),
+                    raw_bytes: format!("payload-{i:04}").into_bytes(),
+                    file_count: 1,
+                    media_count: 0,
+                    estimated_tokens: 42,
+                    preview_text: preview,
+                    thumb_png: None,
+                    manifest: Vec::new(),
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert item");
+            }
+            db.prepare_clean_close();
+        }
+
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        // 1. Paginate listItems without explicit limit (pure 768 KiB byte budget)
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        let mut collected_ids = HashSet::new();
+        loop {
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": format!("list-p-{pages}"),
+                "method": "listItems",
+                "kind": "all",
+                "offset": offset,
+            }))
+            .expect("parse listItems");
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["totalMatched"].as_u64(), Some(total_items as u64));
+
+            let wire = serde_json::to_vec(&resp).expect("serialize page");
+            assert!(
+                wire.len() < MAX_OUTBOUND_FRAME_BYTES,
+                "listItems page {pages} exceeded 1 MiB: {} bytes",
+                wire.len()
+            );
+            assert!(
+                wire.len() <= LIST_PAGE_BUDGET_BYTES,
+                "listItems page {pages} exceeded 768 KiB budget: {} bytes",
+                wire.len()
+            );
+
+            let items = resp["items"].as_array().expect("items array");
+            assert!(!items.is_empty(), "non-terminal page must contain items");
+            for item in items {
+                collected_ids.insert(item["id"].as_str().unwrap().to_string());
+            }
+            pages += 1;
+
+            let has_more = resp["hasMore"].as_bool().expect("hasMore bool");
+            let next_offset = resp["nextOffset"].as_u64().expect("nextOffset u64") as usize;
+            assert_eq!(next_offset, offset + items.len());
+            if !has_more {
+                assert_eq!(next_offset, total_items);
+                break;
+            }
+            offset = next_offset;
+        }
+        assert!(
+            pages >= 2,
+            "2,600 CJK items must span multiple pages, got {pages}"
+        );
+        assert_eq!(collected_ids.len(), total_items);
+
+        // 2. Paginate searchItems with explicit limit and verify frames stay under 1 MiB
+        let mut search_offset = 0usize;
+        let mut search_pages = 0usize;
+        let mut search_ids = HashSet::new();
+        loop {
+            let req: HostRequest = serde_json::from_value(json!({
+                "id": format!("search-p-{search_pages}"),
+                "method": "searchItems",
+                "query": "中文标题",
+                "kind": "all",
+                "offset": search_offset,
+                "limit": 500,
+            }))
+            .expect("parse searchItems");
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["totalMatched"].as_u64(), Some(total_items as u64));
+
+            let wire = serde_json::to_vec(&resp).expect("serialize search page");
+            assert!(
+                wire.len() < MAX_OUTBOUND_FRAME_BYTES,
+                "searchItems page {search_pages} exceeded 1 MiB: {} bytes",
+                wire.len()
+            );
+
+            let items = resp["items"].as_array().expect("items array");
+            assert!(items.len() <= 500);
+            for item in items {
+                search_ids.insert(item["id"].as_str().unwrap().to_string());
+            }
+            search_pages += 1;
+            let has_more = resp["hasMore"].as_bool().expect("hasMore bool");
+            let next_offset = resp["nextOffset"].as_u64().expect("nextOffset u64") as usize;
+            if !has_more {
+                break;
+            }
+            search_offset = next_offset;
+        }
+        assert!(search_pages >= 6, "2,600 items with limit 500 must span >= 6 pages");
+        assert_eq!(search_ids.len(), total_items);
+
+        // 3. Offset beyond totalMatched returns empty items with hasMore: false
+        let req: HostRequest = serde_json::from_value(json!({
+            "id": "list-oob",
+            "method": "listItems",
+            "offset": total_items + 100,
+            "limit": 500,
+        }))
+        .expect("parse oob listItems");
+        let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["items"].as_array().unwrap().len(), 0);
+        assert_eq!(resp["totalMatched"].as_u64(), Some(total_items as u64));
+        assert_eq!(resp["hasMore"], false);
+        assert_eq!(resp["nextOffset"].as_u64(), Some(total_items as u64));
+    }
+
+    #[test]
+    fn single_oversized_summary_row_still_fits_under_1mib_guard() {
+        let stats = StorageStats::default();
+        let huge_item = RelayItemSummary {
+            id: "huge-summary-1".to_string(),
+            kind: ItemKind::Text,
+            title: "长标题".repeat(100_000),
+            mime: "text/plain".to_string(),
+            raw_size: 2_000_000,
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 1000,
+            pinned: false,
+            created_at: 1,
+            updated_at: 2,
+            preview_text: "超长预览内容".repeat(200_000),
+            blob_sha256: "a".repeat(64),
+        };
+        let resp = build_paginated_items_response(
+            Some("req-single-huge".to_string()),
+            Path::new("/tmp/relay.db"),
+            vec![huge_item],
+            &stats,
+            Some(0),
+            Some(500),
+            LIST_PAGE_BUDGET_BYTES,
+        );
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["items"].as_array().unwrap().len(), 1);
+        assert_eq!(resp["items"][0]["id"], "huge-summary-1");
+        assert_eq!(resp["hasMore"], false);
+        assert_eq!(resp["nextOffset"], 1);
+
+        let wire = serde_json::to_vec(&resp).expect("serialize response");
+        assert!(
+            wire.len() < MAX_OUTBOUND_FRAME_BYTES,
+            "single oversized summary must still fit under 1 MiB, got {} bytes",
+            wire.len()
+        );
+        let mut out = Vec::new();
+        write_native_payload(&mut out, &wire).expect("write_native_payload must accept trimmed row");
+    }
+
+    #[test]
+    fn get_item_detail_drops_thumb_first_and_errors_if_manifest_alone_exceeds_limit() {
+        use relay_core::protocol::ArchiveEntryMeta;
+        use relay_core::storage::NewItemInput;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("detail-guard.db");
+        let (big_thumb_id, big_manifest_id) = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+
+            // Case 1: 750 KiB raw PNG -> ~1,000 KiB Base64 -> exceeds 900 KiB with thumb, fits without thumb
+            let thumb_item = db
+                .insert_item(NewItemInput {
+                    kind: ItemKind::Image,
+                    title: "huge-thumb.png".to_string(),
+                    mime: "image/png".to_string(),
+                    raw_bytes: b"png-bytes".to_vec(),
+                    file_count: 1,
+                    media_count: 1,
+                    estimated_tokens: 0,
+                    preview_text: "image".to_string(),
+                    thumb_png: Some(vec![0x55u8; 750 * 1024]),
+                    manifest: Vec::new(),
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert big thumb item");
+
+            // Case 2: Huge manifest (> 950 KiB serialized) with no thumbnail -> must return structured error
+            let huge_manifest: Vec<ArchiveEntryMeta> = (0..6_000)
+                .map(|i| ArchiveEntryMeta {
+                    path: format!("packages/service-{i:04}/src/components/very-long-module-name-{i:04}.ts"),
+                    size: 1024,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/typescript".to_string(),
+                    language: "typescript".to_string(),
+                    estimated_tokens: 256,
+                })
+                .collect();
+            let manifest_item = db
+                .insert_item(NewItemInput {
+                    kind: ItemKind::Archive,
+                    title: "huge-manifest.zip".to_string(),
+                    mime: "application/zip".to_string(),
+                    raw_bytes: b"zip-bytes".to_vec(),
+                    file_count: huge_manifest.len(),
+                    media_count: 0,
+                    estimated_tokens: 1_000_000,
+                    preview_text: "archive".to_string(),
+                    thumb_png: None,
+                    manifest: huge_manifest,
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert huge manifest item");
+
+            db.prepare_clean_close();
+            (thumb_item.id, manifest_item.id)
+        };
+
+        let mut cfg = ReaderConfig::default();
+        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        // Case 1: omits thumbBase64 and succeeds strictly under 900 KiB / 1 MiB
+        let req1: HostRequest = serde_json::from_value(json!({
+            "id": "detail-thumb",
+            "method": "getItemDetail",
+            "itemId": big_thumb_id,
+        }))
+        .expect("parse detail-thumb");
+        let resp1 = handle_request_with_config(req1, &cfg, &sink, |_| {});
+        assert_eq!(resp1["ok"], true);
+        assert_eq!(resp1["item"]["id"], big_thumb_id);
+        assert!(resp1["item"]["thumbBase64"].is_null());
+        let wire1 = serde_json::to_vec(&resp1).expect("serialize resp1");
+        assert!(wire1.len() <= GET_ITEM_DETAIL_BUDGET_BYTES);
+        assert!(wire1.len() < MAX_OUTBOUND_FRAME_BYTES);
+
+        // Case 2: manifest alone exceeds 900 KiB -> returns structured error frame
+        let req2: HostRequest = serde_json::from_value(json!({
+            "id": "detail-manifest",
+            "method": "getItemDetail",
+            "itemId": big_manifest_id,
+        }))
+        .expect("parse detail-manifest");
+        let resp2 = handle_request_with_config(req2, &cfg, &sink, |_| {});
+        assert_eq!(resp2["ok"], false);
+        assert_eq!(resp2["id"], "detail-manifest");
+        assert!(resp2["error"].as_str().unwrap_or("").contains("上限"));
+        let wire2 = serde_json::to_vec(&resp2).expect("serialize resp2");
+        assert!(wire2.len() < MAX_OUTBOUND_FRAME_BYTES);
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_200_item_stats_search_and_native_host() {
+        use relay_core::protocol::ArchiveEntryMeta;
+        use relay_core::storage::NewItemInput;
+        use std::time::Instant;
+
+        fn percentile_ms(samples: &mut [f64], p: f64) -> f64 {
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let idx = ((samples.len().saturating_sub(1)) as f64 * p).round() as usize;
+            samples[idx.min(samples.len().saturating_sub(1))]
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("bench_200.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open bench db");
+
+        // Deterministic PRNG for incompressible multi-MB blobs
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_bytes = |len: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; len];
+            for chunk in buf.chunks_mut(8) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let b = rng.to_le_bytes();
+                let n = chunk.len();
+                chunk.copy_from_slice(&b[..n]);
+            }
+            buf
+        };
+
+        // 1. 20 items with multi-MB (2 MiB) incompressible image/file blobs (~40 MiB stored)
+        for i in 0..20 {
+            let raw = next_bytes(2 * 1024 * 1024);
+            let item = db
+                .insert_item(NewItemInput {
+                    kind: if i % 2 == 0 {
+                        ItemKind::Image
+                    } else {
+                        ItemKind::File
+                    },
+                    title: format!("media_blob_{i:02}.png"),
+                    mime: "image/png".to_string(),
+                    raw_bytes: raw,
+                    file_count: 1,
+                    media_count: 1,
+                    estimated_tokens: 0,
+                    preview_text: format!("Binary media payload #{i}"),
+                    thumb_png: None,
+                    manifest: vec![],
+                    unchecked_paths: vec![],
+                })
+                .expect("insert multi-mb blob");
+            if i == 0 {
+                db.set_pinned(&item.id, true).expect("pin");
+            }
+        }
+
+        // 2. 30 items with 1 MiB text bodies
+        for i in 0..30 {
+            let mut body = String::with_capacity(1024 * 1024 + 128);
+            body.push_str(&format!("Text item #{i} header line\n"));
+            let chunk = format!("log_entry_{i:02} normal diagnostic payload line 0123456789abcdef\n");
+            while body.len() < 1024 * 1024 - 128 {
+                body.push_str(&chunk);
+            }
+            if i == 17 {
+                body.push_str("needle_text_marker_17 Q9\n");
+            }
+            db.insert_item(NewItemInput {
+                kind: ItemKind::Text,
+                title: format!("large_text_{i:02}.log"),
+                mime: "text/plain".to_string(),
+                raw_bytes: body.into_bytes(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 262_144,
+                preview_text: format!("Text item #{i} header line"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+            })
+            .expect("insert 1mib text");
+        }
+
+        // 3. 150 archive items with large manifests (250 entries each)
+        for i in 0..150 {
+            let mut manifest = Vec::with_capacity(250);
+            for j in 0..250 {
+                let path = if i == 111 && j == 199 {
+                    "services/billing/src/needle_manifest_path.rs".to_string()
+                } else {
+                    format!("packages/module_{i:03}/src/components/subdir_{}/handler_{j:03}.ts", j % 10)
+                };
+                manifest.push(ArchiveEntryMeta {
+                    path,
+                    size: 1024 + (j as usize * 17),
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/typescript".to_string(),
+                    language: "typescript".to_string(),
+                    estimated_tokens: 256,
+                });
+            }
+            let payload = format!("archive-zip-placeholder-{i:03}").into_bytes();
+            db.insert_item(NewItemInput {
+                kind: ItemKind::Archive,
+                title: format!("workspace_snapshot_{i:03}.zip"),
+                mime: "application/zip".to_string(),
+                raw_bytes: payload,
+                file_count: manifest.len(),
+                media_count: 0,
+                estimated_tokens: 12_000,
+                preview_text: format!("Archive snapshot #{i} with 250 files"),
+                thumb_png: None,
+                manifest,
+                unchecked_paths: vec![],
+            })
+            .expect("insert archive");
+        }
+        db.prepare_clean_close();
+        drop(db);
+
+        let ro = RelayDb::open_read_only(&db_path).expect("open ro");
+        let stats_check = ro.stats().expect("stats");
+        assert_eq!(stats_check.total_items, 200);
+        let m3 = ro.search_item_ids("needle_manifest_path.rs").expect("search 3+");
+        assert_eq!(m3.len(), 1);
+        let m2 = ro.search_item_ids("Q9").expect("search 2");
+        assert_eq!(m2.len(), 1);
+
+        // Warmup + measure stats()
+        for _ in 0..3 {
+            let _ = ro.stats().expect("warmup stats");
+        }
+        let mut stats_ms = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let t = Instant::now();
+            let _ = ro.stats().expect("stats");
+            stats_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Warmup + measure search_item_ids (3+ char)
+        for _ in 0..3 {
+            let _ = ro.search_item_ids("needle_manifest_path.rs").expect("warmup 3+");
+        }
+        let mut search3_ms = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let t = Instant::now();
+            let ids = ro.search_item_ids("needle_manifest_path.rs").expect("search 3+");
+            assert_eq!(ids.len(), 1);
+            search3_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Warmup + measure search_item_ids (1-2 char)
+        for _ in 0..2 {
+            let _ = ro.search_item_ids("Q9").expect("warmup 2");
+        }
+        let mut search2_ms = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let t = Instant::now();
+            let ids = ro.search_item_ids("Q9").expect("search 2");
+            assert_eq!(ids.len(), 1);
+            search2_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // Warmup + measure native_host searchItems
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+        let sink = Mutex::new(Vec::<u8>::new());
+        for _ in 0..3 {
+            let req = HostRequest {
+                id: Some("w".to_string()),
+                method: "searchItems".to_string(),
+                query: Some("needle_manifest_path.rs".to_string()),
+                kind: Some("archive".to_string()),
+                offset: None,
+                limit: None,
+                item_id: None,
+                item_ids: None,
+                unchecked_overrides: None,
+                restore_mode: None,
+                transfer_id: None,
+                ok: None,
+                summary: None,
+            };
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["items"].as_array().unwrap().len(), 1);
+        }
+        let mut host_ms = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let req = HostRequest {
+                id: Some("b".to_string()),
+                method: "searchItems".to_string(),
+                query: Some("needle_manifest_path.rs".to_string()),
+                kind: Some("archive".to_string()),
+                offset: None,
+                limit: None,
+                item_id: None,
+                item_ids: None,
+                unchecked_overrides: None,
+                restore_mode: None,
+                transfer_id: None,
+                ok: None,
+                summary: None,
+            };
+            let t = Instant::now();
+            let resp = handle_request_with_config(req, &cfg, &sink, |_| {});
+            host_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(resp["ok"], true);
+            assert_eq!(resp["items"].as_array().unwrap().len(), 1);
+        }
+
+        println!(
+            "[BENCH 200-item] stats(): median={:.3}ms p95={:.3}ms (total_stored_bytes={})",
+            percentile_ms(&mut stats_ms, 0.50),
+            percentile_ms(&mut stats_ms, 0.95),
+            stats_check.total_stored_bytes
+        );
+        println!(
+            "[BENCH 200-item] search_item_ids(3+): median={:.3}ms p95={:.3}ms",
+            percentile_ms(&mut search3_ms, 0.50),
+            percentile_ms(&mut search3_ms, 0.95)
+        );
+        println!(
+            "[BENCH 200-item] search_item_ids(1-2): median={:.3}ms p95={:.3}ms",
+            percentile_ms(&mut search2_ms, 0.50),
+            percentile_ms(&mut search2_ms, 0.95)
+        );
+        println!(
+            "[BENCH 200-item] native_host searchItems: median={:.3}ms p95={:.3}ms",
+            percentile_ms(&mut host_ms, 0.50),
+            percentile_ms(&mut host_ms, 0.95)
+        );
+    }
+
+    #[test]
+    fn search_items_filters_by_query_and_kind_in_sql_preserving_response_schema() {
+        use relay_core::ingest::{ingest_text, TextIngestOutcome};
+        use relay_core::protocol::ArchiveReassembler;
+        use relay_core::storage::RelaySettings;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("native_host_sql_search.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let code_item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/bridge/query_router.rs\n```rust\npub fn route() {}\n```\n".to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let text_item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "Documentation for query_router behavior".to_string(),
+            &settings,
+        )
+        .unwrap()
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.set_pinned(&code_item.id, true).unwrap();
+        db.prepare_clean_close();
+        drop(db);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        let make_req = |method: &str, query: Option<&str>, kind: Option<&str>| HostRequest {
+            id: Some("req-sql".to_string()),
+            method: method.to_string(),
+            query: query.map(str::to_string),
+            kind: kind.map(str::to_string),
+            offset: None,
+            limit: None,
+            item_id: None,
+            item_ids: None,
+            unchecked_overrides: None,
+            restore_mode: None,
+            transfer_id: None,
+            ok: None,
+            summary: None,
+        };
+
+        let all_resp = handle_request_with_config(
+            make_req("searchItems", Some("query_router"), Some("all")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(all_resp["ok"], true);
+        assert_eq!(all_resp["id"], "req-sql");
+        assert_eq!(all_resp["type"], "response");
+        assert!(all_resp["dbPath"].is_string());
+        assert_eq!(all_resp["stats"]["total_items"], 2);
+        assert_eq!(all_resp["totalMatched"], 2);
+        assert_eq!(all_resp["hasMore"], false);
+        assert_eq!(all_resp["nextOffset"], 2);
+        let all_ids: Vec<&str> = all_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(all_ids, vec![code_item.id.as_str(), text_item.id.as_str()]);
+
+        let arch_resp = handle_request_with_config(
+            make_req("searchItems", Some("query_router"), Some("archive")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(arch_resp["totalMatched"], 1);
+        assert_eq!(arch_resp["hasMore"], false);
+        let arch_ids: Vec<&str> = arch_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(arch_ids, vec![code_item.id.as_str()]);
+
+        let text_resp = handle_request_with_config(
+            make_req("searchItems", Some("query_router"), Some("text")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(text_resp["totalMatched"], 1);
+        let text_ids: Vec<&str> = text_resp["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(text_ids, vec![text_item.id.as_str()]);
+
+        let pinned_list = handle_request_with_config(
+            make_req("listItems", None, Some("pinned")),
+            &cfg,
+            &sink,
+            |_| {},
+        );
+        assert_eq!(pinned_list["totalMatched"], 1);
+        let pinned_ids: Vec<&str> = pinned_list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(pinned_ids, vec![code_item.id.as_str()]);
+    }
+
+    #[test]
+    fn push_to_browser_uses_bounded_worker_pool_and_respects_shutdown() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("push-pool.db");
+        let (item_id, _) = create_test_db_with_archive(&db_path, 8 * 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let db_path_str = db_path.to_string_lossy().into_owned();
+
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let writer = Arc::new(Mutex::new(SlowChunkPipeWriter::new(
+            stdout_tx,
+            std::time::Duration::from_millis(25),
+        )));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let pool = ExportWorkerPool::new(1, 1, Arc::clone(&writer), Arc::clone(&shutdown));
+        let submitter = pool.submitter();
+
+        // 1st push occupies the single worker
+        handle_gui_message(
+            GuiToHostMessage::PushToBrowser {
+                transfer_id: "push-1".to_string(),
+                db_path: db_path_str.clone(),
+                item_ids: vec![item_id.clone()],
+                unchecked_overrides: HashMap::new(),
+                restore_mode: Some("zip".to_string()),
+            },
+            writer.as_ref(),
+            &submitter,
+            shutdown.as_ref(),
+            || cfg.clone(),
+        );
+
+        // Wait until worker emits pushStart for push-1 (confirming it holds the 1 worker slot)
+        let first_frame = read_native_message(&mut stdout_rx)
+            .expect("read pushStart")
+            .expect("some pushStart");
+        assert_eq!(first_frame["event"], "pushStart");
+        assert_eq!(first_frame["header"]["transferId"], "push-1");
+
+        // 2nd push fills the bounded queue (capacity = 1)
+        handle_gui_message(
+            GuiToHostMessage::PushToBrowser {
+                transfer_id: "push-2".to_string(),
+                db_path: db_path_str.clone(),
+                item_ids: vec![item_id.clone()],
+                unchecked_overrides: HashMap::new(),
+                restore_mode: Some("zip".to_string()),
+            },
+            writer.as_ref(),
+            &submitter,
+            shutdown.as_ref(),
+            || cfg.clone(),
+        );
+
+        // 3rd push must be rejected immediately with pushError (never spawning unbounded threads)
+        handle_gui_message(
+            GuiToHostMessage::PushToBrowser {
+                transfer_id: "push-3".to_string(),
+                db_path: db_path_str.clone(),
+                item_ids: vec![item_id],
+                unchecked_overrides: HashMap::new(),
+                restore_mode: Some("zip".to_string()),
+            },
+            writer.as_ref(),
+            &submitter,
+            shutdown.as_ref(),
+            || cfg.clone(),
+        );
+
+        // Trigger cooperative shutdown mid-stream and join pool cleanly
+        shutdown.store(true, Ordering::Release);
+        pool.shutdown_and_join();
+        drop(writer);
+
+        let mut saw_push1_end = false;
+        let mut saw_push2_start = false;
+        let mut saw_push3_error = false;
+        while let Some(msg) = read_native_message(&mut stdout_rx).expect("read frame") {
+            match msg["event"].as_str() {
+                Some("pushStart") if msg["header"]["transferId"] == "push-2" => {
+                    saw_push2_start = true;
+                }
+                Some("pushEnd") if msg["transferId"] == "push-1" => {
+                    saw_push1_end = true;
+                }
+                Some("pushError") if msg["transferId"] == "push-3" => {
+                    saw_push3_error = true;
+                    assert!(msg["error"].as_str().unwrap_or("").contains("队列已满"));
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            !saw_push1_end,
+            "push-1 must be cancelled cooperatively on shutdown"
+        );
+        assert!(
+            !saw_push2_start,
+            "queued push-2 must not start after shutdown"
+        );
+        assert!(
+            saw_push3_error,
+            "excess push-3 must emit pushError when bounded pool queue is saturated"
+        );
+    }
+
+    #[test]
+    fn worker_stdout_error_sets_shutdown_and_stops_main_loop() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("worker-err.db");
+        let (item_id, _) = create_test_db_with_archive(&db_path, 1024 * 1024);
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let write_failed = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+        struct FailingExportWriter {
+            failed_signal: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            ping_writes: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl Write for FailingExportWriter {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if data.len() > 4 {
+                    if let Ok(val) = serde_json::from_slice::<Value>(data) {
+                        if val["id"] == "ping-after-fail" {
+                            self.ping_writes.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let (lock, cvar) = &*self.failed_signal;
+                let mut signalled = lock.lock().unwrap();
+                *signalled = true;
+                cvar.notify_all();
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "simulated stdout disconnect",
+                ))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let ping_writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = Arc::new(Mutex::new(FailingExportWriter {
+            failed_signal: Arc::clone(&write_failed),
+            ping_writes: Arc::clone(&ping_writes),
+        }));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_host = Arc::clone(&shutdown);
+        let cfg_host = cfg.clone();
+
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown_host,
+                1,
+                2,
+                move || cfg_host.clone(),
+                |_| {},
+            )
+        });
+
+        write_native_message(
+            &mut stdin_tx,
+            &json!({
+                "id": "exp-fail",
+                "method": "exportItems",
+                "itemIds": [item_id],
+            }),
+        )
+        .expect("write exportItems");
+
+        // Wait until worker fails writing to stdout and sets shutdown
+        {
+            let (lock, cvar) = &*write_failed;
+            let mut signalled = lock.lock().unwrap();
+            while !*signalled {
+                signalled = cvar.wait(signalled).unwrap();
+            }
+        }
+        // Wait briefly for worker to store shutdown=true after receiving the write error
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !shutdown.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            shutdown.load(Ordering::Acquire),
+            "worker stdout failure must set shared shutdown flag"
+        );
+
+        // Send a subsequent ping: main loop must observe shutdown and exit without answering it
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "ping-after-fail", "method": "ping" }),
+        )
+        .expect("write ping");
+
+        assert_eq!(host_handle.join().expect("join host"), 0);
+        assert_eq!(
+            ping_writes.load(Ordering::SeqCst),
+            0,
+            "main loop must break on shutdown before handling subsequent requests"
+        );
+    }
+
+    #[test]
+    fn prepare_export_bytes_aborts_when_shutdown_set_during_load_or_repack() {
+        use relay_core::protocol::{build_zip_from_entries, ZipBuildEntry};
+        use relay_core::storage::NewItemInput;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cancel-prepare.db");
+
+        let (zip_bytes, manifest) = build_zip_from_entries(&[
+            ZipBuildEntry {
+                relative_path: "src/a.rs".to_string(),
+                bytes: vec![b'a'; 4096],
+            },
+            ZipBuildEntry {
+                relative_path: "src/b.rs".to_string(),
+                bytes: vec![b'b'; 4096],
+            },
+        ])
+        .expect("build zip");
+
+        let (id1, id2) = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let item1 = db
+                .insert_item(NewItemInput {
+                    kind: ItemKind::Archive,
+                    title: "arch1.zip".to_string(),
+                    mime: "application/zip".to_string(),
+                    raw_bytes: zip_bytes.clone(),
+                    file_count: manifest.len(),
+                    media_count: 0,
+                    estimated_tokens: 100,
+                    preview_text: "arch1".to_string(),
+                    thumb_png: None,
+                    manifest: manifest.clone(),
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert item1");
+            let item2 = db
+                .insert_item(NewItemInput {
+                    kind: ItemKind::Archive,
+                    title: "arch2.zip".to_string(),
+                    mime: "application/zip".to_string(),
+                    raw_bytes: zip_bytes.clone(),
+                    file_count: manifest.len(),
+                    media_count: 0,
+                    estimated_tokens: 100,
+                    preview_text: "arch2".to_string(),
+                    thumb_png: None,
+                    manifest: manifest.clone(),
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert item2");
+            db.prepare_clean_close();
+            (item1.id, item2.id)
+        };
+
+        // 1. Pre-set shutdown aborts prepare_export_bytes_with_shutdown immediately
+        let cancelled = AtomicBool::new(true);
+        let err = prepare_export_bytes_with_shutdown(
+            &db_path,
+            &[id1.clone(), id2.clone()],
+            &HashMap::new(),
+            500,
+            Some(&cancelled),
+        )
+        .expect_err("must abort when shutdown is set");
+        assert!(err.contains("shutting down"), "unexpected err: {err}");
+
+        // 2. Direct cancellation during single-archive raw copy and multi-item ZIP repacking
+        let db = RelayDb::open_read_only(&db_path).expect("open ro");
+        let mut meta1 = db.get_item_meta(&id1).expect("meta1").unwrap();
+        let raw1 = db.get_item_bytes(&id1).expect("raw1");
+        let meta2 = db.get_item_meta(&id2).expect("meta2").unwrap();
+        let raw2 = db.get_item_bytes(&id2).expect("raw2");
+
+        meta1.unchecked_paths = vec!["src/b.rs".to_string()];
+        let err_filter = build_raw_export_from_loaded_with_cancel(
+            vec![LoadedRelayItem {
+                meta: meta1.clone(),
+                raw_bytes: raw1.clone(),
+            }],
+            500,
+            Some(&cancelled),
+        )
+        .expect_err("filtered raw copy must abort when cancelled");
+        assert!(err_filter.contains("cancelled"));
+
+        let err_combo = build_raw_export_from_loaded_with_cancel(
+            vec![
+                LoadedRelayItem {
+                    meta: meta1,
+                    raw_bytes: raw1,
+                },
+                LoadedRelayItem {
+                    meta: meta2,
+                    raw_bytes: raw2,
+                },
+            ],
+            500,
+            Some(&cancelled),
+        )
+        .expect_err("combo repack must abort when cancelled");
+        assert!(err_combo.contains("cancelled"));
+    }
+
+    #[test]
+    fn worker_pool_responses_use_1mib_fallback_guard() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("worker-fallback.db");
+        let _ = create_test_db_with_text(&db_path, "small-text");
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let (mut stdin_tx, stdin_rx) = mock_pipe();
+        let (stdout_tx, mut stdout_rx) = mock_pipe();
+        let writer = Arc::new(Mutex::new(stdout_tx));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_host = Arc::clone(&shutdown);
+        let cfg_host = cfg.clone();
+
+        let host_handle = thread::spawn(move || {
+            run_native_host_loop(
+                stdin_rx,
+                writer,
+                shutdown_host,
+                1,
+                2,
+                move || cfg_host.clone(),
+                |_| {},
+            )
+        });
+
+        // Request export of a nonexistent 1.1 MiB itemId -> worker builds an error response > 1 MiB,
+        // which must be caught by send_response_with_fallback and degraded to a compact < 1 MiB frame
+        // without setting shutdown or closing the Native Messaging port.
+        let huge_missing_id = "m".repeat(MAX_OUTBOUND_FRAME_BYTES + 1024);
+        let inbound_bytes = serde_json::to_vec(&json!({
+            "id": "exp-huge-err",
+            "method": "exportItems",
+            "itemIds": [huge_missing_id],
+        }))
+        .expect("serialize inbound request");
+        stdin_tx
+            .write_all(&(inbound_bytes.len() as u32).to_le_bytes())
+            .expect("write inbound len");
+        stdin_tx
+            .write_all(&inbound_bytes)
+            .expect("write inbound body");
+        stdin_tx.flush().expect("flush inbound");
+
+        let exp_resp = read_native_message(&mut stdout_rx)
+            .expect("read fallback response")
+            .expect("some fallback response");
+        assert_eq!(exp_resp["id"], "exp-huge-err");
+        assert_eq!(exp_resp["type"], "response");
+        assert_eq!(exp_resp["ok"], false);
+        assert!(exp_resp["error"].as_str().unwrap_or("").contains("过大"));
+        let exp_wire = serde_json::to_vec(&exp_resp).expect("serialize fallback");
+        assert!(exp_wire.len() < MAX_OUTBOUND_FRAME_BYTES);
+        assert!(
+            !shutdown.load(Ordering::Acquire),
+            "InvalidData fallback must not trigger host shutdown"
+        );
+
+        // Subsequent ping on the same port must still succeed
+        write_native_message(
+            &mut stdin_tx,
+            &json!({ "id": "ping-still-alive", "method": "ping" }),
+        )
+        .expect("write ping");
+        let ping_resp = read_native_message(&mut stdout_rx)
+            .expect("read ping response")
+            .expect("some ping response");
+        assert_eq!(ping_resp["id"], "ping-still-alive");
+        assert_eq!(ping_resp["ok"], true);
+
+        drop(stdin_tx);
+        assert_eq!(host_handle.join().expect("join host"), 0);
+
+        // Also verify send_push_error_with_fallback stays under 1 MiB
+        let sink = Mutex::new(Vec::<u8>::new());
+        let huge_err = "e".repeat(MAX_OUTBOUND_FRAME_BYTES + 512);
+        send_push_error_with_fallback(&sink, "push-huge", &huge_err)
+            .expect("push error fallback must succeed");
+        let frames = decode_all_frames(&sink.into_inner().unwrap());
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].0 < MAX_OUTBOUND_FRAME_BYTES);
+        assert_eq!(frames[0].1["event"], "pushError");
+        assert_eq!(frames[0].1["transferId"], "push-huge");
+        assert!(frames[0].1["error"].as_str().unwrap_or("").contains("过大"));
     }
 }

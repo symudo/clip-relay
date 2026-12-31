@@ -38,6 +38,10 @@
         "title": "%command.copyAsArchive%"
       },
       {
+        "command": "copy-code-with-path.sendToRelay",
+        "title": "%command.sendToRelay%"
+      },
+      {
         "command": "copy-code-with-path.addSelectionToStack",
         "title": "%command.addSelectionToStack%"
       },
@@ -52,6 +56,10 @@
       {
         "command": "copy-code-with-path.copyStackAsArchive",
         "title": "%command.copyStackAsArchive%"
+      },
+      {
+        "command": "copy-code-with-path.sendStackToRelay",
+        "title": "%command.sendStackToRelay%"
       },
       {
         "command": "copy-code-with-path.manageStack",
@@ -79,6 +87,10 @@
       {
         "command": "copy-code-with-path.copyAsArchive",
         "key": "alt+shift+a"
+      },
+      {
+        "command": "copy-code-with-path.sendToRelay",
+        "key": "alt+shift+r"
       },
       {
         "command": "copy-code-with-path.addToStack",
@@ -114,6 +126,10 @@
         {
           "command": "copy-code-with-path.copyStackAsArchive",
           "group": "1_action@3"
+        },
+        {
+          "command": "copy-code-with-path.sendStackToRelay",
+          "group": "1_action@4"
         },
         {
           "command": "copy-code-with-path.manageStack",
@@ -155,6 +171,11 @@
         },
         {
           "when": "resourceScheme == 'file'",
+          "command": "copy-code-with-path.sendToRelay",
+          "group": "navigation@5c"
+        },
+        {
+          "when": "resourceScheme == 'file'",
           "submenu": "copy-code-with-path.stackSubmenu",
           "group": "navigation@6"
         }
@@ -169,6 +190,11 @@
           "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
           "command": "copy-code-with-path.copyAsArchive",
           "group": "navigation@5b"
+        },
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "command": "copy-code-with-path.sendToRelay",
+          "group": "navigation@5c"
         },
         {
           "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
@@ -191,6 +217,11 @@
           "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
           "command": "copy-code-with-path.copyAsArchive",
           "group": "9_cutcopypaste@100b"
+        },
+        {
+          "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",
+          "command": "copy-code-with-path.sendToRelay",
+          "group": "9_cutcopypaste@100c"
         },
         {
           "when": "resourceScheme == 'file' || resourceScheme == 'untitled'",

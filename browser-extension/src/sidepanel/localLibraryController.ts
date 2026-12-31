@@ -1,0 +1,334 @@
+import { describeNativeBridgeError } from '../shared/bridgeCopy'
+import type { BgNativeListResponse, NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
+
+export type LocalLibraryRefreshTrigger = 'tab' | 'manual' | 'filter' | 'search' | 'db_changed' | 'reset'
+
+export interface LocalLibraryFilter {
+  query: string
+  kind: string
+}
+
+export type LocalLibraryEmptyStateKind = 'loading' | 'disconnected' | 'error' | 'empty_library' | 'zero_match'
+
+export interface LocalLibraryEmptyState {
+  kind: LocalLibraryEmptyStateKind
+  title: string
+  hint: string
+  showReset: boolean
+}
+
+export interface LocalLibraryStateSnapshot {
+  loading: boolean
+  hasLoadedOnce: boolean
+  connected: boolean
+  items: NativeDbItemSummary[]
+  stats: NativeDbStats | null
+  filter: LocalLibraryFilter
+  lastStatus: NativeBridgeStatus | null
+  errorMessage: string | null
+  technicalDetails: string[] | null
+  requestSeq: number
+  trigger: LocalLibraryRefreshTrigger | null
+}
+
+export interface LocalLibraryStatusResponse {
+  ok: boolean
+  status?: NativeBridgeStatus
+}
+
+export interface LocalLibraryTransport {
+  getStatus: () => Promise<LocalLibraryStatusResponse | undefined>
+  listItems: (filter: LocalLibraryFilter) => Promise<BgNativeListResponse | undefined>
+}
+
+export interface LocalLibraryControllerCallbacks {
+  onStateChange: (snapshot: LocalLibraryStateSnapshot) => void
+  onStatusUpdate?: (status: NativeBridgeStatus) => void
+  onUserMessage?: (message: string) => void
+}
+
+export function normalizeLocalLibraryFilter(filter: Partial<LocalLibraryFilter>): LocalLibraryFilter {
+  return {
+    query: (filter.query || '').trim(),
+    kind: filter.kind || 'all'
+  }
+}
+
+export function hasActiveLocalLibraryFilter(filter: LocalLibraryFilter): boolean {
+  return filter.query.trim().length > 0 || (filter.kind !== '' && filter.kind !== 'all')
+}
+
+export function resolveLocalLibraryEmptyState(snapshot: LocalLibraryStateSnapshot): LocalLibraryEmptyState {
+  if (snapshot.loading && snapshot.items.length === 0) {
+    return {
+      kind: 'loading',
+      title: '正在加载本地资料库…',
+      hint: '正在与 ClipRelay 桌面端同步最新记录。',
+      showReset: false
+    }
+  }
+
+  if (!snapshot.connected) {
+    const copy = describeNativeBridgeError(snapshot.lastStatus)
+    return {
+      kind: 'disconnected',
+      title: copy.emptyTitle,
+      hint: copy.emptyHint,
+      showReset: false
+    }
+  }
+
+  if (snapshot.errorMessage) {
+    return {
+      kind: 'error',
+      title: '暂时无法读取本地资料库',
+      hint: '请确认 ClipRelay 桌面端正常运行，然后点击「刷新」重试。',
+      showReset: false
+    }
+  }
+
+  if (hasActiveLocalLibraryFilter(snapshot.filter)) {
+    return {
+      kind: 'zero_match',
+      title: '当前筛选条件下没有匹配的记录',
+      hint: '未找到匹配当前搜索词或分类的本地资料库记录，可调整条件或一键重置筛选。',
+      showReset: true
+    }
+  }
+
+  return {
+    kind: 'empty_library',
+    title: '本地资料库还没有保存的记录',
+    hint: '在 ClipRelay 桌面端粘贴或拖入代码、图片或文件后，即可在此快速搜索并一键注入 AI 对话。',
+    showReset: false
+  }
+}
+
+export function formatLocalLibraryCountLabel(snapshot: LocalLibraryStateSnapshot): string {
+  if (snapshot.loading) {
+    return snapshot.hasLoadedOnce ? '本地库记录 · 刷新中…' : '本地库记录 · 加载中…'
+  }
+  if (!snapshot.connected) {
+    return '本地库记录 · 未连接'
+  }
+  if (snapshot.errorMessage) {
+    return '本地库读取失败'
+  }
+  return `本地库记录 · ${snapshot.items.length} 条`
+}
+
+export class LocalLibraryQueryController {
+  private latestSeq = 0
+  private state: LocalLibraryStateSnapshot = {
+    loading: false,
+    hasLoadedOnce: false,
+    connected: false,
+    items: [],
+    stats: null,
+    filter: { query: '', kind: 'all' },
+    lastStatus: null,
+    errorMessage: null,
+    technicalDetails: null,
+    requestSeq: 0,
+    trigger: null
+  }
+
+  constructor(
+    private readonly transport: LocalLibraryTransport,
+    private readonly callbacks: LocalLibraryControllerCallbacks
+  ) {}
+
+  getSnapshot(): LocalLibraryStateSnapshot {
+    return {
+      ...this.state,
+      items: this.state.items.slice(),
+      filter: { ...this.state.filter },
+      stats: this.state.stats ? { ...this.state.stats } : null,
+      lastStatus: this.state.lastStatus ? { ...this.state.lastStatus } : null,
+      technicalDetails: this.state.technicalDetails ? this.state.technicalDetails.slice() : null
+    }
+  }
+
+  applyExternalStatus(status: NativeBridgeStatus): boolean {
+    if (this.latestSeq > 0) return false
+    this.state = {
+      ...this.state,
+      connected: status.connected,
+      lastStatus: status
+    }
+    this.callbacks.onStatusUpdate?.(status)
+    return true
+  }
+
+  private isLatest(seq: number): boolean {
+    return seq === this.latestSeq
+  }
+
+  private commit(patch: Partial<LocalLibraryStateSnapshot>): void {
+    this.state = {
+      ...this.state,
+      ...patch
+    }
+    this.callbacks.onStateChange(this.getSnapshot())
+  }
+
+  async refresh(options: {
+    trigger: LocalLibraryRefreshTrigger
+    filter: LocalLibraryFilter
+    silent?: boolean
+  }): Promise<boolean> {
+    const seq = ++this.latestSeq
+    const filter = normalizeLocalLibraryFilter(options.filter)
+    const silent = options.silent ?? options.trigger !== 'manual'
+    const shouldCheckStatus = options.trigger === 'manual' || !this.state.connected
+
+    this.commit({
+      loading: true,
+      filter,
+      errorMessage: null,
+      technicalDetails: null,
+      requestSeq: seq,
+      trigger: options.trigger
+    })
+
+    try {
+      if (shouldCheckStatus) {
+        const statusRes = await this.transport.getStatus()
+        if (!this.isLatest(seq)) return false
+
+        const status = statusRes?.status
+        if (status) {
+          this.callbacks.onStatusUpdate?.(status)
+        }
+        if (!status?.connected) {
+          this.commit({
+            loading: false,
+            hasLoadedOnce: true,
+            connected: false,
+            items: [],
+            stats: null,
+            lastStatus: status ?? { connected: false },
+            errorMessage: null,
+            technicalDetails: null
+          })
+          return true
+        }
+        this.state = {
+          ...this.state,
+          connected: true,
+          lastStatus: status
+        }
+      }
+
+      const listRes = await this.transport.listItems(filter)
+      if (!this.isLatest(seq)) return false
+
+      if (!listRes?.ok) {
+        await this.handleListFailure(seq, listRes?.error, silent)
+        return this.isLatest(seq)
+      }
+
+      this.commit({
+        loading: false,
+        hasLoadedOnce: true,
+        connected: true,
+        items: listRes.items || [],
+        stats: listRes.stats ?? this.state.stats,
+        errorMessage: null,
+        technicalDetails: null
+      })
+      return true
+    } catch (err) {
+      if (!this.isLatest(seq)) return false
+      const rawDetail = err instanceof Error ? err.message : String(err)
+      if (!shouldCheckStatus) {
+        await this.handleListFailure(seq, rawDetail, silent)
+        return this.isLatest(seq)
+      }
+      const failedStatus: NativeBridgeStatus = {
+        connected: false,
+        diagnosticDetail: rawDetail
+      }
+      this.callbacks.onStatusUpdate?.(failedStatus)
+      this.commit({
+        loading: false,
+        hasLoadedOnce: true,
+        connected: false,
+        items: [],
+        stats: null,
+        lastStatus: failedStatus,
+        errorMessage: null,
+        technicalDetails: ['连接状态：通信异常', `诊断详情：${rawDetail}`]
+      })
+      return true
+    }
+  }
+
+  private async handleListFailure(seq: number, rawError: string | undefined, silent: boolean): Promise<void> {
+    let fallbackStatus: NativeBridgeStatus | undefined
+    try {
+      const statusRes = await this.transport.getStatus()
+      if (!this.isLatest(seq)) return
+      fallbackStatus = statusRes?.status
+    } catch (statusErr) {
+      if (!this.isLatest(seq)) return
+      const statusDetail = statusErr instanceof Error ? statusErr.message : String(statusErr)
+      const disconnectedStatus: NativeBridgeStatus = {
+        connected: false,
+        diagnosticDetail: statusDetail || rawError
+      }
+      this.callbacks.onStatusUpdate?.(disconnectedStatus)
+      this.commit({
+        loading: false,
+        hasLoadedOnce: true,
+        connected: false,
+        items: [],
+        stats: null,
+        lastStatus: disconnectedStatus,
+        errorMessage: null,
+        technicalDetails: ['连接状态：通信异常', `诊断详情：${disconnectedStatus.diagnosticDetail || '未知错误'}`]
+      })
+      return
+    }
+
+    if (fallbackStatus) {
+      this.callbacks.onStatusUpdate?.(fallbackStatus)
+    }
+
+    if (!fallbackStatus?.connected) {
+      const disconnectedStatus: NativeBridgeStatus = fallbackStatus ?? {
+        connected: false,
+        diagnosticDetail: rawError
+      }
+      if (!fallbackStatus) {
+        this.callbacks.onStatusUpdate?.(disconnectedStatus)
+      }
+      this.commit({
+        loading: false,
+        hasLoadedOnce: true,
+        connected: false,
+        items: [],
+        stats: null,
+        lastStatus: disconnectedStatus,
+        errorMessage: null,
+        technicalDetails: null
+      })
+      return
+    }
+
+    const detail = rawError || '未知错误'
+    this.commit({
+      loading: false,
+      hasLoadedOnce: true,
+      connected: true,
+      items: [],
+      stats: null,
+      lastStatus: fallbackStatus,
+      errorMessage: detail,
+      technicalDetails: rawError ? ['连接状态：读取异常', `诊断详情：${rawError}`] : null
+    })
+    if (!silent) {
+      this.callbacks.onUserMessage?.('❌ 暂时无法读取本地资料库，可展开「技术详情」查看原因')
+    }
+  }
+}

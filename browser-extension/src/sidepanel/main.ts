@@ -22,9 +22,11 @@ import {
 } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
-import { extApi, sendRuntimeMessage } from '../shared/browserApi'
+import { extApi, getCurrentWindowId, sendRuntimeMessage } from '../shared/browserApi'
 import {
+  type ActiveTabStatus,
   type ArchiveTransferIntent,
+  type BgActiveTabInfoResponse,
   type BgNativeExportResponse,
   type BgNativeListResponse,
   type BgPendingArchiveResponse,
@@ -35,7 +37,8 @@ import {
   type NativeBridgeStatus,
   type NativeDbItemSummary,
   type PendingArchiveSummary,
-  type SidepanelEvent
+  type SidepanelEvent,
+  shouldApplyActiveTabStatusEvent
 } from '../shared/messages'
 import {
   getDownloadActionLabel,
@@ -56,6 +59,14 @@ import {
   type ThemeMode,
   type UploadMode
 } from '../shared/settings'
+import { WORKBENCH_CLEAR_UNDO_MS, type WorkbenchArchiveSource, WorkbenchClearUndoState } from '../shared/workbenchUndo'
+import {
+  formatLocalLibraryCountLabel,
+  LocalLibraryQueryController,
+  type LocalLibraryRefreshTrigger,
+  type LocalLibraryStateSnapshot,
+  resolveLocalLibraryEmptyState
+} from './localLibraryController'
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
@@ -132,16 +143,18 @@ let settings: ExtensionSettings = { ...DEFAULT_SETTINGS }
 let items: WorkbenchItem[] = []
 const uncheckedIds = new Set<string>()
 let itemSeq = 0
-let lastArchiveSource: { bytes: Uint8Array; name: string; initialCount: number } | null = null
+let lastArchiveSource: WorkbenchArchiveSource | null = null
 let currentPendingArchive: PendingArchiveSummary | null = null
 const recoveryState = new SidepanelRecoveryState()
+const clearUndoState = new WorkbenchClearUndoState<WorkbenchItem>()
 let injectingAttachments = false
 let libItems: NativeDbItemSummary[] = []
 let libConnected = false
 let libExtensionId = ''
-let libLoading = false
 let libRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let libSearchTimer: ReturnType<typeof setTimeout> | null = null
+let sidepanelWindowId: number | undefined
+let siteStatusRevision = 0
 
 function setStatus(text: string): void {
   $('status-bar').textContent = text
@@ -150,6 +163,55 @@ function setStatus(text: string): void {
 function clearRecoveryActions(): void {
   recoveryState.clear()
   document.getElementById('status-recovery-bar')?.classList.add('hidden')
+}
+
+function hideClearUndoBar(): void {
+  clearUndoState.discard()
+  document.getElementById('status-undo-bar')?.classList.add('hidden')
+}
+
+function showClearUndoBar(clearedCount: number): void {
+  const bar = document.getElementById('status-undo-bar')
+  bar?.classList.remove('hidden')
+  const label = document.getElementById('status-undo-label')
+  if (label) {
+    const message = `已清空 ${clearedCount} 个文件（5 秒内可撤销）`
+    label.textContent = ''
+    label.textContent = message
+  }
+}
+
+function clearWorkbenchList(): void {
+  if (items.length === 0) return
+  const snapshot = clearUndoState.capture(
+    items,
+    uncheckedIds,
+    lastArchiveSource,
+    () => {
+      document.getElementById('status-undo-bar')?.classList.add('hidden')
+    },
+    WORKBENCH_CLEAR_UNDO_MS
+  )
+  items = []
+  uncheckedIds.clear()
+  lastArchiveSource = null
+  renderFileList()
+  showClearUndoBar(snapshot.clearedCount)
+  setStatus(`已清空 ${snapshot.clearedCount} 个文件（5 秒内可撤销）`)
+}
+
+function undoClearWorkbenchList(): void {
+  const snapshot = clearUndoState.take()
+  document.getElementById('status-undo-bar')?.classList.add('hidden')
+  if (!snapshot) return
+  items = [...snapshot.items]
+  uncheckedIds.clear()
+  for (const id of snapshot.uncheckedIds) {
+    uncheckedIds.add(id)
+  }
+  lastArchiveSource = snapshot.lastArchiveSource
+  renderFileList()
+  setStatus(`已恢复 ${snapshot.items.length} 个文件`)
 }
 
 const DEFAULT_RECOVERY_LABEL = '注入失败，可重试或下载本地手动上传'
@@ -384,10 +446,12 @@ function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
   const byPath = new Map<string, number>()
   items.forEach((it, idx) => byPath.set(it.relativePath, idx))
   let added = 0
+  let touched = 0
 
   for (const next of incoming) {
     const clean = normalizePath(next.relativePath)
     if (!clean) continue
+    touched++
     const normalized: WorkbenchItem = {
       ...next,
       relativePath: clean,
@@ -405,6 +469,9 @@ function mergeIntoWorkbench(incoming: WorkbenchItem[]): number {
     if (normalized.isSensitive && settings.excludeSensitiveByDefault) {
       uncheckedIds.add(normalized.id)
     }
+  }
+  if (touched > 0) {
+    hideClearUndoBar()
   }
   renderFileList()
   return added
@@ -695,6 +762,11 @@ function syncWorkbenchSummary(): void {
 
   $('pack-count-label').textContent =
     `已选 ${checked.length} / ${items.length} 文件${mediaCount > 0 ? ` · 含 ${mediaCount} 媒体` : ''} · ${formatBytes(totalBytes)}${hasAnyTokens ? ` · ${formatTokens(totalTokens)}` : ''}`
+
+  const clearBtn = document.getElementById('btn-clear-workbench') as HTMLButtonElement | null
+  if (clearBtn) {
+    clearBtn.disabled = items.length === 0
+  }
 
   const sensitiveChecked = checked.filter((it) => it.isSensitive)
   const banner = $('sensitive-banner')
@@ -1211,7 +1283,7 @@ function activateTab(tabName: string): void {
     p.classList.toggle('active', p.id === `panel-${tabName}`)
   })
   if (tabName === 'library') {
-    void refreshLocalLibrary()
+    void refreshLocalLibrary('tab', true)
   }
 }
 
@@ -1250,6 +1322,16 @@ function setLibraryTechnicalDetails(lines: string[]): void {
   detailsBody.textContent = lines.filter((line) => line.trim().length > 0).join('\n') || '暂无连接诊断信息'
 }
 
+function updateSiteStatusUi(status: ActiveTabStatus): void {
+  const pill = document.getElementById('site-status')
+  const textEl = document.getElementById('site-status-text')
+  if (!pill || !textEl) return
+  pill.dataset.state = status.state
+  textEl.textContent = status.label
+  pill.title = status.detail
+  pill.setAttribute('aria-label', `${status.label}：${status.detail}`)
+}
+
 function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   libConnected = status.connected
   if (status.extensionId) {
@@ -1284,33 +1366,87 @@ function updateLibraryBridgeUi(status: NativeBridgeStatus): void {
   }
 }
 
-function renderLocalLibraryList(emptyTitle?: string, emptyHint?: string): void {
+function cancelPendingLibrarySearchTimer(): void {
+  if (libSearchTimer !== null) {
+    clearTimeout(libSearchTimer)
+    libSearchTimer = null
+  }
+}
+
+function resetLocalLibraryFilters(): void {
+  cancelPendingLibrarySearchTimer()
+  $<HTMLInputElement>('lib-search-input').value = ''
+  $<HTMLSelectElement>('lib-kind-select').value = 'all'
+  void refreshLocalLibrary('reset', true)
+}
+
+function renderLocalLibraryLoadingPlaceholder(listEl: HTMLElement): void {
+  const placeholder = document.createElement('div')
+  placeholder.className = 'lib-loading-placeholder'
+  placeholder.setAttribute('role', 'status')
+  placeholder.setAttribute('aria-label', '正在加载本地资料库')
+  for (let i = 0; i < 3; i++) {
+    const row = document.createElement('div')
+    row.className = 'lib-skeleton-row'
+    const tile = document.createElement('span')
+    tile.className = 'lib-skeleton-tile'
+    const lines = document.createElement('div')
+    lines.className = 'lib-skeleton-lines'
+    const titleLine = document.createElement('div')
+    titleLine.className = 'lib-skeleton-line lib-skeleton-line-title'
+    const metaLine = document.createElement('div')
+    metaLine.className = 'lib-skeleton-line lib-skeleton-line-meta'
+    lines.appendChild(titleLine)
+    lines.appendChild(metaLine)
+    row.appendChild(tile)
+    row.appendChild(lines)
+    placeholder.appendChild(row)
+  }
+  listEl.appendChild(placeholder)
+}
+
+function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libController.getSnapshot()): void {
   const listEl = $('lib-item-list')
   listEl.innerHTML = ''
-  if (libItems.length === 0) {
+  if (snapshot.loading && snapshot.items.length === 0) {
+    renderLocalLibraryLoadingPlaceholder(listEl)
+    return
+  }
+  if (snapshot.items.length === 0) {
+    const emptyState = resolveLocalLibraryEmptyState(snapshot)
     const empty = document.createElement('div')
     empty.className = 'empty-state'
-    if (emptyTitle && emptyHint) {
-      const titleEl = document.createElement('div')
-      titleEl.className = 'lib-empty-title'
-      titleEl.textContent = emptyTitle
-      const hintEl = document.createElement('div')
-      hintEl.className = 'lib-empty-hint'
-      hintEl.textContent = emptyHint
-      empty.appendChild(titleEl)
-      empty.appendChild(hintEl)
-    } else {
-      empty.textContent =
-        emptyTitle ||
-        (libConnected
-          ? '当前筛选下没有本地资料库记录'
-          : '连接 ClipRelay 桌面端后，即可在此浏览本地资料库并一键发送到 AI 对话')
+    empty.dataset.emptyKind = emptyState.kind
+
+    const titleEl = document.createElement('div')
+    titleEl.className = 'lib-empty-title'
+    titleEl.textContent = emptyState.title
+    const hintEl = document.createElement('div')
+    hintEl.className = 'lib-empty-hint'
+    hintEl.textContent = emptyState.hint
+    empty.appendChild(titleEl)
+    empty.appendChild(hintEl)
+
+    if (emptyState.showReset) {
+      const actionsEl = document.createElement('div')
+      actionsEl.className = 'lib-empty-actions'
+      const resetBtn = document.createElement('button')
+      resetBtn.id = 'btn-lib-reset-filter'
+      resetBtn.type = 'button'
+      resetBtn.className = 'btn btn-secondary btn-sm lib-reset-filter-btn'
+      resetBtn.textContent = '重置筛选'
+      resetBtn.addEventListener('click', () => {
+        resetLocalLibraryFilters()
+      })
+      actionsEl.appendChild(resetBtn)
+      empty.appendChild(actionsEl)
     }
+
     listEl.appendChild(empty)
     return
   }
 
-  for (const item of libItems) {
+  for (const item of snapshot.items) {
     const row = document.createElement('div')
     row.className = 'lib-item-row'
 
@@ -1372,58 +1508,69 @@ function renderLocalLibraryList(emptyTitle?: string, emptyHint?: string): void {
   }
 }
 
-async function refreshLocalLibrary(silent = false): Promise<void> {
-  if (isDemoMode || libLoading) return
-  libLoading = true
-  try {
-    const statusRes = await sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({
-      type: 'bg:nativeStatus'
-    })
-    if (statusRes?.status) {
-      updateLibraryBridgeUi(statusRes.status)
-    }
-    if (!statusRes?.status?.connected) {
-      const copy = describeNativeBridgeError(statusRes?.status)
-      libItems = []
-      $('lib-count-label').textContent = '本地库记录 · 未连接'
-      $('lib-db-meta').textContent = '等待连接'
-      renderLocalLibraryList(copy.emptyTitle, copy.emptyHint)
-      return
-    }
+function applyLocalLibrarySnapshot(snapshot: LocalLibraryStateSnapshot): void {
+  libItems = snapshot.items
+  libConnected = snapshot.connected
 
-    const query = $<HTMLInputElement>('lib-search-input').value.trim()
-    const kind = $<HTMLSelectElement>('lib-kind-select').value || 'all'
-    const res = await sendRuntimeMessage<BgNativeListResponse>({
-      type: 'bg:nativeListItems',
-      kind,
-      query
-    })
-    if (!res?.ok) {
-      libItems = []
-      $('lib-count-label').textContent = '本地库读取失败'
-      if (res?.error) {
-        setLibraryTechnicalDetails(['连接状态：读取异常', `诊断详情：${res.error}`])
-      }
-      renderLocalLibraryList('暂时无法读取本地资料库', '请确认 ClipRelay 桌面端正常运行，然后点击「刷新」重试。')
-      if (!silent) setStatus('❌ 暂时无法读取本地资料库，可展开「技术详情」查看原因')
-      return
-    }
+  const listEl = $('lib-item-list')
+  listEl.setAttribute('aria-busy', snapshot.loading ? 'true' : 'false')
+  listEl.classList.toggle('is-loading', snapshot.loading && snapshot.items.length > 0)
 
-    libItems = res.items || []
-    $('lib-count-label').textContent = `本地库记录 · ${libItems.length} 条`
-    if (res.stats) {
-      $('lib-db-meta').textContent = `总计 ${res.stats.total_items} 条 · ${formatBytes(res.stats.total_stored_bytes)}`
-    }
-    renderLocalLibraryList()
-  } catch (err) {
-    const rawDetail = err instanceof Error ? err.message : String(err)
-    const copy = describeNativeBridgeError({ connected: false, diagnosticDetail: rawDetail })
-    libItems = []
-    setLibraryTechnicalDetails(['连接状态：通信异常', `诊断详情：${rawDetail}`])
-    renderLocalLibraryList(copy.emptyTitle, copy.emptyHint)
-  } finally {
-    libLoading = false
+  const refreshBtn = $<HTMLButtonElement>('btn-lib-refresh')
+  refreshBtn.disabled = snapshot.loading
+  refreshBtn.setAttribute('aria-busy', snapshot.loading ? 'true' : 'false')
+  refreshBtn.classList.toggle('is-busy', snapshot.loading)
+  refreshBtn.textContent = snapshot.loading ? '刷新中…' : '刷新'
+
+  $('lib-count-label').textContent = formatLocalLibraryCountLabel(snapshot)
+
+  if (!snapshot.connected && !snapshot.loading) {
+    $('lib-db-meta').textContent = '等待连接'
+  } else if (snapshot.stats) {
+    $('lib-db-meta').textContent =
+      `总计 ${snapshot.stats.total_items} 条 · ${formatBytes(snapshot.stats.total_stored_bytes)}`
   }
+
+  if (snapshot.technicalDetails) {
+    setLibraryTechnicalDetails(snapshot.technicalDetails)
+  }
+
+  // Keep existing items visible during subsequent filter/search refreshes to avoid empty flashes and layout shift.
+  if (snapshot.loading && snapshot.items.length > 0) {
+    return
+  }
+  renderLocalLibraryList(snapshot)
+}
+
+const libController = new LocalLibraryQueryController(
+  {
+    getStatus: () => sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' }),
+    listItems: ({ kind, query }) =>
+      sendRuntimeMessage<BgNativeListResponse>({
+        type: 'bg:nativeListItems',
+        kind,
+        query
+      })
+  },
+  {
+    onStateChange: (snapshot) => applyLocalLibrarySnapshot(snapshot),
+    onStatusUpdate: (status) => updateLibraryBridgeUi(status),
+    onUserMessage: (message) => setStatus(message)
+  }
+)
+
+async function refreshLocalLibrary(trigger: LocalLibraryRefreshTrigger = 'tab', silent?: boolean): Promise<void> {
+  if (isDemoMode) return
+  if (trigger === 'manual' || trigger === 'filter' || trigger === 'reset') {
+    cancelPendingLibrarySearchTimer()
+  }
+  const query = $<HTMLInputElement>('lib-search-input').value.trim()
+  const kind = $<HTMLSelectElement>('lib-kind-select').value || 'all'
+  await libController.refresh({
+    trigger,
+    filter: { query, kind },
+    silent
+  })
 }
 
 async function handleLocalLibraryExport(
@@ -1565,16 +1712,16 @@ function bindEvents(): void {
     btn.addEventListener('click', () => activateTab(btn.dataset.tab || 'pack'))
   })
 
-  $('btn-clear-all').addEventListener('click', () => {
-    items = []
-    uncheckedIds.clear()
-    lastArchiveSource = null
-    clearRecoveryActions()
-    void clearPendingArchiveInBackground()
-    $<HTMLTextAreaElement>('bc-paste-input').value = ''
-    $('plain-text-controls').classList.add('hidden')
-    renderFileList()
-    setStatus('已清空工作台')
+  $('btn-clear-workbench').addEventListener('click', () => {
+    clearWorkbenchList()
+  })
+
+  $('btn-undo-clear').addEventListener('click', () => {
+    undoClearWorkbenchList()
+  })
+
+  $('btn-undo-dismiss').addEventListener('click', () => {
+    hideClearUndoBar()
   })
 
   $('btn-recovery-retry').addEventListener('click', () => {
@@ -1673,23 +1820,29 @@ function bindEvents(): void {
           libRefreshTimer = null
           const libPanelActive = $('panel-library').classList.contains('active')
           if (libPanelActive) {
-            void refreshLocalLibrary(true)
+            void refreshLocalLibrary('db_changed', true)
           }
         }, 300)
       } else if (msg?.type === 'sp:nativePushResult') {
         setStatus(msg.ok ? `✅ ${msg.summary}` : `❌ ${msg.summary}`)
+      } else if (msg?.type === 'sp:activeTabChanged' && msg.status) {
+        const eventWindowId = msg.windowId ?? msg.status.windowId
+        if (shouldApplyActiveTabStatusEvent(eventWindowId, sidepanelWindowId)) {
+          siteStatusRevision++
+          updateSiteStatusUi(msg.status)
+        }
       }
     })
   }
 
   // Local SQLite Library Tab controls
-  $('btn-lib-refresh').addEventListener('click', () => void refreshLocalLibrary(false))
-  $('lib-kind-select').addEventListener('change', () => void refreshLocalLibrary(true))
+  $('btn-lib-refresh').addEventListener('click', () => void refreshLocalLibrary('manual', false))
+  $('lib-kind-select').addEventListener('change', () => void refreshLocalLibrary('filter', true))
   $('lib-search-input').addEventListener('input', () => {
-    if (libSearchTimer !== null) clearTimeout(libSearchTimer)
+    cancelPendingLibrarySearchTimer()
     libSearchTimer = setTimeout(() => {
       libSearchTimer = null
-      void refreshLocalLibrary(true)
+      void refreshLocalLibrary('search', true)
     }, 220)
   })
   $('btn-copy-ext-id').addEventListener('click', async () => {
@@ -1826,18 +1979,51 @@ function bindEvents(): void {
 }
 
 async function boot(): Promise<void> {
+  if (!isDemoMode) {
+    sidepanelWindowId = await getCurrentWindowId()
+  }
   bindEvents()
   await syncSettingsToUi()
   if (isDemoMode) {
+    updateSiteStatusUi({
+      state: 'ready',
+      label: '演示模式 · 就绪',
+      detail: '演示模式：全媒体工作台就绪，不访问浏览器标签页 API'
+    })
     mergeIntoWorkbench(DEMO_ITEMS)
     setStatus('演示模式：全媒体工作台就绪（含代码 + PNG + PDF + 敏感文件）')
   } else {
     renderFileList()
     await syncPendingArchiveFromBackground()
+    const initialStatusRevision = siteStatusRevision
+    void sendRuntimeMessage<BgActiveTabInfoResponse>({
+      type: 'bg:getActiveTabInfo',
+      ...(sidepanelWindowId !== undefined ? { windowId: sidepanelWindowId } : {})
+    })
+      .then((res) => {
+        if (sidepanelWindowId === undefined) {
+          const discovered = res?.tab?.windowId ?? res?.status?.windowId
+          if (typeof discovered === 'number' && discovered >= 0) {
+            sidepanelWindowId = discovered
+          }
+        }
+        if (siteStatusRevision === initialStatusRevision && res?.status) {
+          updateSiteStatusUi(res.status)
+        }
+      })
+      .catch(() => {
+        if (siteStatusRevision === initialStatusRevision) {
+          updateSiteStatusUi({
+            state: 'idle',
+            label: '状态检测暂不可用',
+            detail: '无法与扩展后台通信，请重新打开侧边栏或刷新扩展'
+          })
+        }
+      })
     // Gently probe Native Messaging host in background so clip-relay-reader.exe lights up green when registered
     void sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' })
       .then((res) => {
-        if (res?.status) updateLibraryBridgeUi(res.status)
+        if (res?.status) libController.applyExternalStatus(res.status)
       })
       .catch(() => {})
   }

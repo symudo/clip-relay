@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use zip::write::SimpleFileOptions;
@@ -501,7 +502,18 @@ fn is_already_compressed_ext(rel_path: &str) -> bool {
     )
 }
 
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+}
+
 pub fn build_zip_from_entries(entries: &[ZipBuildEntry]) -> Result<(Vec<u8>, Vec<ArchiveEntryMeta>), String> {
+    build_zip_from_entries_with_cancel(entries, None)
+}
+
+pub fn build_zip_from_entries_with_cancel(
+    entries: &[ZipBuildEntry],
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<u8>, Vec<ArchiveEntryMeta>), String> {
     let mut buf = Cursor::new(Vec::new());
     let mut seen = HashSet::new();
     let mut metas = Vec::with_capacity(entries.len());
@@ -509,6 +521,9 @@ pub fn build_zip_from_entries(entries: &[ZipBuildEntry]) -> Result<(Vec<u8>, Vec
     {
         let mut writer = ZipWriter::new(&mut buf);
         for entry in entries {
+            if is_cancelled(cancel) {
+                return Err("export cancelled".to_string());
+            }
             let clean = normalize_rel_path(&entry.relative_path);
             if clean.is_empty() || !seen.insert(clean.clone()) {
                 continue;
@@ -1173,12 +1188,26 @@ pub fn extract_all_zip_entries_filtered(
     zip_bytes: &[u8],
     skip_paths: &HashSet<&str>,
 ) -> Result<Vec<ZipBuildEntry>, String> {
+    extract_all_zip_entries_filtered_with_cancel(zip_bytes, skip_paths, None)
+}
+
+pub fn extract_all_zip_entries_filtered_with_cancel(
+    zip_bytes: &[u8],
+    skip_paths: &HashSet<&str>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<ZipBuildEntry>, String> {
+    if is_cancelled(cancel) {
+        return Err("export cancelled".to_string());
+    }
     let reader = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
     let mut entries = Vec::with_capacity(archive.len().min(4096));
     let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
     let mut total_extracted = 0usize;
     for i in 0..archive.len() {
+        if is_cancelled(cancel) {
+            return Err("export cancelled".to_string());
+        }
         let file = archive
             .by_index(i)
             .map_err(|e| format!("zip entry #{i} error: {e}"))?;
@@ -1219,6 +1248,18 @@ pub fn filter_zip_raw_copy(
     skip_paths: &HashSet<&str>,
     manifest: &[ArchiveEntryMeta],
 ) -> Result<(Vec<u8>, usize, usize), String> {
+    filter_zip_raw_copy_with_cancel(zip_bytes, skip_paths, manifest, None)
+}
+
+pub fn filter_zip_raw_copy_with_cancel(
+    zip_bytes: &[u8],
+    skip_paths: &HashSet<&str>,
+    manifest: &[ArchiveEntryMeta],
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<u8>, usize, usize), String> {
+    if is_cancelled(cancel) {
+        return Err("export cancelled".to_string());
+    }
     let reader = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
     let media_lookup: HashMap<&str, bool> = manifest
@@ -1232,6 +1273,9 @@ pub fn filter_zip_raw_copy(
     {
         let mut writer = ZipWriter::new(&mut buf);
         for i in 0..archive.len() {
+            if is_cancelled(cancel) {
+                return Err("export cancelled".to_string());
+            }
             let file = archive
                 .by_index(i)
                 .map_err(|e| format!("zip entry #{i} error: {e}"))?;
