@@ -2,9 +2,11 @@ export interface FocusableElementLike {
   isConnected?: boolean
   hidden?: boolean
   disabled?: boolean
+  parentElement?: FocusableElementLike | null
   classList?: {
     contains(token: string): boolean
   }
+  getAttribute?(name: string): string | null
   closest?(selector: string): unknown
   focus(options?: FocusOptions): void
 }
@@ -14,14 +16,22 @@ export interface FocusContainerLike {
 }
 
 function isHiddenByComputedStyle(el: FocusableElementLike): boolean {
-  if (typeof Element === 'undefined' || typeof globalThis.getComputedStyle !== 'function') {
+  if (typeof globalThis.getComputedStyle !== 'function') {
     return false
   }
-  if (!(el instanceof Element)) {
-    return false
+  const hasDomElement = typeof Element !== 'undefined'
+  let current: unknown = el
+  while (current && typeof current === 'object') {
+    if (hasDomElement && !(current instanceof Element)) {
+      break
+    }
+    const style = globalThis.getComputedStyle(current as Element)
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return true
+    }
+    current = 'parentElement' in current ? (current as { parentElement?: unknown }).parentElement : null
   }
-  const style = globalThis.getComputedStyle(el)
-  return style.display === 'none' || style.visibility === 'hidden'
+  return false
 }
 
 export function isFocusableCandidate(el: FocusableElementLike | null | undefined): el is FocusableElementLike {
@@ -29,6 +39,7 @@ export function isFocusableCandidate(el: FocusableElementLike | null | undefined
   if (el.isConnected === false) return false
   if (el.hidden === true) return false
   if (el.disabled === true) return false
+  if (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true') return false
   if (el.classList?.contains('hidden')) return false
   if (typeof el.closest === 'function' && el.closest('.hidden, [hidden]') !== null) return false
   if (isHiddenByComputedStyle(el)) return false
