@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   NATIVE_HOST_NAME,
   NATIVE_LIST_PAGE_LIMIT,
+  NATIVE_MAX_LIST_PAGES,
   NativeChunkAssembler,
   type NativeExportHeader,
   type NativePortLike,
@@ -785,5 +786,33 @@ describe('Native Messaging reader bridge', () => {
       ['stuck-1']
     )
     assert.equal(mock.posted.length, 2)
+  })
+
+  it('caps runaway pagination at NATIVE_MAX_LIST_PAGES when host always returns hasMore: true', async () => {
+    const mock = createMockPort()
+    const origPost = mock.port.postMessage
+    mock.port.postMessage = (msg: any) => {
+      origPost(msg)
+      queueMicrotask(() => {
+        const offset = typeof msg.offset === 'number' ? msg.offset : 0
+        mock.emitMessage({
+          id: msg.id,
+          type: 'response',
+          ok: true,
+          dbPath: 'C:\\runaway.db',
+          items: [makeSummary(`runaway-${offset}`)],
+          stats: { total_items: 999999, pinned_items: 0, total_raw_bytes: 1024, total_stored_bytes: 1024 },
+          hasMore: true,
+          nextOffset: offset + 1
+        })
+      })
+    }
+
+    const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+    const result = await bridge.listOrSearchItems('all', '')
+
+    assert.equal(NATIVE_MAX_LIST_PAGES, 200)
+    assert.equal(mock.posted.length, NATIVE_MAX_LIST_PAGES)
+    assert.equal(result.items.length, 200)
   })
 })
