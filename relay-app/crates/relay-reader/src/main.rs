@@ -1725,41 +1725,28 @@ impl ClipRelayReaderApp {
                         .icon_only()
                         .primary()
                         .small()
-                        .response()
+                        .tooltip("已开启窗口始终置顶（点击取消）")
                 } else {
                     ui.button("窗口始终置顶")
                         .icon(IconName::Pin)
                         .icon_only()
                         .outline()
                         .small()
-                        .response()
+                        .tooltip("窗口始终置顶")
                 };
-                ui.tooltip_with(
-                    &pin_btn,
-                    if pin_on {
-                        "已开启窗口始终置顶（点击取消）"
-                    } else {
-                        "窗口始终置顶"
-                    },
-                )
-                .align(Align::Center);
                 if pin_btn.clicked() {
                     self.toggle_always_on_top();
                 }
 
-                let mini_btn = ui
+                if ui
                     .button("小窗模式")
                     .icon(IconName::FloatingWindow)
                     .icon_only()
                     .outline()
                     .small()
-                    .response();
-                ui.tooltip_with(
-                    &mini_btn,
-                    "切换为简约小窗模式，快速复制或直注对话 (Ctrl+Shift+M)",
-                )
-                .align(Align::Center);
-                if mini_btn.clicked() {
+                    .tooltip("切换为简约小窗模式，快速复制或直注对话 (Ctrl+Shift+M)")
+                    .clicked()
+                {
                     self.set_mini_mode(true);
                 }
 
@@ -1768,19 +1755,15 @@ impl ClipRelayReaderApp {
                 } else {
                     IconName::Moon
                 };
-                let theme_btn = ui
+                if ui
                     .button("切换主题")
                     .icon(theme_icon)
                     .icon_only()
                     .outline()
                     .small()
-                    .response();
-                ui.tooltip_with(
-                    &theme_btn,
-                    "切换浅色 / 深色外观（偏好设置中可恢复跟随系统）",
-                )
-                .align(Align::Center);
-                if theme_btn.clicked() {
+                    .tooltip("切换浅色 / 深色外观（偏好设置中可恢复跟随系统）")
+                    .clicked()
+                {
                     self.theme_choice = if is_dark {
                         ThemeChoice::Light
                     } else {
@@ -1993,41 +1976,28 @@ impl ClipRelayReaderApp {
                         .icon_only()
                         .primary()
                         .small()
-                        .response()
+                        .tooltip("已始终置顶（点击取消）")
                 } else {
                     ui.button("始终置顶")
                         .icon(IconName::Pin)
                         .icon_only()
                         .outline()
                         .small()
-                        .response()
+                        .tooltip("窗口始终置顶")
                 };
-                ui.tooltip_with(
-                    &pin_btn,
-                    if pin_on {
-                        "已始终置顶（点击取消）"
-                    } else {
-                        "窗口始终置顶"
-                    },
-                )
-                .align(Align::Center);
                 if pin_btn.clicked() {
                     do_toggle_pin = true;
                 }
 
-                let expand_btn = ui
+                if ui
                     .button("展开主窗")
                     .icon(IconName::Expand)
                     .icon_only()
                     .outline()
                     .small()
-                    .response();
-                ui.tooltip_with(
-                    &expand_btn,
-                    "展开完整视图查看文件树与预览 (Ctrl+Shift+M)",
-                )
-                .align(Align::Center);
-                if expand_btn.clicked() {
+                    .tooltip("展开完整视图查看文件树与预览 (Ctrl+Shift+M)")
+                    .clicked()
+                {
                     do_expand = true;
                 }
 

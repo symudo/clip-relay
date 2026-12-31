@@ -1354,23 +1354,14 @@ impl ClipRelayApp {
                         .icon(IconName::Pin)
                         .icon_only()
                         .primary()
-                        .response()
+                        .tooltip("取消窗口总在最前")
                 } else {
                     ui.button("窗口总在最前")
                         .icon(IconName::Pin)
                         .icon_only()
                         .outline()
-                        .response()
+                        .tooltip("窗口总在最前")
                 };
-                ui.tooltip_with(
-                    &pin_btn,
-                    if pin_on {
-                        "取消窗口总在最前"
-                    } else {
-                        "窗口总在最前"
-                    },
-                )
-                .align(Align::Center);
                 if pin_btn.clicked() {
                     self.settings.always_on_top = !self.settings.always_on_top;
                     self.pending_always_on_top = Some(self.settings.always_on_top);
@@ -1383,18 +1374,14 @@ impl ClipRelayApp {
                 } else {
                     IconName::Moon
                 };
-                let theme_btn = ui
+                if ui
                     .button("切换主题")
                     .icon(theme_icon)
                     .icon_only()
                     .outline()
-                    .response();
-                ui.tooltip_with(
-                    &theme_btn,
-                    "切换深色 / 浅色主题（设置中可恢复跟随系统）",
-                )
-                .align(Align::Center);
-                if theme_btn.clicked() {
+                    .tooltip("切换深色 / 浅色主题（设置中可恢复跟随系统）")
+                    .clicked()
+                {
                     self.theme_choice = if is_dark {
                         ThemeChoice::Light
                     } else {
@@ -1404,15 +1391,14 @@ impl ClipRelayApp {
                     self.save_settings_async(false);
                 }
 
-                let settings_btn = ui
+                if ui
                     .button("设置")
                     .icon(IconName::Settings)
                     .icon_only()
                     .outline()
-                    .response();
-                ui.tooltip_with(&settings_btn, "管理本地资料库、浏览器连接与外观主题")
-                    .align(Align::Center);
-                if settings_btn.clicked() {
+                    .tooltip("管理本地资料库、浏览器连接与外观主题")
+                    .clicked()
+                {
                     self.refresh_browser_bridge_state(true);
                     ui.open_dialog("settings");
                 }
