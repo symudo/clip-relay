@@ -3,7 +3,11 @@ import * as path from 'node:path'
 import ignore from 'ignore'
 import * as vscode from 'vscode'
 import { formatBytes } from '../../../protocol/ts/fileNaming'
-import { exportStackItemsAsArchiveEnvelope, exportUrisAsArchiveEnvelope } from './archiveExporter'
+import {
+  exportStackItemsAsArchiveEnvelope,
+  exportUrisAsArchiveEnvelope,
+  readUriBytesDirtyFirst
+} from './archiveExporter'
 import { ClipStackManager } from './clipStack'
 import {
   BLOCK_SEPARATOR,
@@ -21,6 +25,7 @@ import {
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import { type IngestPipeEntry, type IngestPipeRequest, pushToRelayWithAutoStart } from './relayPipeClient'
 import { formatRelayPipeError } from './relayPipeMessages'
+import { buildMergedStackEntries, toIngestPipeEntries } from './stackEntryBuilder'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
 import { findOpenDocument, readTextFileWithBudget } from './vscodeFileUtils'
 
@@ -1375,27 +1380,10 @@ export function activate(context: vscode.ExtensionContext) {
         cancellable: false
       },
       async () => {
-        const entries: IngestPipeEntry[] = []
-        for (const item of items) {
-          const rel = (item.relativePath || path.basename(item.uri.fsPath || 'item.txt')).replace(/\\/g, '/')
-          if (item.isSnippet && typeof item.snippetContent === 'string') {
-            entries.push({ relativePath: rel, contentUtf8: item.snippetContent })
-            continue
-          }
-          const openDoc = findOpenDocument(item.uri)
-          if (openDoc) {
-            entries.push({ relativePath: rel, contentUtf8: openDoc.getText() })
-            continue
-          }
-          if (item.uri.scheme === 'file') {
-            try {
-              const buf = await fs.readFile(item.uri.fsPath)
-              entries.push({ relativePath: rel, contentBase64: buf.toString('base64') })
-            } catch {
-              // skip unreadable entry
-            }
-          }
-        }
+        const built = await buildMergedStackEntries(items, {
+          readWholeFile: (item, remaining) => readUriBytesDirtyFirst(item.uri, remaining, 'Stack size limit exceeded')
+        })
+        const entries: IngestPipeEntry[] = built ? toIngestPipeEntries(built) : []
 
         if (entries.length === 0) {
           vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))

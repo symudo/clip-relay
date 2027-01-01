@@ -3,12 +3,13 @@ import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import * as vscode from 'vscode'
 import { DEFAULT_ARCHIVE_MAX_BYTES, encodeArchiveParts } from '../../../protocol/ts/archiveEnvelope'
-import { getCommentBlock, normalizePath } from '../../../protocol/ts/blockclipParser'
+import { normalizePath } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, inferArchiveFileName } from '../../../protocol/ts/fileNaming'
 import { buildZipArchive, type ZipInputEntry } from '../../../protocol/ts/zipBuilder'
 import { detectBinaryBytes, isMediaPath } from '../../../protocol/ts/zipReader'
 import type { ClipItem } from './clipStack'
 import { normalizePathKey } from './formatter'
+import { buildMergedStackEntries } from './stackEntryBuilder'
 import { findOpenDocument } from './vscodeFileUtils'
 
 const deflateRawAsync = promisify(zlib.deflateRaw)
@@ -56,7 +57,7 @@ function getRelativePathForUri(uri: vscode.Uri, fallbackRootDir: string | null):
   return normalizePath(path.basename(uri.fsPath || uri.path) || 'file.bin')
 }
 
-async function readUriBytesDirtyFirst(
+export async function readUriBytesDirtyFirst(
   uri: vscode.Uri,
   remainingBytes: number,
   overflowMessage: string
@@ -177,52 +178,25 @@ export async function exportStackItemsAsArchiveEnvelope(
   maxBytes = DEFAULT_ARCHIVE_MAX_BYTES,
   token?: vscode.CancellationToken
 ): Promise<ArchiveExportResult | null> {
-  const entries: ZipInputEntry[] = []
-  const snippetBuckets = new Map<string, string[]>()
-  const binaryEntries = new Map<string, Uint8Array>()
-  let runningRaw = 0
-  const enforceLimit = maxBytes > 0
-  const scanBudget = enforceLimit ? maxBytes * 4 : Number.MAX_SAFE_INTEGER
   const overflowMsg = `暂存栈总大小超过上限 ${formatBytes(maxBytes)}，请在 ClipRelay 设置中调大上限或设为 0（不限制）`
+  const built = await buildMergedStackEntries(items, {
+    maxBytes,
+    overflowMessage: overflowMsg,
+    isCancelled: () => Boolean(token?.isCancellationRequested),
+    readWholeFile: (item, remaining) => readUriBytesDirtyFirst(item.uri, remaining, overflowMsg)
+  })
+  if (!built) return null
 
-  for (const item of items) {
-    if (token?.isCancellationRequested) return null
-    const rel = normalizePath(item.relativePath)
-    if (!rel) continue
-
-    if (item.isSnippet && typeof item.snippetContent === 'string') {
-      const ext = (rel.split('/').pop() || '').split('.').pop()?.toLowerCase() || ''
-      const header =
-        item.lineRange && ext !== 'json'
-          ? `${getCommentBlock(rel, item.language || ext, `Snippet (${item.lineRange})`)}\n`
-          : ''
-      const text = `${header}${item.snippetContent}`
-      const existing = snippetBuckets.get(rel) ?? []
-      existing.push(text)
-      snippetBuckets.set(rel, existing)
-      runningRaw += Buffer.byteLength(text, 'utf8')
-      if (enforceLimit && runningRaw > scanBudget) {
-        throw new Error(overflowMsg)
-      }
-    } else {
-      const prevBytes = binaryEntries.get(rel)
-      const effectiveRunning = runningRaw - (prevBytes?.byteLength ?? 0)
-      const remaining = enforceLimit ? scanBudget - effectiveRunning : Number.MAX_SAFE_INTEGER
-      const bytes = await readUriBytesDirtyFirst(item.uri, remaining, overflowMsg)
-      if (!bytes) continue
-      runningRaw = effectiveRunning + bytes.byteLength
-      binaryEntries.set(rel, bytes)
-    }
-  }
-
+  const entries: ZipInputEntry[] = []
   let mediaCount = 0
-  for (const [rel, bytes] of binaryEntries.entries()) {
-    if (detectBinaryBytes(rel, bytes) || isMediaPath(rel)) mediaCount++
-    entries.push({ relativePath: rel, content: bytes })
-  }
-  for (const [rel, parts] of snippetBuckets.entries()) {
-    if (!binaryEntries.has(rel)) {
-      entries.push({ relativePath: rel, content: parts.join('\n\n') })
+  for (const entry of built) {
+    if (entry.kind === 'bytes') {
+      if (detectBinaryBytes(entry.relativePath, entry.bytes) || isMediaPath(entry.relativePath)) {
+        mediaCount++
+      }
+      entries.push({ relativePath: entry.relativePath, content: entry.bytes })
+    } else {
+      entries.push({ relativePath: entry.relativePath, content: entry.text })
     }
   }
 
