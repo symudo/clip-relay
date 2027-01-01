@@ -220,6 +220,7 @@ struct ClipRelayApp {
     pending_font_scale: Option<FontScalePreset>,
     pending_always_on_top: Option<bool>,
     focus_search_requested: bool,
+    input_focused_last_frame: bool,
     open_settings_requested: bool,
     open_confirm_clear_requested: bool,
     pending_delete: Option<(String, Instant)>,
@@ -388,6 +389,7 @@ impl ClipRelayApp {
             pending_font_scale: None,
             pending_always_on_top: None,
             focus_search_requested: false,
+            input_focused_last_frame: false,
             open_settings_requested: false,
             open_confirm_clear_requested: false,
             pending_delete: None,
@@ -5102,12 +5104,14 @@ impl App for ClipRelayApp {
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Enter) {
                 self.trigger_keyboard_export();
             } else if !any_input_focused
+                && !self.input_focused_last_frame
                 && ui.take_key(Key::Escape)
                 && !self.checked_ids.is_empty()
             {
                 self.checked_ids.clear();
             }
         }
+        self.input_focused_last_frame = any_input_focused;
     }
 }
 
@@ -7620,7 +7624,14 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert!(
             app.checked_ids.contains(&item.id),
-            "Escape inside focused search input must not clear checked_ids"
+            "Escape inside focused search input must not clear checked_ids on blur frame"
+        );
+        // Pressing Escape again once focus has left the input clears checked_ids
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.checked_ids.is_empty(),
+            "Escape after search input blurs must clear checked_ids"
         );
 
         // 3. No translucent hover backgrounds remain in production UI code
