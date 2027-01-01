@@ -370,3 +370,144 @@ test('pushToRelayWithAutoStart silently launches app and retries once pipe becom
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
+
+test('pushToRelayWithAutoStart returns SPAWN_FAILED without uncaught exception when defaultSpawnDetached hits a non-executable file', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-nonexec-'))
+  const pipeAddr = makeTestPipeAddress('nonexec')
+  const nonExecFile = path.join(tmpDir, 'not-executable.txt')
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(nonExecFile, 'plain text, not an executable', 'utf8')
+  if (process.platform !== 'win32') {
+    fs.chmodSync(nonExecFile, 0o644)
+  }
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: nonExecFile,
+      pid: 9999
+    }),
+    'utf8'
+  )
+
+  try {
+    const res = await pushToRelayWithAutoStart(
+      { method: 'ingestText', text: 'hello' },
+      { endpointPath: epFile, launchWaitMs: 200, pollIntervalMs: 25 }
+    )
+    assert.equal(res.ok, false)
+    assert.equal(res.errorCode, 'SPAWN_FAILED')
+    assert.ok(res.errorDetail && res.errorDetail.length > 0)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('pushToRelayWithAutoStart returns EXECUTABLE_NOT_FOUND when exePath points to a directory', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-dir-'))
+  const pipeAddr = makeTestPipeAddress('dir')
+  const dirExe = path.join(tmpDir, 'clip-relay-dir')
+  fs.mkdirSync(dirExe)
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: dirExe,
+      pid: 9999
+    }),
+    'utf8'
+  )
+
+  try {
+    const res = await pushToRelayWithAutoStart({ method: 'ingestText', text: 'hello' }, { endpointPath: epFile })
+    assert.equal(res.ok, false)
+    assert.equal(res.endpointMissing, true)
+    assert.equal(res.errorCode, 'EXECUTABLE_NOT_FOUND')
+    assert.equal(res.errorDetail, undefined)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('sendIngestPipeRequest decodes multi-byte UTF-8 JSON responses split across socket chunks', async () => {
+  const pipeAddr = makeTestPipeAddress('utf8split')
+  const expectedTitle = '中文标题测试'
+  const payload = Buffer.from(
+    `${JSON.stringify({
+      ok: true,
+      itemId: 'utf8-1',
+      title: expectedTitle,
+      fileCount: 1
+    })}\n`,
+    'utf8'
+  )
+  const titleBytes = Buffer.from(expectedTitle, 'utf8')
+  const titleOffset = payload.indexOf(titleBytes)
+  assert.ok(titleOffset >= 0)
+  // Split right inside the first 3-byte UTF-8 character ('中')
+  const splitPoint = titleOffset + 1
+
+  const server = await new Promise<net.Server>((resolve, reject) => {
+    const s = net.createServer((socket) => {
+      socket.once('data', () => {
+        socket.write(payload.subarray(0, splitPoint))
+        setTimeout(() => {
+          socket.end(payload.subarray(splitPoint))
+        }, 15)
+      })
+    })
+    s.once('error', reject)
+    s.listen(pipeAddr, () => resolve(s))
+  })
+
+  try {
+    const resp = await sendIngestPipeRequest(pipeAddr, { method: 'ingestText', text: expectedTitle })
+    assert.equal(resp.ok, true)
+    assert.equal(resp.itemId, 'utf8-1')
+    assert.equal(resp.title, expectedTitle)
+  } finally {
+    await closeServer(server, pipeAddr)
+  }
+})
+
+test('sendIngestPipeRequest flushes trailing UTF-8 bytes on EOF without a trailing newline', async () => {
+  const pipeAddr = makeTestPipeAddress('utf8eof')
+  const expectedTitle = '中文标题测试'
+  const payload = Buffer.from(
+    JSON.stringify({
+      ok: true,
+      itemId: 'utf8-eof-1',
+      title: expectedTitle
+    }),
+    'utf8'
+  )
+  const titleBytes = Buffer.from(expectedTitle, 'utf8')
+  const titleOffset = payload.indexOf(titleBytes)
+  assert.ok(titleOffset >= 0)
+  const splitPoint = titleOffset + 2
+
+  const server = await new Promise<net.Server>((resolve, reject) => {
+    const s = net.createServer((socket) => {
+      socket.once('data', () => {
+        socket.write(payload.subarray(0, splitPoint))
+        setTimeout(() => {
+          socket.end(payload.subarray(splitPoint))
+        }, 15)
+      })
+    })
+    s.once('error', reject)
+    s.listen(pipeAddr, () => resolve(s))
+  })
+
+  try {
+    const resp = await sendIngestPipeRequest(pipeAddr, { method: 'ingestText', text: expectedTitle })
+    assert.equal(resp.ok, true)
+    assert.equal(resp.itemId, 'utf8-eof-1')
+    assert.equal(resp.title, expectedTitle)
+  } finally {
+    await closeServer(server, pipeAddr)
+  }
+})
