@@ -53,10 +53,11 @@ use relay_ui_common::{
 };
 use worker::{
     handle_ingest_pipe_request, persist_pinned_async, persist_unchecked_async,
-    spawn_auto_capture_thread, spawn_clear_unpinned, spawn_copy_native, spawn_copy_part,
-    spawn_delete_item, spawn_export_ai, spawn_ingest_clipboard, spawn_ingest_paths,
-    spawn_load_item_detail, spawn_load_preview, spawn_save_item, spawn_save_settings,
-    spawn_search_items, spawn_set_item_redacted, AppEvent, ItemDetail, PreviewLoaded, SharedCore,
+    spawn_auto_capture_thread, spawn_batch_set_items_redacted, spawn_clear_unpinned,
+    spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
+    spawn_save_item, spawn_save_settings, spawn_search_items, spawn_set_item_redacted,
+    spawn_set_plain_text_override, AppEvent, ItemDetail, PreviewLoaded, SharedCore,
     SnapshotPayload,
 };
 
@@ -232,6 +233,8 @@ struct ClipRelayApp {
     reader_exe_path: Option<PathBuf>,
     browser_chrome_ids_input: String,
     settings_show_advanced: bool,
+    #[cfg(test)]
+    test_export_log: Option<Vec<Vec<String>>>,
 }
 
 impl ClipRelayApp {
@@ -379,6 +382,8 @@ impl ClipRelayApp {
             reader_exe_path,
             browser_chrome_ids_input,
             settings_show_advanced: false,
+            #[cfg(test)]
+            test_export_log: None,
         }
     }
 
@@ -869,6 +874,85 @@ impl ClipRelayApp {
                         is_error: false,
                     });
                 }
+                AppEvent::ItemPlainTextOverrideUpdated {
+                    item_id,
+                    detail,
+                    enabled,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if self.items.iter().any(|it| it.id == item_id) {
+                        self.detail_cache.insert(item_id.clone(), detail);
+                    }
+                    self.tree_version = self.tree_version.wrapping_add(1);
+                    if self.selected_id.as_deref() == Some(item_id.as_str()) {
+                        let preview_path = self
+                            .active_preview
+                            .as_ref()
+                            .filter(|p| p.item_id == item_id)
+                            .map(|p| p.entry_path.clone());
+                        if let Some(path) = preview_path {
+                            self.request_preview(item_id.clone(), path);
+                        } else {
+                            self.request_default_preview_for_selected();
+                        }
+                    }
+                    let msg = if enabled {
+                        "已临时放行原样导出（仅本次会话生效，重启后恢复默认拦截，不修改数据库）"
+                            .to_string()
+                    } else {
+                        "已恢复敏感密钥默认拦截".to_string()
+                    };
+                    self.status_text = msg.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
+                AppEvent::BatchRedactionUpdated {
+                    updated,
+                    redacted_count,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    let updated_count = updated.len();
+                    let mut selected_affected = false;
+                    for (item_id, detail) in updated {
+                        if self.items.iter().any(|it| it.id == item_id) {
+                            self.detail_cache.insert(item_id.clone(), detail);
+                        }
+                        if self.selected_id.as_deref() == Some(item_id.as_str()) {
+                            selected_affected = true;
+                        }
+                    }
+                    self.tree_version = self.tree_version.wrapping_add(1);
+                    if selected_affected {
+                        if let Some(sel_id) = self.selected_id.clone() {
+                            let preview_path = self
+                                .active_preview
+                                .as_ref()
+                                .filter(|p| p.item_id == sel_id)
+                                .map(|p| p.entry_path.clone());
+                            if let Some(path) = preview_path {
+                                self.request_preview(sel_id, path);
+                            } else {
+                                self.request_default_preview_for_selected();
+                            }
+                        }
+                    }
+                    let msg = if redacted_count > 0 {
+                        format!(
+                            "已批量为 {updated_count} 条纯文本开启出站脱敏（共 {redacted_count} 处密钥将在导出/复制/另存为时自动替换为 [REDACTED:RULE]，原文件不受影响）"
+                        )
+                    } else {
+                        format!("已批量为 {updated_count} 条纯文本开启出站脱敏（原文件不受影响）")
+                    };
+                    self.status_text = msg.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: msg,
+                        is_error: false,
+                    });
+                }
                 AppEvent::Preview(preview) => {
                     if preview.seq == self.preview_seq
                         && self.selected_id.as_deref() == Some(preview.item_id.as_str())
@@ -952,6 +1036,9 @@ impl ClipRelayApp {
         self.unchecked_mutation_seq.clear();
         self.items_version = self.items_version.wrapping_add(1);
         self.tree_version = self.tree_version.wrapping_add(1);
+
+        let all_db_ids: HashSet<String> = self.items.iter().map(|i| i.id.clone()).collect();
+        self.core.retain_redacted_items(&all_db_ids);
 
         let valid_ids: HashSet<&str> = self
             .items
@@ -1055,6 +1142,71 @@ impl ClipRelayApp {
         self.sync_archive_cache_for_selection();
         self.save_settings_async(false);
         self.request_default_preview_for_selected();
+    }
+
+    fn step_selection(&mut self, step: ListNavStep) {
+        self.ensure_filtered_cache();
+        let len = self.cached_filtered_indices.len();
+        if len == 0 {
+            return;
+        }
+        let current_pos = self.selected_id.as_deref().and_then(|sel| {
+            self.cached_filtered_indices
+                .iter()
+                .position(|&idx| self.items[idx].id == sel)
+        });
+        let next_pos = match step {
+            ListNavStep::Down => current_pos.map_or(0, |pos| (pos + 1).min(len - 1)),
+            ListNavStep::Up => current_pos.map_or(len - 1, |pos| pos.saturating_sub(1)),
+            ListNavStep::Home => 0,
+            ListNavStep::End => len - 1,
+        };
+        let next_id = self.items[self.cached_filtered_indices[next_pos]]
+            .id
+            .clone();
+        self.select_item(next_id);
+        self.scroll_to_selected = true;
+    }
+
+    fn active_filtered_selected_id(&mut self) -> Option<String> {
+        self.ensure_filtered_cache();
+        let sel = self.selected_id.as_deref()?;
+        self.cached_filtered_indices
+            .iter()
+            .any(|&idx| self.items[idx].id == sel)
+            .then(|| sel.to_string())
+    }
+
+    fn toggle_selected_checked(&mut self) {
+        let Some(id) = self.active_filtered_selected_id() else {
+            return;
+        };
+        if !self.checked_ids.remove(&id) {
+            self.checked_ids.insert(id);
+        }
+    }
+
+    fn delete_selected_item(&mut self) {
+        let Some(id) = self.active_filtered_selected_id() else {
+            return;
+        };
+        self.schedule_delete(id);
+    }
+
+    fn trigger_keyboard_export(&mut self) {
+        self.ensure_filtered_cache();
+        if self.cached_filtered_indices.is_empty() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
+        if self.checked_ids.is_empty() && self.active_filtered_selected_id().is_none() {
+            let first_id = self.items[self.cached_filtered_indices[0]].id.clone();
+            self.select_item(first_id);
+            self.scroll_to_selected = true;
+        }
+        self.trigger_export_ai(None);
     }
 
     fn request_preview(&mut self, item_id: String, entry_path: String) {
@@ -1171,6 +1323,14 @@ impl ClipRelayApp {
                 text: self.status_text.clone(),
                 is_error: true,
             });
+            return;
+        }
+
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_export_log {
+            log.push(ids);
+            self.status_text = "测试桩：已捕获导出请求".to_string();
+            self.status_is_error = false;
             return;
         }
 
@@ -1561,7 +1721,12 @@ impl ClipRelayApp {
     }
 
     /// 左侧中转队列栏（搜索 + 6 项带计数快捷筛选 + 多选横幅 + 卡片式队列 + 底脚自动捕获/清未置顶）
-    fn render_sidebar(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+    fn render_sidebar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        any_input_focused: &mut bool,
+        search_input_focused: &mut bool,
+    ) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         self.ensure_filtered_cache();
@@ -1584,6 +1749,7 @@ impl ClipRelayApp {
                         .response();
                     if search_resp.focused() {
                         *any_input_focused = true;
+                        *search_input_focused = true;
                     }
                     if self.focus_search_requested {
                         self.focus_search_requested = false;
@@ -2190,6 +2356,13 @@ impl ClipRelayApp {
         }
     }
 
+    fn is_plain_text_blocked(&self, item: &RelayItemSummary) -> bool {
+        item.kind == ItemKind::Text
+            && item.plain_text_secret_excluded
+            && !self.core.is_item_redacted(&item.id)
+            && !self.core.is_plain_text_overridden(&item.id)
+    }
+
     fn render_inspector(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
@@ -2205,18 +2378,81 @@ impl ClipRelayApp {
                     .filter(|it| self.checked_ids.contains(&it.id))
                     .cloned()
                     .collect();
+                let blocked_ids: Vec<String> = targets
+                    .iter()
+                    .filter(|it| self.is_plain_text_blocked(it))
+                    .map(|it| it.id.clone())
+                    .collect();
+                let mut trigger_batch_redact = false;
                 ui.column().fill().px(20).py(16).gap(12).children(|ui| {
                     ui.row().gap(8).items_center().children(|ui| {
                         ui.badge("组合打包");
                         ui.heading(format!("多条混合封装模式（已选 {} 项）", targets.len()));
+                        if !blocked_ids.is_empty() {
+                            ui.row()
+                                .px(8)
+                                .py(3)
+                                .gap(4)
+                                .items_center()
+                                .rounded_md()
+                                .bg(sem.red_bg)
+                                .border(1, sem.red_border)
+                                .children(|ui| {
+                                    ui.icon(IconName::Shield)
+                                        .size(12)
+                                        .text_color(sem.red_fg);
+                                    ui.text(format!("{} 项含密钥已拦截", blocked_ids.len()))
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(sem.red_fg);
+                                });
+                        }
                     });
                     ui.text("目录归档保留原始相对层级，截图/单文件自动归入 attachments/，文本笔记归入 notes/，点击顶部「合并送入 AI」一次导出。")
                         .text_sm()
                         .muted();
+                    if !blocked_ids.is_empty() {
+                        ui.row()
+                            .w_fill()
+                            .px(12)
+                            .py(8)
+                            .gap(8)
+                            .items_center()
+                            .bg(sem.red_bg)
+                            .border(1, sem.red_border)
+                            .rounded_lg()
+                            .children(|ui| {
+                                ui.icon(IconName::Shield)
+                                    .size(14)
+                                    .text_color(sem.red_fg);
+                                ui.text(format!(
+                                    "已勾选 {} 条含敏感密钥的纯文本（已默认拦截），合并导出前请先一键批量脱敏；如需原样放行请在单条视图单独确认",
+                                    blocked_ids.len()
+                                ))
+                                .text_sm()
+                                .font_medium()
+                                .text_color(sem.red_fg)
+                                .truncate()
+                                .w_fill();
+                                if ui
+                                    .button(format!("一键批量脱敏 ({})", blocked_ids.len()))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                                {
+                                    trigger_batch_redact = true;
+                                }
+                            });
+                    }
                     ui.separator();
                     ui.scroll().fill().children(|ui| {
                         ui.column().w_fill().gap(8).children(|ui| {
                             for it in &targets {
+                                let is_blocked = self.is_plain_text_blocked(it);
+                                let is_redacted =
+                                    it.kind == ItemKind::Text && self.core.is_item_redacted(&it.id);
+                                let is_overridden = it.kind == ItemKind::Text
+                                    && self.core.is_plain_text_overridden(&it.id);
                                 ui.row()
                                     .w_fill()
                                     .px(12)
@@ -2224,10 +2460,65 @@ impl ClipRelayApp {
                                     .gap(8)
                                     .items_center()
                                     .bg(sem.card_bg)
-                                    .border(1, t.border)
+                                    .border(1, if is_blocked { sem.red_border } else { t.border })
                                     .rounded_md()
                                     .children(|ui| {
                                         ui.badge(kind_label(it.kind));
+                                        if is_blocked {
+                                            ui.row()
+                                                .px(6)
+                                                .py(2)
+                                                .gap(4)
+                                                .items_center()
+                                                .rounded_sm()
+                                                .bg(sem.red_bg)
+                                                .border(1, sem.red_border)
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Shield)
+                                                        .size(11)
+                                                        .text_color(sem.red_fg);
+                                                    ui.text("含密钥 · 已拦截")
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(sem.red_fg);
+                                                });
+                                        } else if is_redacted {
+                                            ui.row()
+                                                .px(6)
+                                                .py(2)
+                                                .gap(4)
+                                                .items_center()
+                                                .rounded_sm()
+                                                .bg(sem.emerald_bg)
+                                                .border(1, sem.emerald_border)
+                                                .children(|ui| {
+                                                    ui.icon(IconName::ShieldCheck)
+                                                        .size(11)
+                                                        .text_color(sem.emerald_fg);
+                                                    ui.text("已脱敏")
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(sem.emerald_fg);
+                                                });
+                                        } else if is_overridden {
+                                            ui.row()
+                                                .px(6)
+                                                .py(2)
+                                                .gap(4)
+                                                .items_center()
+                                                .rounded_sm()
+                                                .bg(sem.amber_bg)
+                                                .border(1, sem.amber_border)
+                                                .children(|ui| {
+                                                    ui.icon(IconName::Unlock)
+                                                        .size(11)
+                                                        .text_color(sem.amber_fg);
+                                                    ui.text("已放行原样")
+                                                        .text_sm()
+                                                        .font_medium()
+                                                        .text_color(sem.amber_fg);
+                                                });
+                                        }
                                         ui.text(&it.title).font_medium().truncate().w_fill();
                                         ui.text(format!(
                                             "{} 文件 · {}",
@@ -2242,6 +2533,15 @@ impl ClipRelayApp {
                         });
                     });
                 });
+                if trigger_batch_redact && !blocked_ids.is_empty() {
+                    self.busy_count += 1;
+                    spawn_batch_set_items_redacted(
+                        Arc::clone(&self.core),
+                        blocked_ids,
+                        self.tx.clone(),
+                        self.waker.clone(),
+                    );
+                }
                 return;
             }
 
@@ -2369,6 +2669,7 @@ impl ClipRelayApp {
                     ItemKind::Image | ItemKind::Text => {
                         if item.kind == ItemKind::Text {
                             let is_redacted = self.core.is_item_redacted(&item.id);
+                            let is_overridden = self.core.is_plain_text_overridden(&item.id);
                             let text_secret_info = self.detail_cache.get(&item.id).and_then(|d| {
                                 let count: usize = d.manifest.iter().map(|m| m.secret_match_count).sum();
                                 if count > 0 {
@@ -2399,7 +2700,7 @@ impl ClipRelayApp {
                                     .border(1, sem.emerald_border)
                                     .rounded_lg()
                                     .children(|ui| {
-                                        ui.icon(IconName::Shield)
+                                        ui.icon(IconName::ShieldCheck)
                                             .size(14)
                                             .text_color(sem.emerald_fg);
                                         ui.text("已开启出站脱敏：预览、复制、送入 AI 与另存为均会自动替换为 [REDACTED:RULE]")
@@ -2422,11 +2723,71 @@ impl ClipRelayApp {
                                         self.waker.clone(),
                                     );
                                 }
-                            } else if let Some((secret_count, rules)) = text_secret_info {
+                            } else if is_overridden {
                                 let t = ui.theme();
                                 let sem = SemanticPalette::for_theme(&t);
-                                let rules_label = rules.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
                                 let mut trigger_redact = false;
+                                let mut restore_block = false;
+                                ui.row()
+                                    .w_fill()
+                                    .px(12)
+                                    .py(8)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(sem.amber_bg)
+                                    .border(1, sem.amber_border)
+                                    .rounded_lg()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Unlock)
+                                            .size(14)
+                                            .text_color(sem.amber_fg);
+                                        ui.text("已临时放行原样导出（仅本次会话生效，重启后自动恢复默认拦截）")
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(sem.amber_fg)
+                                            .truncate()
+                                            .w_fill();
+                                        if ui.button("一键脱敏").outline().small().clicked() {
+                                            trigger_redact = true;
+                                        }
+                                        if ui.button("恢复拦截").outline().small().clicked() {
+                                            restore_block = true;
+                                        }
+                                    });
+                                if trigger_redact {
+                                    self.busy_count += 1;
+                                    spawn_set_item_redacted(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        true,
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                } else if restore_block {
+                                    self.busy_count += 1;
+                                    spawn_set_plain_text_override(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        false,
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                }
+                            } else if text_secret_info.is_some() || item.plain_text_secret_excluded {
+                                let t = ui.theme();
+                                let sem = SemanticPalette::for_theme(&t);
+                                let banner_text = if let Some((secret_count, rules)) = text_secret_info {
+                                    let rules_label =
+                                        rules.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                                    format!(
+                                        "检测到 {secret_count} 处敏感密钥（{rules_label}），发送前建议一键脱敏；如为误报可临时放行"
+                                    )
+                                } else {
+                                    "检测到敏感密钥并已默认拦截，发送前建议一键脱敏；如为误报可临时放行"
+                                        .to_string()
+                                };
+                                let mut trigger_redact = false;
+                                let mut trigger_override = false;
                                 ui.row()
                                     .w_fill()
                                     .px(12)
@@ -2440,21 +2801,43 @@ impl ClipRelayApp {
                                         ui.icon(IconName::Shield)
                                             .size(14)
                                             .text_color(sem.red_fg);
-                                        ui.text(format!(
-                                            "检测到 {secret_count} 处敏感密钥（{rules_label}），发送前建议一键脱敏"
-                                        ))
-                                        .text_sm()
-                                        .font_medium()
-                                        .text_color(sem.red_fg)
-                                        .truncate()
-                                        .w_fill();
+                                        ui.text(banner_text)
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(sem.red_fg)
+                                            .truncate()
+                                            .w_fill();
                                         if ui.button("一键脱敏").outline().small().clicked() {
                                             trigger_redact = true;
+                                        }
+                                        if item.plain_text_secret_excluded {
+                                            let allow_btn = ui
+                                                .button("允许原样导出")
+                                                .ghost()
+                                                .small()
+                                                .response();
+                                            ui.tooltip_with(
+                                                &allow_btn,
+                                                "误报放行：仅本次会话允许原样导出/复制/另存为，不修改本地数据库",
+                                            )
+                                            .align(Align::End);
+                                            if allow_btn.clicked() {
+                                                trigger_override = true;
+                                            }
                                         }
                                     });
                                 if trigger_redact {
                                     self.busy_count += 1;
                                     spawn_set_item_redacted(
+                                        Arc::clone(&self.core),
+                                        item.id.clone(),
+                                        true,
+                                        self.tx.clone(),
+                                        self.waker.clone(),
+                                    );
+                                } else if trigger_override {
+                                    self.busy_count += 1;
+                                    spawn_set_plain_text_override(
                                         Arc::clone(&self.core),
                                         item.id.clone(),
                                         true,
@@ -3170,7 +3553,7 @@ impl ClipRelayApp {
         let mut do_hotkey_reset = false;
         let mut do_hotkey_captured: Option<HotkeySpec> = None;
 
-        if self.hotkey_recording {
+        if self.hotkey_recording && ui.is_dialog_open("settings") {
             *any_input_focused = true;
             if ui.take_key(Key::Escape) {
                 self.hotkey_error = None;
@@ -3772,7 +4155,7 @@ impl ClipRelayApp {
         let dialog_open_now = ui.is_dialog_open("settings");
         let dialog_just_closed = self.settings_dialog_open && !dialog_open_now;
         self.settings_dialog_open = dialog_open_now;
-        if dialog_just_closed {
+        if !dialog_open_now {
             self.set_hotkey_recording(false);
         }
 
@@ -4180,6 +4563,8 @@ impl App for ClipRelayApp {
         }
 
         let mut any_input_focused = false;
+        let mut search_input_focused = false;
+        let mut hotkey_recording_this_frame = self.hotkey_recording;
         let t = ui.theme();
         let outer_border = if ui.window_maximized() {
             t.border.alpha(0.0)
@@ -4219,7 +4604,7 @@ impl App for ClipRelayApp {
                     .min(256.0)
                     .max(460.0)
                     .first(|ui| {
-                        self.render_sidebar(ui, &mut any_input_focused);
+                        self.render_sidebar(ui, &mut any_input_focused, &mut search_input_focused);
                     })
                     .second(|ui| {
                         self.render_inspector(ui, &mut any_input_focused);
@@ -4234,15 +4619,29 @@ impl App for ClipRelayApp {
         self.render_settings_dialog(ui, &mut any_input_focused);
         self.render_confirm_clear_dialog(ui);
 
-        // Global shortcuts (never hijack active text/number inputs or open modals)
+        hotkey_recording_this_frame |= self.hotkey_recording;
+
+        // Global shortcuts (never hijack active text/number inputs, open modals, or hotkey recording)
         let dialog_open = ui.is_dialog_open("settings") || ui.is_dialog_open("confirm-clear");
-        if !dialog_open {
+        if !dialog_open && !self.hotkey_recording && !hotkey_recording_this_frame {
             if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
-            } else if !any_input_focused && ui.take_key(Key::Enter) {
-                self.trigger_export_ai(None);
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {
+                self.step_selection(ListNavStep::Up);
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Down) {
+                self.step_selection(ListNavStep::Down);
+            } else if !any_input_focused && ui.take_key(Key::Home) {
+                self.step_selection(ListNavStep::Home);
+            } else if !any_input_focused && ui.take_key(Key::End) {
+                self.step_selection(ListNavStep::End);
+            } else if !any_input_focused && ui.take_key(Key::Space) {
+                self.toggle_selected_checked();
+            } else if !any_input_focused && ui.take_key(Key::Delete) {
+                self.delete_selected_item();
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Enter) {
+                self.trigger_keyboard_export();
             } else if ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
                 self.checked_ids.clear();
             }
@@ -4299,6 +4698,14 @@ fn hotkey_status_badge(ui: &mut Ui<'_>, status: &HotkeyStatus, sem: &SemanticPal
         .children(|ui| {
             ui.text(label).text_sm().font_medium().text_color(fg);
         });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListNavStep {
+    Up,
+    Down,
+    Home,
+    End,
 }
 
 fn browser_status_badge(
@@ -5648,5 +6055,406 @@ mod tests {
         } else {
             ctx_light.frame(&mut target, &mut app);
         }
+    }
+
+    #[test]
+    fn renders_plain_text_override_banner_and_combo_batch_redaction_offscreen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_override_combo_ui.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+
+        let aws_key_1 = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let aws_key_2 = ["AKIA", "1A2B3C4D5E6F7G8H"].concat();
+        let secret_1 = match relay_core::ingest::ingest_text(
+            &mut db,
+            &mut ra,
+            format!("export AWS_ACCESS_KEY_ID={aws_key_1}\n# sample doc token\n"),
+            &settings,
+        )
+        .expect("ingest secret 1")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let secret_2 = match relay_core::ingest::ingest_text(
+            &mut db,
+            &mut ra,
+            format!("BACKUP_KEY={aws_key_2}\n"),
+            &settings,
+        )
+        .expect("ingest secret 2")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let clean = match relay_core::ingest::ingest_text(
+            &mut db,
+            &mut ra,
+            "Regular architecture notes\n".to_string(),
+            &settings,
+        )
+        .expect("ingest clean")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+        app.selected_id = Some(secret_1.id.clone());
+        app.detail_cache.insert(
+            secret_1.id.clone(),
+            ItemDetail {
+                manifest: secret_1.manifest.clone(),
+                unchecked_paths: secret_1.unchecked_paths.clone(),
+            },
+        );
+        app.active_preview = Some(PreviewLoaded {
+            seq: app.preview_seq,
+            item_id: secret_1.id.clone(),
+            entry_path: "text".to_string(),
+            is_image: false,
+            text: format!("export AWS_ACCESS_KEY_ID={aws_key_1}\n# sample doc token\n"),
+            line_count: 2,
+            bitmap: None,
+            image_dims: None,
+            lang: "txt".to_string(),
+            truncated: false,
+        });
+
+        let dump = std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some();
+        let save_png = |target: &Offscreen, name: &str| {
+            let snap = target.snapshot();
+            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
+            for &px in &snap.pixels {
+                let r = ((px >> 16) & 0xff) as u8;
+                let g = ((px >> 8) & 0xff) as u8;
+                let b = (px & 0xff) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+            image::save_buffer(
+                format!("/tmp/{name}"),
+                &rgba,
+                snap.width,
+                snap.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("save screenshot png");
+        };
+
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+
+        // 1. Single plain-text blocked state (shows 一键脱敏 + 允许原样导出)
+        ctx.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_single_blocked_light.png");
+        }
+
+        // 2. Single plain-text active override state (shows amber banner + 一键脱敏 + 恢复拦截)
+        core.set_plain_text_overridden(&secret_1.id, true);
+        ctx.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_single_overridden_light.png");
+        }
+
+        // 3. Combo view with 2 blocked plain-text items + 1 clean note
+        core.set_plain_text_overridden(&secret_1.id, false);
+        app.checked_ids.insert(secret_1.id.clone());
+        app.checked_ids.insert(secret_2.id.clone());
+        app.checked_ids.insert(clean.id.clone());
+        ctx.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_combo_blocked_light.png");
+        }
+        let mut ctx_dark = Context::new(zinc_dark());
+        ctx_dark.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "cpui_combo_blocked_dark.png");
+        }
+    }
+
+    #[test]
+    fn keyboard_list_navigation_multiselect_delete_and_search_non_interference() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_keyboard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let item_a = match ingest_text(&mut db, &mut ra, "alpha text note".to_string(), &settings)
+            .expect("ingest a")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        let item_b = match ingest_text(&mut db, &mut ra, "beta text note".to_string(), &settings)
+            .expect("ingest b")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        let item_c = match ingest_text(&mut db, &mut ra, "gamma text note".to_string(), &settings)
+            .expect("ingest c")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        // Pin item_a so it sorts first and lets us test pinned Delete protection
+        db.set_pinned(&item_a.id, true).expect("pin a");
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.test_export_log = Some(Vec::new());
+        assert_eq!(app.items.len(), 3);
+        let id0 = app.items[0].id.clone(); // pinned item_a
+        let id1 = app.items[1].id.clone(); // item_c (newest unpinned)
+        let id2 = app.items[2].id.clone(); // item_b (oldest unpinned)
+        assert_eq!(id0, item_a.id);
+        assert_eq!(id1, item_c.id);
+        assert_eq!(id2, item_b.id);
+
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        // ArrowDown -> id1, ArrowDown -> id2, ArrowDown clamps at id2
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+        assert!(!app.scroll_to_selected, "scroll_to_selected consumed during settle pass");
+
+        // Direct step_selection sets scroll_to_selected, which the next frame consumes via ui.scroll_to_row
+        app.step_selection(ListNavStep::Down);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+        assert!(app.scroll_to_selected);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.scroll_to_selected);
+
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        // Home -> id0, End -> id2, Up -> id1
+        ctx.input.push_key(Key::Home);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        ctx.input.push_key(Key::End);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        ctx.input.push_key(Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+
+        // Absent selected_id fallback: Down -> first, Up -> last
+        app.selected_id = None;
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        app.selected_id = None;
+        ctx.input.push_key(Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        // Space toggles checked_ids; Escape clears checked_ids
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.is_empty());
+
+        // Delete on pinned item_a preserves pinned protection
+        ctx.input.push_key(Key::Home);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+        ctx.input.push_key(Key::Delete);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.pending_delete.is_none());
+        assert!(app.status_is_error);
+        assert!(app.status_text.contains("已置顶条目受保护"));
+
+        // Delete on unpinned item schedules soft delete
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+        ctx.input.push_key(Key::Delete);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(id1.as_str())
+        );
+        app.undo_pending_delete();
+        app.select_item(id1.clone());
+
+        // Enter triggers export when unfocused (verified via side-effect-free test export log)
+        app.drain_events();
+        app.status_text.clear();
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.test_export_log.as_deref(),
+            Some([vec![id1.clone()]].as_slice()),
+            "Enter unfocused must export selected item without touching OS clipboard"
+        );
+
+        // Focus search input via Ctrl+F: Up/Down and Enter work; Home/End/Space/Delete do not interfere
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app); // focus applied to search text_input
+
+        app.selected_id = Some(id0.clone());
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.is_empty(), "Space in search input must not toggle selection");
+
+        ctx.input.push_key(Key::End);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()), "End in search input must not jump list");
+
+        ctx.input.push_key(Key::Delete);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.pending_delete.is_none(), "Delete in search input must not delete list item");
+
+        // Enter while search input is focused with a newly edited query before debounce completes:
+        // stale search_match_ids from an earlier query must be cleared so Enter never exports stale results.
+        app.drain_events();
+        app.search_match_ids = Some([id0.clone()].into_iter().collect());
+        app.search_query = "beta".to_string();
+        app.status_text.clear();
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+        assert_eq!(
+            app.test_export_log.as_deref(),
+            Some([vec![id1.clone()], vec![id2.clone()]].as_slice()),
+            "Enter in search input must export newly matched item, not stale debounced match"
+        );
+
+        // Empty filtered list safely no-ops on navigation, Space, Delete, Enter (even with stale search_match_ids)
+        app.search_match_ids = Some([id0.clone()].into_iter().collect());
+        app.search_query = "___no_matching_item___".to_string();
+        let mut ctx_empty = Context::new(zinc_light());
+        ctx_empty.frame(&mut target, &mut app);
+        app.drain_events();
+        app.status_text.clear();
+        for key in [Key::Down, Key::Up, Key::Home, Key::End, Key::Space, Key::Delete, Key::Enter] {
+            ctx_empty.input.push_key(key);
+            ctx_empty.frame(&mut target, &mut app);
+        }
+        assert!(app.checked_ids.is_empty());
+        assert!(app.pending_delete.is_none());
+        assert_eq!(
+            app.test_export_log.as_ref().map(Vec::len),
+            Some(2),
+            "Empty filtered list must not trigger export"
+        );
+
+        // Open settings dialog blocks list shortcuts
+        app.search_query.clear();
+        app.selected_id = Some(id0.clone());
+        app.open_settings_requested = true;
+        let mut ctx_modal = Context::new(zinc_light());
+        ctx_modal.frame(&mut target, &mut app);
+        ctx_modal.input.push_key(Key::Down);
+        ctx_modal.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+    }
+
+    #[test]
+    fn hotkey_recording_and_exit_frame_block_list_navigation_delete_export_and_shortcuts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_hotkey_nav_guard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let _ = ingest_text(&mut db, &mut ra, "first relay note".to_string(), &settings)
+            .expect("ingest 1");
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = ingest_text(&mut db, &mut ra, "second relay note".to_string(), &settings)
+            .expect("ingest 2");
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.test_export_log = Some(Vec::new());
+        assert_eq!(app.items.len(), 2);
+        let id0 = app.items[0].id.clone();
+        let id1 = app.items[1].id.clone();
+        app.selected_id = Some(id0.clone());
+
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+
+        // 1. Same-frame exit from hotkey recording (dialog closed while hotkey_recording was true)
+        // must still block Up/Down/Space/Enter/Delete/Ctrl+F on that frame via hotkey_recording_this_frame.
+        for key in [Key::Down, Key::Up, Key::Space, Key::Enter, Key::Delete] {
+            app.set_hotkey_recording(true);
+            ctx.input.push_key(key);
+            ctx.frame(&mut target, &mut app);
+            assert!(!app.hotkey_recording, "closed settings dialog must reset hotkey_recording");
+            assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+            assert!(app.checked_ids.is_empty());
+            assert!(app.pending_delete.is_none());
+            assert!(app.test_export_log.as_ref().unwrap().is_empty());
+            assert!(!app.focus_search_requested);
+        }
+        for shortcut in [
+            Shortcut::command('f'),
+            Shortcut::command(Key::Enter),
+            Shortcut::command('m').shift(),
+        ] {
+            app.set_hotkey_recording(true);
+            ctx.input.push_shortcut(shortcut);
+            ctx.frame(&mut target, &mut app);
+            assert!(!app.hotkey_recording);
+            assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+            assert!(app.checked_ids.is_empty());
+            assert!(app.pending_delete.is_none());
+            assert!(app.test_export_log.as_ref().unwrap().is_empty());
+            assert!(!app.focus_search_requested);
+        }
+
+        // 2. While Settings dialog is open and recording, keys & shortcuts also never bleed through.
+        app.open_settings_requested = true;
+        ctx.frame(&mut target, &mut app);
+        app.set_hotkey_recording(true);
+        for key in [Key::Down, Key::Up, Key::Space, Key::Enter, Key::Delete] {
+            ctx.input.push_key(key);
+            ctx.frame(&mut target, &mut app);
+            assert!(app.hotkey_recording);
+            assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+            assert!(app.checked_ids.is_empty());
+            assert!(app.pending_delete.is_none());
+            assert!(app.test_export_log.as_ref().unwrap().is_empty());
+            assert!(!app.focus_search_requested);
+        }
+
+        // 3. After closing dialog on a normal frame, list navigation works normally.
+        let mut ctx_normal = Context::new(zinc_light());
+        ctx_normal.frame(&mut target, &mut app);
+        assert!(!app.hotkey_recording);
+        ctx_normal.input.push_key(Key::Down);
+        ctx_normal.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
     }
 }
