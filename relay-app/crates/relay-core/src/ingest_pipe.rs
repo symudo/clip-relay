@@ -471,6 +471,24 @@ impl IngestPipeServer {
         Self::start_with_options(None, true, Some(Arc::new(on_status_change)), handler)
     }
 
+    pub fn start_with_options_and_callback<F, S>(
+        pipe_name_override: Option<String>,
+        publish_endpoint: bool,
+        handler: F,
+        on_status_change: S,
+    ) -> Self
+    where
+        F: Fn(IngestPipeRequest) -> IngestPipeResponse + Send + Sync + 'static,
+        S: Fn(&IngestPipeStatus) + Send + Sync + 'static,
+    {
+        Self::start_with_options(
+            pipe_name_override,
+            publish_endpoint,
+            Some(Arc::new(on_status_change)),
+            handler,
+        )
+    }
+
     pub fn status(&self) -> IngestPipeStatus {
         self.status.snapshot()
     }

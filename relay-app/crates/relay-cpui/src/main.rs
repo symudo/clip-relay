@@ -147,6 +147,7 @@ struct ClipRelayApp {
     pending_hide_to_tray: bool,
     ingest_pipe: Option<IngestPipeServer>,
     ingest_pipe_restarting: bool,
+    ingest_pipe_restart_thread: Option<std::thread::JoinHandle<()>>,
     watcher_started: bool,
     initial_preview_requested: bool,
 
@@ -213,6 +214,10 @@ struct ClipRelayApp {
     scroll_to_selected: bool,
     #[cfg(test)]
     ingest_pipe_status_override: Option<IngestPipeStatus>,
+    #[cfg(test)]
+    ingest_pipe_test_name_override: Option<String>,
+    #[cfg(test)]
+    ingest_pipe_test_publish_endpoint: bool,
 
     // Settings dialog editing fields (u32 for CPUI NumberInput)
     set_max_archive_mb: u32,
@@ -272,6 +277,7 @@ impl ClipRelayApp {
             pending_hide_to_tray: false,
             ingest_pipe: None,
             ingest_pipe_restarting: false,
+            ingest_pipe_restart_thread: None,
             watcher_started: false,
             initial_preview_requested: false,
             items,
@@ -332,6 +338,10 @@ impl ClipRelayApp {
             scroll_to_selected: true,
             #[cfg(test)]
             ingest_pipe_status_override: None,
+            #[cfg(test)]
+            ingest_pipe_test_name_override: Some(unique_test_ingest_pipe_name()),
+            #[cfg(test)]
+            ingest_pipe_test_publish_endpoint: false,
             browser_reg_status,
             reader_exe_path,
             browser_chrome_ids_input,
@@ -341,41 +351,78 @@ impl ClipRelayApp {
         }
     }
 
+    fn ingest_pipe_spawn_config(&self) -> (Option<String>, bool) {
+        #[cfg(test)]
+        {
+            (
+                self.ingest_pipe_test_name_override.clone(),
+                self.ingest_pipe_test_publish_endpoint,
+            )
+        }
+        #[cfg(not(test))]
+        {
+            (None, true)
+        }
+    }
+
     fn start_ingest_pipe(&mut self) {
-        self.ingest_pipe = Some(spawn_ingest_pipe_server(
+        if self.core.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let (pipe_name_override, publish_endpoint) = self.ingest_pipe_spawn_config();
+        self.ingest_pipe = Some(spawn_ingest_pipe_server_with_options(
             Arc::clone(&self.core),
             self.tx.clone(),
             Arc::clone(&self.shared_waker),
+            pipe_name_override,
+            publish_endpoint,
         ));
     }
 
     fn restart_ingest_pipe(&mut self) {
-        if self.ingest_pipe_restarting {
+        if self.ingest_pipe_restarting || self.core.shutting_down.load(Ordering::SeqCst) {
             return;
+        }
+        if let Some(prev_handle) = self.ingest_pipe_restart_thread.take() {
+            let _ = prev_handle.join();
         }
         self.ingest_pipe_restarting = true;
         // Move the previous server off the UI thread so dropping/joining worker threads
         // (or tearing down an active client pipe) never blocks a UI frame.
         let old_pipe = self.ingest_pipe.take();
+        let (pipe_name_override, publish_endpoint) = self.ingest_pipe_spawn_config();
         let core_bg = Arc::clone(&self.core);
         let tx_bg = self.tx.clone();
         let waker_bg = Arc::clone(&self.shared_waker);
-        if let Err(err) = std::thread::Builder::new()
+        match std::thread::Builder::new()
             .name("clip-relay-ingest-restart".to_string())
             .spawn(move || {
                 drop(old_pipe);
                 if core_bg.shutting_down.load(Ordering::SeqCst) {
                     return;
                 }
-                let server =
-                    spawn_ingest_pipe_server(core_bg, tx_bg.clone(), Arc::clone(&waker_bg));
+                let server = spawn_ingest_pipe_server_with_options(
+                    Arc::clone(&core_bg),
+                    tx_bg.clone(),
+                    Arc::clone(&waker_bg),
+                    pipe_name_override,
+                    publish_endpoint,
+                );
                 let status = server.wait_until_settled(Duration::from_secs(5));
+                if core_bg.shutting_down.load(Ordering::SeqCst) {
+                    drop(server);
+                    return;
+                }
                 let _ = tx_bg.send(AppEvent::IngestPipeRestarted { server, status });
                 wake_shared_waker(&waker_bg);
-            })
-        {
-            self.ingest_pipe_restarting = false;
-            self.push_toast(format!("无法启动 IDE 管道重启线程（{err}）"), true);
+            }) {
+            Ok(handle) => {
+                self.ingest_pipe_restart_thread = Some(handle);
+            }
+            Err(err) => {
+                self.ingest_pipe_restarting = false;
+                self.push_toast(format!("无法启动 IDE 管道重启线程（{err}）"), true);
+            }
         }
     }
 
@@ -384,19 +431,21 @@ impl ClipRelayApp {
         if let Some(status) = &self.ingest_pipe_status_override {
             return status.clone();
         }
+        let (pipe_name_override, publish_endpoint) = self.ingest_pipe_spawn_config();
+        let pipe_name = pipe_name_override.unwrap_or_else(ingest_pipe_name);
         if self.ingest_pipe_restarting {
-            return IngestPipeStatus::starting(ingest_pipe_name(), ingest_endpoint_path(), true);
+            return IngestPipeStatus::starting(pipe_name, ingest_endpoint_path(), publish_endpoint);
         }
         if let Some(pipe) = &self.ingest_pipe {
             pipe.status()
         } else {
             #[cfg(windows)]
             {
-                IngestPipeStatus::starting(ingest_pipe_name(), ingest_endpoint_path(), true)
+                IngestPipeStatus::starting(pipe_name, ingest_endpoint_path(), publish_endpoint)
             }
             #[cfg(not(windows))]
             {
-                IngestPipeStatus::unsupported(ingest_pipe_name(), ingest_endpoint_path())
+                IngestPipeStatus::unsupported(pipe_name, ingest_endpoint_path())
             }
         }
     }
@@ -493,8 +542,24 @@ impl ClipRelayApp {
         }
     }
 
-    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+    fn stop_ingest_pipe_for_shutdown(&mut self) {
+        // Signal shutdown before stopping/joining the pipe restart thread so an in-flight
+        // restart cannot spawn a fresh pipe server or publish an endpoint file for an exiting PID.
+        self.core.mark_shutting_down();
         self.ingest_pipe.take();
+        if let Some(handle) = self.ingest_pipe_restart_thread.take() {
+            let _ = handle.join();
+        }
+        self.ingest_pipe_restarting = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            if let AppEvent::IngestPipeRestarted { server, .. } = ev {
+                drop(server);
+            }
+        }
+    }
+
+    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.stop_ingest_pipe_for_shutdown();
         self.tray.take();
         self.single_instance.take();
         self.flush_pending_delete_sync();
@@ -956,6 +1021,9 @@ impl ClipRelayApp {
                 AppEvent::IngestPipeStatusChanged => {}
                 AppEvent::IngestPipeRestarted { server, status } => {
                     self.ingest_pipe_restarting = false;
+                    if let Some(handle) = self.ingest_pipe_restart_thread.take() {
+                        let _ = handle.join();
+                    }
                     if self.core.shutting_down.load(Ordering::SeqCst) {
                         drop(server);
                         continue;
@@ -4370,7 +4438,10 @@ impl App for ClipRelayApp {
                 self.waker.clone(),
             );
         }
-        if self.ingest_pipe.is_none() && !self.ingest_pipe_restarting {
+        if self.ingest_pipe.is_none()
+            && !self.ingest_pipe_restarting
+            && !self.core.shutting_down.load(Ordering::SeqCst)
+        {
             self.start_ingest_pipe();
         }
 
@@ -4630,12 +4701,32 @@ impl App for ClipRelayApp {
     }
 }
 
+impl Drop for ClipRelayApp {
+    fn drop(&mut self) {
+        if self.ingest_pipe_restart_thread.is_some() || self.ingest_pipe.is_some() {
+            self.stop_ingest_pipe_for_shutdown();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListNavStep {
     Up,
     Down,
     Home,
     End,
+}
+
+#[cfg(test)]
+fn unique_test_ingest_pipe_name() -> String {
+    static NEXT_TEST_PIPE_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_TEST_PIPE_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        r"\\.\pipe\ClipRelay_Test_Cpui_{}_{}",
+        std::process::id(),
+        seq
+    )
 }
 
 fn wake_shared_waker(shared_waker: &Arc<Mutex<Option<Waker>>>) {
@@ -4646,14 +4737,18 @@ fn wake_shared_waker(shared_waker: &Arc<Mutex<Option<Waker>>>) {
     }
 }
 
-fn spawn_ingest_pipe_server(
+fn spawn_ingest_pipe_server_with_options(
     core: Arc<SharedCore>,
     tx: mpsc::Sender<AppEvent>,
     shared_waker: Arc<Mutex<Option<Waker>>>,
+    pipe_name_override: Option<String>,
+    publish_endpoint: bool,
 ) -> IngestPipeServer {
     let tx_status = tx.clone();
     let waker_status = Arc::clone(&shared_waker);
-    IngestPipeServer::start_with_status_callback(
+    IngestPipeServer::start_with_options_and_callback(
+        pipe_name_override,
+        publish_endpoint,
         move |req| handle_ingest_pipe_request(&core, req, &tx, &shared_waker),
         move |_| {
             let _ = tx_status.send(AppEvent::IngestPipeStatusChanged);
@@ -6199,11 +6294,31 @@ mod tests {
         let (_, is_err) = restart_ingest_pipe_toast(&IngestPipeStatus::unsupported(pipe_name, ep));
         assert!(is_err);
 
-        // 2. Verify async restart runs off UI thread, guards duplicate calls, and settles cleanly
+        // 2. Verify async restart runs off UI thread with isolated test pipe config (never touching
+        // host production pipe or %APPDATA% endpoint file), guards duplicate calls, and settles cleanly
+        let expected_test_pipe = app
+            .ingest_pipe_test_name_override
+            .clone()
+            .expect("tests must default to an isolated random pipe name");
+        assert!(
+            expected_test_pipe.contains("ClipRelay_Test_Cpui_"),
+            "test pipe name must be isolated from production pipe"
+        );
+        assert!(
+            !app.ingest_pipe_test_publish_endpoint,
+            "tests must disable publishing to %APPDATA% ingest-endpoint.json"
+        );
         app.start_ingest_pipe();
+        assert_eq!(app.current_ingest_pipe_status().pipe_name, expected_test_pipe);
+        assert_ne!(
+            app.current_ingest_pipe_status().endpoint_state,
+            EndpointPublishState::Published
+        );
         app.restart_ingest_pipe();
         assert!(app.ingest_pipe_restarting);
+        assert!(app.ingest_pipe_restart_thread.is_some());
         assert_eq!(app.current_ingest_pipe_status().state, IngestPipeState::Starting);
+        assert_eq!(app.current_ingest_pipe_status().pipe_name, expected_test_pipe);
         assert!(
             app.pending_toasts.is_empty(),
             "restart_ingest_pipe must not emit a premature toast before background thread settles"
@@ -6219,7 +6334,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!app.ingest_pipe_restarting, "async restart must complete and clear flag");
+        assert!(
+            app.ingest_pipe_restart_thread.is_none(),
+            "completed restart thread handle must be joined and cleared"
+        );
         assert!(app.ingest_pipe.is_some());
+        assert_eq!(app.current_ingest_pipe_status().pipe_name, expected_test_pipe);
+        assert_ne!(
+            app.current_ingest_pipe_status().endpoint_state,
+            EndpointPublishState::Published
+        );
         assert_eq!(app.pending_toasts.len(), 1);
         #[cfg(not(windows))]
         assert!(
@@ -6231,6 +6355,49 @@ mod tests {
             !app.pending_toasts[0].is_error
                 || app.current_ingest_pipe_status().state != IngestPipeState::Listening
         );
+    }
+
+    #[test]
+    fn clean_shutdown_marks_shutting_down_joins_restart_thread_and_drops_residual_events() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_shutdown_pipe_race.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+        // 1. Trigger an async restart and immediately invoke the shutdown cleanup path
+        app.start_ingest_pipe();
+        app.restart_ingest_pipe();
+        assert!(app.ingest_pipe_restarting);
+        assert!(app.ingest_pipe_restart_thread.is_some());
+
+        app.stop_ingest_pipe_for_shutdown();
+
+        assert!(
+            core.shutting_down.load(Ordering::SeqCst),
+            "shutdown must mark core.shutting_down immediately"
+        );
+        assert!(
+            app.ingest_pipe.is_none(),
+            "shutdown must drop active ingest pipe"
+        );
+        assert!(
+            app.ingest_pipe_restart_thread.is_none(),
+            "shutdown must join and clear the async restart thread before releasing single_instance"
+        );
+        assert!(!app.ingest_pipe_restarting);
+        assert!(
+            app.rx.try_recv().is_err(),
+            "shutdown must drain residual IngestPipeRestarted events so no server lingers in channel"
+        );
+
+        // 2. Subsequent start/restart calls after shutting_down must be no-ops
+        app.start_ingest_pipe();
+        app.restart_ingest_pipe();
+        assert!(app.ingest_pipe.is_none());
+        assert!(app.ingest_pipe_restart_thread.is_none());
+        assert!(!app.ingest_pipe_restarting);
     }
 
     #[test]
