@@ -6,6 +6,7 @@ import {
 } from '../browser-extension/src/background/archiveReassemblyStore'
 import { OVERLAY_HOST_ID } from '../browser-extension/src/content/delivery'
 import { initContentScript } from '../browser-extension/src/content/index'
+import { SIDE_PANEL_FALLBACK_HINT } from '../browser-extension/src/shared/recovery'
 import {
   DEFAULT_SETTINGS,
   type ExtensionSettings,
@@ -357,6 +358,8 @@ interface ContentTestHarness {
   pasteListeners: Array<(e: any) => void>
   sentMessages: any[]
   deliveredFiles: File[][]
+  storageSetCalls: Array<Record<string, unknown>>
+  getActiveTimerCount: () => number
   getSettingsReadCount: () => number
   dispatchPaste: (ev: SyntheticPasteEvent) => void
   dispatchRuntimeMessage: (msg: any) => Promise<any>
@@ -447,6 +450,7 @@ function setupContentHarness(options: {
   const pasteListeners: Array<(e: any) => void> = []
   const messageListeners: Array<(msg: any, sender: any, sendResponse: (res: any) => void) => unknown> = []
   const sentMessages: any[] = []
+  const storageSetCalls: Array<Record<string, unknown>> = []
   let settingsReadCount = 0
   const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, ...options.settings }
   const storageData: Record<string, unknown> = {
@@ -493,6 +497,7 @@ function setupContentHarness(options: {
           return { [key]: storageData[key] }
         },
         async set(items: Record<string, unknown>) {
+          storageSetCalls.push(items)
           Object.assign(storageData, items)
         }
       },
@@ -537,6 +542,8 @@ function setupContentHarness(options: {
     pasteListeners,
     sentMessages,
     deliveredFiles,
+    storageSetCalls,
+    getActiveTimerCount: () => activeTimers.size,
     getSettingsReadCount: () => settingsReadCount,
     dispatchPaste(ev: SyntheticPasteEvent) {
       for (const fn of [...pasteListeners]) fn(ev)
@@ -797,5 +804,235 @@ describe('Content script onPaste trusted event guard', () => {
         delete (globalThis as any).navigator
       }
     }
+  })
+
+  it('shows sticky secret-blocked toast on long paste and redacts & attaches via primary button without re-blocking', async () => {
+    const githubSecret = 'ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j'
+    const awsSecret = 'AKIA7K9M2P4Q8R6T3V5W'
+    const secretText = [
+      'Normal server log line for upload.'.repeat(6),
+      `GITHUB_TOKEN=${githubSecret}`,
+      `AWS_ACCESS_KEY_ID=${awsSecret}`
+    ].join('\n')
+
+    harness = setupContentHarness({
+      settings: {
+        excludeSensitiveByDefault: true,
+        autoInterceptLongText: true,
+        longTextThreshold: 50
+      }
+    })
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
+
+    const pasteEv = makePasteEvent(secretText, harness.editor, true)
+    harness.dispatchPaste(pasteEv)
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
+    await flushMicrotasks()
+
+    assert.equal(pasteEv.defaultPrevented, true)
+    assert.equal(harness.deliveredFiles.length, 0)
+    assert.equal(harness.getActiveTimerCount(), 0, 'sticky secret toast must not schedule auto-dismiss timer')
+    assert.equal(harness.storageSetCalls.length, 0, 'must never persist intercepted secret text to chrome.storage')
+
+    const host = harness.doc.getElementById(OVERLAY_HOST_ID)
+    assert.ok(host?.shadowRootRef)
+    const toast = host.shadowRootRef.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toast)
+    assert.equal(toast.getAttribute('data-kind'), 'error')
+    assert.equal(toast.getAttribute('role'), 'alert')
+
+    const toastText = toast.children.find((c) => c.getAttribute('class') === 'bc-toast-text')?.textContent ?? ''
+    assert.match(toastText, /2 处敏感密钥/)
+    assert.match(toastText, /GITHUB_TOKEN/)
+    assert.match(toastText, /AWS_ACCESS_KEY/)
+
+    const buttons = toast.children.filter((c) => c.tagName === 'BUTTON')
+    assert.equal(buttons.length, 3, 'should render primary redact button, open sidepanel button, and close button')
+    assert.equal(buttons[0].textContent, '脱敏并附加')
+    assert.equal(buttons[0].getAttribute('data-primary'), '1')
+    assert.equal(buttons[1].textContent, '打开侧边栏')
+    assert.equal(buttons[1].getAttribute('data-primary'), '0')
+    assert.equal(buttons[2].getAttribute('class'), 'bc-close')
+
+    // Clicking primary button redacts secrets, attaches sanitized file, and shows confirmation toast
+    buttons[0].dispatchEvent({ type: 'click', defaultPrevented: false })
+    await waitFor(() => harness!.deliveredFiles.length === 1)
+    await flushMicrotasks()
+
+    assert.equal(harness.deliveredFiles.length, 1)
+    assert.equal(harness.deliveredFiles[0].length, 1)
+    const attachedContent = await harness.deliveredFiles[0][0].text()
+    assert.equal(attachedContent.includes(githubSecret), false, 'attached file must not contain raw GitHub token')
+    assert.equal(attachedContent.includes(awsSecret), false, 'attached file must not contain raw AWS key')
+    assert.match(attachedContent, /\[REDACTED:[^\]]+\]/)
+
+    const confirmHost = harness.doc.getElementById(OVERLAY_HOST_ID)
+    const confirmToast = confirmHost?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(confirmToast, 'confirmation toast should appear after redacted delivery')
+    assert.equal(confirmToast.getAttribute('data-kind'), 'success')
+    const confirmText =
+      confirmToast.children.find((c) => c.getAttribute('class') === 'bc-toast-text')?.textContent ?? ''
+    assert.match(confirmText, /已脱敏 2 处敏感密钥/)
+    assert.match(confirmText, /1 个附件/)
+  })
+
+  it('routes cs:triggerClipboardAsFile through the sticky toast and supports sidepanel open & fallback hint', async () => {
+    const githubSecret = 'ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j'
+    const secretText = `Quick inject log\nGITHUB_TOKEN=${githubSecret}\n`
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    let openSidePanelResponse: any = { ok: true }
+
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        clipboard: {
+          readText: async () => secretText
+        }
+      }
+    })
+
+    try {
+      harness = setupContentHarness({
+        settings: {
+          excludeSensitiveByDefault: true,
+          autoInterceptLongText: true,
+          longTextThreshold: 50
+        },
+        onRuntimeMessage: async (msg) => {
+          if (msg?.type === 'bg:openSidePanel') return openSidePanelResponse
+          return { ok: true }
+        }
+      })
+      await waitFor(() => harness!.getSettingsReadCount() > 0)
+      await flushMicrotasks()
+
+      // 1. Trigger via Alt+Shift+V (cs:triggerClipboardAsFile) -> shows sticky toast
+      const res1 = await harness.dispatchRuntimeMessage({ type: 'cs:triggerClipboardAsFile' })
+      assert.equal(res1?.ok, false)
+      assert.equal(harness.deliveredFiles.length, 0)
+      assert.equal(harness.getActiveTimerCount(), 0)
+
+      let toast = harness.doc
+        .getElementById(OVERLAY_HOST_ID)
+        ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+      assert.ok(toast)
+      let buttons = toast.children.filter((c) => c.tagName === 'BUTTON')
+      assert.equal(buttons[1].textContent, '打开侧边栏')
+
+      // Click "打开侧边栏" when browser allows opening -> sends bg:openSidePanel and no fallback toast
+      buttons[1].dispatchEvent({ type: 'click', defaultPrevented: false })
+      await waitFor(() => harness!.sentMessages.some((m) => m?.type === 'bg:openSidePanel'))
+      await flushMicrotasks()
+      assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null, 'toast should stay closed on successful open')
+
+      // 2. When browser rejects programmatic open (user gesture limit), show toolbar fallback hint
+      openSidePanelResponse = { ok: false, error: 'sidePanel.open() may only be called in response to a user gesture.' }
+      const res2 = await harness.dispatchRuntimeMessage({ type: 'cs:triggerClipboardAsFile' })
+      assert.equal(res2?.ok, false)
+      toast = harness.doc
+        .getElementById(OVERLAY_HOST_ID)
+        ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+      assert.ok(toast)
+      buttons = toast.children.filter((c) => c.tagName === 'BUTTON')
+      buttons[1].dispatchEvent({ type: 'click', defaultPrevented: false })
+      await waitFor(() => {
+        const t = harness!.doc
+          .getElementById(OVERLAY_HOST_ID)
+          ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+        const txt = t?.children.find((c) => c.getAttribute('class') === 'bc-toast-text')?.textContent ?? ''
+        return txt === SIDE_PANEL_FALLBACK_HINT
+      })
+
+      assert.equal(harness.deliveredFiles.length, 0)
+    } finally {
+      if (origNavigator) {
+        Object.defineProperty(globalThis, 'navigator', origNavigator)
+      } else {
+        delete (globalThis as any).navigator
+      }
+    }
+  })
+
+  it('dismisses sticky secret toast on Escape and close button without attaching any file', async () => {
+    const secretText = `${'Context line for dismissal test.\n'.repeat(8)}GITHUB_TOKEN=ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j\n`
+
+    harness = setupContentHarness({
+      settings: {
+        excludeSensitiveByDefault: true,
+        autoInterceptLongText: true,
+        longTextThreshold: 50
+      }
+    })
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
+
+    // Dismiss via Escape key
+    harness.dispatchPaste(makePasteEvent(secretText, harness.editor, true))
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
+    let toast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toast)
+    const escEvt = {
+      type: 'keydown',
+      key: 'Escape',
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true
+      },
+      stopPropagation() {}
+    }
+    toast.dispatchEvent(escEvt)
+    assert.equal(escEvt.defaultPrevented, true)
+    assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null, 'Escape should dismiss toast and unmount host')
+    assert.equal(harness.deliveredFiles.length, 0)
+
+    // Dismiss via close button
+    harness.dispatchPaste(makePasteEvent(secretText, harness.editor, true))
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
+    toast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toast)
+    const closeBtn = toast.children.find((c) => c.getAttribute('class') === 'bc-close')
+    assert.ok(closeBtn)
+    closeBtn.dispatchEvent({ type: 'click', defaultPrevented: false })
+    assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null, 'close button should dismiss toast')
+    assert.equal(harness.deliveredFiles.length, 0)
+
+    // Dismiss via replacement by a newer toast -> clicking stale primary button must NOT attach anything
+    harness.dispatchPaste(makePasteEvent(secretText, harness.editor, true))
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
+    toast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toast)
+    const stalePrimaryBtn = toast.children.filter((c) => c.tagName === 'BUTTON')[0]
+    assert.equal(stalePrimaryBtn.textContent, '脱敏并附加')
+
+    // Trigger a newer toast (empty clipboard via cs:triggerClipboardAsFile)
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { clipboard: { readText: async () => '' } }
+    })
+    try {
+      const emptyRes = await harness.dispatchRuntimeMessage({ type: 'cs:triggerClipboardAsFile' })
+      assert.equal(emptyRes?.ok, false)
+    } finally {
+      if (origNavigator) {
+        Object.defineProperty(globalThis, 'navigator', origNavigator)
+      } else {
+        delete (globalThis as any).navigator
+      }
+    }
+
+    // Even if a stale button reference is clicked after replacement, pending secret text was already cleared
+    stalePrimaryBtn.dispatchEvent({ type: 'click', defaultPrevented: false })
+    await flushMicrotasks()
+    assert.equal(harness.deliveredFiles.length, 0)
   })
 })

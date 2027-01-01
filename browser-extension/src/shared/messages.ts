@@ -137,6 +137,7 @@ export type BgRequest =
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
   | { type: 'bg:broadcastSettings'; settings: ExtensionSettings }
   | { type: 'bg:getActiveTabInfo'; windowId?: number }
+  | { type: 'bg:openSidePanel' }
 
 export interface BgArchiveInjectResult {
   ok: boolean
@@ -194,6 +195,11 @@ export interface BgActiveTabInfoResponse {
   ok: boolean
   status: ActiveTabStatus
   tab?: { id?: number; windowId?: number; url?: string; pendingUrl?: string; title?: string } | null
+}
+
+export interface BgOpenSidePanelResponse {
+  ok: boolean
+  error?: string
 }
 
 export function shouldApplyActiveTabStatusEvent(

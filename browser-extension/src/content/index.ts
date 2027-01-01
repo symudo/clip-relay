@@ -1,11 +1,23 @@
 import { base64ToBytes, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
 import { estimateBlockClipForChat, mergeParsedFiles, parseBlockClipText } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
-import { scanTextForSecrets } from '../../../protocol/ts/secretScanner'
+import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
-import type { BgPushArchivePartResponse, ContentInjectResponse, ContentRequest } from '../shared/messages'
-import { buildDeliveryErrorActions, shouldShowArchiveInjectFallbackToast } from '../shared/recovery'
+import type {
+  BgOpenSidePanelResponse,
+  BgPushArchivePartResponse,
+  ContentInjectResponse,
+  ContentRequest
+} from '../shared/messages'
+import {
+  buildDeliveryErrorActions,
+  buildSecretBlockedActions,
+  formatSecretBlockedToastMessage,
+  type SecretBlockedPayload,
+  SIDE_PANEL_FALLBACK_HINT,
+  shouldShowArchiveInjectFallbackToast
+} from '../shared/recovery'
 import {
   type ExtensionSettings,
   loadSettings,
@@ -111,6 +123,42 @@ export function initContentScript(): void {
   let decodingArchive = false
   let pendingFailedDelivery: { files: File[]; label: string } | null = null
   let failedDeliverySeq = 0
+  let pendingSecretBlocked: (SecretBlockedPayload & { id: number }) | null = null
+  let secretBlockedSeq = 0
+
+  function takePendingSecretBlocked(): SecretBlockedPayload | null {
+    const current = pendingSecretBlocked
+    pendingSecretBlocked = null
+    if (!current) return null
+    return {
+      text: current.text,
+      customName: current.customName,
+      matchCount: current.matchCount
+    }
+  }
+
+  function clearPendingSecretBlocked(): void {
+    pendingSecretBlocked = null
+  }
+
+  function makeClearPendingSecretBlocked(blockId: number): () => void {
+    return () => {
+      if (pendingSecretBlocked?.id === blockId) {
+        pendingSecretBlocked = null
+      }
+    }
+  }
+
+  async function requestOpenSidePanel(): Promise<void> {
+    try {
+      const res = await sendRuntimeMessage<BgOpenSidePanelResponse>({ type: 'bg:openSidePanel' })
+      if (!res?.ok) {
+        overlay.showToast(SIDE_PANEL_FALLBACK_HINT, 'info', 4500)
+      }
+    } catch {
+      overlay.showToast(SIDE_PANEL_FALLBACK_HINT, 'info', 4500)
+    }
+  }
 
   interface PendingChunkedTransfer {
     updatedAt: number
@@ -335,20 +383,12 @@ export function initContentScript(): void {
     return res.ok
   }
 
-  async function deliverPlainTextAsFile(text: string, customName = ''): Promise<boolean> {
-    const settings = await loadFreshSettings()
-    if (settings.excludeSensitiveByDefault) {
-      const scan = scanTextForSecrets(text)
-      if (scan.matchCount > 0) {
-        const rulesLabel = scan.rules.slice(0, 3).join(', ')
-        overlay.showToast(
-          `⚠️ 检测到纯文本包含 ${scan.matchCount} 处敏感密钥（${rulesLabel}），已拦截自动注入，请打开侧边栏一键脱敏或确认后发送`,
-          'error',
-          5000
-        )
-        return false
-      }
-    }
+  async function deliverPlainTextAttachments(
+    text: string,
+    customName: string,
+    settings: ExtensionSettings,
+    redactedSecretCount?: number
+  ): Promise<boolean> {
     const { fileName } = makeTextFileName(text, customName, settings.defaultTextExt, settings.smartFileName)
     const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
     const attachments = splitPlainTextAttachment(text, fileName, maxAttachmentBytes)
@@ -360,9 +400,57 @@ export function initContentScript(): void {
       return new File([buf], att.fileName, { type: att.mimeType })
     })
     const label =
-      files.length > 1 ? `已按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${files.length} 个文本附件` : '已转为文件附件'
+      typeof redactedSecretCount === 'number'
+        ? files.length > 1
+          ? `已脱敏 ${redactedSecretCount} 处敏感密钥并附加`
+          : `已脱敏 ${redactedSecretCount} 处敏感密钥并附加 1 个附件`
+        : files.length > 1
+          ? `已按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${files.length} 个文本附件`
+          : '已转为文件附件'
     const res = await deliverFilesWithFeedback(files, label)
     return res.ok
+  }
+
+  async function deliverRedactedPlainText(payload: SecretBlockedPayload): Promise<boolean> {
+    const settings = await loadFreshSettings()
+    const redacted = redactSecretsInText(payload.text)
+    const redactedCount = redacted.matchCount > 0 ? redacted.matchCount : payload.matchCount
+    return deliverPlainTextAttachments(redacted.redactedText, payload.customName, settings, redactedCount)
+  }
+
+  async function deliverPlainTextAsFile(text: string, customName = ''): Promise<boolean> {
+    const settings = await loadFreshSettings()
+    if (settings.excludeSensitiveByDefault) {
+      const scan = scanTextForSecrets(text)
+      if (scan.matchCount > 0) {
+        const blockId = ++secretBlockedSeq
+        pendingSecretBlocked = {
+          id: blockId,
+          text,
+          customName,
+          matchCount: scan.matchCount
+        }
+        const actions = buildSecretBlockedActions({
+          takePendingSecret: takePendingSecretBlocked,
+          clearPendingSecret: clearPendingSecretBlocked,
+          onRedactAndAttach: (payload) => {
+            void deliverRedactedPlainText(payload)
+          },
+          onOpenSidePanel: () => {
+            void requestOpenSidePanel()
+          }
+        })
+        overlay.showToast(
+          formatSecretBlockedToastMessage(scan.matchCount, scan.rules),
+          'error',
+          0,
+          actions,
+          makeClearPendingSecretBlocked(blockId)
+        )
+        return false
+      }
+    }
+    return deliverPlainTextAttachments(text, customName, settings)
   }
 
   // Cached copy of settings for synchronous paste decisions

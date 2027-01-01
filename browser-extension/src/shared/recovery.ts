@@ -85,6 +85,47 @@ export function buildDeliveryErrorActions(opts: DeliveryErrorRecoveryOptions): P
   ]
 }
 
+export const SIDE_PANEL_FALLBACK_HINT = '无法自动打开侧边栏，请点击浏览器工具栏中的 ClipRelay 图标打开'
+
+export function formatSecretBlockedToastMessage(matchCount: number, rules: readonly string[]): string {
+  const rulesLabel = rules.slice(0, 3).join(', ')
+  return `⚠️ 检测到纯文本包含 ${matchCount} 处敏感密钥（${rulesLabel}），已拦截自动注入`
+}
+
+export interface SecretBlockedPayload {
+  text: string
+  customName: string
+  matchCount: number
+}
+
+export interface SecretBlockedRecoveryOptions {
+  takePendingSecret: () => SecretBlockedPayload | null
+  clearPendingSecret: () => void
+  onRedactAndAttach: (payload: SecretBlockedPayload) => void
+  onOpenSidePanel: () => void
+}
+
+export function buildSecretBlockedActions(opts: SecretBlockedRecoveryOptions): PillAction[] {
+  return [
+    {
+      label: '脱敏并附加',
+      primary: true,
+      onClick: () => {
+        const pending = opts.takePendingSecret()
+        if (!pending) return
+        opts.onRedactAndAttach(pending)
+      }
+    },
+    {
+      label: '打开侧边栏',
+      onClick: () => {
+        opts.clearPendingSecret()
+        opts.onOpenSidePanel()
+      }
+    }
+  ]
+}
+
 export function shouldShowArchiveInjectFallbackToast(
   injectResult: { ok?: boolean; error?: string } | undefined,
   hasActiveFailedDelivery: boolean

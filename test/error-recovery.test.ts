@@ -6,10 +6,13 @@ import { LazyOverlay } from '../browser-extension/src/content/overlay'
 import type { BgNativeExportResponse, BgPushArchivePartResponse } from '../browser-extension/src/shared/messages'
 import {
   buildDeliveryErrorActions,
+  buildSecretBlockedActions,
   downloadFilesLocally,
+  formatSecretBlockedToastMessage,
   getDownloadActionLabel,
   reconstructNativeExportRecoveryPayload,
   reconstructQuickInjectRecoveryPayload,
+  type SecretBlockedPayload,
   SidepanelRecoveryState,
   shouldShowArchiveInjectFallbackToast
 } from '../browser-extension/src/shared/recovery'
@@ -312,6 +315,51 @@ describe('Delivery recovery actions & download helpers', () => {
     assert.equal(downloaded.length, 1)
     assert.equal(downloaded[0][0].name, 'project.zip')
     assert.equal(pending, null)
+  })
+
+  it('formats secret-blocked toast messages with up to three rule names and clears buffered text on actions', () => {
+    const msg = formatSecretBlockedToastMessage(4, ['GitHub PAT', 'AWS Access Key', 'OpenAI API Key', 'Slack Token'])
+    assert.equal(msg, '⚠️ 检测到纯文本包含 4 处敏感密钥（GitHub PAT, AWS Access Key, OpenAI API Key），已拦截自动注入')
+    assert.equal(msg.includes('Slack Token'), false)
+
+    let pending: SecretBlockedPayload | null = { text: 'SECRET=ghp_xxx', customName: 'log.txt', matchCount: 1 }
+    const redactedPayloads: SecretBlockedPayload[] = []
+    let sidePanelCalls = 0
+
+    const actions = buildSecretBlockedActions({
+      takePendingSecret: () => {
+        const cur = pending
+        pending = null
+        return cur
+      },
+      clearPendingSecret: () => {
+        pending = null
+      },
+      onRedactAndAttach: (payload) => redactedPayloads.push(payload),
+      onOpenSidePanel: () => {
+        sidePanelCalls += 1
+      }
+    })
+
+    assert.equal(actions.length, 2)
+    assert.equal(actions[0].label, '脱敏并附加')
+    assert.equal(actions[0].primary, true)
+    assert.equal(actions[1].label, '打开侧边栏')
+    assert.equal(actions[1].primary, undefined)
+
+    // Primary action consumes pending payload once and is idempotent if clicked again
+    actions[0].onClick()
+    assert.equal(redactedPayloads.length, 1)
+    assert.equal(redactedPayloads[0].customName, 'log.txt')
+    assert.equal(pending, null)
+    actions[0].onClick()
+    assert.equal(redactedPayloads.length, 1)
+
+    // Secondary action clears pending payload and invokes onOpenSidePanel
+    pending = { text: 'SECRET=ghp_yyy', customName: '', matchCount: 1 }
+    actions[1].onClick()
+    assert.equal(pending, null)
+    assert.equal(sidePanelCalls, 1)
   })
 
   it('downloads files locally via object URLs and revokes them', () => {

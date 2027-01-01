@@ -20,6 +20,7 @@ import {
   type BgArchiveInjectResult,
   type BgNativeExportResponse,
   type BgNativeListResponse,
+  type BgOpenSidePanelResponse,
   type BgPendingArchiveResponse,
   type BgPushArchivePartResponse,
   type BgReadCompletedArchiveChunkResponse,
@@ -40,7 +41,7 @@ export interface RuntimeSenderLike {
   id?: string
   url?: string
   origin?: string
-  tab?: { id?: number; url?: string } | null
+  tab?: { id?: number; windowId?: number; url?: string } | null
 }
 
 export interface RuntimeIdentityLike {
@@ -48,7 +49,11 @@ export interface RuntimeIdentityLike {
   getURL?: (path: string) => string
 }
 
-const CONTENT_SCRIPT_ALLOWED_BG_TYPES = new Set<BgRequest['type']>(['bg:getSettings', 'bg:pushArchivePart'])
+const CONTENT_SCRIPT_ALLOWED_BG_TYPES = new Set<BgRequest['type']>([
+  'bg:getSettings',
+  'bg:pushArchivePart',
+  'bg:openSidePanel'
+])
 
 function getRuntimeIdentity(): RuntimeIdentityLike | undefined {
   return getExtApi()?.runtime
@@ -772,6 +777,44 @@ export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike
       const status = classifyActiveTab(tab)
       const out: BgActiveTabInfoResponse = { ok: true, status, tab }
       return out
+    }
+
+    case 'bg:openSidePanel': {
+      const senderTabId = typeof sender?.tab?.id === 'number' && sender.tab.id >= 0 ? sender.tab.id : undefined
+      if (!privileged && senderTabId === undefined) {
+        const out: BgOpenSidePanelResponse = { ok: false, error: 'Missing sender tab' }
+        return out
+      }
+      const api = getExtApi()
+      try {
+        if (isFirefoxRuntime() || typeof api?.sidebarAction?.open === 'function') {
+          if (typeof api?.sidebarAction?.open !== 'function') {
+            return { ok: false, error: 'Sidebar API unavailable' } satisfies BgOpenSidePanelResponse
+          }
+          await api.sidebarAction.open()
+          return { ok: true } satisfies BgOpenSidePanelResponse
+        }
+        if (typeof api?.sidePanel?.open === 'function') {
+          const targetTabId = senderTabId ?? (privileged ? (await queryActiveTab())?.id : undefined)
+          if (typeof targetTabId === 'number' && targetTabId >= 0) {
+            await api.sidePanel.open({ tabId: targetTabId })
+            return { ok: true } satisfies BgOpenSidePanelResponse
+          }
+          const senderWindowId =
+            typeof sender?.tab?.windowId === 'number' && sender.tab.windowId >= 0 ? sender.tab.windowId : undefined
+          if (senderWindowId !== undefined) {
+            await api.sidePanel.open({ windowId: senderWindowId })
+            return { ok: true } satisfies BgOpenSidePanelResponse
+          }
+          return { ok: false, error: 'Missing active tab' } satisfies BgOpenSidePanelResponse
+        }
+        return { ok: false, error: 'Side panel API unavailable' } satisfies BgOpenSidePanelResponse
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        } satisfies BgOpenSidePanelResponse
+      }
     }
 
     default:
