@@ -11,6 +11,9 @@ use cpui::{
 };
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use relay_core::clipboard::parse_excluded_apps_input;
+use relay_core::direct_paste::{
+    capture_external_foreground_window, restore_focus_and_paste, TargetWindow,
+};
 use relay_core::hotkey::{
     normalize_optional_hotkey, GlobalHotkeyManager, HotkeyParseError, HotkeySpec, HotkeyStatus,
     DEFAULT_RELAY_HOTKEY,
@@ -150,6 +153,8 @@ struct ClipRelayApp {
     tray_init_attempted: bool,
     tray_menu_dirty: bool,
     pending_hide_to_tray: bool,
+    paste_target_window: Option<TargetWindow>,
+    pending_direct_paste_target: Option<TargetWindow>,
     hotkey_manager: Option<GlobalHotkeyManager>,
     hotkey_init_attempted: bool,
     hotkey_toggle_requested: Arc<AtomicBool>,
@@ -248,6 +253,12 @@ struct ClipRelayApp {
     settings_show_advanced: bool,
     #[cfg(test)]
     test_export_log: Option<Vec<Vec<String>>>,
+    #[cfg(test)]
+    test_export_direct_paste_log: Option<Vec<bool>>,
+    #[cfg(test)]
+    test_native_copy_log: Option<Vec<(String, bool)>>,
+    #[cfg(test)]
+    test_direct_paste_log: Option<Vec<TargetWindow>>,
 }
 
 impl ClipRelayApp {
@@ -325,6 +336,8 @@ impl ClipRelayApp {
             tray_init_attempted: false,
             tray_menu_dirty: false,
             pending_hide_to_tray: false,
+            paste_target_window: None,
+            pending_direct_paste_target: None,
             hotkey_manager: None,
             hotkey_init_attempted: false,
             hotkey_toggle_requested: Arc::new(AtomicBool::new(false)),
@@ -407,6 +420,12 @@ impl ClipRelayApp {
             settings_show_advanced: false,
             #[cfg(test)]
             test_export_log: None,
+            #[cfg(test)]
+            test_export_direct_paste_log: None,
+            #[cfg(test)]
+            test_native_copy_log: None,
+            #[cfg(test)]
+            test_direct_paste_log: None,
         }
     }
 
@@ -703,10 +722,67 @@ impl ClipRelayApp {
             && self.tray.is_some()
     }
 
-    fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+    fn prepare_hide_main_window(&mut self) {
         self.set_hotkey_recording(false);
         self.flush_pending_excluded_apps_if_dirty();
         self.core.archive_cache.clear();
+        self.paste_target_window = None;
+    }
+
+    fn dispatch_pending_direct_paste(&mut self) {
+        let Some(target) = self.pending_direct_paste_target.take() else {
+            return;
+        };
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_direct_paste_log {
+            log.push(target);
+            return;
+        }
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let outcome = restore_focus_and_paste(target);
+            if let Some(msg) = outcome.failure_status_message() {
+                let _ = tx.send(AppEvent::Message {
+                    text: msg.to_string(),
+                    is_error: true,
+                    toast: true,
+                    clears_busy: false,
+                });
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+        });
+    }
+
+    fn hide_main_window_app(&mut self, app: &mut AppControl<'_>) {
+        self.prepare_hide_main_window();
+        app.hide_window(Window::MAIN);
+        self.dispatch_pending_direct_paste();
+    }
+
+    fn hide_main_window_ui(&mut self, ui: &mut Ui<'_>) {
+        self.prepare_hide_main_window();
+        ui.hide_window();
+        self.dispatch_pending_direct_paste();
+    }
+
+    fn schedule_direct_paste_after_copy(&mut self) {
+        if !self.settings.direct_paste_on_enter {
+            return;
+        }
+        if let Some(target) = self.paste_target_window.take() {
+            self.pending_direct_paste_target = Some(target);
+            self.pending_hide_to_tray = true;
+            if let Some(w) = &self.waker {
+                w.wake();
+            }
+        }
+    }
+
+    fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.prepare_hide_main_window();
         ui.minimize_window();
     }
 
@@ -716,10 +792,8 @@ impl ClipRelayApp {
 
     fn close_or_hide_main_window_with(&mut self, hide_to_tray: bool, ui: &mut Ui<'_>) {
         if hide_to_tray {
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
-            ui.hide_window();
+            self.pending_direct_paste_target = None;
+            self.hide_main_window_ui(ui);
         } else {
             ui.request_close();
         }
@@ -1040,6 +1114,24 @@ impl ClipRelayApp {
                         });
                     } else {
                         self.multipart = None;
+                        if out.direct_paste {
+                            self.schedule_direct_paste_after_copy();
+                        }
+                    }
+                }
+                AppEvent::NativeCopyDone {
+                    status,
+                    direct_paste,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.status_text = status.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: status,
+                        is_error: false,
+                    });
+                    if direct_paste {
+                        self.schedule_direct_paste_after_copy();
                     }
                 }
                 AppEvent::ItemRedactionUpdated {
@@ -1432,7 +1524,7 @@ impl ClipRelayApp {
         self.schedule_delete(id);
     }
 
-    fn trigger_keyboard_export(&mut self) {
+    fn trigger_keyboard_export(&mut self, direct_paste: bool) {
         self.ensure_filtered_cache();
         if self.cached_filtered_indices.is_empty() {
             if self.search_debounce.has_pending() {
@@ -1445,7 +1537,44 @@ impl ClipRelayApp {
             self.select_item(first_id);
             self.scroll_to_selected = true;
         }
-        self.trigger_export_ai(None);
+        self.trigger_export_ai_with_paste(None, direct_paste);
+    }
+
+    fn trigger_keyboard_native_copy(&mut self, direct_paste: bool) {
+        self.ensure_filtered_cache();
+        if self.cached_filtered_indices.is_empty() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
+        let target_id = if let Some(id) = self.active_filtered_selected_id() {
+            id
+        } else {
+            let first_id = self.items[self.cached_filtered_indices[0]].id.clone();
+            self.select_item(first_id.clone());
+            self.scroll_to_selected = true;
+            first_id
+        };
+        self.trigger_copy_native(target_id, direct_paste);
+    }
+
+    fn trigger_copy_native(&mut self, item_id: String, direct_paste: bool) {
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_native_copy_log {
+            log.push((item_id, direct_paste));
+            self.status_text = "测试桩：已捕获原生复制请求".to_string();
+            self.status_is_error = false;
+            return;
+        }
+        self.busy_count += 1;
+        spawn_copy_native(
+            Arc::clone(&self.core),
+            item_id,
+            direct_paste,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
     }
 
     fn request_preview(&mut self, item_id: String, entry_path: String) {
@@ -1539,6 +1668,14 @@ impl ClipRelayApp {
     }
 
     fn trigger_export_ai(&mut self, explicit_ids: Option<Vec<String>>) {
+        self.trigger_export_ai_with_paste(explicit_ids, false);
+    }
+
+    fn trigger_export_ai_with_paste(
+        &mut self,
+        explicit_ids: Option<Vec<String>>,
+        direct_paste: bool,
+    ) {
         let ids = if let Some(list) = explicit_ids {
             list
         } else if !self.checked_ids.is_empty() {
@@ -1568,6 +1705,9 @@ impl ClipRelayApp {
         #[cfg(test)]
         if let Some(log) = &mut self.test_export_log {
             log.push(ids);
+            if let Some(dp_log) = &mut self.test_export_direct_paste_log {
+                dp_log.push(direct_paste);
+            }
             self.status_text = "测试桩：已捕获导出请求".to_string();
             self.status_is_error = false;
             return;
@@ -1583,6 +1723,7 @@ impl ClipRelayApp {
         spawn_export_ai(
             Arc::clone(&self.core),
             ids,
+            direct_paste,
             self.tx.clone(),
             self.waker.clone(),
         );
@@ -2850,13 +2991,7 @@ impl ClipRelayApp {
                                 )
                                 .align(Align::Center);
                                 if copy_native_btn.clicked() {
-                                    self.busy_count += 1;
-                                    spawn_copy_native(
-                                        Arc::clone(&self.core),
-                                        item.id.clone(),
-                                        self.tx.clone(),
-                                        self.waker.clone(),
-                                    );
+                                    self.trigger_copy_native(item.id.clone(), false);
                                 }
                             }
                             let save_btn = ui
@@ -4368,6 +4503,16 @@ impl ClipRelayApp {
 
                         if ui
                             .switch(
+                                &mut self.settings.direct_paste_on_enter,
+                                "按 Enter / Shift+Enter 后自动隐藏窗口并直接粘贴到上一个应用",
+                            )
+                            .changed()
+                        {
+                            save_regular = true;
+                        }
+
+                        if ui
+                            .switch(
                                 &mut self.settings.respect_privacy_formats,
                                 "自动捕获时跳过 Windows 隐私格式（密码管理器 / 隐藏剪贴板项）",
                             )
@@ -4814,6 +4959,7 @@ impl App for ClipRelayApp {
                         .chain(act.args().iter().map(|s| s.to_string_lossy().into_owned())),
                 );
                 if !start_hidden {
+                    self.paste_target_window = None;
                     app.focus_window_with_token(Window::MAIN, act.activation_token());
                 }
             }
@@ -4836,11 +4982,14 @@ impl App for ClipRelayApp {
 
         if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) && !self.hotkey_recording {
             if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
-                self.set_hotkey_recording(false);
-                self.flush_pending_excluded_apps_if_dirty();
-                self.core.archive_cache.clear();
-                app.hide_window(Window::MAIN);
+                self.pending_direct_paste_target = None;
+                self.hide_main_window_app(app);
             } else {
+                self.paste_target_window = self
+                    .hotkey_manager
+                    .as_ref()
+                    .and_then(|mgr| mgr.take_captured_foreground_window())
+                    .or_else(capture_external_foreground_window);
                 self.focus_search_requested = true;
                 app.focus_window(Window::MAIN);
             }
@@ -4848,10 +4997,7 @@ impl App for ClipRelayApp {
 
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
-            app.hide_window(Window::MAIN);
+            self.hide_main_window_app(app);
         }
 
         if let Some(tray) = &self.tray {
@@ -4862,27 +5008,26 @@ impl App for ClipRelayApp {
                         if app.is_window_visible(Window::MAIN)
                             && !app.is_window_minimized(Window::MAIN)
                         {
-                            self.set_hotkey_recording(false);
-                            self.flush_pending_excluded_apps_if_dirty();
-                            self.core.archive_cache.clear();
-                            app.hide_window(Window::MAIN);
+                            self.pending_direct_paste_target = None;
+                            self.hide_main_window_app(app);
                         } else {
+                            self.paste_target_window = None;
                             app.focus_window(Window::MAIN);
                         }
                     }
                     TrayEvent::Menu(id) => match id.as_str() {
                         "show" => {
+                            self.paste_target_window = None;
                             app.focus_window(Window::MAIN);
                         }
                         "toggle" => {
                             if app.is_window_visible(Window::MAIN)
                                 && !app.is_window_minimized(Window::MAIN)
                             {
-                                self.set_hotkey_recording(false);
-                                self.flush_pending_excluded_apps_if_dirty();
-                                self.core.archive_cache.clear();
-                                app.hide_window(Window::MAIN);
+                                self.pending_direct_paste_target = None;
+                                self.hide_main_window_app(app);
                             } else {
+                                self.paste_target_window = None;
                                 app.focus_window(Window::MAIN);
                             }
                         }
@@ -4901,6 +5046,7 @@ impl App for ClipRelayApp {
                             self.save_settings_async(false);
                         }
                         "clear_unpinned" => {
+                            self.paste_target_window = None;
                             self.open_confirm_clear_requested = true;
                             app.focus_window(Window::MAIN);
                         }
@@ -4921,6 +5067,10 @@ impl App for ClipRelayApp {
 
         self.check_pending_delete_expiry();
         self.drain_events();
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.hide_main_window_app(app);
+        }
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -4947,15 +5097,17 @@ impl App for ClipRelayApp {
         }
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
-            ui.hide_window();
+            self.hide_main_window_ui(ui);
             return;
         }
         self.register_waker(ui.waker());
         self.check_pending_delete_expiry();
         self.drain_events();
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.hide_main_window_ui(ui);
+            return;
+        }
 
         if self.open_settings_requested {
             self.open_settings_requested = false;
@@ -5085,8 +5237,16 @@ impl App for ClipRelayApp {
         // Global shortcuts (never hijack active text/number inputs, open modals, or hotkey recording)
         let dialog_open = ui.is_dialog_open("settings") || ui.is_dialog_open("confirm-clear");
         if !dialog_open && !self.hotkey_recording && !hotkey_recording_this_frame {
+            let shift_enter_pressed = ui.shortcut_pressed(Shortcut::new(Key::Enter).shift())
+                || (search_input_focused
+                    && ui
+                        .input()
+                        .shortcuts
+                        .contains(&Shortcut::new(Key::Enter).shift()));
             if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
+            } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('c')) {
+                self.trigger_keyboard_export(false);
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {
@@ -5101,8 +5261,11 @@ impl App for ClipRelayApp {
                 self.toggle_selected_checked();
             } else if !any_input_focused && ui.take_key(Key::Delete) {
                 self.delete_selected_item();
+            } else if (!any_input_focused || search_input_focused) && shift_enter_pressed {
+                let _ = ui.take_key(Key::Enter);
+                self.trigger_keyboard_native_copy(self.settings.direct_paste_on_enter);
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Enter) {
-                self.trigger_keyboard_export();
+                self.trigger_keyboard_export(self.settings.direct_paste_on_enter);
             } else if !any_input_focused
                 && !self.input_focused_last_frame
                 && ui.take_key(Key::Escape)
@@ -7639,5 +7802,174 @@ mod tests {
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(!prod_src.contains("t.accent_foreground.alpha(0.16)"));
         assert!(!prod_src.contains("t.border.alpha(0.35)"));
+    }
+
+    #[test]
+    fn direct_paste_enter_shift_enter_ctrl_c_and_multipart_behavior() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_direct_paste.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+        assert!(
+            settings.direct_paste_on_enter,
+            "direct_paste_on_enter must be enabled by default"
+        );
+        let item = match ingest_text(&mut db, &mut ra, "hello direct paste".to_string(), &settings)
+            .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.test_export_log = Some(Vec::new());
+        app.test_export_direct_paste_log = Some(Vec::new());
+        app.test_native_copy_log = Some(Vec::new());
+        app.test_direct_paste_log = Some(Vec::new());
+        app.selected_id = Some(item.id.clone());
+
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+
+        // 1. Enter triggers export with direct_paste = true when enabled
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.test_export_log.as_ref().unwrap().len(), 1);
+        assert_eq!(app.test_export_direct_paste_log.as_ref().unwrap(), &[true]);
+
+        // Single-part ExportDone with saved external TargetWindow hides window and dispatches paste
+        let fake_hwnd = TargetWindow::from_raw(0xBEEF).unwrap();
+        app.paste_target_window = Some(fake_hwnd);
+        let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+            archive_name: "note.txt".to_string(),
+            parts: Vec::new(),
+            status: "copied".to_string(),
+            direct_paste: true,
+        }));
+        let out = ctx.frame(&mut target, &mut app);
+        assert!(
+            out.hide_window,
+            "single-part direct paste completion must hide Window::MAIN"
+        );
+        assert!(
+            app.paste_target_window.is_none(),
+            "saved target window handle must be cleared after hiding"
+        );
+        assert_eq!(
+            app.test_direct_paste_log.as_ref().unwrap(),
+            &[fake_hwnd],
+            "direct paste must dispatch with the captured TargetWindow"
+        );
+
+        // 2. Multi-part ExportDone (parts.len() > 1) must NOT hide or paste
+        app.paste_target_window = Some(fake_hwnd);
+        let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+            archive_name: "big.zip".to_string(),
+            parts: vec!["p1".to_string(), "p2".to_string()],
+            status: "multipart".to_string(),
+            direct_paste: true,
+        }));
+        let multi_out = ctx.frame(&mut target, &mut app);
+        assert!(
+            !multi_out.hide_window,
+            "multi-part export must keep window open"
+        );
+        assert!(app.multipart.is_some());
+        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 1);
+
+        // 3. Shift+Enter (both unfocused and with search input focused) triggers native copy + direct paste
+        ctx.input.push_shortcut(Shortcut::new(Key::Enter).shift());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.test_native_copy_log.as_ref().unwrap(),
+            &[(item.id.clone(), true)]
+        );
+        // Also when search input is focused
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::new(Key::Enter).shift());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.test_native_copy_log.as_ref().unwrap().len(),
+            2,
+            "Shift+Enter must also trigger native direct paste while search input is focused"
+        );
+        // NativeCopyDone with saved TargetWindow hides and pastes
+        app.paste_target_window = Some(fake_hwnd);
+        let _ = app.tx.send(AppEvent::NativeCopyDone {
+            status: "native copied".to_string(),
+            direct_paste: true,
+        });
+        let native_out = ctx.frame(&mut target, &mut app);
+        assert!(native_out.hide_window);
+        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
+
+        // 4. Ctrl+C while search input is focused must NOT hijack text selection copy
+        let exports_before = app.test_export_log.as_ref().unwrap().len();
+        ctx.input.push_shortcut(Shortcut::command('c'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.test_export_log.as_ref().unwrap().len(),
+            exports_before,
+            "Ctrl+C must not be hijacked while search input is focused"
+        );
+
+        // Blur search input, then Ctrl+C triggers copy-only (direct_paste = false) without hiding
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        app.paste_target_window = Some(fake_hwnd);
+        ctx.input.push_shortcut(Shortcut::command('c'));
+        let ctrl_c_out = ctx.frame(&mut target, &mut app);
+        assert!(!ctrl_c_out.hide_window);
+        assert_eq!(
+            app.test_export_direct_paste_log
+                .as_ref()
+                .unwrap()
+                .last()
+                .copied(),
+            Some(false),
+            "Ctrl+C must trigger copy-only with direct_paste = false"
+        );
+        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
+
+        // 5. Disabling direct_paste_on_enter stops direct paste on Enter
+        app.settings.direct_paste_on_enter = false;
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.test_export_direct_paste_log
+                .as_ref()
+                .unwrap()
+                .last()
+                .copied(),
+            Some(false),
+            "Enter with direct_paste_on_enter=false must not request direct paste"
+        );
+        let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+            archive_name: "note.txt".to_string(),
+            parts: Vec::new(),
+            status: "copied".to_string(),
+            direct_paste: true,
+        }));
+        let disabled_out = ctx.frame(&mut target, &mut app);
+        assert!(!disabled_out.hide_window);
+        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
+
+        // 6. No saved TargetWindow (e.g. tray summon) keeps window open and skips paste
+        app.settings.direct_paste_on_enter = true;
+        app.paste_target_window = None;
+        let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+            archive_name: "note.txt".to_string(),
+            parts: Vec::new(),
+            status: "copied".to_string(),
+            direct_paste: true,
+        }));
+        let no_target_out = ctx.frame(&mut target, &mut app);
+        assert!(!no_target_out.hide_window);
+        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
     }
 }

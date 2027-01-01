@@ -373,6 +373,7 @@ pub struct ExportOutcome {
     pub archive_name: String,
     pub parts: Vec<String>,
     pub status: String,
+    pub direct_paste: bool,
 }
 
 pub struct PreviewLoaded {
@@ -416,6 +417,10 @@ pub enum AppEvent {
     },
     SearchResults(SearchResultsLoaded),
     ExportDone(ExportOutcome),
+    NativeCopyDone {
+        status: String,
+        direct_paste: bool,
+    },
     Preview(PreviewLoaded),
     Message {
         text: String,
@@ -807,6 +812,7 @@ fn prepare_export_payload(
 pub fn spawn_export_ai(
     core: Arc<SharedCore>,
     item_ids: Vec<String>,
+    direct_paste: bool,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
@@ -846,6 +852,7 @@ pub fn spawn_export_ai(
             archive_name: payload.archive_name,
             parts: parts_for_ui,
             status,
+            direct_paste,
         }))
     });
 }
@@ -971,20 +978,25 @@ fn prepare_native_copy_data(core: &SharedCore, item_id: &str) -> Result<NativeCo
 pub fn spawn_copy_native(
     core: Arc<SharedCore>,
     item_id: String,
+    direct_paste: bool,
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    spawn_status_worker(tx, waker, move || {
-        match prepare_native_copy_data(&core, &item_id)? {
+    spawn_result_worker(tx, waker, true, true, move || {
+        let status = match prepare_native_copy_data(&core, &item_id)? {
             NativeCopyData::Image(bytes, status) => {
                 write_clipboard_locked(&core, || write_clipboard_png_as_image(&bytes))?;
-                Ok(status)
+                status
             }
             NativeCopyData::Text(text, status) => {
                 write_clipboard_locked(&core, || write_clipboard_text(&text))?;
-                Ok(status)
+                status
             }
-        }
+        };
+        Ok(AppEvent::NativeCopyDone {
+            status,
+            direct_paste,
+        })
     });
 }
 
