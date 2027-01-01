@@ -1,0 +1,509 @@
+use crate::filter::ListNavStep;
+use crate::worker::{
+    persist_pinned_async, persist_unchecked_async, spawn_delete_item, spawn_export_ai,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
+    spawn_save_item, spawn_save_settings,
+};
+use crate::ClipRelayApp;
+use cpui::{Key, Shortcut, Ui};
+use relay_core::clipboard::parse_excluded_apps_input;
+use relay_core::storage::{ItemKind, RelaySettings};
+use relay_ui_common::{PendingToast, ThemeChoice};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(crate) const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
+
+impl ClipRelayApp {
+    pub(crate) fn sync_archive_cache_for_selection(&self) {
+        let active_sha = self
+            .selected_item()
+            .filter(|it| matches!(it.kind, ItemKind::Archive | ItemKind::Code))
+            .map(|it| it.blob_sha256.as_str());
+        self.core.archive_cache.retain_sha256(active_sha);
+    }
+
+    pub(crate) fn select_item(&mut self, id: String) {
+        if self.selected_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.selected_id = Some(id.clone());
+        self.settings.selected_item_id = Some(id);
+        self.collapsed_dirs.clear();
+        self.tree_filter.clear();
+        self.tree_version = self.tree_version.wrapping_add(1);
+        self.active_preview = None;
+        self.sync_archive_cache_for_selection();
+        self.save_settings_async(false);
+        self.request_default_preview_for_selected();
+    }
+
+    pub(crate) fn step_selection(&mut self, step: ListNavStep) {
+        self.ensure_filtered_cache();
+        let len = self.cached_filtered_indices.len();
+        if len == 0 {
+            return;
+        }
+        let current_pos = self.selected_id.as_deref().and_then(|sel| {
+            self.cached_filtered_indices
+                .iter()
+                .position(|&idx| self.items[idx].id == sel)
+        });
+        let next_pos = match step {
+            ListNavStep::Down => current_pos.map_or(0, |pos| (pos + 1).min(len - 1)),
+            ListNavStep::Up => current_pos.map_or(len - 1, |pos| pos.saturating_sub(1)),
+            ListNavStep::Home => 0,
+            ListNavStep::End => len - 1,
+        };
+        let next_id = self.items[self.cached_filtered_indices[next_pos]]
+            .id
+            .clone();
+        self.select_item(next_id);
+        self.scroll_to_selected = true;
+    }
+
+    pub(crate) fn active_filtered_selected_id(&mut self) -> Option<String> {
+        self.ensure_filtered_cache();
+        let sel = self.selected_id.as_deref()?;
+        self.cached_filtered_indices
+            .iter()
+            .any(|&idx| self.items[idx].id == sel)
+            .then(|| sel.to_string())
+    }
+
+    pub(crate) fn toggle_selected_checked(&mut self) {
+        let Some(id) = self.active_filtered_selected_id() else {
+            return;
+        };
+        if !self.checked_ids.remove(&id) {
+            self.checked_ids.insert(id);
+        }
+    }
+
+    pub(crate) fn delete_selected_item(&mut self) {
+        let Some(id) = self.active_filtered_selected_id() else {
+            return;
+        };
+        self.schedule_delete(id);
+    }
+
+    pub(crate) fn trigger_keyboard_export(&mut self) {
+        self.ensure_filtered_cache();
+        if self.cached_filtered_indices.is_empty() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
+        if self.checked_ids.is_empty() && self.active_filtered_selected_id().is_none() {
+            let first_id = self.items[self.cached_filtered_indices[0]].id.clone();
+            self.select_item(first_id);
+            self.scroll_to_selected = true;
+        }
+        self.trigger_export_ai(None);
+    }
+
+    pub(crate) fn request_preview(&mut self, item_id: String, entry_path: String) {
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        let seq = self.preview_seq;
+        spawn_load_preview(
+            Arc::clone(&self.core),
+            seq,
+            item_id,
+            entry_path,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn request_item_detail(&mut self, item_id: String) {
+        self.detail_seq = self.detail_seq.wrapping_add(1);
+        let seq = self.detail_seq;
+        self.detail_loading_id = Some(item_id.clone());
+        spawn_load_item_detail(
+            Arc::clone(&self.core),
+            seq,
+            item_id,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn request_default_preview_for_selected(&mut self) {
+        let Some(item) = self.selected_item().cloned() else {
+            self.detail_seq = self.detail_seq.wrapping_add(1);
+            self.detail_loading_id = None;
+            self.active_preview = None;
+            return;
+        };
+        match item.kind {
+            ItemKind::Image => {
+                self.detail_seq = self.detail_seq.wrapping_add(1);
+                self.detail_loading_id = None;
+                self.request_preview(item.id, item.title);
+            }
+            ItemKind::Text => {
+                self.request_preview(item.id.clone(), "text".to_string());
+                if !self.detail_cache.contains_key(&item.id) {
+                    self.request_item_detail(item.id);
+                }
+            }
+            ItemKind::Archive | ItemKind::Code => {
+                if let Some(detail) = self.detail_cache.get(&item.id) {
+                    self.detail_seq = self.detail_seq.wrapping_add(1);
+                    self.detail_loading_id = None;
+                    if let Some(first) = detail.manifest.first() {
+                        let first_path = first.path.clone();
+                        self.request_preview(item.id, first_path);
+                    } else {
+                        self.active_preview = None;
+                    }
+                } else {
+                    self.active_preview = None;
+                    self.request_item_detail(item.id);
+                }
+            }
+            ItemKind::File => {
+                self.detail_seq = self.detail_seq.wrapping_add(1);
+                self.detail_loading_id = None;
+                self.active_preview = None;
+            }
+        }
+    }
+
+    pub(crate) fn trigger_paste_ingest(&mut self) {
+        self.busy_count += 1;
+        self.status_text = "正在读取剪贴板并入库…".to_string();
+        self.status_is_error = false;
+        spawn_ingest_clipboard(Arc::clone(&self.core), self.tx.clone(), self.waker.clone());
+    }
+
+    pub(crate) fn trigger_ingest_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.busy_count += 1;
+        self.status_text = format!("正在打包入库 {} 项…", paths.len());
+        self.status_is_error = false;
+        spawn_ingest_paths(
+            Arc::clone(&self.core),
+            paths,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn trigger_export_ai(&mut self, explicit_ids: Option<Vec<String>>) {
+        let ids = if let Some(list) = explicit_ids {
+            list
+        } else if !self.checked_ids.is_empty() {
+            self.items
+                .iter()
+                .filter(|it| self.checked_ids.contains(&it.id))
+                .map(|it| it.id.clone())
+                .collect()
+        } else if let Some(sel) = &self.selected_id {
+            vec![sel.clone()]
+        } else if let Some(first) = self.items.first() {
+            vec![first.id.clone()]
+        } else {
+            Vec::new()
+        };
+
+        if ids.is_empty() {
+            self.status_text = "请先粘贴或拖入至少 1 条记录".to_string();
+            self.status_is_error = true;
+            self.pending_toasts.push(PendingToast {
+                text: self.status_text.clone(),
+                is_error: true,
+            });
+            return;
+        }
+
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_export_log {
+            log.push(ids);
+            self.status_text = "测试桩：已捕获导出请求".to_string();
+            self.status_is_error = false;
+            return;
+        }
+
+        self.busy_count += 1;
+        self.status_text = if ids.len() > 1 {
+            format!("正在合并打包 {} 项并写入剪贴板…", ids.len())
+        } else {
+            "正在编码并写入剪贴板…".to_string()
+        };
+        self.status_is_error = false;
+        spawn_export_ai(
+            Arc::clone(&self.core),
+            ids,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn current_persisted_settings(&self) -> RelaySettings {
+        let mut s = self.settings.clone();
+        if let Some((w, h)) = self.latest_normal_size {
+            s.window_width = w;
+            s.window_height = h;
+        }
+        s.sidebar_width = self.sidebar_width.clamp(256.0, 460.0);
+        s.tree_pane_height = self.tree_pane_height.clamp(130.0, 520.0);
+        s.preview_word_wrap = self.preview_word_wrap;
+        s.font_scale_preset = self.font_scale.as_str().to_string();
+        s.theme_mode = Some(self.theme_choice.as_str().to_string());
+        s.dark_mode = self.theme_choice != ThemeChoice::Light;
+        s.filter_kind = self.filter_kind.as_str().to_string();
+        s.selected_item_id = self.selected_id.clone();
+        s.max_archive_mb = self.set_max_archive_mb.clamp(5, 500) as usize;
+        s.chunk_size_mb = self.set_chunk_size_mb.min(5000) as usize;
+        s.max_items = self.set_max_items.clamp(10, 5000) as usize;
+        s.max_total_mb = self.set_max_total_mb.clamp(50, 20_000) as usize;
+        s.excluded_apps = parse_excluded_apps_input(&self.set_excluded_apps_input);
+        s
+    }
+
+    pub(crate) fn save_settings_async(&mut self, enforce_retention: bool) {
+        let s = self.current_persisted_settings();
+        self.settings = s.clone();
+        spawn_save_settings(
+            Arc::clone(&self.core),
+            s,
+            enforce_retention,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn flush_pending_excluded_apps_if_dirty(&mut self) {
+        if parse_excluded_apps_input(&self.set_excluded_apps_input) != self.settings.excluded_apps {
+            self.save_settings_async(false);
+        }
+    }
+
+    pub(crate) fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
+        if let Some(detail) = self.detail_cache.get_mut(item_id) {
+            let prev = detail.unchecked_paths.clone();
+            detail.unchecked_paths = next.clone();
+            self.tree_version = self.tree_version.wrapping_add(1);
+            self.next_mutation_seq = self.next_mutation_seq.wrapping_add(1);
+            let seq = self.next_mutation_seq;
+            self.unchecked_mutation_seq.insert(item_id.to_string(), seq);
+            persist_unchecked_async(
+                Arc::clone(&self.core),
+                item_id.to_string(),
+                next,
+                prev,
+                seq,
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+    }
+
+    pub(crate) fn toggle_pin(&mut self, item_id: &str) {
+        if let Some(item) = self.items.iter_mut().find(|it| it.id == item_id) {
+            let prev = item.pinned;
+            let next = !prev;
+            item.pinned = next;
+            self.stats.pinned_items = self.items.iter().filter(|it| it.pinned).count();
+            self.items.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            self.items_version = self.items_version.wrapping_add(1);
+            self.next_mutation_seq = self.next_mutation_seq.wrapping_add(1);
+            let seq = self.next_mutation_seq;
+            self.pin_mutation_seq.insert(item_id.to_string(), seq);
+            persist_pinned_async(
+                Arc::clone(&self.core),
+                item_id.to_string(),
+                next,
+                prev,
+                seq,
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+    }
+
+    pub(crate) fn schedule_delete(&mut self, id: String) {
+        let Some(target) = self.items.iter().find(|it| it.id == id) else {
+            return;
+        };
+        if target.pinned {
+            let msg = "已置顶条目受保护，请先取消置顶后再删除".to_string();
+            self.status_text = msg.clone();
+            self.status_is_error = true;
+            self.pending_toasts.push(PendingToast {
+                text: msg,
+                is_error: true,
+            });
+            return;
+        }
+        let title = target.title.clone();
+        let deleted_sha = target.blob_sha256.clone();
+        self.flush_pending_delete();
+        self.core.archive_cache.evict_sha256(&deleted_sha);
+        self.checked_ids.remove(&id);
+        self.multipart = None;
+        self.pending_delete = Some((id.clone(), Instant::now()));
+        self.items_version = self.items_version.wrapping_add(1);
+
+        if self.selected_id.as_deref() == Some(id.as_str()) {
+            self.selected_id = self
+                .items
+                .iter()
+                .find(|it| it.id != id)
+                .map(|it| it.id.clone());
+            self.settings.selected_item_id = self.selected_id.clone();
+            self.collapsed_dirs.clear();
+            self.tree_filter.clear();
+            self.tree_version = self.tree_version.wrapping_add(1);
+            self.active_preview = None;
+            self.sync_archive_cache_for_selection();
+            self.request_default_preview_for_selected();
+        }
+
+        self.status_text = format!("已删除「{title}」（5 秒内可撤销）");
+        self.status_is_error = false;
+
+        if let Some(waker) = self.waker.clone() {
+            std::thread::spawn(move || {
+                for _ in 0..6 {
+                    std::thread::sleep(Duration::from_secs(1));
+                    waker.wake();
+                }
+            });
+        }
+    }
+
+    pub(crate) fn undo_pending_delete(&mut self) {
+        let Some((id, _)) = self.pending_delete.take() else {
+            return;
+        };
+        self.items_version = self.items_version.wrapping_add(1);
+        if self.selected_id.is_none() && self.items.iter().any(|it| it.id == id) {
+            self.selected_id = Some(id.clone());
+            self.settings.selected_item_id = Some(id);
+            self.request_default_preview_for_selected();
+        }
+        self.status_text = "已撤销删除".to_string();
+        self.status_is_error = false;
+        self.pending_toasts.push(PendingToast {
+            text: "已撤销删除".to_string(),
+            is_error: false,
+        });
+    }
+
+    pub(crate) fn flush_pending_delete(&mut self) {
+        let Some((id, _)) = self.pending_delete.take() else {
+            return;
+        };
+        self.items_version = self.items_version.wrapping_add(1);
+        self.busy_count += 1;
+        spawn_delete_item(
+            Arc::clone(&self.core),
+            id,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn flush_pending_delete_sync(&mut self) {
+        let Some((id, _)) = self.pending_delete.take() else {
+            return;
+        };
+        self.items_version = self.items_version.wrapping_add(1);
+        let _ = self.core.with_db(|db| {
+            let deleted_sha = db
+                .get_item_blob_ref(&id)
+                .ok()
+                .flatten()
+                .map(|r| r.blob_sha256);
+            db.delete_item(&id)?;
+            if let Some(sha) = deleted_sha {
+                self.core.archive_cache.evict_sha256(&sha);
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn check_pending_delete_expiry(&mut self) {
+        if let Some((_, started)) = &self.pending_delete {
+            if started.elapsed() >= PENDING_DELETE_UNDO_WINDOW {
+                self.flush_pending_delete();
+            }
+        }
+    }
+
+    pub(crate) fn handle_file_drop_and_dialogs(&mut self, ui: &mut Ui<'_>) {
+        // Handle OS file drag-and-drop
+        let dropped: Vec<std::path::PathBuf> = ui.dropped_files().to_vec();
+        if !dropped.is_empty() {
+            self.trigger_ingest_paths(dropped);
+        }
+
+        // Handle asynchronous native file dialog results
+        if let Some(paths) = ui.file_dialog_result("pick-folder").map(|s| s.to_vec()) {
+            self.trigger_ingest_paths(paths);
+        }
+        if let Some(paths) = ui.file_dialog_result("pick-files").map(|s| s.to_vec()) {
+            self.trigger_ingest_paths(paths);
+        }
+        if let Some([target]) = ui.file_dialog_result("save-item") {
+            let target_path = target.clone();
+            if let Some(item_id) = self.pending_save_item_id.take() {
+                self.busy_count += 1;
+                spawn_save_item(
+                    Arc::clone(&self.core),
+                    item_id,
+                    target_path,
+                    self.tx.clone(),
+                    self.waker.clone(),
+                );
+            }
+        }
+    }
+
+    pub(crate) fn handle_global_shortcuts(
+        &mut self,
+        ui: &mut Ui<'_>,
+        any_input_focused: bool,
+        search_input_focused: bool,
+        hotkey_recording_this_frame: bool,
+    ) {
+        // Global shortcuts (never hijack active text/number inputs, open modals, or hotkey recording)
+        let dialog_open = ui.is_dialog_open("settings") || ui.is_dialog_open("confirm-clear");
+        if !dialog_open && !self.hotkey_recording && !hotkey_recording_this_frame {
+            if ui.shortcut_pressed(Shortcut::command('f')) {
+                self.focus_search_requested = true;
+            } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
+                self.trigger_paste_ingest();
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {
+                self.step_selection(ListNavStep::Up);
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Down) {
+                self.step_selection(ListNavStep::Down);
+            } else if !any_input_focused && ui.take_key(Key::Home) {
+                self.step_selection(ListNavStep::Home);
+            } else if !any_input_focused && ui.take_key(Key::End) {
+                self.step_selection(ListNavStep::End);
+            } else if !any_input_focused && ui.take_key(Key::Space) {
+                self.toggle_selected_checked();
+            } else if !any_input_focused && ui.take_key(Key::Delete) {
+                self.delete_selected_item();
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Enter) {
+                self.trigger_keyboard_export();
+            } else if !any_input_focused
+                && !self.input_focused_last_frame
+                && ui.take_key(Key::Escape)
+                && !self.checked_ids.is_empty()
+            {
+                self.checked_ids.clear();
+            }
+        }
+    }
+}
