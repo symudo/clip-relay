@@ -531,6 +531,102 @@ fn send_event(tx: &Sender<AppEvent>, waker: &Option<Waker>, ev: AppEvent) {
     }
 }
 
+fn send_error(
+    tx: &Sender<AppEvent>,
+    waker: &Option<Waker>,
+    text: String,
+    toast: bool,
+    clears_busy: bool,
+) {
+    send_event(
+        tx,
+        waker,
+        AppEvent::Message {
+            text,
+            is_error: true,
+            toast,
+            clears_busy,
+        },
+    );
+}
+
+fn send_snapshot(
+    tx: &Sender<AppEvent>,
+    waker: &Option<Waker>,
+    payload: SnapshotPayload,
+    clears_busy: bool,
+) {
+    send_event(tx, waker, AppEvent::Snapshot { payload, clears_busy });
+}
+
+fn spawn_result_worker<W>(
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+    error_toast: bool,
+    error_clears_busy: bool,
+    work: W,
+) where
+    W: FnOnce() -> Result<AppEvent, String> + Send + 'static,
+{
+    std::thread::spawn(move || match work() {
+        Ok(event) => send_event(&tx, &waker, event),
+        Err(err) => send_error(&tx, &waker, err, error_toast, error_clears_busy),
+    });
+}
+
+fn spawn_snapshot_worker<W>(tx: Sender<AppEvent>, waker: Option<Waker>, work: W)
+where
+    W: FnOnce() -> Result<SnapshotPayload, String> + Send + 'static,
+{
+    spawn_result_worker(tx, waker, true, true, move || {
+        work().map(|payload| AppEvent::Snapshot {
+            payload,
+            clears_busy: true,
+        })
+    });
+}
+
+fn spawn_status_worker<W>(tx: Sender<AppEvent>, waker: Option<Waker>, work: W)
+where
+    W: FnOnce() -> Result<String, String> + Send + 'static,
+{
+    spawn_result_worker(tx, waker, true, true, move || {
+        work().map(|text| AppEvent::Message {
+            text,
+            is_error: false,
+            toast: true,
+            clears_busy: true,
+        })
+    });
+}
+
+fn chunk_size_bytes(chunk_size_mb: usize) -> usize {
+    chunk_size_mb.saturating_mul(1024 * 1024)
+}
+
+fn maybe_redact_loaded_item(
+    core: &SharedCore,
+    item: &mut LoadedRelayItem,
+) -> Result<(), String> {
+    if core.is_item_redacted(&item.meta.id) {
+        item.meta.unchecked_paths =
+            core.effective_unchecked_paths(&item.meta.id, &item.meta.unchecked_paths);
+        let (redacted, _) = redact_loaded_item(item)?;
+        *item = redacted;
+    }
+    Ok(())
+}
+
+fn write_clipboard_locked<F>(core: &SharedCore, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce() -> Result<u32, String>,
+{
+    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let seq = write_fn()?;
+    core.last_clip_seq.store(seq, Ordering::SeqCst);
+    Ok(())
+}
+
 pub fn spawn_auto_capture_thread(
     core: Arc<SharedCore>,
     tx: Sender<AppEvent>,
@@ -551,63 +647,19 @@ pub fn spawn_auto_capture_thread(
                 Ok(Some(payload)) => {
                     if !core.shutting_down.load(Ordering::SeqCst) {
                         match ingest_clipboard_payload(&core, payload, false) {
-                            Ok(snap) => send_event(
-                                &tx,
-                                &waker,
-                                AppEvent::Snapshot {
-                                    payload: snap,
-                                    clears_busy: false,
-                                },
-                            ),
-                            Err(err) => send_event(
-                                &tx,
-                                &waker,
-                                AppEvent::Message {
-                                    text: err,
-                                    is_error: true,
-                                    toast: true,
-                                    clears_busy: false,
-                                },
-                            ),
+                            Ok(snap) => send_snapshot(&tx, &waker, snap, false),
+                            Err(err) => send_error(&tx, &waker, err, true, false),
                         }
                     }
                 }
                 Ok(None) => {}
-                Err(err) => send_event(
-                    &tx,
-                    &waker,
-                    AppEvent::Message {
-                        text: err,
-                        is_error: true,
-                        toast: false,
-                        clears_busy: false,
-                    },
-                ),
+                Err(err) => send_error(&tx, &waker, err, false, false),
             }
         });
 }
 
 pub fn spawn_ingest_clipboard(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
-    std::thread::spawn(move || match ingest_clipboard_sync(&core, true) {
-        Ok(snap) => send_event(
-            &tx,
-            &waker,
-            AppEvent::Snapshot {
-                payload: snap,
-                clears_busy: true,
-            },
-        ),
-        Err(err) => send_event(
-            &tx,
-            &waker,
-            AppEvent::Message {
-                text: err,
-                is_error: true,
-                toast: true,
-                clears_busy: true,
-            },
-        ),
-    });
+    spawn_snapshot_worker(tx, waker, move || ingest_clipboard_sync(&core, true));
 }
 
 pub fn spawn_ingest_paths(
@@ -616,47 +668,25 @@ pub fn spawn_ingest_paths(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<SnapshotPayload, String> {
-            let settings = core.with_db(|db| Ok(db.load_settings()))?;
-            let (input, skipped) = prepare_paths_ingest(&paths, &settings)?;
-            core.with_db(|db| {
-                let latest = db.load_settings();
-                let item = commit_prepared_item(db, input, &latest)?;
-                let msg = format!(
-                    "已打包入库 {} ({} 文件 · {}){}",
-                    item.title,
-                    item.file_count,
-                    format_bytes(item.raw_size),
-                    if skipped > 0 {
-                        format!(" · 跳过 {skipped} 个不可读项")
-                    } else {
-                        String::new()
-                    }
-                );
-                build_snapshot(db, Some(item.id), Some(msg), false, true)
-            })
-        })();
-        match res {
-            Ok(snap) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+    spawn_snapshot_worker(tx, waker, move || {
+        let settings = core.with_db(|db| Ok(db.load_settings()))?;
+        let (input, skipped) = prepare_paths_ingest(&paths, &settings)?;
+        core.with_db(|db| {
+            let latest = db.load_settings();
+            let item = commit_prepared_item(db, input, &latest)?;
+            let msg = format!(
+                "已打包入库 {} ({} 文件 · {}){}",
+                item.title,
+                item.file_count,
+                format_bytes(item.raw_size),
+                if skipped > 0 {
+                    format!(" · 跳过 {skipped} 个不可读项")
+                } else {
+                    String::new()
+                }
+            );
+            build_snapshot(db, Some(item.id), Some(msg), false, true)
+        })
     });
 }
 
@@ -666,94 +696,62 @@ pub fn spawn_export_ai(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<ExportOutcome, String> {
-            let (mut loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
-                let settings = db.load_settings();
-                let mut targets = Vec::with_capacity(item_ids.len());
-                for id in &item_ids {
-                    if let Some(meta) = db.get_item_meta(id)? {
-                        let raw_bytes = db.get_item_bytes(&meta.id)?;
-                        targets.push(LoadedRelayItem { meta, raw_bytes });
-                    }
-                }
-                if targets.is_empty() {
-                    return Err("未找到要导出的条目".to_string());
-                }
-                let chunk_bytes = if settings.chunk_size_mb == 0 {
-                    0
-                } else {
-                    settings.chunk_size_mb.saturating_mul(1024 * 1024)
-                };
-                Ok((targets, chunk_bytes, settings.max_archive_mb))
-            })?;
-            for item in &mut loaded_items {
-                if core.is_item_redacted(&item.meta.id) {
-                    item.meta.unchecked_paths =
-                        core.effective_unchecked_paths(&item.meta.id, &item.meta.unchecked_paths);
-                    let (redacted, _) = redact_loaded_item(item)?;
-                    *item = redacted;
+    spawn_result_worker(tx, waker, true, true, move || {
+        let (mut loaded_items, chunk_bytes, max_archive_mb) = core.with_db(|db| {
+            let settings = db.load_settings();
+            let mut targets = Vec::with_capacity(item_ids.len());
+            for id in &item_ids {
+                if let Some(meta) = db.get_item_meta(id)? {
+                    let raw_bytes = db.get_item_bytes(&meta.id)?;
+                    targets.push(LoadedRelayItem { meta, raw_bytes });
                 }
             }
-            let payload =
-                build_outbound_payload_from_loaded(loaded_items, chunk_bytes, max_archive_mb)?;
-            let total = payload.parts.len();
-            let (first_len, first_chars, parts_for_ui) = if total <= 1 {
-                let first = payload.parts.into_iter().next().unwrap_or_default();
-                {
-                    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let seq = write_clipboard_text(&first)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                }
-                let len = first.len();
-                let chars = if payload.is_plain_text {
-                    first.chars().count()
-                } else {
-                    0
-                };
-                (len, chars, Vec::new())
-            } else {
-                let first = &payload.parts[0];
-                {
-                    let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let seq = write_clipboard_text(first)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                }
-                (first.len(), 0, payload.parts)
-            };
-            let status = if payload.is_plain_text {
-                format!(
-                    "已复制纯文本到剪贴板 ({first_chars} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注"
-                )
-            } else if total == 1 {
-                format!(
-                    "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
-                    payload.archive_name,
-                    payload.file_count,
-                    format_bytes(first_len)
-                )
-            } else {
-                format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
-            };
-            Ok(ExportOutcome {
-                archive_name: payload.archive_name,
-                parts: parts_for_ui,
-                status,
-            })
-        })();
-        match res {
-            Ok(out) => send_event(&tx, &waker, AppEvent::ExportDone(out)),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
+            if targets.is_empty() {
+                return Err("未找到要导出的条目".to_string());
+            }
+            let chunk_bytes = chunk_size_bytes(settings.chunk_size_mb);
+            Ok((targets, chunk_bytes, settings.max_archive_mb))
+        })?;
+        for item in &mut loaded_items {
+            maybe_redact_loaded_item(&core, item)?;
         }
+        let payload =
+            build_outbound_payload_from_loaded(loaded_items, chunk_bytes, max_archive_mb)?;
+        let total = payload.parts.len();
+        let (first_len, first_chars, parts_for_ui) = if total <= 1 {
+            let first = payload.parts.into_iter().next().unwrap_or_default();
+            write_clipboard_locked(&core, || write_clipboard_text(&first))?;
+            let len = first.len();
+            let chars = if payload.is_plain_text {
+                first.chars().count()
+            } else {
+                0
+            };
+            (len, chars, Vec::new())
+        } else {
+            let first = &payload.parts[0];
+            write_clipboard_locked(&core, || write_clipboard_text(first))?;
+            (first.len(), 0, payload.parts)
+        };
+        let status = if payload.is_plain_text {
+            format!(
+                "已复制纯文本到剪贴板 ({first_chars} 字符)，切回浏览器直接 Ctrl+V / 侧边栏一键直注"
+            )
+        } else if total == 1 {
+            format!(
+                "已复制 {} ({} 文件 · 纯文本载荷 {})，切回浏览器直接 Ctrl+V 或一键直注",
+                payload.archive_name,
+                payload.file_count,
+                format_bytes(first_len)
+            )
+        } else {
+            format!("归档较大，已自动分为 {total} 片并复制第 1/{total} 片；请在浏览器侧边栏依次接收")
+        };
+        Ok(AppEvent::ExportDone(ExportOutcome {
+            archive_name: payload.archive_name,
+            parts: parts_for_ui,
+            status,
+        }))
     });
 }
 
@@ -765,41 +763,14 @@ pub fn spawn_copy_part(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = {
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            write_clipboard_text(&text).map(|seq| {
-                core.last_clip_seq.store(seq, Ordering::SeqCst);
-                format!(
-                    "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
-                    idx + 1,
-                    total,
-                    format_bytes(text.len())
-                )
-            })
-        };
-        match res {
-            Ok(msg) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: msg,
-                    is_error: false,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+    spawn_status_worker(tx, waker, move || {
+        write_clipboard_locked(&core, || write_clipboard_text(&text))?;
+        Ok(format!(
+            "已复制第 {}/{} 片 ({})，请到浏览器侧边栏粘贴接收",
+            idx + 1,
+            total,
+            format_bytes(text.len())
+        ))
     });
 }
 
@@ -809,111 +780,68 @@ pub fn spawn_copy_native(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
+    spawn_status_worker(tx, waker, move || {
         enum NativeData {
             Image(Vec<u8>, String),
             Text(String, String),
         }
-        let res = (|| -> Result<String, String> {
-            let (mut item, mut raw_bytes, settings) = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw_bytes = db.get_item_bytes(&item.id)?;
-                let settings = if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
-                    None
-                } else {
-                    Some(db.load_settings())
-                };
-                Ok((item, raw_bytes, settings))
-            })?;
-            if core.is_item_redacted(&item_id) {
-                item.unchecked_paths =
-                    core.effective_unchecked_paths(&item_id, &item.unchecked_paths);
-                let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
-                    meta: item,
-                    raw_bytes,
-                })?;
-                item = redacted.meta;
-                raw_bytes = redacted.raw_bytes;
-            }
-            let data = match item.kind {
-                ItemKind::Image => NativeData::Image(
-                    raw_bytes,
-                    format!("已按原生位图复制 {}", item.title),
-                ),
-                ItemKind::Text => {
-                    if is_plain_text_excluded(&item) {
-                        return Err(
-                            "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再复制"
-                                .to_string(),
-                        );
-                    }
-                    let s = String::from_utf8_lossy(&raw_bytes).into_owned();
-                    NativeData::Text(s, format!("已按纯文本复制 {}", item.title))
-                }
-                _ => {
-                    let settings = settings.unwrap_or_default();
-                    let chunk = if settings.chunk_size_mb == 0 {
-                        0
-                    } else {
-                        settings.chunk_size_mb.saturating_mul(1024 * 1024)
-                    };
-                    let title = item.title.clone();
-                    let payload = build_outbound_payload_from_loaded(
-                        vec![LoadedRelayItem {
-                            meta: item,
-                            raw_bytes,
-                        }],
-                        chunk,
-                        settings.max_archive_mb,
-                    )?;
-                    if payload.parts.len() > 1 {
-                        return Err(format!(
-                            "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
-                            title,
-                            payload.parts.len()
-                        ));
-                    }
-                    let first = payload.parts.first().cloned().unwrap_or_default();
-                    NativeData::Text(first, format!("已复制 {} 的传输信封到剪贴板", title))
-                }
+        let (mut loaded, settings) = core.with_db(|db| {
+            let meta = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let raw_bytes = db.get_item_bytes(&meta.id)?;
+            let settings = if matches!(meta.kind, ItemKind::Image | ItemKind::Text) {
+                None
+            } else {
+                Some(db.load_settings())
             };
-            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
-            match data {
-                NativeData::Image(bytes, status) => {
-                    let seq = write_clipboard_png_as_image(&bytes)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                    Ok(status)
+            Ok((LoadedRelayItem { meta, raw_bytes }, settings))
+        })?;
+        maybe_redact_loaded_item(&core, &mut loaded)?;
+        let data = match loaded.meta.kind {
+            ItemKind::Image => NativeData::Image(
+                loaded.raw_bytes,
+                format!("已按原生位图复制 {}", loaded.meta.title),
+            ),
+            ItemKind::Text => {
+                if is_plain_text_excluded(&loaded.meta) {
+                    return Err(
+                        "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再复制"
+                            .to_string(),
+                    );
                 }
-                NativeData::Text(text, status) => {
-                    let seq = write_clipboard_text(&text)?;
-                    core.last_clip_seq.store(seq, Ordering::SeqCst);
-                    Ok(status)
-                }
+                let s = String::from_utf8_lossy(&loaded.raw_bytes).into_owned();
+                NativeData::Text(s, format!("已按纯文本复制 {}", loaded.meta.title))
             }
-        })();
-        match res {
-            Ok(msg) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: msg,
-                    is_error: false,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
+            _ => {
+                let settings = settings.unwrap_or_default();
+                let chunk = chunk_size_bytes(settings.chunk_size_mb);
+                let title = loaded.meta.title.clone();
+                let payload = build_outbound_payload_from_loaded(
+                    vec![loaded],
+                    chunk,
+                    settings.max_archive_mb,
+                )?;
+                if payload.parts.len() > 1 {
+                    return Err(format!(
+                        "{} 需拆分为 {} 片传输，请点击「复制送入 AI」进入分片接力模式",
+                        title,
+                        payload.parts.len()
+                    ));
+                }
+                let first = payload.parts.first().cloned().unwrap_or_default();
+                NativeData::Text(first, format!("已复制 {} 的传输信封到剪贴板", title))
+            }
+        };
+        match data {
+            NativeData::Image(bytes, status) => {
+                write_clipboard_locked(&core, || write_clipboard_png_as_image(&bytes))?;
+                Ok(status)
+            }
+            NativeData::Text(text, status) => {
+                write_clipboard_locked(&core, || write_clipboard_text(&text))?;
+                Ok(status)
+            }
         }
     });
 }
@@ -925,50 +853,17 @@ pub fn spawn_save_item(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<String, String> {
-            let (mut item, mut raw_bytes) = core.with_db(|db| {
-                let item = db
-                    .get_item_meta(&item_id)?
-                    .ok_or_else(|| "条目不存在".to_string())?;
-                let raw_bytes = db.get_item_bytes(&item.id)?;
-                Ok((item, raw_bytes))
-            })?;
-            if core.is_item_redacted(&item_id) {
-                item.unchecked_paths =
-                    core.effective_unchecked_paths(&item_id, &item.unchecked_paths);
-                let (redacted, _) = redact_loaded_item(&LoadedRelayItem {
-                    meta: item,
-                    raw_bytes,
-                })?;
-                item = redacted.meta;
-                raw_bytes = redacted.raw_bytes;
-            }
-            let len = save_item_bytes_to_disk(&item, raw_bytes, &target)?;
-            Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
-        })();
-        match res {
-            Ok(msg) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: msg,
-                    is_error: false,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+    spawn_status_worker(tx, waker, move || {
+        let mut loaded = core.with_db(|db| {
+            let meta = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            let raw_bytes = db.get_item_bytes(&meta.id)?;
+            Ok(LoadedRelayItem { meta, raw_bytes })
+        })?;
+        maybe_redact_loaded_item(&core, &mut loaded)?;
+        let len = save_item_bytes_to_disk(&loaded.meta, loaded.raw_bytes, &target)?;
+        Ok(format!("已保存到 {} ({})", target.display(), format_bytes(len)))
     });
 }
 
@@ -979,8 +874,8 @@ pub fn spawn_load_item_detail(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = core.with_db(|db| {
+    spawn_result_worker(tx, waker, false, false, move || {
+        let loaded = core.with_db(|db| {
             let mut meta = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
@@ -997,20 +892,8 @@ pub fn spawn_load_item_detail(
                     unchecked_paths: meta.unchecked_paths,
                 },
             })
-        });
-        match res {
-            Ok(loaded) => send_event(&tx, &waker, AppEvent::ItemDetail(loaded)),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: false,
-                    clears_busy: false,
-                },
-            ),
-        }
+        })?;
+        Ok(AppEvent::ItemDetail(loaded))
     });
 }
 
@@ -1053,30 +936,15 @@ pub fn spawn_set_item_redacted(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = core.with_db(|db| apply_set_item_redacted_in_db(&core, db, &item_id, enabled));
-        match res {
-            Ok((detail, redacted_count)) => send_event(
-                &tx,
-                &waker,
-                AppEvent::ItemRedactionUpdated {
-                    item_id,
-                    detail,
-                    enabled,
-                    redacted_count,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+    spawn_result_worker(tx, waker, true, true, move || {
+        let (detail, redacted_count) =
+            core.with_db(|db| apply_set_item_redacted_in_db(&core, db, &item_id, enabled))?;
+        Ok(AppEvent::ItemRedactionUpdated {
+            item_id,
+            detail,
+            enabled,
+            redacted_count,
+        })
     });
 }
 
@@ -1087,29 +955,13 @@ pub fn spawn_search_items(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = core.with_db(|db| db.search_item_ids(&query));
-        match res {
-            Ok(matched_ids) => send_event(
-                &tx,
-                &waker,
-                AppEvent::SearchResults(SearchResultsLoaded {
-                    seq,
-                    query,
-                    matched_ids,
-                }),
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: false,
-                    clears_busy: false,
-                },
-            ),
-        }
+    spawn_result_worker(tx, waker, false, false, move || {
+        let matched_ids = core.with_db(|db| db.search_item_ids(&query))?;
+        Ok(AppEvent::SearchResults(SearchResultsLoaded {
+            seq,
+            query,
+            matched_ids,
+        }))
     });
 }
 
@@ -1121,100 +973,84 @@ pub fn spawn_load_preview(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
-        let res = (|| -> Result<PreviewLoaded, String> {
-            let blob_ref = core
-                .with_db(|db| db.get_item_blob_ref(&item_id))?
-                .ok_or_else(|| "条目不存在".to_string())?;
-            let loaded = if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) {
-                let sha = blob_ref.blob_sha256;
-                let cached = core.archive_cache.get_or_load(&sha, || {
-                    let raw_bytes = core.with_db(|db| db.get_blob_by_sha256(&sha))?;
-                    IndexedZipArchive::new(raw_bytes)
-                })?;
-                let mut archive = cached.lock().map_err(|_| "归档缓存锁异常".to_string())?;
-                archive.extract_preview(blob_ref.kind, &entry_path)?
-            } else {
-                let raw_bytes =
-                    core.with_db(|db| db.get_blob_by_sha256(&blob_ref.blob_sha256))?;
-                load_non_archive_preview_from_bytes(blob_ref.kind, raw_bytes, &entry_path)
+    spawn_result_worker(tx, waker, false, false, move || {
+        let blob_ref = core
+            .with_db(|db| db.get_item_blob_ref(&item_id))?
+            .ok_or_else(|| "条目不存在".to_string())?;
+        let loaded = if matches!(blob_ref.kind, ItemKind::Archive | ItemKind::Code) {
+            let sha = blob_ref.blob_sha256;
+            let cached = core.archive_cache.get_or_load(&sha, || {
+                let raw_bytes = core.with_db(|db| db.get_blob_by_sha256(&sha))?;
+                IndexedZipArchive::new(raw_bytes)
+            })?;
+            let mut archive = cached.lock().map_err(|_| "归档缓存锁异常".to_string())?;
+            archive.extract_preview(blob_ref.kind, &entry_path)?
+        } else {
+            let raw_bytes = core.with_db(|db| db.get_blob_by_sha256(&blob_ref.blob_sha256))?;
+            load_non_archive_preview_from_bytes(blob_ref.kind, raw_bytes, &entry_path)
+        };
+        if loaded.is_image {
+            let decoded = decode_bitmap_from_bytes(&loaded.bytes);
+            let (bitmap, image_dims) = match decoded {
+                Some((b, d)) => (Some(b), Some(d)),
+                None => (None, None),
             };
-            if loaded.is_image {
-                let decoded = decode_bitmap_from_bytes(&loaded.bytes);
-                let (bitmap, image_dims) = match decoded {
-                    Some((b, d)) => (Some(b), Some(d)),
-                    None => (None, None),
-                };
-                return Ok(PreviewLoaded {
-                    seq,
-                    item_id,
-                    entry_path,
-                    is_image: true,
-                    text: String::new(),
-                    line_count: 0,
-                    bitmap,
-                    image_dims,
-                    lang: loaded.lang,
-                    truncated: false,
-                });
-            }
-            if loaded.is_binary {
-                let notice = format!(
-                    "二进制文件（{}），不支持文本预览。\n该文件原始字节已无损保存在归档中，发送给 AI 或「另存为」时将原样还原。",
-                    loaded.mime
-                );
-                return Ok(PreviewLoaded {
-                    seq,
-                    item_id,
-                    entry_path: entry_path.clone(),
-                    is_image: false,
-                    text: notice,
-                    line_count: 2,
-                    bitmap: None,
-                    image_dims: None,
-                    lang: "plaintext".to_string(),
-                    truncated: false,
-                });
-            }
-            let (raw_text, cut) = truncate_utf8_preview(&loaded.bytes, MAX_TEXT_PREVIEW_BYTES);
-            let truncated = loaded.truncated || cut;
-            let normalized_text = raw_text.replace("\r\n", "\n").replace('\r', "\n");
-            let text = if core.is_item_redacted(&item_id) {
-                redact_secrets_in_text(&normalized_text).redacted_text
-            } else {
-                normalized_text
-            };
-            let line_count = if text.is_empty() {
-                0
-            } else {
-                text.bytes().filter(|&b| b == b'\n').count() + 1
-            };
-            Ok(PreviewLoaded {
+            return Ok(AppEvent::Preview(PreviewLoaded {
                 seq,
                 item_id,
                 entry_path,
+                is_image: true,
+                text: String::new(),
+                line_count: 0,
+                bitmap,
+                image_dims,
+                lang: loaded.lang,
+                truncated: false,
+            }));
+        }
+        if loaded.is_binary {
+            let notice = format!(
+                "二进制文件（{}），不支持文本预览。\n该文件原始字节已无损保存在归档中，发送给 AI 或「另存为」时将原样还原。",
+                loaded.mime
+            );
+            return Ok(AppEvent::Preview(PreviewLoaded {
+                seq,
+                item_id,
+                entry_path: entry_path.clone(),
                 is_image: false,
-                text,
-                line_count,
+                text: notice,
+                line_count: 2,
                 bitmap: None,
                 image_dims: None,
-                lang: loaded.lang,
-                truncated,
-            })
-        })();
-        match res {
-            Ok(preview) => send_event(&tx, &waker, AppEvent::Preview(preview)),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: false,
-                    clears_busy: false,
-                },
-            ),
+                lang: "plaintext".to_string(),
+                truncated: false,
+            }));
         }
+        let (raw_text, cut) = truncate_utf8_preview(&loaded.bytes, MAX_TEXT_PREVIEW_BYTES);
+        let truncated = loaded.truncated || cut;
+        let normalized_text = raw_text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = if core.is_item_redacted(&item_id) {
+            redact_secrets_in_text(&normalized_text).redacted_text
+        } else {
+            normalized_text
+        };
+        let line_count = if text.is_empty() {
+            0
+        } else {
+            text.bytes().filter(|&b| b == b'\n').count() + 1
+        };
+        Ok(AppEvent::Preview(PreviewLoaded {
+            seq,
+            item_id,
+            entry_path,
+            is_image: false,
+            text,
+            line_count,
+            bitmap: None,
+            image_dims: None,
+            lang: loaded.lang,
+            truncated,
+        }))
     });
 }
 
@@ -1224,9 +1060,9 @@ pub fn spawn_delete_item(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    std::thread::spawn(move || {
+    spawn_snapshot_worker(tx, waker, move || {
         core.remove_redacted_item(&item_id);
-        let res = core.with_db(|db| {
+        core.with_db(|db| {
             let deleted_sha = db
                 .get_item_blob_ref(&item_id)
                 .ok()
@@ -1237,33 +1073,13 @@ pub fn spawn_delete_item(
                 core.archive_cache.evict_sha256(&sha);
             }
             build_snapshot(db, None, Some("已删除条目".to_string()), false, false)
-        });
-        match res {
-            Ok(snap) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+        })
     });
 }
 
 pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: Option<Waker>) {
-    std::thread::spawn(move || {
-        let res = core.with_db(|db| {
+    spawn_snapshot_worker(tx, waker, move || {
+        core.with_db(|db| {
             let n = db.clear_unpinned()?;
             core.archive_cache.clear();
             let snap = build_snapshot(
@@ -1277,27 +1093,7 @@ pub fn spawn_clear_unpinned(core: Arc<SharedCore>, tx: Sender<AppEvent>, waker: 
                 snap.items.iter().map(|it| it.id.clone()).collect();
             core.retain_redacted_items(&remaining_ids);
             Ok(snap)
-        });
-        match res {
-            Ok(snap) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: true,
-                },
-            ),
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: true,
-                },
-            ),
-        }
+        })
     });
 }
 
@@ -1344,25 +1140,9 @@ pub fn spawn_save_settings(
             Ok(None)
         });
         match res {
-            Ok(Some(snap)) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Snapshot {
-                    payload: snap,
-                    clears_busy: false,
-                },
-            ),
+            Ok(Some(snap)) => send_snapshot(&tx, &waker, snap, false),
             Ok(None) => {}
-            Err(err) => send_event(
-                &tx,
-                &waker,
-                AppEvent::Message {
-                    text: err,
-                    is_error: true,
-                    toast: true,
-                    clears_busy: false,
-                },
-            ),
+            Err(err) => send_error(&tx, &waker, err, true, false),
         }
     });
 }
