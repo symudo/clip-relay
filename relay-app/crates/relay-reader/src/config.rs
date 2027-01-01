@@ -133,6 +133,21 @@ impl ReaderConfig {
         self.save_to(&Self::config_path())
     }
 
+    /// 常规偏好保存：先从磁盘读取最新的 `chrome_extension_ids` 并保留，避免主软件
+    /// `clip-relay.exe` 并发写入的扩展 ID 被只读伴侣旧内存快照静默覆写清空。
+    pub fn save_preserving_extension_ids(&self) -> Result<(), String> {
+        self.save_to_preserving_extension_ids(&Self::config_path())
+    }
+
+    pub fn save_to_preserving_extension_ids(&self, path: &Path) -> Result<(), String> {
+        let mut merged = self.clone();
+        if path.exists() {
+            let disk = Self::load_from(path);
+            merged.chrome_extension_ids = disk.chrome_extension_ids;
+        }
+        merged.save_to(path)
+    }
+
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
@@ -299,5 +314,38 @@ mod tests {
                 "expected path to be rejected: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn save_to_preserving_extension_ids_does_not_clobber_external_updates() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = tmp.path().join("reader-config.json");
+
+        // 1. Reader starts with stale empty chrome_extension_ids in memory
+        let mut stale_reader_cfg = ReaderConfig::default();
+        stale_reader_cfg.chrome_extension_ids = Vec::new();
+        stale_reader_cfg.save_to(&cfg_path).expect("save initial");
+
+        // 2. Main app saves Chrome extension IDs to the shared reader-config.json
+        let mut main_written = ReaderConfig::load_from(&cfg_path);
+        let ext_id = "abcdefghijklmnopqrstuvwxyzabcdef".to_string();
+        main_written.chrome_extension_ids = vec![ext_id.clone()];
+        main_written.save_to(&cfg_path).expect("main saves ext ids");
+
+        // 3. Reader toggles mini_mode / exits and saves via save_to_preserving_extension_ids
+        stale_reader_cfg.mini_mode = true;
+        stale_reader_cfg.theme_mode = "dark".to_string();
+        stale_reader_cfg
+            .save_to_preserving_extension_ids(&cfg_path)
+            .expect("reader saves prefs");
+
+        let reloaded = ReaderConfig::load_from(&cfg_path);
+        assert!(reloaded.mini_mode);
+        assert_eq!(reloaded.theme_mode, "dark");
+        assert_eq!(
+            reloaded.chrome_extension_ids,
+            vec![ext_id],
+            "reader preference save must preserve externally updated chrome_extension_ids"
+        );
     }
 }

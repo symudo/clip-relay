@@ -394,6 +394,11 @@ pub enum AppEvent {
         clears_busy: bool,
     },
     ItemDetail(ItemDetailLoaded),
+    ItemDetailFailed {
+        seq: u64,
+        item_id: String,
+        error: String,
+    },
     ItemRedactionUpdated {
         item_id: String,
         detail: ItemDetail,
@@ -1011,8 +1016,9 @@ pub fn spawn_load_item_detail(
     tx: Sender<AppEvent>,
     waker: Option<Waker>,
 ) {
-    spawn_result_worker(tx, waker, false, false, move || {
-        let loaded = core.with_db(|db| {
+    let err_item_id = item_id.clone();
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
             let mut meta = db
                 .get_item_meta(&item_id)?
                 .ok_or_else(|| "条目不存在".to_string())?;
@@ -1029,8 +1035,19 @@ pub fn spawn_load_item_detail(
                     unchecked_paths: meta.unchecked_paths,
                 },
             })
-        })?;
-        Ok(AppEvent::ItemDetail(loaded))
+        });
+        match res {
+            Ok(loaded) => send_event(&tx, &waker, AppEvent::ItemDetail(loaded)),
+            Err(error) => send_event(
+                &tx,
+                &waker,
+                AppEvent::ItemDetailFailed {
+                    seq,
+                    item_id: err_item_id,
+                    error,
+                },
+            ),
+        }
     });
 }
 

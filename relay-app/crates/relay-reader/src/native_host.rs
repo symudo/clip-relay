@@ -865,6 +865,16 @@ fn handle_gui_message<W: Write, FLoadConfig>(
             }
         }
         GuiToHostMessage::Pong => {}
+        GuiToHostMessage::Shutdown => {
+            shutdown.store(true, Ordering::Release);
+            let _ = send_locked(
+                writer,
+                &json!({
+                    "type": "event",
+                    "event": "hostShutdown",
+                }),
+            );
+        }
     }
 }
 
@@ -973,10 +983,25 @@ pub fn run_native_host() -> i32 {
     let stdout_pipe = Arc::clone(&stdout);
     let shutdown_pipe = Arc::clone(&shutdown);
     let push_submitter = export_pool.submitter();
+    let quit_shutdown = Arc::clone(&shutdown);
+    let quit_submitter = export_pool.submitter();
+
+    // 响应 `clip-relay-reader.exe --quit` 全局退出信号，避免浏览器托管的 NativeHost 进程残留
+    let _quit_guard = relay_core::ipc::spawn_quit_listener_named(
+        crate::READER_QUIT_EVENT_NAME,
+        move || {
+            quit_shutdown.store(true, Ordering::Release);
+            quit_submitter.close();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::process::exit(0);
+        },
+    );
 
     // 连接 GUI 侧的 Named Pipe（若 GUI 未启动则后台静默重连，完全不影响浏览器直接读 relay.db）
-    // PushToBrowser 与 exportItems 共享同一有界工作池及 shutdown 协作取消标志
+    // PushToBrowser 与 exportItems 共享同一有界工作池及 shutdown 协作取消标志；
+    // 当 GUI 托盘退出广播 GuiToHostMessage::Shutdown 时，协同优雅退出避免任务管理器残留同名进程。
     let pipe_client = PipeClientHandle::spawn(move |gui_msg| {
+        let is_shutdown = matches!(gui_msg, GuiToHostMessage::Shutdown);
         handle_gui_message(
             gui_msg,
             stdout_pipe.as_ref(),
@@ -984,6 +1009,11 @@ pub fn run_native_host() -> i32 {
             shutdown_pipe.as_ref(),
             ReaderConfig::load,
         );
+        if is_shutdown {
+            push_submitter.close();
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::process::exit(0);
+        }
     });
 
     let stdin = io::stdin();
@@ -4053,5 +4083,30 @@ mod tests {
         let red_decoded = decode_chunks(sink3);
         assert!(red_decoded.contains("[REDACTED:AWS_ACCESS_KEY]"));
         assert!(!red_decoded.contains(&aws_key));
+    }
+
+    #[test]
+    fn handle_gui_message_shutdown_sets_flag_and_emits_host_shutdown_event() {
+        let writer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let pool = ExportWorkerPool::new(1, 2, Arc::clone(&writer), Arc::clone(&shutdown));
+        let submitter = pool.submitter();
+
+        handle_gui_message(
+            GuiToHostMessage::Shutdown,
+            writer.as_ref(),
+            &submitter,
+            shutdown.as_ref(),
+            ReaderConfig::default,
+        );
+
+        assert!(
+            shutdown.load(Ordering::Acquire),
+            "GuiToHostMessage::Shutdown must mark NativeHost shutdown flag"
+        );
+        let frames = decode_all_frames(&writer.lock().unwrap());
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].1["type"], "event");
+        assert_eq!(frames[0].1["event"], "hostShutdown");
     }
 }

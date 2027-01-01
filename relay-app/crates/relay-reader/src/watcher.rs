@@ -70,11 +70,31 @@ pub fn read_db_snapshot(db_path: &Path) -> Result<DbSnapshot, String> {
 
 pub struct DbWatcherGuard {
     shutdown: Arc<AtomicBool>,
+    #[cfg(windows)]
+    stop_event: Option<Arc<relay_core::win32_pipe::WinEvent>>,
+    #[cfg(not(windows))]
+    stop_cond: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for DbWatcherGuard {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(ev) = &self.stop_event {
+            ev.signal();
+        }
+        #[cfg(not(windows))]
+        {
+            let (lock, cvar) = &*self.stop_cond;
+            if let Ok(mut stopped) = lock.lock() {
+                *stopped = true;
+                cvar.notify_all();
+            }
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -93,13 +113,56 @@ where
     let shutdown = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&shutdown);
 
-    let _ = std::thread::Builder::new()
-        .name("clip-relay-reader-db-watcher".to_string())
-        .spawn(move || {
-            run_watcher_loop(watch_path, enabled, archive_cache, stop_bg, on_change);
-        });
+    #[cfg(windows)]
+    let (stop_event, thread) = {
+        let stop_ev = relay_core::win32_pipe::WinEvent::new_manual_reset()
+            .ok()
+            .map(Arc::new);
+        let stop_ev_bg = stop_ev.clone();
+        let handle = std::thread::Builder::new()
+            .name("clip-relay-reader-db-watcher".to_string())
+            .spawn(move || {
+                run_watcher_loop(
+                    watch_path,
+                    enabled,
+                    archive_cache,
+                    stop_bg,
+                    stop_ev_bg,
+                    on_change,
+                );
+            })
+            .ok();
+        (stop_ev, handle)
+    };
 
-    DbWatcherGuard { shutdown }
+    #[cfg(not(windows))]
+    let (stop_cond, thread) = {
+        let stop_cond = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let stop_cond_bg = Arc::clone(&stop_cond);
+        let handle = std::thread::Builder::new()
+            .name("clip-relay-reader-db-watcher".to_string())
+            .spawn(move || {
+                run_watcher_loop(
+                    watch_path,
+                    enabled,
+                    archive_cache,
+                    stop_bg,
+                    stop_cond_bg,
+                    on_change,
+                );
+            })
+            .ok();
+        (stop_cond, handle)
+    };
+
+    DbWatcherGuard {
+        shutdown,
+        #[cfg(windows)]
+        stop_event,
+        #[cfg(not(windows))]
+        stop_cond,
+        thread,
+    }
 }
 
 fn current_watch_path(watch_path: &Arc<Mutex<PathBuf>>) -> PathBuf {
@@ -115,6 +178,7 @@ fn run_watcher_loop<F>(
     enabled: Arc<AtomicBool>,
     archive_cache: Arc<ActiveArchiveCache>,
     shutdown: Arc<AtomicBool>,
+    stop_event: Option<Arc<relay_core::win32_pipe::WinEvent>>,
     on_change: F,
 ) where
     F: Fn(PathBuf, DbFingerprint) + Send + 'static,
@@ -126,7 +190,7 @@ fn run_watcher_loop<F>(
         FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
         FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
     };
-    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::System::Threading::{WaitForMultipleObjects, WaitForSingleObject};
 
     let mut tracked_path = current_watch_path(&watch_path);
     let mut tracked_dir = tracked_path.parent().map(Path::to_path_buf);
@@ -177,22 +241,43 @@ fn run_watcher_loop<F>(
         }
 
         let triggered_by_os = if dir_handle != INVALID_HANDLE_VALUE && !dir_handle.is_null() {
-            let wait = unsafe { WaitForSingleObject(dir_handle, 1800) };
-            if wait == WAIT_OBJECT_0 {
+            let wait_hit_dir = if let Some(ev) = &stop_event {
+                let handles = [ev.handle(), dir_handle];
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 1800) };
+                if wait == WAIT_OBJECT_0 {
+                    break;
+                }
+                wait == WAIT_OBJECT_0 + 1
+            } else {
+                unsafe { WaitForSingleObject(dir_handle, 1800) == WAIT_OBJECT_0 }
+            };
+            if wait_hit_dir {
                 unsafe {
                     if FindNextChangeNotification(dir_handle) == 0 {
                         let _ = FindCloseChangeNotification(dir_handle);
                         dir_handle = INVALID_HANDLE_VALUE;
                     }
                 }
-                // 250ms debounce to coalesce bursts of WAL writes
-                std::thread::sleep(Duration::from_millis(250));
+                // 250ms debounce to coalesce bursts of WAL writes (interruptible on shutdown)
+                if let Some(ev) = &stop_event {
+                    if ev.wait_timeout(250) {
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
                 true
             } else {
                 false
             }
         } else {
-            std::thread::sleep(Duration::from_millis(1800));
+            if let Some(ev) = &stop_event {
+                if ev.wait_timeout(1800) {
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1800));
+            }
             false
         };
 
@@ -226,6 +311,7 @@ fn run_watcher_loop<F>(
     enabled: Arc<AtomicBool>,
     archive_cache: Arc<ActiveArchiveCache>,
     shutdown: Arc<AtomicBool>,
+    stop_cond: Arc<(Mutex<bool>, std::sync::Condvar)>,
     on_change: F,
 ) where
     F: Fn(PathBuf, DbFingerprint) + Send + 'static,
@@ -233,7 +319,12 @@ fn run_watcher_loop<F>(
     let mut tracked_path = current_watch_path(&watch_path);
     let mut last_fp = fingerprint_db(&tracked_path);
     while !shutdown.load(Ordering::SeqCst) {
-        std::thread::sleep(Duration::from_millis(1500));
+        let (lock, cvar) = &*stop_cond;
+        if let Ok(guard) = lock.lock() {
+            if !*guard {
+                let _ = cvar.wait_timeout(guard, Duration::from_millis(1500));
+            }
+        }
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
@@ -252,5 +343,30 @@ fn run_watcher_loop<F>(
             last_fp = now_fp.clone();
             on_change(tracked_path.clone(), now_fp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn db_watcher_guard_drop_wakes_and_joins_promptly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("watch_shutdown.db");
+        let watch_path = Arc::new(Mutex::new(db_path));
+        let enabled = Arc::new(AtomicBool::new(true));
+        let cache = Arc::new(ActiveArchiveCache::new());
+
+        let guard = spawn_db_watcher(watch_path, enabled, cache, |_, _| {});
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = Instant::now();
+        drop(guard);
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "DbWatcherGuard::drop must wake and join promptly, took {elapsed:?}"
+        );
     }
 }

@@ -49,6 +49,7 @@ pub enum GuiToHostMessage {
         redacted_item_ids: Vec<String>,
     },
     Pong,
+    Shutdown,
 }
 
 #[allow(dead_code)]
@@ -173,6 +174,16 @@ impl PipeServer {
                     false
                 }
             });
+        }
+        sent
+    }
+
+    /// 通知所有已连接的 NativeHost 子进程（由浏览器拉起的同名 `clip-relay-reader.exe`）
+    /// 随只读伴侣 GUI 协同退出，并预留极短窗口让 writer 线程将控制帧刷入命名管道。
+    pub fn notify_shutdown(&self) -> usize {
+        let sent = self.broadcast(&GuiToHostMessage::Shutdown);
+        if sent > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
         }
         sent
     }
@@ -1250,6 +1261,7 @@ mod tests {
                 Ok(GuiToHostMessage::Pong) => {
                     got_pong = true;
                 }
+                Ok(GuiToHostMessage::Shutdown) => {}
                 Err(err) => panic!("error receiving GuiToHostMessage: {err}"),
             }
         }
@@ -1344,5 +1356,30 @@ mod tests {
             client_elapsed < Duration::from_millis(250),
             "PipeClientHandle::drop took too long after server shutdown: {client_elapsed:?}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_server_notify_shutdown_delivers_shutdown_message_to_connected_client() {
+        use std::time::Duration;
+
+        let test_pipe = unique_test_pipe_name("notify_shutdown");
+        let server = PipeServer::start_with_pipe_name(Some(test_pipe.clone()), |_| {});
+        std::thread::sleep(Duration::from_millis(30));
+
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let client = PipeClientHandle::spawn_with_pipe_name(Some(test_pipe), move |msg| {
+            let _ = msg_tx.send(msg);
+        });
+        wait_for_client_count(&server, 1, Duration::from_secs(2));
+
+        assert_eq!(server.notify_shutdown(), 1);
+        let received = msg_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("client must receive GuiToHostMessage::Shutdown");
+        assert!(matches!(received, GuiToHostMessage::Shutdown));
+
+        drop(server);
+        drop(client);
     }
 }

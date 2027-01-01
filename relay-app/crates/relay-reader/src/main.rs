@@ -8,7 +8,7 @@ mod theme;
 mod watcher;
 
 use chrono::Local;
-use config::{parse_chrome_extension_ids, ReaderConfig};
+use config::{parse_chrome_extension_ids, validate_local_db_path, ReaderConfig};
 use cpui::{
     Align, App, AppControl, Appearance, Bitmap, FileDialog, IconName, Key, Options, Shortcut,
     Style, Ui, Waker, Window,
@@ -58,7 +58,7 @@ use relay_ui_common::{
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/reader-icon-256.png");
-const READER_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_ReaderQuit_v1";
+pub(crate) const READER_QUIT_EVENT_NAME: &str = "Local\\ClipRelay_ReaderQuit_v1";
 const READER_TRAY_APP_ID: &str = "io.cliprelay.reader";
 const READER_SINGLE_INSTANCE_ID: &str = "io.cliprelay.reader.instance";
 
@@ -217,6 +217,11 @@ enum ReaderEvent {
         item_id: String,
         detail: ItemDetail,
     },
+    ItemDetailFailed {
+        seq: u64,
+        item_id: String,
+        text: String,
+    },
     PreviewLoaded(PreviewLoaded),
     SearchMatched {
         seq: u64,
@@ -234,6 +239,7 @@ enum ReaderEvent {
         text: String,
         is_error: bool,
         toast: bool,
+        clears_busy: bool,
     },
     PipeClientsChanged(usize),
     PushAck {
@@ -259,6 +265,7 @@ fn send_status(
     text: impl Into<String>,
     is_error: bool,
     toast: bool,
+    clears_busy: bool,
 ) {
     send_ev(
         tx,
@@ -267,6 +274,7 @@ fn send_status(
             text: text.into(),
             is_error,
             toast,
+            clears_busy,
         },
     );
 }
@@ -426,7 +434,6 @@ struct ClipRelayReaderApp {
     waker: Option<Waker>,
     shared_waker: Arc<Mutex<Option<Waker>>>,
     quit_requested: Arc<AtomicBool>,
-    _quit_guard: Option<QuitSignalGuard>,
     _watcher_guard: Option<DbWatcherGuard>,
     pipe_server: Option<Arc<PipeServer>>,
     bg_started: bool,
@@ -510,6 +517,9 @@ struct ClipRelayReaderApp {
     focus_search_requested: bool,
     #[cfg(test)]
     test_clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
+    // Declared last so Drop releases runtime handles (pipe/tray/single_instance/hotkey/watcher)
+    // before releasing the named quit event handle.
+    _quit_guard: Option<QuitSignalGuard>,
 }
 
 impl ClipRelayReaderApp {
@@ -675,6 +685,9 @@ impl ClipRelayReaderApp {
             if let Ok(mut slot) = self.shared_waker.lock() {
                 *slot = Some(waker.clone());
             }
+            if self.quit_requested.load(Ordering::SeqCst) {
+                waker.wake();
+            }
             self.waker = Some(waker);
         }
     }
@@ -738,7 +751,7 @@ impl ClipRelayReaderApp {
         self._watcher_guard = Some(guard);
     }
 
-    fn save_config(&mut self) {
+    fn sync_config_fields(&mut self) {
         self.config.theme_mode = self.theme_choice.as_str().to_string();
         self.config.font_scale_preset = self.font_scale.as_str().to_string();
         self.config.auto_refresh = self.auto_refresh_flag.load(Ordering::Relaxed);
@@ -753,6 +766,15 @@ impl ClipRelayReaderApp {
             self.config.mini_window_width = w;
             self.config.mini_window_height = h;
         }
+    }
+
+    fn save_config(&mut self) {
+        self.sync_config_fields();
+        let _ = self.config.save_preserving_extension_ids();
+    }
+
+    fn save_config_with_extension_ids(&mut self) {
+        self.sync_config_fields();
         let _ = self.config.save();
     }
 
@@ -997,13 +1019,19 @@ impl ClipRelayReaderApp {
         }
     }
 
-    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+    fn release_runtime_resources(&mut self) {
         self.hotkey_manager.take();
         self.archive_cache.clear();
         self.tray.take();
         self.single_instance.take();
-        self.pipe_server.take();
+        if let Some(ps) = self.pipe_server.take() {
+            ps.notify_shutdown();
+        }
         self._watcher_guard.take();
+    }
+
+    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.release_runtime_resources();
         self.save_config();
         app.quit();
     }
@@ -1229,14 +1257,24 @@ impl ClipRelayReaderApp {
                         },
                     );
                 }
-                Ok(None) => send_status(
+                Ok(None) => send_ev(
                     &tx,
                     &waker,
-                    "该条目已不在当前数据库中，请刷新",
-                    true,
-                    false,
+                    ReaderEvent::ItemDetailFailed {
+                        seq,
+                        item_id,
+                        text: "该条目已不在当前数据库中，请刷新".to_string(),
+                    },
                 ),
-                Err(err) => send_status(&tx, &waker, format!("读取详情失败: {err}"), true, false),
+                Err(err) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::ItemDetailFailed {
+                        seq,
+                        item_id,
+                        text: format!("读取详情失败: {err}"),
+                    },
+                ),
             }
         });
     }
@@ -1288,10 +1326,17 @@ impl ClipRelayReaderApp {
                     );
                 }
                 Err(ReaderPreviewError::Preview(err)) => {
-                    send_status(&tx, &waker, format!("预览失败: {err}"), true, false);
+                    send_status(&tx, &waker, format!("预览失败: {err}"), true, false, false);
                 }
                 Err(ReaderPreviewError::Db(err)) => {
-                    send_status(&tx, &waker, format!("读取预览数据失败: {err}"), true, false);
+                    send_status(
+                        &tx,
+                        &waker,
+                        format!("读取预览数据失败: {err}"),
+                        true,
+                        false,
+                        false,
+                    );
                 }
             }
         });
@@ -1468,7 +1513,14 @@ impl ClipRelayReaderApp {
             let mut loaded = match loaded_res {
                 Ok(v) => v,
                 Err(err) => {
-                    send_status(&tx, &waker, format!("读取数据库失败: {err}"), true, true);
+                    send_status(
+                        &tx,
+                        &waker,
+                        format!("读取数据库失败: {err}"),
+                        true,
+                        true,
+                        true,
+                    );
                     return;
                 }
             };
@@ -1477,7 +1529,7 @@ impl ClipRelayReaderApp {
                     match redact_export_item(item) {
                         Ok(redacted) => *item = redacted,
                         Err(err) => {
-                            send_status(&tx, &waker, err, true, true);
+                            send_status(&tx, &waker, err, true, true, true);
                             return;
                         }
                     }
@@ -1494,7 +1546,14 @@ impl ClipRelayReaderApp {
                         #[cfg(not(test))]
                         let write_res = write_clipboard_text(first);
                         if let Err(err) = write_res {
-                            send_status(&tx, &waker, format!("写入剪贴板失败: {err}"), true, true);
+                            send_status(
+                                &tx,
+                                &waker,
+                                format!("写入剪贴板失败: {err}"),
+                                true,
+                                true,
+                                true,
+                            );
                             return;
                         }
                     }
@@ -1510,7 +1569,7 @@ impl ClipRelayReaderApp {
                         },
                     );
                 }
-                Err(err) => send_status(&tx, &waker, err, true, true),
+                Err(err) => send_status(&tx, &waker, err, true, true, true),
             }
         });
     }
@@ -1545,8 +1604,8 @@ impl ClipRelayReaderApp {
                 Err(err) => Err(err),
             };
             match copy_res {
-                Ok(msg) => send_status(&tx, &waker, msg, false, true),
-                Err(err) => send_status(&tx, &waker, err, true, true),
+                Ok(msg) => send_status(&tx, &waker, msg, false, true, true),
+                Err(err) => send_status(&tx, &waker, err, true, true, true),
             }
         });
     }
@@ -1580,7 +1639,7 @@ impl ClipRelayReaderApp {
                                 raw = redacted.raw_bytes;
                             }
                             Err(err) => {
-                                send_status(&tx, &waker, err, true, true);
+                                send_status(&tx, &waker, err, true, true, true);
                                 return;
                             }
                         }
@@ -1596,11 +1655,19 @@ impl ClipRelayReaderApp {
                             ),
                             false,
                             true,
+                            true,
                         ),
-                        Err(err) => send_status(&tx, &waker, err, true, true),
+                        Err(err) => send_status(&tx, &waker, err, true, true, true),
                     }
                 }
-                Err(err) => send_status(&tx, &waker, format!("读取导出数据失败: {err}"), true, true),
+                Err(err) => send_status(
+                    &tx,
+                    &waker,
+                    format!("读取导出数据失败: {err}"),
+                    true,
+                    true,
+                    true,
+                ),
             }
         });
     }
@@ -1740,6 +1807,15 @@ impl ClipRelayReaderApp {
                         }
                     }
                 }
+                ReaderEvent::ItemDetailFailed { seq, item_id, text } => {
+                    if seq == self.detail_seq
+                        && self.detail_loading_id.as_deref() == Some(item_id.as_str())
+                    {
+                        self.detail_loading_id = None;
+                    }
+                    self.status_text = text;
+                    self.status_is_error = true;
+                }
                 ReaderEvent::PreviewLoaded(p) => {
                     if p.seq == self.preview_seq {
                         self.active_preview = Some(p);
@@ -1792,8 +1868,11 @@ impl ClipRelayReaderApp {
                     text,
                     is_error,
                     toast,
+                    clears_busy,
                 } => {
-                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if clears_busy {
+                        self.busy_count = self.busy_count.saturating_sub(1);
+                    }
                     self.status_text = text.clone();
                     self.status_is_error = is_error;
                     if toast {
@@ -2025,9 +2104,7 @@ impl ClipRelayReaderApp {
                     return true;
                 }
                 if let Some(ref ids) = self.search_match_ids {
-                    if ids.contains(&it.id) {
-                        return true;
-                    }
+                    return ids.contains(&it.id);
                 }
                 it.title.to_lowercase().contains(&q_lower)
                     || it.preview_text.to_lowercase().contains(&q_lower)
@@ -3158,7 +3235,7 @@ impl ClipRelayReaderApp {
                                         .gap(10)
                                         .items_center()
                                         .bg(pal.card_bg)
-                                        .hover(|s| s.bg(t.muted.alpha(0.5)))
+                                        .hover(|s| s.bg(pal.row_hover_bg))
                                         .children_with_response(|ui| {
                                             let (tbg, tfg) = kind_tile_colors(*kind, &pal);
                                             tinted_tile(ui, kind_icon(*kind), tbg, tfg);
@@ -3415,7 +3492,7 @@ impl ClipRelayReaderApp {
                                             if is_selected {
                                                 s.bg(pal.nav_active_bg)
                                             } else {
-                                                s.bg(t.muted.alpha(0.55))
+                                                s.bg(pal.row_hover_bg)
                                             }
                                         })
                                         .children_with_response(|ui| {
@@ -4186,7 +4263,7 @@ impl ClipRelayReaderApp {
                                                     .gap(6)
                                                     .items_center()
                                                     .bg(pal.card_bg)
-                                                    .hover(|s| s.bg(t.muted.alpha(0.5)))
+                                                    .hover(|s| s.bg(pal.row_hover_bg))
                                                     .children_with_response(|ui| {
                                                         ui.icon(if *collapsed {
                                                             IconName::ChevronRight
@@ -4261,7 +4338,7 @@ impl ClipRelayReaderApp {
                                                         if active_file {
                                                             s.bg(pal.nav_active_bg)
                                                         } else {
-                                                            s.bg(t.muted.alpha(0.5))
+                                                            s.bg(pal.row_hover_bg)
                                                         }
                                                     })
                                                     .children_with_response(|ui| {
@@ -4891,7 +4968,7 @@ impl ClipRelayReaderApp {
         if do_register {
             let ids = parse_chrome_extension_ids(&self.chrome_ids_input);
             self.config.chrome_extension_ids = ids.clone();
-            self.save_config();
+            self.save_config_with_extension_ids();
             let exe = std::env::current_exe().unwrap_or_default();
             match register_native_host(&exe, &ids) {
                 Ok(msg) => {
@@ -4912,6 +4989,9 @@ impl ClipRelayReaderApp {
             }
         }
         if do_recheck {
+            let latest_ids = ReaderConfig::load().chrome_extension_ids;
+            self.config.chrome_extension_ids = latest_ids.clone();
+            self.chrome_ids_input = latest_ids.join("\n");
             let exe = std::env::current_exe().unwrap_or_default();
             self.reg_status = inspect_registration_status(&exe);
             self.push_toast("已更新浏览器连接状态", false);
@@ -5416,7 +5496,8 @@ impl App for ClipRelayReaderApp {
             wake_ui(&self.waker);
             return false;
         }
-        self.archive_cache.clear();
+        self.quit_requested.store(true, Ordering::SeqCst);
+        self.release_runtime_resources();
         self.save_config();
         true
     }
@@ -5593,7 +5674,9 @@ impl App for ClipRelayReaderApp {
                     self.nav = NavSection::AllItems;
                 }
                 self.focus_search_requested = true;
-            } else if ui.shortcut_pressed(Shortcut::command('r')) {
+            } else if ui.shortcut_pressed(Shortcut::command('r'))
+                || (!any_input_focused && ui.take_key(Key::F5))
+            {
                 self.trigger_refresh(false);
             } else if in_item_list
                 && (!any_input_focused || search_input_focused)
@@ -5629,6 +5712,12 @@ impl App for ClipRelayReaderApp {
                 self.checked_ids.clear();
             }
         }
+    }
+}
+
+impl Drop for ClipRelayReaderApp {
+    fn drop(&mut self) {
+        self.release_runtime_resources();
     }
 }
 
@@ -5734,7 +5823,7 @@ fn nav_row(
             if active {
                 s.bg(pal.nav_active_bg)
             } else {
-                s.bg(t.muted.alpha(0.6))
+                s.bg(pal.row_hover_bg)
             }
         })
         .children_with_response(|ui| {
@@ -5849,7 +5938,13 @@ fn main() -> Result<(), cpui::Error> {
                 Err(_) => None,
             };
 
-            let cfg = ReaderConfig::load();
+            let mut cfg = ReaderConfig::load();
+            if let Some(ref db_override) = override_db {
+                if let Ok(valid_path) = validate_local_db_path(db_override) {
+                    cfg.db_path = Some(valid_path.to_string_lossy().into_owned());
+                    let _ = cfg.save_preserving_extension_ids();
+                }
+            }
             let (w, h) = if cfg.mini_mode {
                 (
                     cfg.mini_window_width.clamp(320.0, 720.0),
@@ -8078,18 +8173,20 @@ mod tests {
     #[test]
     fn send_status_emits_expected_status_event_flags() {
         let (tx, rx) = mpsc::channel();
-        send_status(&tx, &None, "读取详情失败: mock", true, false);
-        send_status(&tx, &None, "已导出至 test.zip (1 KB)", false, true);
+        send_status(&tx, &None, "读取详情失败: mock", true, false, false);
+        send_status(&tx, &None, "已导出至 test.zip (1 KB)", false, true, true);
 
         match rx.try_recv().expect("first status event") {
             ReaderEvent::Status {
                 text,
                 is_error,
                 toast,
+                clears_busy,
             } => {
                 assert_eq!(text, "读取详情失败: mock");
                 assert!(is_error);
                 assert!(!toast);
+                assert!(!clears_busy);
             }
             _ => panic!("expected ReaderEvent::Status"),
         }
@@ -8099,10 +8196,12 @@ mod tests {
                 text,
                 is_error,
                 toast,
+                clears_busy,
             } => {
                 assert_eq!(text, "已导出至 test.zip (1 KB)");
                 assert!(!is_error);
                 assert!(toast);
+                assert!(clears_busy);
             }
             _ => panic!("expected ReaderEvent::Status"),
         }
@@ -8155,5 +8254,114 @@ mod tests {
         app.quit_requested.store(false, Ordering::SeqCst);
         assert!(app.tray.is_none());
         assert!(!app.should_hide_to_tray());
+    }
+
+    #[test]
+    fn detail_load_failure_clears_loading_state_without_decrementing_busy_count() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_detail_fail.db");
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.busy_count = 1;
+        app.detail_seq = 5;
+        app.detail_loading_id = Some("item-missing".to_string());
+
+        let _ = app.tx.send(ReaderEvent::ItemDetailFailed {
+            seq: 5,
+            item_id: "item-missing".to_string(),
+            text: "读取详情失败: SQLITE_BUSY".to_string(),
+        });
+        let _ = app.tx.send(ReaderEvent::Status {
+            text: "预览失败: mock".to_string(),
+            is_error: true,
+            toast: false,
+            clears_busy: false,
+        });
+        app.drain_events();
+
+        assert!(
+            app.detail_loading_id.is_none(),
+            "ItemDetailFailed must clear detail_loading_id so inspector can retry"
+        );
+        assert_eq!(
+            app.busy_count, 1,
+            "non-busy detail/preview errors must not decrement concurrent busy_count"
+        );
+    }
+
+    #[test]
+    fn register_waker_wakes_immediately_when_quit_already_requested() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_waker_quit.db");
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.quit_requested.store(true, Ordering::SeqCst);
+
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_flag = Arc::clone(&woke);
+        let waker = Waker::new(move || {
+            woke_flag.store(true, Ordering::SeqCst);
+        });
+        app.register_waker(waker);
+
+        assert!(
+            woke.load(Ordering::SeqCst),
+            "register_waker must wake immediately if quit_requested was already signaled"
+        );
+    }
+
+    #[test]
+    fn f5_key_triggers_refresh_and_mini_search_matches_full_search_semantics() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_f5_search.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let item1 = match ingest_text(&mut db, &mut ra, "alpha note".to_string(), &settings)
+            .expect("ingest 1")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let _item2 = match ingest_text(&mut db, &mut ra, "alpha second".to_string(), &settings)
+            .expect("ingest 2")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.search_query = "alpha".to_string();
+        app.search_match_ids = Some(HashSet::from([item1.id.clone()]));
+        assert_eq!(app.filtered_items().len(), 1);
+        assert_eq!(
+            app.filtered_mini_items().len(),
+            1,
+            "mini-mode search must use search_match_ids consistently with full mode"
+        );
+
+        let mut target = Offscreen::new(980.0, 640.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+        ctx.frame(&mut target, &mut app);
+        let busy_before = app.busy_count;
+        ctx.input.push_key(Key::F5);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.busy_count > busy_before,
+            "pressing F5 unfocused must trigger refresh as advertised in tooltip"
+        );
+    }
+
+    #[test]
+    fn reader_production_hovers_never_use_translucent_muted_alpha() {
+        let src = include_str!("main.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod_src.contains("s.bg(t.muted.alpha("),
+            "relay-reader hover backgrounds must use opaque MacPalette tokens instead of translucent t.muted.alpha()"
+        );
     }
 }

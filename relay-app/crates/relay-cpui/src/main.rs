@@ -998,6 +998,19 @@ impl ClipRelayApp {
                         }
                     }
                 }
+                AppEvent::ItemDetailFailed {
+                    seq,
+                    item_id,
+                    error,
+                } => {
+                    if seq == self.detail_seq
+                        && self.detail_loading_id.as_deref() == Some(item_id.as_str())
+                    {
+                        self.detail_loading_id = None;
+                    }
+                    self.status_text = format!("读取详情失败: {error}");
+                    self.status_is_error = true;
+                }
                 AppEvent::SearchResults(res) => {
                     if res.seq == self.search_debounce.seq()
                         && res.query == self.search_query.trim()
@@ -2067,9 +2080,9 @@ impl ClipRelayApp {
                                     .row()
                                     .px(8)
                                     .py(3)
-                                    .bg(t.accent_foreground.alpha(0.0))
+                                    .bg(t.accent)
                                     .rounded_sm()
-                                    .hover(|s| s.bg(t.accent_foreground.alpha(0.16)))
+                                    .hover(|s| s.bg(t.accent_hover))
                                     .children_with_response(|ui| {
                                         ui.text("取消多选")
                                             .text_sm()
@@ -3919,26 +3932,32 @@ impl ClipRelayApp {
                                                     .small()
                                                     .clicked()
                                             } else {
-                                                ui.button(rec_label)
-                                                    .icon(IconName::Keyboard)
-                                                    .outline()
-                                                    .small()
-                                                    .clicked()
+                                                opaque_muted_card_button(
+                                                    ui,
+                                                    Some(IconName::Keyboard),
+                                                    rec_label,
+                                                    false,
+                                                    &t,
+                                                    &sem,
+                                                )
                                             };
                                             if rec_clicked {
                                                 let next = !self.hotkey_recording;
                                                 self.set_hotkey_recording(next);
                                             }
-                                            if ui.button("应用").outline().small().clicked() {
+                                            if opaque_muted_card_button(
+                                                ui, None, "应用", false, &t, &sem,
+                                            ) {
                                                 do_hotkey_apply = true;
                                             }
-                                            if ui
-                                                .button("重置")
-                                                .icon(IconName::RotateCcw)
-                                                .outline()
-                                                .small()
-                                                .clicked()
-                                            {
+                                            if opaque_muted_card_button(
+                                                ui,
+                                                Some(IconName::RotateCcw),
+                                                "重置",
+                                                false,
+                                                &t,
+                                                &sem,
+                                            ) {
                                                 do_hotkey_reset = true;
                                             }
                                         });
@@ -4088,12 +4107,16 @@ impl ClipRelayApp {
                                     {
                                         do_browser_connect = true;
                                     }
-                                    if ui.button("检查状态").outline().small().clicked() {
+                                    if opaque_muted_card_button(
+                                        ui, None, "检查状态", false, &t, &sem,
+                                    ) {
                                         do_browser_recheck = true;
                                     }
                                     ui.spacer();
                                     if any_reg
-                                        && ui.button("断开连接").outline().small().clicked()
+                                        && opaque_muted_card_button(
+                                            ui, None, "断开连接", false, &t, &sem,
+                                        )
                                     {
                                         do_browser_disconnect = true;
                                     }
@@ -4384,7 +4407,7 @@ impl ClipRelayApp {
                                     .py(8)
                                     .gap(6)
                                     .items_center()
-                                    .hover(|s| s.bg(t.border.alpha(0.35)))
+                                    .hover(|s| s.bg(sem.btn_hover_bg))
                                     .children_with_response(|ui| {
                                         ui.icon(if self.settings_show_advanced {
                                             IconName::ChevronDown
@@ -5070,7 +5093,10 @@ impl App for ClipRelayApp {
                 self.delete_selected_item();
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Enter) {
                 self.trigger_keyboard_export();
-            } else if ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
+            } else if !any_input_focused
+                && ui.take_key(Key::Escape)
+                && !self.checked_ids.is_empty()
+            {
                 self.checked_ids.clear();
             }
         }
@@ -7513,5 +7539,55 @@ mod tests {
         ctx_normal.input.push_key(Key::Down);
         ctx_normal.frame(&mut target, &mut app);
         assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+    }
+
+    #[test]
+    fn detail_load_failure_clears_loading_id_and_escape_respects_focused_input() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_detail_fail_and_esc.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+        let item = match ingest_text(&mut db, &mut ra, "sample text".to_string(), &settings)
+            .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+
+        // 1. ItemDetailFailed clears detail_loading_id so inspector never gets stuck
+        app.detail_seq = 7;
+        app.detail_loading_id = Some(item.id.clone());
+        let _ = app.tx.send(AppEvent::ItemDetailFailed {
+            seq: 7,
+            item_id: item.id.clone(),
+            error: "mock busy".to_string(),
+        });
+        app.drain_events();
+        assert!(app.detail_loading_id.is_none());
+        assert!(app.status_is_error);
+
+        // 2. Escape while search input is focused must NOT clear multi-select checked_ids
+        app.checked_ids.insert(item.id.clone());
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.checked_ids.contains(&item.id),
+            "Escape inside focused search input must not clear checked_ids"
+        );
+
+        // 3. No translucent hover backgrounds remain in production UI code
+        let src = include_str!("main.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(!prod_src.contains("t.accent_foreground.alpha(0.16)"));
+        assert!(!prod_src.contains("t.border.alpha(0.35)"));
     }
 }
