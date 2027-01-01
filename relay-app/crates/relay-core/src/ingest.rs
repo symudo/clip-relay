@@ -1086,7 +1086,8 @@ pub fn build_raw_export_from_loaded_with_cancel(
         let single = items.remove(0);
         if is_plain_text_excluded(&single.meta) {
             return Err(
-                "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再导出".to_string(),
+                "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」或「允许原样导出」后再导出"
+                    .to_string(),
             );
         }
         let text = String::from_utf8_lossy(&single.raw_bytes).into_owned();
@@ -1180,7 +1181,7 @@ pub fn build_raw_export_from_loaded_with_cancel(
             ItemKind::Text => {
                 if is_plain_text_excluded(&item) {
                     return Err(format!(
-                        "纯文本「{}」包含敏感密钥且已被默认排除，请先点击「一键脱敏」或取消勾选该条目后再导出",
+                        "纯文本「{}」包含敏感密钥且已被默认排除，请先点击「一键脱敏」/「批量脱敏」、在单条视图点击「允许原样导出」，或取消勾选该条目后再导出",
                         item.title
                     ));
                 }
@@ -1347,7 +1348,8 @@ pub fn save_item_bytes_to_disk(
 ) -> Result<usize, String> {
     if is_plain_text_excluded(item) {
         return Err(
-            "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」后再保存".to_string(),
+            "当前纯文本包含敏感密钥且已被默认排除，请先点击「一键脱敏」或「允许原样导出」后再保存"
+                .to_string(),
         );
     }
     let bytes = if matches!(item.kind, ItemKind::Archive | ItemKind::Code)
