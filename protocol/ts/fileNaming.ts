@@ -46,8 +46,37 @@ export function sanitizeBaseName(raw: string): string {
   return Array.from(cleaned).slice(0, 80).join('')
 }
 
+export const RECOGNIZED_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
+  'txt',
+  'md',
+  'json',
+  'log',
+  'yaml',
+  'yml',
+  'toml',
+  'xml',
+  'csv',
+  'html',
+  'htm',
+  'css',
+  'js',
+  'ts',
+  'rs',
+  'py',
+  'go',
+  'java',
+  'kt',
+  'sh',
+  'sql',
+  'ini',
+  'conf'
+])
+
 export function hasRealExtension(name: string): boolean {
-  return /\.[A-Za-z][A-Za-z0-9]{0,7}$/.test(name)
+  const dotIdx = name.lastIndexOf('.')
+  if (dotIdx <= 0 || dotIdx === name.length - 1) return false
+  const ext = name.slice(dotIdx + 1).toLowerCase()
+  return RECOGNIZED_TEXT_EXTENSIONS.has(ext)
 }
 
 export function getMimeType(fileName: string): string {

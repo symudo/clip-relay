@@ -39,7 +39,14 @@ import {
   sha256HexSync
 } from '../protocol/ts/archiveEnvelope'
 import { parseBlockClipText } from '../protocol/ts/blockclipParser'
-import { inferArchiveFileName } from '../protocol/ts/fileNaming'
+import {
+  getMimeType,
+  hasRealExtension,
+  inferArchiveFileName,
+  makeTextFileName,
+  RECOGNIZED_TEXT_EXTENSIONS,
+  sanitizeBaseName
+} from '../protocol/ts/fileNaming'
 import { estimateEntryTokens, estimateTokens, formatTokens } from '../protocol/ts/tokenEstimator'
 import {
   assembleZipArchive,
@@ -1847,5 +1854,127 @@ describe('Cross-Language Heuristic Token Estimation', () => {
     for (const fc of vectors.format) {
       assert.equal(formatTokens(fc.tokens), fc.expected, `formatTokens mismatch for ${fc.tokens}`)
     }
+  })
+})
+
+describe('Protocol fileNaming & Rust sanitize_suggested_filename parity', () => {
+  it('sanitizes illegal characters, collapses whitespace, trims leading/trailing dots, and caps at 80 code points', () => {
+    assert.equal(sanitizeBaseName('  ...hello:world/test?*.txt...  '), 'hello_world_test__.txt')
+    assert.equal(sanitizeBaseName('https://example.com/?a=1&b=2'), 'https___example.com__a=1&b=2')
+    assert.equal(sanitizeBaseName('foo\t\n   bar'), 'foo__ bar')
+    assert.equal(sanitizeBaseName('foo    bar'), 'foo bar')
+    assert.equal(sanitizeBaseName('___...   '), '')
+
+    const longEmoji = '😀'.repeat(90)
+    const sanitizedLong = sanitizeBaseName(longEmoji)
+    assert.equal(Array.from(sanitizedLong).length, 80)
+  })
+
+  it('matches only the Rust-aligned text and code extension allowlist in hasRealExtension', () => {
+    const rustAllowlist = [
+      'txt',
+      'md',
+      'json',
+      'log',
+      'yaml',
+      'yml',
+      'toml',
+      'xml',
+      'csv',
+      'html',
+      'htm',
+      'css',
+      'js',
+      'ts',
+      'rs',
+      'py',
+      'go',
+      'java',
+      'kt',
+      'sh',
+      'sql',
+      'ini',
+      'conf'
+    ]
+    assert.equal(RECOGNIZED_TEXT_EXTENSIONS.size, rustAllowlist.length)
+    for (const ext of rustAllowlist) {
+      assert.equal(hasRealExtension(`sample.${ext}`), true, `expected .${ext} to be recognized`)
+      assert.equal(
+        hasRealExtension(`SAMPLE.${ext.toUpperCase()}`),
+        true,
+        `expected .${ext.toUpperCase()} to be recognized`
+      )
+    }
+
+    // URL domains, version numbers, dotfiles, and non-text extensions must NOT match
+    for (const nonExt of [
+      'https___example.com',
+      'docs.io',
+      'service.dev',
+      'portal.org',
+      'release.v2',
+      'archive.zip',
+      'photo.png',
+      '.txt',
+      'trailing.',
+      'noextension'
+    ]) {
+      assert.equal(hasRealExtension(nonExt), false, `expected "${nonExt}" not to match hasRealExtension`)
+    }
+  })
+
+  it('resolves expected MIME types in getMimeType', () => {
+    assert.equal(getMimeType('bundle.ZIP'), 'application/zip')
+    assert.equal(getMimeType('README.md'), 'text/markdown')
+    assert.equal(getMimeType('notes.markdown'), 'text/markdown')
+    assert.equal(getMimeType('data.json'), 'application/json')
+    assert.equal(getMimeType('table.csv'), 'text/csv')
+    assert.equal(getMimeType('script.py'), 'text/x-python')
+    assert.equal(getMimeType('index.html'), 'text/html')
+    assert.equal(getMimeType('legacy.htm'), 'text/html')
+    assert.equal(getMimeType('shot.png'), 'image/png')
+    assert.equal(getMimeType('photo.jpg'), 'image/jpeg')
+    assert.equal(getMimeType('photo.jpeg'), 'image/jpeg')
+    assert.equal(getMimeType('hero.webp'), 'image/webp')
+    assert.equal(getMimeType('anim.gif'), 'image/gif')
+    assert.equal(getMimeType('icon.svg'), 'image/svg+xml')
+    assert.equal(getMimeType('bitmap.bmp'), 'image/bmp')
+    assert.equal(getMimeType('spec.pdf'), 'application/pdf')
+    assert.equal(getMimeType('doc.docx'), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+    assert.equal(getMimeType('sheet.xlsx'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+    assert.equal(getMimeType('deck.pptx'), 'application/vnd.openxmlformats-officedocument.presentationml.presentation')
+    assert.equal(getMimeType('notes.txt'), 'text/plain')
+    assert.equal(getMimeType('unknown.xyz'), 'text/plain')
+  })
+
+  it('appends default extension for URL titles while preserving recognized extensions and pure-extension overrides in makeTextFileName', () => {
+    const t1 = new Date(2026, 4, 2, 11, 22, 33)
+    const t2 = new Date(2026, 4, 2, 11, 22, 34)
+    const t3 = new Date(2026, 4, 2, 11, 22, 35)
+    const t4 = new Date(2026, 4, 2, 11, 22, 36)
+
+    // Rust parity: URL titles ending in TLDs like .com or .io must get .txt (or chosen defaultExt) appended
+    assert.equal(makeTextFileName('body', 'https://example.com', '.txt', true, t1).fileName, 'https___example.com.txt')
+    assert.equal(
+      makeTextFileName('body', 'https://example.com/?a=1&b=2', '.txt', true, t1).fileName,
+      'https___example.com__a=1&b=2.txt'
+    )
+    assert.equal(makeTextFileName('body', 'cliprelay.io', '.md', true, t2).fileName, 'cliprelay.io.md')
+
+    // Recognized text/code extensions are preserved without double extension
+    assert.equal(makeTextFileName('body', 'notes.md', '.txt', true, t2).fileName, 'notes.md')
+    assert.equal(makeTextFileName('body', 'config.yaml', '.txt', true, t2).fileName, 'config.yaml')
+    assert.equal(makeTextFileName('body', 'main.rs', '.txt', true, t2).fileName, 'main.rs')
+
+    // Pure-extension custom names override defaultExt and fall back to smart title or paste timestamp
+    const pureExtSmart = makeTextFileName('# Release Notes\nbody', '.md', '.txt', true, t3)
+    assert.equal(pureExtSmart.fileName, 'Release_Note_112235.md')
+
+    const pureExtNoSmart = makeTextFileName('body', '  .PY  ', '.txt', false, t4)
+    assert.equal(pureExtNoSmart.fileName, 'paste_20260502_112236.py')
+
+    // Same-second sequence increments deterministically
+    const sameSec = makeTextFileName('body', '', '.txt', false, t4)
+    assert.equal(sameSec.fileName, 'paste_20260502_112236_2.txt')
   })
 })

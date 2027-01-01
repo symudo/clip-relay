@@ -15,12 +15,7 @@ import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol
 import { buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
 import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { estimateEntryTokens, estimateTokens, formatTokens } from '../../../protocol/ts/tokenEstimator'
-import {
-  type ExtractedZipFile,
-  inferLanguageFromPath,
-  inferMimeFromPath,
-  readZipArchive
-} from '../../../protocol/ts/zipReader'
+import { type ExtractedZipFile, readZipArchive } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import { extApi, getCurrentWindowId, sendRuntimeMessage } from '../shared/browserApi'
@@ -71,6 +66,7 @@ import {
   type LocalLibraryStateSnapshot,
   resolveLocalLibraryEmptyState
 } from './localLibraryController'
+import { createPlainTextWorkbenchItem, PlainTextController } from './plainTextController'
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
@@ -323,11 +319,11 @@ function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
 }
 
 let plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null = null
-let plainTextBeforeRedaction: string | null = null
+const plainTextController = new PlainTextController()
 const PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS = 200
 
 function setPasteInputValue(value: string): void {
-  plainTextBeforeRedaction = null
+  plainTextController.setValue(value)
   $<HTMLTextAreaElement>('bc-paste-input').value = value
 }
 
@@ -337,21 +333,13 @@ function renderPlainTextSecretBanner(text: string): void {
   const redactBtn = document.getElementById('btn-redact-plain-text')
   const undoBtn = document.getElementById('btn-undo-redact-plain-text')
   const secretText = document.getElementById('plain-text-secret-text')
-  const scan = scanTextForSecrets(text)
-  if (scan.matchCount > 0) {
+  const banner = plainTextController.getSecretBannerState(text)
+  if (banner.visible) {
     if (secretText) {
-      const rulesLabel = scan.rules.slice(0, 3).join(', ')
-      secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
+      secretText.textContent = banner.message
     }
-    redactBtn?.classList.remove('hidden')
-    undoBtn?.classList.toggle('hidden', plainTextBeforeRedaction === null)
-    secretBanner.classList.remove('hidden')
-  } else if (plainTextBeforeRedaction !== null) {
-    if (secretText) {
-      secretText.textContent = '已对发送副本一键脱敏（本地原件不受影响）'
-    }
-    redactBtn?.classList.add('hidden')
-    undoBtn?.classList.remove('hidden')
+    redactBtn?.classList.toggle('hidden', !banner.showRedactButton)
+    undoBtn?.classList.toggle('hidden', !banner.showUndoButton)
     secretBanner.classList.remove('hidden')
   } else {
     restoreFocusIfContained(secretBanner, [document.getElementById('bc-paste-input')])
@@ -662,32 +650,17 @@ function importBlockClipText(rawText: string): number {
   return merged.length
 }
 
-function createPlainTextWorkbenchItem(rawText: string, customName: string, ext: string): WorkbenchItem {
-  const { fileName } = makeTextFileName(rawText, customName, ext, settings.smartFileName)
-  const bytes = new TextEncoder().encode(rawText)
-  const scan = scanTextForSecrets(rawText)
-  return {
-    id: `raw_${++itemSeq}`,
-    relativePath: fileName,
-    bytes,
-    isBinary: false,
-    isMedia: false,
-    isSensitive: isSensitivePath(fileName) || scan.matchCount > 0,
-    mimeType: inferMimeFromPath(fileName),
-    language: inferLanguageFromPath(fileName),
-    textContent: rawText,
-    snippetCount: 1,
-    estimatedTokens: estimateTokens(rawText),
-    secretMatchCount: scan.matchCount,
-    secretRules: scan.rules
-  }
-}
-
 function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
   if (!rawText.trim()) return
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
   const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
-  const entry = createPlainTextWorkbenchItem(rawText, customName, ext)
+  const entry = createPlainTextWorkbenchItem({
+    id: `raw_${++itemSeq}`,
+    rawText,
+    customName,
+    defaultExt: ext,
+    smartFileName: settings.smartFileName
+  })
   lastArchiveSource = null
   mergeIntoWorkbench([entry])
   setPasteInputValue('')
@@ -1922,7 +1895,13 @@ async function handleLocalLibraryExport(
         return
       }
       const preferredTitle = (res.archiveName || item.title || '').trim()
-      const entry = createPlainTextWorkbenchItem(rawText, preferredTitle, settings.defaultTextExt)
+      const entry = createPlainTextWorkbenchItem({
+        id: `raw_${++itemSeq}`,
+        rawText,
+        customName: preferredTitle,
+        defaultExt: settings.defaultTextExt,
+        smartFileName: settings.smartFileName
+      })
       lastArchiveSource = null
       mergeIntoWorkbench([entry])
       activateTab('pack')
@@ -2089,7 +2068,7 @@ function bindEvents(): void {
     setTimeout(() => void tryParsePasteBox(), 30)
   })
   pasteInput.addEventListener('input', () => {
-    plainTextBeforeRedaction = null
+    plainTextController.setValue(pasteInput.value)
     updatePlainTextControls({ immediateScan: false })
   })
   $('btn-parse-bc').addEventListener('click', () => {
@@ -2101,20 +2080,16 @@ function bindEvents(): void {
     void tryParsePasteBox()
   })
   $('btn-clear-paste').addEventListener('click', () => {
-    pasteInput.value = ''
-    plainTextBeforeRedaction = null
+    setPasteInputValue('')
     $('plain-text-controls').classList.add('hidden')
   })
   $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
   const redactPlainTextBtn = $('btn-redact-plain-text')
   redactPlainTextBtn.addEventListener('click', () => {
-    const res = redactSecretsInText(pasteInput.value)
-    if (res.matchCount === 0) return
+    const res = plainTextController.redact(pasteInput.value)
+    if (!res.changed) return
     const shouldRestoreFocus = document.activeElement === redactPlainTextBtn
-    if (plainTextBeforeRedaction === null) {
-      plainTextBeforeRedaction = pasteInput.value
-    }
-    pasteInput.value = res.redactedText
+    pasteInput.value = res.value
     updatePlainTextControls()
     setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，可随时撤销）`)
     if (shouldRestoreFocus && needsFocusHandoff(redactPlainTextBtn)) {
@@ -2127,10 +2102,10 @@ function bindEvents(): void {
   })
   const undoRedactPlainTextBtn = $('btn-undo-redact-plain-text')
   undoRedactPlainTextBtn.addEventListener('click', () => {
-    if (plainTextBeforeRedaction === null) return
+    const res = plainTextController.undo()
+    if (!res.restored) return
     const shouldRestoreFocus = document.activeElement === undoRedactPlainTextBtn
-    pasteInput.value = plainTextBeforeRedaction
-    plainTextBeforeRedaction = null
+    pasteInput.value = res.value
     updatePlainTextControls()
     setStatus('已撤销纯文本脱敏，恢复原始内容')
     if (shouldRestoreFocus && needsFocusHandoff(undoRedactPlainTextBtn)) {
