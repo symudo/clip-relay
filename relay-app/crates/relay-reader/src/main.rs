@@ -472,6 +472,8 @@ struct ClipRelayReaderApp {
     pending_toasts: Vec<PendingToast>,
     pending_save_item_id: Option<String>,
     focus_search_requested: bool,
+    #[cfg(test)]
+    test_clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 impl ClipRelayReaderApp {
@@ -582,6 +584,8 @@ impl ClipRelayReaderApp {
             pending_toasts: Vec::new(),
             pending_save_item_id: None,
             focus_search_requested: false,
+            #[cfg(test)]
+            test_clipboard_sink: None,
         }
     }
 
@@ -878,8 +882,12 @@ impl ClipRelayReaderApp {
     }
 
     fn ensure_visible_target_for_action(&mut self) -> bool {
+        self.sync_search_query();
         let ids = self.visible_filtered_item_ids();
         if ids.is_empty() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
             return false;
         }
         if self.checked_ids.is_empty() {
@@ -1211,6 +1219,8 @@ impl ClipRelayReaderApp {
         let max_archive_mb = self.config.max_archive_mb.max(500);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        #[cfg(test)]
+        let test_clipboard_sink = self.test_clipboard_sink.clone();
 
         std::thread::spawn(move || {
             let loaded_res: Result<Vec<LoadedRelayItem>, String> =
@@ -1265,7 +1275,14 @@ impl ClipRelayReaderApp {
             match build_outbound_payload_from_loaded(loaded, chunk_bytes, max_archive_mb) {
                 Ok(payload) => {
                     if let Some(first) = payload.parts.first() {
-                        if let Err(err) = write_clipboard_text(first) {
+                        #[cfg(test)]
+                        let write_res = write_clipboard_text_or_sink(
+                            first,
+                            test_clipboard_sink.as_ref(),
+                        );
+                        #[cfg(not(test))]
+                        let write_res = write_clipboard_text(first);
+                        if let Err(err) = write_res {
                             send_ev(
                                 &tx,
                                 &waker,
@@ -1309,6 +1326,8 @@ impl ClipRelayReaderApp {
         let is_redacted = self.redacted_items.contains(&item_id);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        #[cfg(test)]
+        let test_clipboard_sink = self.test_clipboard_sink.clone();
         self.busy_count += 1;
 
         std::thread::spawn(move || {
@@ -1322,8 +1341,14 @@ impl ClipRelayReaderApp {
                     write_clipboard_png_as_image(&bytes)
                         .map(|_| format!("已原生复制图片「{title}」到剪贴板"))
                 }
-                Ok(NativeCopyPayload::Text { text, title }) => write_clipboard_text(&text)
-                    .map(|_| format!("已原生复制文本「{title}」到剪贴板")),
+                Ok(NativeCopyPayload::Text { text, title }) => {
+                    #[cfg(test)]
+                    let write_res =
+                        write_clipboard_text_or_sink(&text, test_clipboard_sink.as_ref());
+                    #[cfg(not(test))]
+                    let write_res = write_clipboard_text(&text);
+                    write_res.map(|_| format!("已原生复制文本「{title}」到剪贴板"))
+                }
                 Err(err) => Err(err),
             };
             match copy_res {
@@ -4931,10 +4956,16 @@ impl App for ClipRelayReaderApp {
             });
 
         let in_item_list = self.mini_mode || self.nav.is_item_view();
-        let ctrl_enter_pressed = ui
-            .input()
-            .shortcuts
-            .contains(&Shortcut::command(Key::Enter));
+        // Prefer `ui.shortcut_pressed(...)` so claimed shortcuts (e.g. popups or future
+        // `!hotkey_recording` guards) are respected; fall back to raw shortcut inspection only
+        // when the search input itself is focused, because `cpui 0.5.0`'s `text_input` claims
+        // `KeySet::EDITING`, which covers `KeyCode::Named(Key::Enter)` even with Ctrl/Cmd.
+        let ctrl_enter_pressed = ui.shortcut_pressed(Shortcut::command(Key::Enter))
+            || (search_input_focused
+                && ui
+                    .input()
+                    .shortcuts
+                    .contains(&Shortcut::command(Key::Enter)));
         if ui.shortcut_pressed(Shortcut::command('m').shift()) {
             self.set_mini_mode(!self.mini_mode);
         } else if ui.shortcut_pressed(Shortcut::command('f')) {
@@ -4983,6 +5014,20 @@ enum ListNavStep {
     Down,
     Home,
     End,
+}
+
+#[cfg(test)]
+fn write_clipboard_text_or_sink(
+    text: &str,
+    sink: Option<&Arc<Mutex<Vec<String>>>>,
+) -> Result<u32, String> {
+    if let Some(sink) = sink {
+        sink.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(text.to_string());
+        return Ok(0);
+    }
+    write_clipboard_text(text)
 }
 
 fn section_label(ui: &mut Ui<'_>, title: &str) {
@@ -6301,6 +6346,18 @@ mod tests {
         }
     }
 
+    fn wait_until_reader_idle(app: &mut ClipRelayReaderApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.busy_count > 0 && Instant::now() < deadline {
+            app.drain_events();
+            if app.busy_count > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        app.drain_events();
+        assert_eq!(app.busy_count, 0, "async reader task timed out");
+    }
+
     #[test]
     fn keyboard_list_navigation_and_actions_in_full_and_mini_mode() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -6320,8 +6377,10 @@ mod tests {
         db.prepare_clean_close();
         drop(db);
 
+        let clip_sink = Arc::new(Mutex::new(Vec::<String>::new()));
         let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
         app.bg_started = true;
+        app.test_clipboard_sink = Some(Arc::clone(&clip_sink));
         app.nav = NavSection::AllItems;
         assert_eq!(app.items.len(), 3);
         let id0 = app.items[0].id.clone();
@@ -6388,13 +6447,16 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert!(app.checked_ids.is_empty());
 
-        // Full-mode Enter triggers copy_for_ai
-        app.drain_events();
-        app.busy_count = 0;
+        // Full-mode Enter triggers copy_for_ai into test clipboard sink (no OS clipboard pollution)
+        wait_until_reader_idle(&mut app);
+        clip_sink.lock().unwrap().clear();
         app.status_text.clear();
         ctx.input.push_key(Key::Enter);
         ctx.frame(&mut target, &mut app);
-        assert!(app.busy_count > 0 || !app.status_text.is_empty());
+        wait_until_reader_idle(&mut app);
+        assert!(!app.status_is_error, "unexpected error: {:?}", app.status_text);
+        assert_eq!(clip_sink.lock().unwrap().len(), 1);
+        assert!(clip_sink.lock().unwrap()[0].contains("first plain text entry"));
 
         // Full-mode Ctrl+Enter triggers send_to_browser (sets bridge status when pipe_server is None)
         app.status_text.clear();
@@ -6424,19 +6486,31 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()), "End in search input must not jump list");
 
+        // Enter while search query changed before debounce returns must clear stale search_match_ids
+        // and export the newly matched item rather than the stale match.
+        clip_sink.lock().unwrap().clear();
+        app.search_match_ids = Some([id0.clone()].into_iter().collect());
+        app.search_query = "first plain".to_string();
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        wait_until_reader_idle(&mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+        assert_eq!(clip_sink.lock().unwrap().len(), 1);
+        assert!(clip_sink.lock().unwrap()[0].contains("first plain text entry"));
+
         // Ctrl+Enter while search input is focused still dispatches send_to_browser (not plain Enter)
-        app.drain_events();
+        clip_sink.lock().unwrap().clear();
         app.status_text.clear();
-        let busy_before_ctrl_enter = app.busy_count;
         ctx.input.push_shortcut(Shortcut::command(Key::Enter));
         ctx.frame(&mut target, &mut app);
+        wait_until_reader_idle(&mut app);
         assert!(
             app.status_text.contains("本地桥接服务尚未就绪"),
             "Expected bridge status on Ctrl+Enter in search input, got {:?}",
             app.status_text
         );
         assert!(
-            app.busy_count <= busy_before_ctrl_enter,
+            clip_sink.lock().unwrap().is_empty(),
             "Ctrl+Enter must not also fire plain Enter copy"
         );
 
@@ -6450,20 +6524,22 @@ mod tests {
         ctx_bridge.frame(&mut target, &mut app);
         assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
 
-        // Empty filtered list safely no-ops
+        // Empty filtered list safely no-ops (even with stale search_match_ids)
         app.nav = NavSection::AllItems;
+        app.search_match_ids = Some([id0.clone()].into_iter().collect());
         app.search_query = "___no_matching_item___".to_string();
         let mut ctx_empty = Context::new(macos_light_for(FontScalePreset::Standard));
         ctx_empty.frame(&mut target, &mut app);
-        app.drain_events();
+        wait_until_reader_idle(&mut app);
+        clip_sink.lock().unwrap().clear();
         app.status_text.clear();
-        let busy_empty = app.busy_count;
         for key in [Key::Down, Key::Up, Key::Home, Key::End, Key::Space, Key::Enter] {
             ctx_empty.input.push_key(key);
             ctx_empty.frame(&mut target, &mut app);
         }
+        wait_until_reader_idle(&mut app);
         assert!(app.checked_ids.is_empty());
-        assert!(app.busy_count <= busy_empty);
+        assert!(clip_sink.lock().unwrap().is_empty());
         assert!(!app.status_text.contains("本地桥接服务尚未就绪"));
 
         // Mini-mode navigation, Space, Enter (native text vs archive AI copy), and Ctrl+Enter
@@ -6479,24 +6555,36 @@ mod tests {
         assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
         assert!(app.scroll_to_selected);
 
-        app.drain_events();
-        app.busy_count = 0;
+        wait_until_reader_idle(&mut app);
+        clip_sink.lock().unwrap().clear();
         app.status_text.clear();
         ctx_mini.input.push_key(Key::Enter);
         ctx_mini.frame(&mut target_mini, &mut app);
+        wait_until_reader_idle(&mut app);
         assert!(!app.scroll_to_selected, "scroll_to_selected consumed by mini list");
-        assert!(app.busy_count > 0 || !app.status_text.is_empty());
+        assert!(!app.status_is_error, "unexpected error: {:?}", app.status_text);
+        assert_eq!(clip_sink.lock().unwrap().len(), 1);
+        assert!(
+            clip_sink.lock().unwrap()[0].contains("<<<CLIP-RELAY-ARCHIVE-V1>>>"),
+            "expected CLIP-RELAY-ARCHIVE-V1 payload, got {:?}",
+            clip_sink.lock().unwrap()[0]
+        );
 
         // Navigate to text item (id2) and verify Enter triggers native copy
         ctx_mini.input.push_key(Key::Down);
         ctx_mini.frame(&mut target_mini, &mut app);
         assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
-        app.drain_events();
-        app.busy_count = 0;
+        wait_until_reader_idle(&mut app);
+        clip_sink.lock().unwrap().clear();
         app.status_text.clear();
         ctx_mini.input.push_key(Key::Enter);
         ctx_mini.frame(&mut target_mini, &mut app);
-        assert!(app.busy_count > 0 || !app.status_text.is_empty());
+        wait_until_reader_idle(&mut app);
+        assert!(!app.status_is_error, "unexpected error: {:?}", app.status_text);
+        assert_eq!(
+            clip_sink.lock().unwrap().as_slice(),
+            &["first plain text entry".to_string()]
+        );
 
         // Space and Ctrl+Enter in mini-mode
         ctx_mini.input.push_key(Key::Space);
@@ -6510,6 +6598,98 @@ mod tests {
             app.status_text.contains("本地桥接服务尚未就绪"),
             "Expected bridge status in mini-mode Ctrl+Enter, got {:?}",
             app.status_text
+        );
+    }
+
+    #[test]
+    fn mini_mode_enter_blocks_secret_plain_text_and_allows_after_redaction() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_mini_secret_enter.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let secret_text = format!("AWS_ACCESS_KEY_ID={aws_key}\n");
+        let secret_item = match ingest_text(&mut db, &mut ra, secret_text, &settings)
+            .expect("ingest secret text")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored secret item"),
+        };
+        db.prepare_clean_close();
+        drop(db);
+
+        let clip_sink = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.mini_mode = true;
+        app.test_clipboard_sink = Some(Arc::clone(&clip_sink));
+        app.selected_id = Some(secret_item.id.clone());
+
+        let mut target_mini = Offscreen::new(390.0, 580.0, 1.0).expect("mini offscreen");
+        let mut ctx_mini = Context::new(macos_light_for(FontScalePreset::Standard));
+        ctx_mini.frame(&mut target_mini, &mut app);
+
+        // 1. Before redaction: pressing Enter in mini-mode must be blocked by secret guard
+        app.status_text.clear();
+        app.status_is_error = false;
+        ctx_mini.input.push_key(Key::Enter);
+        ctx_mini.frame(&mut target_mini, &mut app);
+        wait_until_reader_idle(&mut app);
+        assert!(
+            app.status_is_error,
+            "Enter on unredacted secret plain text in mini-mode must fail, got status={:?}",
+            app.status_text
+        );
+        assert!(
+            app.status_text.contains("默认排除") || app.status_text.contains("一键脱敏"),
+            "unexpected secret block status: {:?}",
+            app.status_text
+        );
+        assert!(
+            clip_sink.lock().unwrap().is_empty(),
+            "blocked secret item must never be written to clipboard"
+        );
+
+        // 2. Enable one-click redaction: pressing Enter in mini-mode must succeed with redacted text
+        app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, true);
+        app.status_text.clear();
+        app.status_is_error = false;
+        ctx_mini.input.push_key(Key::Enter);
+        ctx_mini.frame(&mut target_mini, &mut app);
+        wait_until_reader_idle(&mut app);
+        assert!(
+            !app.status_is_error,
+            "Enter after enabling redaction must succeed, got status={:?}",
+            app.status_text
+        );
+        {
+            let captured = clip_sink.lock().unwrap();
+            assert_eq!(captured.len(), 1);
+            assert!(
+                captured[0].contains("[REDACTED:AWS_ACCESS_KEY]"),
+                "expected redacted placeholder, got {:?}",
+                captured[0]
+            );
+            assert!(
+                !captured[0].contains(&aws_key),
+                "raw secret must not appear in redacted clipboard output"
+            );
+        }
+
+        // 3. Undo redaction: pressing Enter in mini-mode must block again
+        app.apply_redaction_toggle(&secret_item.id, ItemKind::Text, false);
+        app.status_text.clear();
+        app.status_is_error = false;
+        ctx_mini.input.push_key(Key::Enter);
+        ctx_mini.frame(&mut target_mini, &mut app);
+        wait_until_reader_idle(&mut app);
+        assert!(app.status_is_error, "Enter after undoing redaction must be blocked again");
+        assert_eq!(
+            clip_sink.lock().unwrap().len(),
+            1,
+            "blocked Enter after undoing redaction must not write to clipboard"
         );
     }
 }

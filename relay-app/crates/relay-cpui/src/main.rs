@@ -219,6 +219,8 @@ struct ClipRelayApp {
     reader_exe_path: Option<PathBuf>,
     browser_chrome_ids_input: String,
     settings_show_advanced: bool,
+    #[cfg(test)]
+    test_export_log: Option<Vec<Vec<String>>>,
 }
 
 impl ClipRelayApp {
@@ -322,6 +324,8 @@ impl ClipRelayApp {
             reader_exe_path,
             browser_chrome_ids_input,
             settings_show_advanced: false,
+            #[cfg(test)]
+            test_export_log: None,
         }
     }
 
@@ -912,6 +916,9 @@ impl ClipRelayApp {
     fn trigger_keyboard_export(&mut self) {
         self.ensure_filtered_cache();
         if self.cached_filtered_indices.is_empty() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
             return;
         }
         if self.checked_ids.is_empty() && self.active_filtered_selected_id().is_none() {
@@ -1036,6 +1043,14 @@ impl ClipRelayApp {
                 text: self.status_text.clone(),
                 is_error: true,
             });
+            return;
+        }
+
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_export_log {
+            log.push(ids);
+            self.status_text = "测试桩：已捕获导出请求".to_string();
+            self.status_is_error = false;
             return;
         }
 
@@ -5060,6 +5075,7 @@ mod tests {
 
         let core = SharedCore::new(db_path.clone(), db, false);
         let mut app = ClipRelayApp::new(core, settings);
+        app.test_export_log = Some(Vec::new());
         assert_eq!(app.items.len(), 3);
         let id0 = app.items[0].id.clone(); // pinned item_a
         let id1 = app.items[1].id.clone(); // item_c (newest unpinned)
@@ -5149,16 +5165,17 @@ mod tests {
             Some(id1.as_str())
         );
         app.undo_pending_delete();
+        app.select_item(id1.clone());
 
-        // Enter triggers export when unfocused
+        // Enter triggers export when unfocused (verified via side-effect-free test export log)
         app.drain_events();
         app.status_text.clear();
         ctx.input.push_key(Key::Enter);
         ctx.frame(&mut target, &mut app);
-        assert!(
-            app.status_text.contains("正在编码并写入剪贴板") || app.busy_count > 0,
-            "Enter unfocused must trigger export, got status={:?}",
-            app.status_text
+        assert_eq!(
+            app.test_export_log.as_deref(),
+            Some([vec![id1.clone()]].as_slice()),
+            "Enter unfocused must export selected item without touching OS clipboard"
         );
 
         // Focus search input via Ctrl+F: Up/Down and Enter work; Home/End/Space/Delete do not interfere
@@ -5183,20 +5200,23 @@ mod tests {
         ctx.frame(&mut target, &mut app);
         assert!(app.pending_delete.is_none(), "Delete in search input must not delete list item");
 
-        // Enter while search input is focused with matching items triggers export
+        // Enter while search input is focused with a newly edited query before debounce completes:
+        // stale search_match_ids from an earlier query must be cleared so Enter never exports stale results.
         app.drain_events();
+        app.search_match_ids = Some([id0.clone()].into_iter().collect());
         app.search_query = "beta".to_string();
         app.status_text.clear();
         ctx.input.push_key(Key::Enter);
         ctx.frame(&mut target, &mut app);
         assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
-        assert!(
-            app.status_text.contains("正在编码并写入剪贴板") || app.busy_count > 0,
-            "Enter in search input with matches must trigger export, got status={:?}",
-            app.status_text
+        assert_eq!(
+            app.test_export_log.as_deref(),
+            Some([vec![id1.clone()], vec![id2.clone()]].as_slice()),
+            "Enter in search input must export newly matched item, not stale debounced match"
         );
 
-        // Empty filtered list safely no-ops on navigation, Space, Delete, Enter
+        // Empty filtered list safely no-ops on navigation, Space, Delete, Enter (even with stale search_match_ids)
+        app.search_match_ids = Some([id0.clone()].into_iter().collect());
         app.search_query = "___no_matching_item___".to_string();
         let mut ctx_empty = Context::new(zinc_light());
         ctx_empty.frame(&mut target, &mut app);
@@ -5208,8 +5228,9 @@ mod tests {
         }
         assert!(app.checked_ids.is_empty());
         assert!(app.pending_delete.is_none());
-        assert!(
-            !app.status_text.contains("正在编码并写入剪贴板"),
+        assert_eq!(
+            app.test_export_log.as_ref().map(Vec::len),
+            Some(2),
             "Empty filtered list must not trigger export"
         );
 
