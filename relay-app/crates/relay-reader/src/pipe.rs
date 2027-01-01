@@ -72,6 +72,7 @@ pub enum HostToGuiMessage {
 pub enum PipeServerEvent {
     ClientsChanged(usize),
     PushAck {
+        #[allow(dead_code)]
         transfer_id: String,
         ok: bool,
         summary: String,

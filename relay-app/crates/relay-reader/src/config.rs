@@ -213,10 +213,7 @@ pub fn validate_local_db_path(path: &Path) -> Result<PathBuf, String> {
             }
         }
     }
-    if trimmed
-        .split(|c| c == '/' || c == '\\')
-        .any(|seg| seg == "..")
-    {
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
         return Err(format!("数据库路径不允许包含上级目录跳转 (..): {trimmed}"));
     }
 
@@ -235,11 +232,13 @@ mod tests {
     fn roundtrips_config_and_parses_extension_ids() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("reader-config.json");
-        let mut cfg = ReaderConfig::default();
-        cfg.theme_mode = "dark".to_string();
-        cfg.chrome_extension_ids = parse_chrome_extension_ids(
-            "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb invalid_id",
-        );
+        let cfg = ReaderConfig {
+            theme_mode: "dark".to_string(),
+            chrome_extension_ids: parse_chrome_extension_ids(
+                "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb invalid_id",
+            ),
+            ..Default::default()
+        };
         assert_eq!(cfg.chrome_extension_ids.len(), 2);
         cfg.save_to(&path).expect("save");
         let loaded = ReaderConfig::load_from(&path);
@@ -322,8 +321,10 @@ mod tests {
         let cfg_path = tmp.path().join("reader-config.json");
 
         // 1. Reader starts with stale empty chrome_extension_ids in memory
-        let mut stale_reader_cfg = ReaderConfig::default();
-        stale_reader_cfg.chrome_extension_ids = Vec::new();
+        let mut stale_reader_cfg = ReaderConfig {
+            chrome_extension_ids: Vec::new(),
+            ..Default::default()
+        };
         stale_reader_cfg.save_to(&cfg_path).expect("save initial");
 
         // 2. Main app saves Chrome extension IDs to the shared reader-config.json

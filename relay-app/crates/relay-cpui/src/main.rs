@@ -3970,14 +3970,14 @@ impl ClipRelayApp {
                                         });
                                 }
 
-                                let conflict_msg = self.hotkey_error.as_deref().or_else(|| {
+                                let conflict_msg = self.hotkey_error.as_deref().or(
                                     match &self.hotkey_status {
                                         HotkeyStatus::Conflict { reason, .. } => {
                                             Some(reason.as_str())
                                         }
                                         _ => None,
-                                    }
-                                });
+                                    },
+                                );
                                 if let Some(msg) = conflict_msg {
                                     ui.row()
                                         .w_fill()
@@ -5491,7 +5491,7 @@ mod tests {
         let text_item = match ingest_text(&mut db, &mut ra, "测试普通文本条目".to_string(), &settings)
             .expect("ingest text")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.set_pinned(&text_item.id, true).expect("pin");
@@ -5609,14 +5609,14 @@ mod tests {
 
         let bc1 = "File: crates/billing/src/invoice_calc.rs\n```rust\npub fn total() -> u32 { 42 }\n```\n\nFile: crates/billing/.env\n```dotenv\nKEY=secret\n```\n";
         let archive1 = match ingest_text(&mut db, &mut ra, bc1.to_string(), &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
         std::thread::sleep(Duration::from_millis(5));
         let bc2 = "File: frontend/widgets/chart_view.ts\n```ts\nexport const chart = true\n```\n";
         let archive2 = match ingest_text(&mut db, &mut ra, bc2.to_string(), &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -5724,7 +5724,7 @@ mod tests {
         let pinned_item = match ingest_text(&mut db, &mut ra, "置顶保护内容".to_string(), &settings)
             .expect("ingest pinned")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.set_pinned(&pinned_item.id, true).expect("pin");
@@ -5733,7 +5733,7 @@ mod tests {
             match ingest_text(&mut db, &mut ra, "待删除普通内容".to_string(), &settings)
                 .expect("ingest unpinned")
             {
-                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
                 _ => panic!("expected stored"),
             };
 
@@ -5795,14 +5795,14 @@ mod tests {
         let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings)
             .expect("ingest code")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored archive"),
         };
         std::thread::sleep(Duration::from_millis(5));
         let text_item = match ingest_text(&mut db, &mut ra, "第二条文本".to_string(), &settings)
             .expect("ingest text")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored text"),
         };
         let archive_id = archive_item.id.clone();
@@ -6092,7 +6092,7 @@ mod tests {
         )
         .unwrap()
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let _text = match ingest_text(
@@ -6103,7 +6103,7 @@ mod tests {
         )
         .unwrap()
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -6222,7 +6222,7 @@ mod tests {
         )
         .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
@@ -6363,7 +6363,7 @@ mod tests {
         )
         .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let core = SharedCore::new(db_path, db, false);
@@ -6748,7 +6748,7 @@ mod tests {
         )
         .expect("ingest archive")
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored archive"),
         };
         let existing_note = match ingest_text(
@@ -6759,7 +6759,7 @@ mod tests {
         )
         .expect("ingest note")
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored note"),
         };
 
@@ -6887,7 +6887,7 @@ mod tests {
         )
         .expect("ingest")
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -7201,7 +7201,7 @@ mod tests {
         )
         .expect("ingest secret 1")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let secret_2 = match relay_core::ingest::ingest_text(
@@ -7212,7 +7212,7 @@ mod tests {
         )
         .expect("ingest secret 2")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let clean = match relay_core::ingest::ingest_text(
@@ -7223,7 +7223,7 @@ mod tests {
         )
         .expect("ingest clean")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -7313,21 +7313,21 @@ mod tests {
         let item_a = match ingest_text(&mut db, &mut ra, "alpha text note".to_string(), &settings)
             .expect("ingest a")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         std::thread::sleep(Duration::from_millis(5));
         let item_b = match ingest_text(&mut db, &mut ra, "beta text note".to_string(), &settings)
             .expect("ingest b")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         std::thread::sleep(Duration::from_millis(5));
         let item_c = match ingest_text(&mut db, &mut ra, "gamma text note".to_string(), &settings)
             .expect("ingest c")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         // Pin item_a so it sorts first and lets us test pinned Delete protection
@@ -7594,7 +7594,7 @@ mod tests {
         let item = match ingest_text(&mut db, &mut ra, "sample text".to_string(), &settings)
             .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let core = SharedCore::new(db_path, db, false);

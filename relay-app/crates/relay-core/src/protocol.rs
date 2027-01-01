@@ -1584,9 +1584,11 @@ pub fn decode_single_part_archive(text: &str) -> Result<(ArchiveEnvelopeHeader, 
     Ok((parsed.header, parsed.chunk_bytes))
 }
 
+type PendingReassemblyEntry = (ArchiveEnvelopeHeader, BTreeMap<usize, Vec<u8>>, Instant);
+
 #[derive(Default)]
 pub struct ArchiveReassembler {
-    pending: HashMap<String, (ArchiveEnvelopeHeader, BTreeMap<usize, Vec<u8>>, Instant)>,
+    pending: HashMap<String, PendingReassemblyEntry>,
 }
 
 impl ArchiveReassembler {
@@ -1917,7 +1919,7 @@ pub fn estimate_tokens(text: &str) -> usize {
             quarter_units += 2;
         }
     }
-    ((quarter_units + 3) / 4) as usize
+    quarter_units.div_ceil(4) as usize
 }
 
 /// Estimate tokens from raw UTF-8 text bytes (returns 0 for empty slices).

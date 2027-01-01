@@ -5216,12 +5216,12 @@ impl ClipRelayReaderApp {
                                     });
                             }
 
-                            let conflict_msg = self.hotkey_error.as_deref().or_else(|| {
+                            let conflict_msg = self.hotkey_error.as_deref().or(
                                 match &self.hotkey_status {
                                     HotkeyStatus::Conflict { reason, .. } => Some(reason.as_str()),
                                     _ => None,
-                                }
-                            });
+                                },
+                            );
                             if let Some(msg) = conflict_msg {
                                 ui.separator();
                                 ui.row()
@@ -6251,7 +6251,7 @@ mod tests {
         )
         .unwrap()
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let _ = ingest_text(&mut db, &mut ra, "Unrelated note".to_string(), &settings).unwrap();
@@ -6316,7 +6316,7 @@ mod tests {
         let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
         let secret_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
         let item = match ingest_text(&mut db, &mut ra, secret_text, &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored plain text"),
         };
         assert!(!item.unchecked_paths.is_empty());
@@ -6367,7 +6367,7 @@ mod tests {
             "File: src/config.ts\n```ts\nexport const AWS_KEY = \"{aws_key}\";\n```\n"
         );
         let item = match ingest_text(&mut db, &mut ra, blockclip, &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored archive"),
         };
         let entry_path = item.manifest[0].path.clone();
@@ -6410,7 +6410,7 @@ mod tests {
              File: src/readme.md\n```md\n# hello\n```\n"
         );
         let item = match ingest_text(&mut db, &mut ra, blockclip, &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored archive"),
         };
         let config_path = item
@@ -6593,7 +6593,7 @@ mod tests {
         )
         .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
@@ -6665,7 +6665,7 @@ mod tests {
         )
         .expect("ingest secret")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored secret item"),
         };
         let clean_item = match ingest_text(
@@ -6676,7 +6676,7 @@ mod tests {
         )
         .expect("ingest clean")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored clean item"),
         };
         db.prepare_clean_close();
@@ -6881,7 +6881,7 @@ mod tests {
         let text_item = match ingest_text(&mut db, &mut ra, "hello mini row\n".to_string(), &settings)
             .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.prepare_clean_close();
@@ -6984,7 +6984,7 @@ mod tests {
         )
         .expect("ingest secret")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let _ = ingest_text(
@@ -7375,7 +7375,7 @@ mod tests {
         let secret_item = match ingest_text(&mut db, &mut ra, secret_text, &settings)
             .expect("ingest secret text")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored secret item"),
         };
         db.prepare_clean_close();
@@ -7470,13 +7470,13 @@ mod tests {
         let secret_1 = match ingest_text(&mut db, &mut ra, text_1.clone(), &settings)
             .expect("ingest secret 1")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let secret_2 = match ingest_text(&mut db, &mut ra, text_2.clone(), &settings)
             .expect("ingest secret 2")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let clean = match ingest_text(
@@ -7487,7 +7487,7 @@ mod tests {
         )
         .expect("ingest clean")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.prepare_clean_close();
@@ -7752,13 +7752,13 @@ mod tests {
         )
         .expect("ingest secret")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let clean_item = match ingest_text(&mut db, &mut ra, "Clean note\n".to_string(), &settings)
             .expect("ingest clean")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.prepare_clean_close();
@@ -8320,13 +8320,13 @@ mod tests {
         let item1 = match ingest_text(&mut db, &mut ra, "alpha note".to_string(), &settings)
             .expect("ingest 1")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let _item2 = match ingest_text(&mut db, &mut ra, "alpha second".to_string(), &settings)
             .expect("ingest 2")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.prepare_clean_close();

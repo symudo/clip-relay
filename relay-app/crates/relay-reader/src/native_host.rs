@@ -144,6 +144,7 @@ pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Value>>
     Ok(Some(val))
 }
 
+#[cfg(test)]
 pub fn write_native_message<W: Write, T: Serialize + ?Sized>(
     writer: &mut W,
     msg: &T,
@@ -187,7 +188,7 @@ fn serialize_frame_into<T: Serialize + ?Sized>(
 fn send_payload_locked<W: Write>(writer: &Mutex<W>, payload: &[u8]) -> io::Result<()> {
     let mut out = writer
         .lock()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "stdout lock poisoned"))?;
+        .map_err(|_| io::Error::other("stdout lock poisoned"))?;
     write_native_payload(&mut *out, payload)
 }
 
@@ -787,15 +788,14 @@ fn execute_push_job<W: Write>(
                 restore_mode.as_deref(),
                 Some(shutdown),
             ) {
-                if err.kind() != io::ErrorKind::InvalidData {
-                    shutdown.store(true, Ordering::Release);
-                } else if !shutdown.load(Ordering::Acquire)
-                    && send_push_error_with_fallback(
-                        writer,
-                        &transfer_id,
-                        &format!("发送分片失败: {err}"),
-                    )
-                    .is_err()
+                if err.kind() != io::ErrorKind::InvalidData
+                    || (!shutdown.load(Ordering::Acquire)
+                        && send_push_error_with_fallback(
+                            writer,
+                            &transfer_id,
+                            &format!("发送分片失败: {err}"),
+                        )
+                        .is_err())
                 {
                     shutdown.store(true, Ordering::Release);
                 }
@@ -1490,7 +1490,7 @@ mod tests {
                 *wire_len < 1024 * 1024,
                 "every Native Messaging frame must stay strictly below Chrome 1 MiB limit, got {wire_len}"
             );
-            if idx >= 1 && idx <= 3 {
+            if (1..=3).contains(&idx) {
                 assert_eq!(frame["type"], "event");
                 assert_eq!(frame["event"], "exportChunk");
                 assert_eq!(frame["id"], "req-42");
@@ -1531,8 +1531,10 @@ mod tests {
         let configured_id = create_test_db_with_text(&configured_db, "configured-secret-alpha");
         let other_id = create_test_db_with_text(&other_db, "other-db-secret-beta");
 
-        let mut cfg = ReaderConfig::default();
-        cfg.db_path = Some(configured_db.to_string_lossy().into_owned());
+        let cfg = ReaderConfig {
+            db_path: Some(configured_db.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
 
         let hostile_paths = [
             other_db.to_string_lossy().into_owned(),
@@ -1625,8 +1627,10 @@ mod tests {
     fn ping_handles_missing_local_db_and_rejects_invalid_configured_paths() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let missing_local = tmp.path().join("does-not-exist.db");
-        let mut cfg = ReaderConfig::default();
-        cfg.db_path = Some(missing_local.to_string_lossy().into_owned());
+        let mut cfg = ReaderConfig {
+            db_path: Some(missing_local.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let sink = Mutex::new(Vec::<u8>::new());
 
         let req: HostRequest = serde_json::from_value(json!({
@@ -1666,8 +1670,10 @@ mod tests {
         let _ = create_test_db_with_text(&configured_db, "alpha");
         let _ = create_test_db_with_text(&other_db, "beta");
 
-        let mut cfg = ReaderConfig::default();
-        cfg.db_path = Some(configured_db.to_string_lossy().into_owned());
+        let cfg = ReaderConfig {
+            db_path: Some(configured_db.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
 
         let ok_path = resolve_push_db_path(&configured_db.to_string_lossy(), &cfg)
             .expect("matching configured DB path must be accepted");
@@ -1874,7 +1880,7 @@ mod tests {
         let size = 50 * 1024 * 1024;
         let mut raw_bytes = vec![0u8; size];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-        for chunk in raw_bytes.chunks_exact_mut(8) {
+        for chunk in raw_bytes.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -2114,7 +2120,7 @@ mod tests {
 
         let mut raw_bytes = vec![0u8; size_bytes];
         let mut state: u64 = 0x517c_c1b7_2722_0a95;
-        for chunk in raw_bytes.chunks_exact_mut(8) {
+        for chunk in raw_bytes.as_chunks_mut::<8>().0 {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -2821,8 +2827,10 @@ mod tests {
             db.prepare_clean_close();
         }
 
-        let mut cfg = ReaderConfig::default();
-        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let sink = Mutex::new(Vec::<u8>::new());
 
         // 1. Paginate listItems without explicit limit (pure 768 KiB byte budget)
@@ -3075,8 +3083,10 @@ mod tests {
             (thumb_item.id, manifest_item.id)
         };
 
-        let mut cfg = ReaderConfig::default();
-        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let sink = Mutex::new(Vec::<u8>::new());
 
         // Case 1: omits thumbBase64 and succeeds strictly under 900 KiB / 1 MiB
@@ -3128,7 +3138,7 @@ mod tests {
             )
             .expect("ingest secret text")
             {
-                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
                 _ => panic!("expected stored text item"),
             };
             db.prepare_clean_close();
@@ -3141,7 +3151,7 @@ mod tests {
             redact_ids.insert(item_id.clone());
             let payload = prepare_export_bytes(
                 &db_path,
-                &[item_id.clone()],
+                std::slice::from_ref(&item_id),
                 &HashMap::new(),
                 &redact_ids,
                 false,
@@ -3155,8 +3165,10 @@ mod tests {
         }
 
         // 2) Native host exportItems with redactSecrets=true streams redacted chunks while DB stays lossless
-        let mut cfg = ReaderConfig::default();
-        cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
         let sink = Mutex::new(Vec::<u8>::new());
         let req: HostRequest = serde_json::from_value(json!({
             "id": "export-redacted",
@@ -3467,7 +3479,7 @@ mod tests {
         )
         .unwrap()
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let text_item = match ingest_text(
@@ -3478,7 +3490,7 @@ mod tests {
         )
         .unwrap()
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.set_pinned(&code_item.id, true).unwrap();
@@ -4018,7 +4030,7 @@ mod tests {
             )
             .unwrap()
             {
-                TextIngestOutcome::Stored(it) => it,
+                TextIngestOutcome::Stored(it) => *it,
                 _ => panic!("expected stored text item"),
             };
             db.prepare_clean_close();
