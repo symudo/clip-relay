@@ -18,7 +18,7 @@
   --accent-hover: #0071e3;
   --accent-soft: rgba(0, 122, 255, 0.1);
   --accent-contrast: #ffffff;
-  --focus-ring: rgba(0, 122, 255, 0.3);
+  --focus-ring: rgba(0, 122, 255, 0.24);
   --focus-ring-strong: rgba(0, 122, 255, 0.55);
   --selection: rgba(0, 122, 255, 0.18);
   --success-dot: #34c759;
@@ -75,7 +75,7 @@ html[data-theme="dark"] {
   --accent-hover: #409cff;
   --accent-soft: rgba(10, 132, 255, 0.18);
   --accent-contrast: #ffffff;
-  --focus-ring: rgba(10, 132, 255, 0.4);
+  --focus-ring: rgba(10, 132, 255, 0.3);
   --focus-ring-strong: rgba(10, 132, 255, 0.72);
   --selection: rgba(10, 132, 255, 0.32);
   --success-dot: #30d158;
@@ -129,7 +129,7 @@ html[data-theme="dark"] {
     --accent-hover: #409cff;
     --accent-soft: rgba(10, 132, 255, 0.18);
     --accent-contrast: #ffffff;
-    --focus-ring: rgba(10, 132, 255, 0.4);
+    --focus-ring: rgba(10, 132, 255, 0.3);
     --focus-ring-strong: rgba(10, 132, 255, 0.72);
     --selection: rgba(10, 132, 255, 0.32);
     --success-dot: #30d158;
@@ -960,14 +960,17 @@ html[data-theme="dark"] .circle-btn .icon-moon {
 .select:focus,
 .textarea:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--focus-ring);
+  outline: none;
+  box-shadow: none;
 }
 
 .input:focus-visible,
 .select:focus-visible,
 .textarea:focus-visible {
-  outline: 2px solid var(--focus-ring-strong);
-  outline-offset: 1px;
+  border-color: var(--accent);
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 0;
+  box-shadow: none;
 }
 
 button:focus-visible {

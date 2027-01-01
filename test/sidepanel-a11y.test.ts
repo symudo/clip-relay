@@ -259,4 +259,43 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
       '.hidden should be declared after .notice-banner-row so hidden banners stay hidden'
     )
   })
+
+  it('keeps form field focus indicators slim without stacking thick box-shadow and outline rings', () => {
+    const rules = parseCssRuleBlocks(css)
+    const findRule = (selector: string): string => {
+      const rule = rules.find((r) => r.selectors.includes(selector))
+      assert.ok(rule, `Expected CSS rule for "${selector}" in styles.css`)
+      return rule.body
+    }
+
+    const assertNoBoxShadowRing = (body: string, label: string): void => {
+      for (const match of body.matchAll(/\bbox-shadow\s*:\s*([^;]+)/g)) {
+        assert.equal(
+          match[1].trim(),
+          'none',
+          `${label} must not stack a box-shadow ring on top of :focus-visible outline`
+        )
+      }
+    }
+
+    for (const field of ['.input', '.select', '.textarea']) {
+      const focusBody = findRule(`${field}:focus`)
+      assert.match(focusBody, /\bborder-color\s*:\s*var\(--accent\)/, `${field}:focus should highlight border`)
+      assertNoBoxShadowRing(focusBody, `${field}:focus`)
+
+      const focusVisibleBody = findRule(`${field}:focus-visible`)
+      const outlineMatch = focusVisibleBody.match(/\boutline\s*:\s*([0-9.]+)px\s+solid\b/)
+      assert.ok(outlineMatch, `${field}:focus-visible must keep an explicit solid outline for accessibility`)
+      assert.ok(
+        Number(outlineMatch[1]) <= 1.5,
+        `${field}:focus-visible outline (${outlineMatch[1]}px) must stay slim (<= 1.5px)`
+      )
+      assert.match(
+        focusVisibleBody,
+        /\boutline-offset\s*:\s*0(?:px)?\b/,
+        `${field}:focus-visible should keep outline-offset: 0 so the ring stays tight`
+      )
+      assertNoBoxShadowRing(focusVisibleBody, `${field}:focus-visible`)
+    }
+  })
 })
