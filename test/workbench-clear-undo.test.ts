@@ -331,10 +331,12 @@ describe('Sidepanel focus handoff helpers', () => {
 
 describe('Sidepanel workbench clear & undo bar structure', () => {
   const htmlPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html')
-  const mainTsPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts')
+  const workbenchViewPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/workbenchView.ts')
+  const localLibraryViewPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/localLibraryView.ts')
   const stylesCssPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/styles.css')
   const html = fs.readFileSync(htmlPath, 'utf8')
-  const mainTs = fs.readFileSync(mainTsPath, 'utf8')
+  const workbenchViewTs = fs.readFileSync(workbenchViewPath, 'utf8')
+  const localLibraryViewTs = fs.readFileSync(localLibraryViewPath, 'utf8')
   const stylesCss = fs.readFileSync(stylesCssPath, 'utf8')
 
   it('renders only #btn-theme-toggle in .header-actions and removes #btn-clear-all', () => {
@@ -359,9 +361,9 @@ describe('Sidepanel workbench clear & undo bar structure', () => {
     )
   })
 
-  it('scopes clearWorkbenchList in main.ts without clearing pending background archives, paste input, or recovery bar', () => {
-    const fnMatch = mainTs.match(/function clearWorkbenchList\(\): void \{([\s\S]*?)\n\}/)
-    assert.ok(fnMatch, 'clearWorkbenchList() should exist in sidepanel/main.ts')
+  it('scopes clearWorkbenchList in workbenchView.ts without clearing pending background archives, paste input, or recovery bar', () => {
+    const fnMatch = workbenchViewTs.match(/function clearWorkbenchList\([^)]*\): void \{([\s\S]*?)\n\}/)
+    assert.ok(fnMatch, 'clearWorkbenchList() should exist in sidepanel/workbenchView.ts')
     const body = fnMatch[1]
     assert.doesNotMatch(body, /clearPendingArchiveInBackground/)
     assert.doesNotMatch(body, /clearRecoveryActions/)
@@ -369,19 +371,19 @@ describe('Sidepanel workbench clear & undo bar structure', () => {
     assert.doesNotMatch(body, /plain-text-controls/)
     assert.match(body, /clearUndoState\.capture\(/)
     assert.match(body, /shouldMoveFocusToUndo/)
-    assert.doesNotMatch(mainTs, /5 秒内可撤销/)
-    assert.match(mainTs, /undoBar\.addEventListener\('mouseenter'/)
-    assert.match(mainTs, /undoBar\.addEventListener\('focusin'/)
-    assert.match(mainTs, /\.tabs \.tab\.active/)
+    assert.doesNotMatch(workbenchViewTs, /5 秒内可撤销/)
+    assert.match(workbenchViewTs, /undoBar\.addEventListener\('mouseenter'/)
+    assert.match(workbenchViewTs, /undoBar\.addEventListener\('focusin'/)
+    assert.match(workbenchViewTs, /\.tabs \.tab\.active/)
   })
 
   it('uses aria-disabled instead of disabled on #btn-lib-refresh and keeps matching disabled CSS', () => {
-    assert.doesNotMatch(mainTs, /refreshBtn\.disabled\s*=\s*snapshot\.loading/)
+    assert.doesNotMatch(localLibraryViewTs, /refreshBtn\.disabled\s*=\s*snapshot\.loading/)
     assert.match(
-      mainTs,
+      localLibraryViewTs,
       /refreshBtn\.setAttribute\(\s*['"]aria-disabled['"]\s*,\s*snapshot\.loading\s*\?\s*['"]true['"]\s*:\s*['"]false['"]\s*\)/
     )
-    assert.match(mainTs, /libRefreshBtn\.getAttribute\(\s*['"]aria-disabled['"]\s*\)\s*===\s*['"]true['"]/)
+    assert.match(localLibraryViewTs, /libRefreshBtn\.getAttribute\(\s*['"]aria-disabled['"]\s*\)\s*===\s*['"]true['"]/)
     assert.match(stylesCss, /\.link\[aria-disabled="true"\]/)
     assert.match(stylesCss, /\.link:hover:not\(:disabled\):not\(\[aria-disabled="true"\]\)/)
   })

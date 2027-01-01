@@ -696,20 +696,22 @@ describe('Sidepanel recovery payload reconstruction for quick-inject & Local Lib
   })
 
   it('resets plainTextBeforeRedaction via setPasteInputValue and preserves paste box when loading library plain text', () => {
-    const mainPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts')
-    const src = fs.readFileSync(mainPath, 'utf8')
+    const pasteBoxPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/pasteBoxController.ts')
+    const localLibraryPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/localLibraryView.ts')
+    const pasteBoxSrc = fs.readFileSync(pasteBoxPath, 'utf8')
+    const localLibrarySrc = fs.readFileSync(localLibraryPath, 'utf8')
 
     // Every programmatic overwrite of #bc-paste-input must go through setPasteInputValue (which clears plainTextBeforeRedaction)
     assert.match(
-      src,
+      pasteBoxSrc,
       /function setPasteInputValue\(value: string\): void \{\s*plainTextBeforeRedaction = null\s*\$<HTMLTextAreaElement>\('bc-paste-input'\)\.value = value/
     )
-    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = ''"), false)
-    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = txt"), false)
-    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = md"), false)
+    assert.equal(pasteBoxSrc.includes("$<HTMLTextAreaElement>('bc-paste-input').value = ''"), false)
+    assert.equal(pasteBoxSrc.includes("$<HTMLTextAreaElement>('bc-paste-input').value = txt"), false)
+    assert.equal(pasteBoxSrc.includes("$<HTMLTextAreaElement>('bc-paste-input').value = md"), false)
 
     // Loading plain text from local library into workbench must not route through addPlainTextAsSingleWorkbenchFile
-    const libBranchMatch = src.match(/if \(res\.isPlainText\) \{[\s\S]{0,600}activateTab\('pack'\)/)
+    const libBranchMatch = localLibrarySrc.match(/if \(res\.isPlainText\) \{[\s\S]{0,600}activateTab\('pack'\)/)
     assert.ok(libBranchMatch, 'expected local library res.isPlainText branch')
     assert.equal(libBranchMatch[0].includes('addPlainTextAsSingleWorkbenchFile'), false)
     assert.match(libBranchMatch[0], /res\.archiveName \|\| item\.title/)

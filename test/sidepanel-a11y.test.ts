@@ -50,11 +50,13 @@ function parseCssRuleBlocks(css: string): Array<{ selectors: string[]; body: str
 
 describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
   const htmlPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html')
-  const mainTsPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts')
+  const settingsTsPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/settingsController.ts')
+  const workbenchViewTsPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/workbenchView.ts')
   const cssPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/styles.css')
 
   const html = fs.readFileSync(htmlPath, 'utf8')
-  const mainTs = fs.readFileSync(mainTsPath, 'utf8')
+  const settingsTs = fs.readFileSync(settingsTsPath, 'utf8')
+  const workbenchViewTs = fs.readFileSync(workbenchViewTsPath, 'utf8')
   const css = fs.readFileSync(cssPath, 'utf8')
 
   it('declares role="switch" and aria-checked on all five switch inputs in index.html', () => {
@@ -69,7 +71,7 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
   })
 
   it('syncs aria-checked in setSwitchChecked and applies it to all five switches in applySettingsToControls', () => {
-    const helperBody = extractFunctionBody(mainTs, 'function setSwitchChecked(')
+    const helperBody = extractFunctionBody(settingsTs, 'function setSwitchChecked(')
     assert.match(helperBody, /\.checked\s*=\s*checked/, 'setSwitchChecked should update .checked')
     assert.match(
       helperBody,
@@ -77,7 +79,7 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
       'setSwitchChecked should sync aria-checked'
     )
 
-    const applyBody = extractFunctionBody(mainTs, 'function applySettingsToControls(')
+    const applyBody = extractFunctionBody(settingsTs, 'function applySettingsToControls(')
     for (const id of SWITCH_IDS) {
       assert.match(
         applyBody,
@@ -87,12 +89,12 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
     }
   })
 
-  it('updates aria-checked inside each switch change listener in main.ts', () => {
+  it('updates aria-checked inside each switch change listener in settingsController.ts', () => {
     for (const id of SWITCH_IDS) {
       const marker = `$('${id}').addEventListener('change',`
-      const startIdx = mainTs.indexOf(marker)
-      assert.ok(startIdx >= 0, `Expected change listener for ${id} in sidepanel/main.ts`)
-      const listenerBody = extractFunctionBody(mainTs.slice(startIdx), marker)
+      const startIdx = settingsTs.indexOf(marker)
+      assert.ok(startIdx >= 0, `Expected change listener for ${id} in sidepanel/settingsController.ts`)
+      const listenerBody = extractFunctionBody(settingsTs.slice(startIdx), marker)
       assert.match(
         listenerBody,
         /\.setAttribute\(\s*['"]aria-checked['"]\s*,\s*[^)]*\.checked\s*\?\s*['"]true['"]\s*:\s*['"]false['"]\s*\)/,
@@ -102,7 +104,7 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
   })
 
   it('renders sibling label.file-row-main and button.row-remove-btn inside div.file-row without nesting button in label', () => {
-    const renderBody = extractFunctionBody(mainTs, 'function renderFileList(')
+    const renderBody = extractFunctionBody(workbenchViewTs, 'function renderFileList(')
 
     assert.match(renderBody, /const\s+row\s*=\s*document\.createElement\(\s*['"]div['"]\s*\)/)
     assert.match(renderBody, /row\.className\s*=\s*`file-row/)
