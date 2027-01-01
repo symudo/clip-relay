@@ -43,6 +43,10 @@ fn default_max_archive_mb() -> usize {
     500
 }
 
+fn default_global_hotkey() -> Option<String> {
+    Some(relay_core::hotkey::DEFAULT_READER_HOTKEY.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReaderConfig {
     #[serde(default)]
@@ -67,6 +71,8 @@ pub struct ReaderConfig {
     pub mini_window_height: f32,
     #[serde(default = "default_true")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: Option<String>,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default)]
@@ -93,6 +99,7 @@ impl Default for ReaderConfig {
             mini_window_width: default_mini_window_width(),
             mini_window_height: default_mini_window_height(),
             minimize_to_tray: true,
+            global_hotkey: default_global_hotkey(),
             sidebar_width: default_sidebar_width(),
             chrome_extension_ids: Vec::new(),
             chunk_size_mb: default_chunk_size_mb(),
@@ -223,6 +230,40 @@ mod tests {
         let loaded = ReaderConfig::load_from(&path);
         assert_eq!(loaded.theme_mode, "dark");
         assert_eq!(loaded.chrome_extension_ids, cfg.chrome_extension_ids);
+        assert_eq!(
+            loaded.global_hotkey.as_deref(),
+            Some(relay_core::hotkey::DEFAULT_READER_HOTKEY)
+        );
+    }
+
+    #[test]
+    fn legacy_reader_config_without_hotkey_defaults_and_preserves_explicit_none() {
+        let legacy_json = r#"{
+            "theme_mode": "light",
+            "minimize_to_tray": true
+        }"#;
+        let legacy: ReaderConfig =
+            serde_json::from_str(legacy_json).expect("legacy reader config must deserialize");
+        assert_eq!(
+            legacy.global_hotkey.as_deref(),
+            Some(relay_core::hotkey::DEFAULT_READER_HOTKEY)
+        );
+
+        let disabled_json = r#"{
+            "theme_mode": "light",
+            "global_hotkey": null
+        }"#;
+        let disabled: ReaderConfig =
+            serde_json::from_str(disabled_json).expect("disabled hotkey must deserialize");
+        assert_eq!(disabled.global_hotkey, None);
+
+        let custom_json = r#"{
+            "theme_mode": "dark",
+            "global_hotkey": "Ctrl+Shift+R"
+        }"#;
+        let custom: ReaderConfig =
+            serde_json::from_str(custom_json).expect("custom hotkey must deserialize");
+        assert_eq!(custom.global_hotkey.as_deref(), Some("Ctrl+Shift+R"));
     }
 
     #[test]
