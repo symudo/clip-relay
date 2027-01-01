@@ -21,7 +21,8 @@ use register::{
 };
 use relay_core::clipboard::{write_clipboard_png_as_image, write_clipboard_text};
 use relay_core::hotkey::{
-    normalize_optional_hotkey, GlobalHotkeyManager, HotkeySpec, HotkeyStatus, DEFAULT_READER_HOTKEY,
+    normalize_optional_hotkey, GlobalHotkeyManager, HotkeyParseError, HotkeySpec, HotkeyStatus,
+    DEFAULT_READER_HOTKEY,
 };
 use relay_core::ingest::{
     apply_redacted_manifest_view, build_outbound_payload_from_loaded,
@@ -50,7 +51,7 @@ use relay_ui_common::tree::{
     build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
 };
 use relay_ui_common::{
-    app_locale, cpui_shortcut_to_hotkey_spec, decode_bitmap_from_bytes, format_short_time,
+    app_locale, cpui_shortcut_to_hotkey_result, decode_bitmap_from_bytes, format_short_time,
     format_tray_toggle_label, kind_icon, kind_label, render_window_controls, MultipartState,
     PendingToast, SearchDebounceController, SearchSyncOutcome, ThemeChoice, WindowControlAction,
 };
@@ -819,6 +820,26 @@ impl ClipRelayReaderApp {
         self.tray_menu_dirty = true;
     }
 
+    fn set_hotkey_recording(&mut self, recording: bool) {
+        if self.hotkey_recording == recording {
+            return;
+        }
+        self.hotkey_recording = recording;
+        if recording {
+            self.hotkey_error = None;
+            self.hotkey_toggle_requested.store(false, Ordering::SeqCst);
+            if let Some(mgr) = self.hotkey_manager.as_mut() {
+                let _ = mgr.set_suspended(true);
+            }
+        } else if let Some(mgr) = self.hotkey_manager.as_mut() {
+            let status = mgr.set_suspended(false);
+            if self.hotkey_error.is_none() {
+                self.hotkey_status = status;
+            }
+            self.tray_menu_dirty = true;
+        }
+    }
+
     fn apply_global_hotkey(&mut self, next: Option<HotkeySpec>) {
         self.hotkey_recording = false;
         self.hotkey_error = None;
@@ -864,6 +885,21 @@ impl ClipRelayReaderApp {
             Err(err) => {
                 self.hotkey_error = Some(err.to_string());
             }
+        }
+    }
+
+    fn toggle_hotkey_enabled(&mut self, enable: bool) {
+        if enable {
+            self.hotkey_enabled = true;
+            let candidate = if self.hotkey_input.trim().is_empty() {
+                DEFAULT_READER_HOTKEY.to_string()
+            } else {
+                self.hotkey_input.clone()
+            };
+            self.hotkey_input = candidate;
+            self.apply_hotkey_input_text();
+        } else {
+            self.apply_global_hotkey(None);
         }
     }
 
@@ -4461,20 +4497,38 @@ impl ClipRelayReaderApp {
         if self.hotkey_recording {
             *any_input_focused = true;
             if ui.take_key(Key::Escape) {
-                self.hotkey_recording = false;
+                self.set_hotkey_recording(false);
                 self.hotkey_error = None;
             } else {
                 let captured: Vec<Shortcut> = ui.input().shortcuts.clone();
+                // Consume Space/Enter before rendering the focused "录制" button so pressing
+                // bare Space/Enter does not accidentally activate the button and exit recording.
+                let took_space = ui.take_key(Key::Space);
+                let took_enter = ui.take_key(Key::Enter);
                 for sc in captured {
-                    if let Some(spec) = cpui_shortcut_to_hotkey_spec(sc) {
-                        do_hotkey_captured = Some(spec);
-                        break;
-                    } else if sc.key != cpui::KeyCode::Named(Key::Escape) {
-                        self.hotkey_error = Some(
-                            "请按下包含至少一个修饰键（Ctrl / Alt / Shift / Win）的组合键"
-                                .to_string(),
-                        );
+                    if sc.key == cpui::KeyCode::Named(Key::Escape)
+                        && !sc.mods.ctrl
+                        && !sc.mods.alt
+                        && !sc.mods.shift
+                        && !sc.mods.cmd
+                    {
+                        continue;
                     }
+                    match cpui_shortcut_to_hotkey_result(sc) {
+                        Ok(spec) => {
+                            do_hotkey_captured = Some(spec);
+                            break;
+                        }
+                        Err(err) => {
+                            self.hotkey_error = Some(err.to_string());
+                        }
+                    }
+                }
+                if do_hotkey_captured.is_none()
+                    && (took_space || took_enter)
+                    && self.hotkey_error.is_none()
+                {
+                    self.hotkey_error = Some(HotkeyParseError::MissingModifier.to_string());
                 }
             }
         }
@@ -4628,10 +4682,8 @@ impl ClipRelayReaderApp {
                                                 .clicked()
                                         };
                                         if rec_clicked {
-                                            self.hotkey_recording = !self.hotkey_recording;
-                                            if self.hotkey_recording {
-                                                self.hotkey_error = None;
-                                            }
+                                            let next = !self.hotkey_recording;
+                                            self.set_hotkey_recording(next);
                                         }
                                         if ui.button("应用").outline().small().clicked() {
                                             do_hotkey_apply = true;
@@ -4773,17 +4825,7 @@ impl ClipRelayReaderApp {
         if let Some(spec) = do_hotkey_captured {
             self.apply_global_hotkey(Some(spec));
         } else if let Some(enable) = do_hotkey_toggle {
-            if enable {
-                let candidate = if self.hotkey_input.trim().is_empty() {
-                    DEFAULT_READER_HOTKEY.to_string()
-                } else {
-                    self.hotkey_input.clone()
-                };
-                self.hotkey_input = candidate;
-                self.apply_hotkey_input_text();
-            } else {
-                self.apply_global_hotkey(None);
-            }
+            self.toggle_hotkey_enabled(enable);
         } else if do_hotkey_apply {
             self.apply_hotkey_input_text();
         } else if do_hotkey_reset {
@@ -4867,8 +4909,9 @@ impl App for ClipRelayReaderApp {
         self.ensure_background_services();
         self.ensure_hotkey_manager();
 
-        if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) {
+        if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) && !self.hotkey_recording {
             if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
+                self.set_hotkey_recording(false);
                 self.archive_cache.clear();
                 app.hide_window(Window::MAIN);
             } else {
@@ -4882,6 +4925,7 @@ impl App for ClipRelayReaderApp {
 
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
+            self.set_hotkey_recording(false);
             self.archive_cache.clear();
             app.hide_window(Window::MAIN);
         }
@@ -4894,6 +4938,7 @@ impl App for ClipRelayReaderApp {
                         if app.is_window_visible(Window::MAIN)
                             && !app.is_window_minimized(Window::MAIN)
                         {
+                            self.set_hotkey_recording(false);
                             self.archive_cache.clear();
                             app.hide_window(Window::MAIN);
                         } else {
@@ -4908,6 +4953,7 @@ impl App for ClipRelayReaderApp {
                             if app.is_window_visible(Window::MAIN)
                                 && !app.is_window_minimized(Window::MAIN)
                             {
+                                self.set_hotkey_recording(false);
                                 self.archive_cache.clear();
                                 app.hide_window(Window::MAIN);
                             } else {
@@ -4948,6 +4994,7 @@ impl App for ClipRelayReaderApp {
             && self.config.minimize_to_tray
             && self.tray.is_some()
         {
+            self.set_hotkey_recording(false);
             self.pending_hide_to_tray = true;
             if let Some(w) = &self.waker {
                 w.wake();
@@ -4965,6 +5012,7 @@ impl App for ClipRelayReaderApp {
         }
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
+            self.set_hotkey_recording(false);
             self.archive_cache.clear();
             ui.hide_window();
             return;
@@ -5043,6 +5091,7 @@ impl App for ClipRelayReaderApp {
         }
 
         let mut any_input_focused = false;
+        let mut hotkey_recording_this_frame = self.hotkey_recording;
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let outer_border = if ui.window_maximized() {
@@ -5100,11 +5149,12 @@ impl App for ClipRelayReaderApp {
                 }
             });
 
-        if self.nav != NavSection::Preferences {
-            self.hotkey_recording = false;
+        hotkey_recording_this_frame |= self.hotkey_recording;
+        if self.nav != NavSection::Preferences || self.mini_mode {
+            self.set_hotkey_recording(false);
         }
 
-        if !any_input_focused && !self.hotkey_recording {
+        if !any_input_focused && !self.hotkey_recording && !hotkey_recording_this_frame {
             if ui.shortcut_pressed(Shortcut::command('m').shift()) {
                 self.set_mini_mode(!self.mini_mode);
             } else if ui.shortcut_pressed(Shortcut::command('f')) {
@@ -6502,8 +6552,10 @@ mod tests {
         let mut ctx_dark = Context::new(theme::macos_dark());
 
         // While recording a hotkey in Preferences, Ctrl+Shift+M must be captured as the new hotkey
-        // and must NOT toggle mini_mode (focused-only shortcuts are suspended).
-        app.hotkey_recording = true;
+        // and must NOT toggle mini_mode (focused-only shortcuts are suspended via hotkey_recording_this_frame).
+        app.ensure_hotkey_manager();
+        app.set_hotkey_recording(true);
+        assert!(app.hotkey_manager.as_ref().unwrap().is_suspended());
         ctx_light.input.push_shortcut(Shortcut {
             mods: cpui::Mods {
                 ctrl: true,
@@ -6516,14 +6568,42 @@ mod tests {
         ctx_light.frame(&mut target, &mut app);
         assert!(!app.mini_mode, "recording hotkey must suspend Ctrl+Shift+M");
         assert!(!app.hotkey_recording);
+        assert!(!app.hotkey_manager.as_ref().unwrap().is_suspended());
         assert_eq!(app.hotkey_input, "Ctrl+Shift+M");
         assert_eq!(app.config.global_hotkey.as_deref(), Some("Ctrl+Shift+M"));
+
+        // Bare Enter while recording must not exit recording; sets missing-modifier error
+        app.set_hotkey_recording(true);
+        ctx_light.input.push_key(Key::Enter);
+        ctx_light.frame(&mut target, &mut app);
+        assert!(
+            app.hotkey_recording,
+            "bare Enter must not deactivate recording"
+        );
+        assert!(app.hotkey_error.is_some());
+
+        // Switching away from Preferences resets recording and restores suspended global hotkey
+        app.nav = NavSection::AllItems;
+        ctx_light.frame(&mut target, &mut app);
+        assert!(!app.hotkey_recording);
+        assert!(!app.hotkey_manager.as_ref().unwrap().is_suspended());
+        app.nav = NavSection::Preferences;
 
         // Disable hotkey
         app.apply_global_hotkey(None);
         assert!(!app.hotkey_enabled);
         assert_eq!(app.config.global_hotkey, None);
         assert_eq!(app.hotkey_status, HotkeyStatus::Disabled);
+
+        // Re-enabling switch with leftover invalid text must stay enabled (no snap-back)
+        app.hotkey_input = "R".to_string();
+        app.toggle_hotkey_enabled(true);
+        assert!(
+            app.hotkey_enabled,
+            "enabling switch with invalid input must keep switch ON so user can edit"
+        );
+        assert!(app.hotkey_error.is_some());
+        app.apply_global_hotkey(None);
 
         // Render Preferences view in light (active) and dark (conflict) states
         let dump = std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some();

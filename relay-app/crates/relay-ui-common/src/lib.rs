@@ -12,7 +12,7 @@ pub use primitives::{
 
 use chrono::{Local, TimeZone};
 use cpui::{Bitmap, Key, KeyCode, Locale, Shortcut};
-use relay_core::hotkey::{HotkeyKey, HotkeyModifiers, HotkeySpec};
+use relay_core::hotkey::{HotkeyKey, HotkeyModifiers, HotkeyParseError, HotkeySpec};
 
 /// Format the tray menu toggle label, appending the active global hotkey when registered.
 pub fn format_tray_toggle_label(active_shortcut: Option<&str>) -> String {
@@ -22,24 +22,65 @@ pub fn format_tray_toggle_label(active_shortcut: Option<&str>) -> String {
     }
 }
 
-/// Convert a captured CPUI [`Shortcut`] into a validated [`HotkeySpec`].
-/// Returns `None` if no modifier is held or if the key is not supported as a global hotkey.
-pub fn cpui_shortcut_to_hotkey_spec(shortcut: Shortcut) -> Option<HotkeySpec> {
+/// Map a character key (including Shift-produced US-QWERTY symbols like `!` -> `1`, `_` -> `-`)
+/// to its canonical physical [`HotkeyKey`].
+fn char_to_hotkey_key(c: char) -> Option<HotkeyKey> {
+    match c {
+        '!' => Some(HotkeyKey::Digit('1')),
+        '@' => Some(HotkeyKey::Digit('2')),
+        '#' => Some(HotkeyKey::Digit('3')),
+        '$' => Some(HotkeyKey::Digit('4')),
+        '%' => Some(HotkeyKey::Digit('5')),
+        '^' => Some(HotkeyKey::Digit('6')),
+        '&' => Some(HotkeyKey::Digit('7')),
+        '*' => Some(HotkeyKey::Digit('8')),
+        '(' => Some(HotkeyKey::Digit('9')),
+        ')' => Some(HotkeyKey::Digit('0')),
+        '~' => Some(HotkeyKey::Backquote),
+        '_' => Some(HotkeyKey::Minus),
+        '+' => Some(HotkeyKey::Equal),
+        '{' => Some(HotkeyKey::BracketLeft),
+        '}' => Some(HotkeyKey::BracketRight),
+        '|' => Some(HotkeyKey::Backslash),
+        ':' => Some(HotkeyKey::Semicolon),
+        '"' => Some(HotkeyKey::Quote),
+        '<' => Some(HotkeyKey::Comma),
+        '>' => Some(HotkeyKey::Period),
+        '?' => Some(HotkeyKey::Slash),
+        _ => {
+            let mut buf = [0u8; 4];
+            let s = c.encode_utf8(&mut buf);
+            HotkeyKey::parse_token(s)
+        }
+    }
+}
+
+/// Convert a captured CPUI [`Shortcut`] into a validated [`HotkeySpec`], preserving the specific
+/// validation error (e.g. missing modifier vs Windows system-reserved combination).
+pub fn cpui_shortcut_to_hotkey_result(shortcut: Shortcut) -> Result<HotkeySpec, HotkeyParseError> {
     let modifiers = HotkeyModifiers {
         ctrl: shortcut.mods.ctrl,
         alt: shortcut.mods.alt,
         shift: shortcut.mods.shift,
         win: shortcut.mods.cmd,
     };
+
+    if shortcut.key == KeyCode::Named(Key::Escape) {
+        if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.win {
+            return Err(HotkeyParseError::SystemReserved(
+                "Ctrl+Shift+Escape".to_string(),
+            ));
+        }
+        return Err(HotkeyParseError::UnknownToken("Escape".to_string()));
+    }
+
     if modifiers.is_empty() {
-        return None;
+        return Err(HotkeyParseError::MissingModifier);
     }
 
     let key = match shortcut.key {
         KeyCode::Char(c) => {
-            let mut buf = [0u8; 4];
-            let s = c.encode_utf8(&mut buf);
-            HotkeyKey::parse_token(s)?
+            char_to_hotkey_key(c).ok_or_else(|| HotkeyParseError::UnknownToken(c.to_string()))?
         }
         KeyCode::Named(named) => match named {
             Key::Space => HotkeyKey::Space,
@@ -68,11 +109,17 @@ pub fn cpui_shortcut_to_hotkey_spec(shortcut: Shortcut) -> Option<HotkeySpec> {
             Key::F10 => HotkeyKey::Function(10),
             Key::F11 => HotkeyKey::Function(11),
             Key::F12 => HotkeyKey::Function(12),
-            _ => return None,
+            other => return Err(HotkeyParseError::UnknownToken(format!("{other:?}"))),
         },
     };
 
-    HotkeySpec::new(modifiers, key).ok()
+    HotkeySpec::new(modifiers, key)
+}
+
+/// Convert a captured CPUI [`Shortcut`] into a validated [`HotkeySpec`].
+/// Returns `None` if no modifier is held, the combination is system-reserved, or the key is unsupported.
+pub fn cpui_shortcut_to_hotkey_spec(shortcut: Shortcut) -> Option<HotkeySpec> {
+    cpui_shortcut_to_hotkey_result(shortcut).ok()
 }
 
 pub fn format_short_time(ms: i64) -> String {
@@ -183,6 +230,62 @@ mod tests {
         assert_eq!(
             cpui_shortcut_to_hotkey_spec(fn_combo).map(|s| s.canonical()),
             Some("Ctrl+Shift+F9".to_string())
+        );
+
+        // Shift-produced characters map back to their physical base keys
+        let shifted_cases = [
+            ('!', "Ctrl+Shift+1"),
+            ('_', "Ctrl+Shift+-"),
+            ('+', "Ctrl+Shift+="),
+            ('?', "Ctrl+Shift+/"),
+            ('~', "Ctrl+Shift+`"),
+        ];
+        for (ch, expected) in shifted_cases {
+            let sc = Shortcut {
+                mods: cpui::Mods {
+                    ctrl: true,
+                    alt: false,
+                    shift: true,
+                    cmd: false,
+                },
+                key: KeyCode::Char(ch),
+            };
+            assert_eq!(
+                cpui_shortcut_to_hotkey_spec(sc).map(|s| s.canonical()),
+                Some(expected.to_string()),
+                "failed to map shifted char {ch:?}"
+            );
+        }
+
+        // System-reserved combos return SystemReserved error
+        let alt_f4 = Shortcut {
+            mods: cpui::Mods {
+                ctrl: false,
+                alt: true,
+                shift: false,
+                cmd: false,
+            },
+            key: KeyCode::Named(Key::F4),
+        };
+        assert_eq!(
+            cpui_shortcut_to_hotkey_result(alt_f4),
+            Err(HotkeyParseError::SystemReserved("Alt+F4".to_string()))
+        );
+
+        let ctrl_shift_esc = Shortcut {
+            mods: cpui::Mods {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                cmd: false,
+            },
+            key: KeyCode::Named(Key::Escape),
+        };
+        assert_eq!(
+            cpui_shortcut_to_hotkey_result(ctrl_shift_esc),
+            Err(HotkeyParseError::SystemReserved(
+                "Ctrl+Shift+Escape".to_string()
+            ))
         );
     }
 }

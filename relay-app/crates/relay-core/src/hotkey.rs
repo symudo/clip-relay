@@ -6,6 +6,8 @@
 //! with RAII teardown on `Drop`. On non-Windows targets, a no-op stub keeps builds compiling cleanly.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// Default global summon hotkey for `clip-relay` (avoids Windows `Win+V`, browser `Alt+Shift+V/Z`,
 /// and VS Code `Alt+Shift+B/A/R/S/X`).
@@ -237,6 +239,7 @@ pub enum HotkeyParseError {
     MissingModifier,
     MissingKey,
     MultipleKeys,
+    SystemReserved(String),
     UnknownToken(String),
 }
 
@@ -250,6 +253,9 @@ impl fmt::Display for HotkeyParseError {
             }
             Self::MissingKey => write!(f, "请补充一个主键（如 V、R、F9、Space）"),
             Self::MultipleKeys => write!(f, "只能包含一个主键，不能同时绑定多个普通键"),
+            Self::SystemReserved(combo) => {
+                write!(f, "快捷键 {combo} 为 Windows 系统保留组合，请更换其他组合")
+            }
             Self::UnknownToken(tok) => write!(f, "不支持的按键名称：{tok}"),
         }
     }
@@ -265,12 +271,53 @@ pub struct HotkeySpec {
 }
 
 impl HotkeySpec {
-    /// Construct a validated [`HotkeySpec`], rejecting missing modifiers.
+    /// Returns true if the combination is a well-known Windows system-reserved shortcut
+    /// that must not be bound as an application global hotkey.
+    pub const fn is_system_reserved(modifiers: HotkeyModifiers, key: HotkeyKey) -> bool {
+        // Ctrl+Alt+Delete (Secure Attention Sequence)
+        if modifiers.ctrl
+            && modifiers.alt
+            && !modifiers.shift
+            && !modifiers.win
+            && matches!(key, HotkeyKey::Delete)
+        {
+            return true;
+        }
+        // Alt+F4 (Close active window)
+        if !modifiers.ctrl
+            && modifiers.alt
+            && !modifiers.shift
+            && !modifiers.win
+            && matches!(key, HotkeyKey::Function(4))
+        {
+            return true;
+        }
+        // Win+L (Lock workstation)
+        if !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.shift
+            && modifiers.win
+            && matches!(key, HotkeyKey::Letter('L'))
+        {
+            return true;
+        }
+        // Alt+Tab / Alt+Shift+Tab (Task switcher)
+        if !modifiers.ctrl && modifiers.alt && !modifiers.win && matches!(key, HotkeyKey::Tab) {
+            return true;
+        }
+        false
+    }
+
+    /// Construct a validated [`HotkeySpec`], rejecting missing modifiers and system-reserved combos.
     pub fn new(modifiers: HotkeyModifiers, key: HotkeyKey) -> Result<Self, HotkeyParseError> {
         if modifiers.is_empty() {
             return Err(HotkeyParseError::MissingModifier);
         }
-        Ok(Self { modifiers, key })
+        let spec = Self { modifiers, key };
+        if Self::is_system_reserved(modifiers, key) {
+            return Err(HotkeyParseError::SystemReserved(spec.canonical()));
+        }
+        Ok(spec)
     }
 
     /// Parse a shortcut string such as `"Ctrl+Alt+V"`, `"alt + ctrl + r"`, or `"Ctrl+Shift+F9"`.
@@ -282,6 +329,7 @@ impl HotkeySpec {
 
         let mut modifiers = HotkeyModifiers::default();
         let mut key: Option<HotkeyKey> = None;
+        let mut saw_escape = false;
 
         for raw_token in trimmed.split('+') {
             let token = raw_token.trim();
@@ -294,10 +342,16 @@ impl HotkeySpec {
                 "alt" | "option" | "opt" => modifiers.alt = true,
                 "shift" => modifiers.shift = true,
                 "win" | "windows" | "super" | "meta" | "cmd" | "command" => modifiers.win = true,
+                "esc" | "escape" => {
+                    if key.is_some() || saw_escape {
+                        return Err(HotkeyParseError::MultipleKeys);
+                    }
+                    saw_escape = true;
+                }
                 _ => {
                     let parsed_key = HotkeyKey::parse_token(token)
                         .ok_or_else(|| HotkeyParseError::UnknownToken(token.to_string()))?;
-                    if key.is_some() {
+                    if key.is_some() || saw_escape {
                         return Err(HotkeyParseError::MultipleKeys);
                     }
                     key = Some(parsed_key);
@@ -305,15 +359,17 @@ impl HotkeySpec {
             }
         }
 
-        let primary = key.ok_or(HotkeyParseError::MissingKey)?;
-        if modifiers.is_empty() {
-            return Err(HotkeyParseError::MissingModifier);
+        if saw_escape {
+            if modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.win {
+                return Err(HotkeyParseError::SystemReserved(
+                    "Ctrl+Shift+Escape".to_string(),
+                ));
+            }
+            return Err(HotkeyParseError::UnknownToken("Escape".to_string()));
         }
 
-        Ok(Self {
-            modifiers,
-            key: primary,
-        })
+        let primary = key.ok_or(HotkeyParseError::MissingKey)?;
+        Self::new(modifiers, primary)
     }
 
     /// Format in canonical order: `Ctrl+Alt+Shift+Win+<Key>`.
@@ -393,9 +449,54 @@ impl HotkeyStatus {
     }
 }
 
+/// Cross-platform shutdown/startup coordination shared between [`GlobalHotkeyManager`]
+/// and its Win32 message-loop worker thread so timeout-then-Drop can never deadlock.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Default)]
+struct ThreadCoordination {
+    thread_id: Arc<AtomicU32>,
+    stop_requested: Arc<AtomicBool>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl ThreadCoordination {
+    fn new() -> Self {
+        Self {
+            thread_id: Arc::new(AtomicU32::new(0)),
+            stop_requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Publish the worker thread id immediately after `PeekMessageW` initializes the queue.
+    /// Returns `false` if shutdown was already requested before entering the loop.
+    fn publish_ready_thread_id(&self, tid: u32) -> bool {
+        self.thread_id.store(tid, Ordering::SeqCst);
+        !self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    fn thread_id(&self) -> u32 {
+        self.thread_id.load(Ordering::SeqCst)
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.stop_requested.load(Ordering::SeqCst)
+    }
+
+    /// Signal stop and return the published thread id if the queue was ready before drop.
+    fn request_stop(&self) -> Option<u32> {
+        self.stop_requested.store(true, Ordering::SeqCst);
+        let tid = self.thread_id.load(Ordering::SeqCst);
+        if tid != 0 {
+            Some(tid)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(windows)]
 mod platform {
-    use super::{HotkeySpec, HotkeyStatus};
+    use super::{HotkeySpec, HotkeyStatus, ThreadCoordination};
     use std::ptr::null_mut;
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;
@@ -459,9 +560,11 @@ mod platform {
     }
 
     pub struct GlobalHotkeyManager {
-        thread_id: u32,
+        coord: ThreadCoordination,
         pending_rebind: Arc<Mutex<Option<RebindRequest>>>,
         thread: Option<JoinHandle<()>>,
+        configured: Option<HotkeySpec>,
+        suspended: bool,
         status: HotkeyStatus,
     }
 
@@ -470,33 +573,41 @@ mod platform {
         where
             F: Fn() + Send + Sync + 'static,
         {
+            let coord = ThreadCoordination::new();
+            let coord_bg = coord.clone();
             let pending_rebind: Arc<Mutex<Option<RebindRequest>>> = Arc::new(Mutex::new(None));
             let pending_bg = Arc::clone(&pending_rebind);
-            let (ready_tx, ready_rx) = mpsc::channel::<(u32, HotkeyStatus)>();
+            let (ready_tx, ready_rx) = mpsc::channel::<HotkeyStatus>();
 
             let thread = std::thread::Builder::new()
                 .name("clip-relay-hotkey".to_string())
                 .spawn(move || {
                     let tid = unsafe { GetCurrentThreadId() };
-                    // Force Win32 to create a message queue for this thread before signaling ready,
+                    // Force Win32 to create a message queue for this thread before publishing `tid`,
                     // ensuring subsequent PostThreadMessageW calls never fail with ERROR_INVALID_THREAD_ID.
                     let mut msg: MSG = unsafe { std::mem::zeroed() };
                     unsafe {
                         PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
                     }
 
+                    if !coord_bg.publish_ready_thread_id(tid) {
+                        return;
+                    }
+
                     let mut registered = false;
                     let initial_status = apply_registration(initial, &mut registered);
-                    let _ = ready_tx.send((tid, initial_status));
+                    let _ = ready_tx.send(initial_status);
 
-                    loop {
+                    while !coord_bg.stop_requested() {
                         let res = unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) };
                         if res <= 0 {
                             // 0 = WM_QUIT, -1 = error
                             break;
                         }
                         if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
-                            on_trigger();
+                            if !coord_bg.stop_requested() {
+                                on_trigger();
+                            }
                         } else if msg.message == WM_REBIND_HOTKEY {
                             let req = pending_bg.lock().ok().and_then(|mut slot| slot.take());
                             if let Some(req) = req {
@@ -515,11 +626,13 @@ mod platform {
 
             match thread {
                 Ok(handle) => match ready_rx.recv_timeout(Duration::from_secs(3)) {
-                    Ok((thread_id, status)) => {
+                    Ok(status) => {
                         let mgr = Self {
-                            thread_id,
+                            coord,
                             pending_rebind,
                             thread: Some(handle),
+                            configured: initial,
+                            suspended: false,
                             status: status.clone(),
                         };
                         (mgr, status)
@@ -533,9 +646,11 @@ mod platform {
                             None => HotkeyStatus::Disabled,
                         };
                         let mgr = Self {
-                            thread_id: 0,
+                            coord,
                             pending_rebind,
                             thread: Some(handle),
+                            configured: initial,
+                            suspended: false,
                             status: status.clone(),
                         };
                         (mgr, status)
@@ -550,9 +665,11 @@ mod platform {
                         None => HotkeyStatus::Disabled,
                     };
                     let mgr = Self {
-                        thread_id: 0,
+                        coord,
                         pending_rebind,
                         thread: None,
+                        configured: initial,
+                        suspended: false,
                         status: status.clone(),
                     };
                     (mgr, status)
@@ -560,17 +677,16 @@ mod platform {
             }
         }
 
-        pub fn update(&mut self, next: Option<HotkeySpec>) -> HotkeyStatus {
-            if self.thread_id == 0 {
-                let status = match next {
+        fn send_rebind(&self, next: Option<HotkeySpec>) -> HotkeyStatus {
+            let tid = self.coord.thread_id();
+            if tid == 0 {
+                return match next {
                     Some(spec) => HotkeyStatus::Conflict {
                         shortcut: spec.canonical(),
                         reason: "全局快捷键监听线程未就绪".to_string(),
                     },
                     None => HotkeyStatus::Disabled,
                 };
-                self.status = status.clone();
-                return status;
             }
 
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -581,8 +697,8 @@ mod platform {
                 });
             }
 
-            let posted = unsafe { PostThreadMessageW(self.thread_id, WM_REBIND_HOTKEY, 0, 0) };
-            let status = if posted != 0 {
+            let posted = unsafe { PostThreadMessageW(tid, WM_REBIND_HOTKEY, 0, 0) };
+            if posted != 0 {
                 reply_rx
                     .recv_timeout(Duration::from_secs(2))
                     .unwrap_or_else(|_| match next {
@@ -600,9 +716,38 @@ mod platform {
                     },
                     None => HotkeyStatus::Disabled,
                 }
-            };
+            }
+        }
+
+        pub fn update(&mut self, next: Option<HotkeySpec>) -> HotkeyStatus {
+            self.configured = next;
+            self.suspended = false;
+            let status = self.send_rebind(next);
             self.status = status.clone();
             status
+        }
+
+        /// Temporarily unregister (`suspended = true`) or restore (`suspended = false`) the
+        /// currently configured hotkey without discarding the configured binding. Used while
+        /// recording a new shortcut so pressing the active hotkey is delivered to the UI instead
+        /// of triggering `WM_HOTKEY`.
+        pub fn set_suspended(&mut self, suspended: bool) -> HotkeyStatus {
+            if self.suspended == suspended {
+                return self.status.clone();
+            }
+            self.suspended = suspended;
+            if suspended {
+                let _ = self.send_rebind(None);
+                self.status.clone()
+            } else {
+                let status = self.send_rebind(self.configured);
+                self.status = status.clone();
+                status
+            }
+        }
+
+        pub fn is_suspended(&self) -> bool {
+            self.suspended
         }
 
         pub fn status(&self) -> &HotkeyStatus {
@@ -612,15 +757,20 @@ mod platform {
 
     impl Drop for GlobalHotkeyManager {
         fn drop(&mut self) {
-            if self.thread_id != 0 {
+            if let Some(tid) = self.coord.request_stop() {
                 unsafe {
-                    PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                    PostThreadMessageW(tid, WM_QUIT, 0, 0);
                 }
-            }
-            if let Some(handle) = self.thread.take() {
-                if handle.thread().id() != std::thread::current().id() {
-                    let _ = handle.join();
+                if let Some(handle) = self.thread.take() {
+                    if handle.thread().id() != std::thread::current().id() {
+                        let _ = handle.join();
+                    }
                 }
+            } else {
+                // Worker timed out before creating its message queue; `stop_requested = true`
+                // guarantees it exits immediately if scheduled later, so detach instead of
+                // blocking indefinitely in `join()`.
+                let _ = self.thread.take();
             }
         }
     }
@@ -632,6 +782,8 @@ mod platform {
 
     /// Non-Windows no-op stub that preserves API parity and tracks configured shortcut status.
     pub struct GlobalHotkeyManager {
+        configured: Option<HotkeySpec>,
+        suspended: bool,
         status: HotkeyStatus,
     }
 
@@ -646,10 +798,19 @@ mod platform {
                 },
                 None => HotkeyStatus::Disabled,
             };
-            (Self { status: status.clone() }, status)
+            (
+                Self {
+                    configured: initial,
+                    suspended: false,
+                    status: status.clone(),
+                },
+                status,
+            )
         }
 
         pub fn update(&mut self, next: Option<HotkeySpec>) -> HotkeyStatus {
+            self.configured = next;
+            self.suspended = false;
             self.status = match next {
                 Some(spec) => HotkeyStatus::UnsupportedPlatform {
                     configured: Some(spec.canonical()),
@@ -657,6 +818,26 @@ mod platform {
                 None => HotkeyStatus::Disabled,
             };
             self.status.clone()
+        }
+
+        pub fn set_suspended(&mut self, suspended: bool) -> HotkeyStatus {
+            if self.suspended == suspended {
+                return self.status.clone();
+            }
+            self.suspended = suspended;
+            if !suspended {
+                self.status = match self.configured {
+                    Some(spec) => HotkeyStatus::UnsupportedPlatform {
+                        configured: Some(spec.canonical()),
+                    },
+                    None => HotkeyStatus::Disabled,
+                };
+            }
+            self.status.clone()
+        }
+
+        pub fn is_suspended(&self) -> bool {
+            self.suspended
         }
 
         pub fn status(&self) -> &HotkeyStatus {
@@ -768,6 +949,72 @@ mod tests {
         let disabled = mgr.update(None);
         assert_eq!(disabled, HotkeyStatus::Disabled);
         assert_eq!(mgr.status(), &HotkeyStatus::Disabled);
+
+        // Suspend and resume preserve configured status and update suspended state
+        let _ = mgr.update(Some(initial));
+        assert!(!mgr.is_suspended());
+        let _ = mgr.set_suspended(true);
+        assert!(mgr.is_suspended());
+        let _ = mgr.set_suspended(false);
+        assert!(!mgr.is_suspended());
         drop(mgr);
+    }
+
+    #[test]
+    fn rejects_windows_system_reserved_combinations() {
+        assert_eq!(
+            HotkeySpec::parse("Ctrl+Alt+Delete"),
+            Err(HotkeyParseError::SystemReserved(
+                "Ctrl+Alt+Delete".to_string()
+            ))
+        );
+        assert_eq!(
+            HotkeySpec::parse("Alt+F4"),
+            Err(HotkeyParseError::SystemReserved("Alt+F4".to_string()))
+        );
+        assert_eq!(
+            HotkeySpec::parse("Ctrl+Shift+Escape"),
+            Err(HotkeyParseError::SystemReserved(
+                "Ctrl+Shift+Escape".to_string()
+            ))
+        );
+        assert_eq!(
+            HotkeySpec::parse("Ctrl+Shift+Esc"),
+            Err(HotkeyParseError::SystemReserved(
+                "Ctrl+Shift+Escape".to_string()
+            ))
+        );
+        assert_eq!(
+            HotkeySpec::parse("Win+L"),
+            Err(HotkeyParseError::SystemReserved("Win+L".to_string()))
+        );
+        assert_eq!(
+            HotkeySpec::parse("Alt+Tab"),
+            Err(HotkeyParseError::SystemReserved("Alt+Tab".to_string()))
+        );
+
+        // Non-reserved variants remain valid
+        assert!(HotkeySpec::parse("Ctrl+Alt+Shift+F4").is_ok());
+        assert!(HotkeySpec::parse("Ctrl+Alt+L").is_ok());
+    }
+
+    #[test]
+    fn thread_coordination_avoids_deadlock_on_init_timeout_and_late_ready() {
+        // Case 1: Caller times out and drops before worker publishes tid -> request_stop returns None
+        // (so Drop does not block in join()), and late worker sees publish_ready_thread_id == false.
+        let coord = ThreadCoordination::new();
+        assert_eq!(coord.request_stop(), None);
+        assert!(coord.stop_requested());
+        assert!(
+            !coord.publish_ready_thread_id(1234),
+            "late worker must exit immediately when stop was already requested"
+        );
+
+        // Case 2: Worker finishes init after timeout (before Drop) -> request_stop returns Some(tid)
+        // so Drop posts WM_QUIT and joins cleanly without deadlocking.
+        let coord2 = ThreadCoordination::new();
+        assert!(coord2.publish_ready_thread_id(5678));
+        assert_eq!(coord2.request_stop(), Some(5678));
+        assert!(coord2.stop_requested());
     }
 }
