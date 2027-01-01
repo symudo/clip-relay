@@ -98,6 +98,7 @@ async function buildTests() {
 
   const testFiles = [
     path.join(rootDir, 'test', 'protocol-and-crosslang.test.ts'),
+    path.join(rootDir, 'test', 'blockclip-vectors.test.ts'),
     path.join(rootDir, 'test', 'secret-scanner.test.ts'),
     path.join(rootDir, 'test', 'archive-reassembly-store.test.ts'),
     path.join(rootDir, 'test', 'native-bridge.test.ts'),

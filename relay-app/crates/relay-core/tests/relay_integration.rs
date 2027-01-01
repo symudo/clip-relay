@@ -3684,3 +3684,178 @@ fn list_item_summaries_handles_malformed_unchecked_json_and_legacy_missing_colum
     assert_eq!(legacy_list.len(), 1);
 }
 
+#[test]
+fn verifies_cross_repo_blockclip_golden_vectors() {
+    #[derive(serde::Deserialize)]
+    struct ProducerInput {
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        #[serde(rename = "isBinary")]
+        is_binary: bool,
+        language: Option<String>,
+        #[serde(rename = "lineRange")]
+        line_range: Option<String>,
+        content: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ExpectedFile {
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        language: String,
+        #[serde(rename = "isBinary")]
+        is_binary: bool,
+        #[serde(rename = "snippetCount")]
+        snippet_count: usize,
+        #[serde(rename = "isSensitive")]
+        is_sensitive: bool,
+        content: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BlockClipVectorCase {
+        name: String,
+        #[serde(rename = "producerInputs")]
+        producer_inputs: Option<Vec<ProducerInput>>,
+        #[serde(rename = "blockClipText")]
+        block_clip_text: String,
+        #[serde(rename = "expectedRustEmpty", default)]
+        expected_rust_empty: bool,
+        #[serde(rename = "expectedFiles")]
+        expected_files: Vec<ExpectedFile>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SensitivePathCase {
+        path: String,
+        #[serde(rename = "blockClipExpected")]
+        block_clip_expected: bool,
+        #[serde(rename = "clipRelayExpected")]
+        clip_relay_expected: bool,
+        #[serde(rename = "policyNote")]
+        policy_note: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BlockClipVectorFile {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u32,
+        #[serde(rename = "checksumAlgorithm")]
+        checksum_algorithm: String,
+        checksum: String,
+        cases: Vec<BlockClipVectorCase>,
+        #[serde(rename = "sensitivePathCases")]
+        sensitive_path_cases: Vec<SensitivePathCase>,
+    }
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let vec_path = manifest_dir.join("../../../protocol/vectors/blockclip-vectors.json");
+    let raw = std::fs::read_to_string(&vec_path).expect("read blockclip-vectors.json");
+    let doc: BlockClipVectorFile =
+        serde_json::from_str(&raw).expect("parse blockclip-vectors.json");
+
+    assert_eq!(doc.schema_version, 1);
+    assert_eq!(doc.checksum_algorithm, "sha256-canonical-v1");
+    assert!(doc.cases.len() >= 7);
+    assert!(doc.sensitive_path_cases.len() >= 10);
+
+    // Verify canonical SHA-256 checksum
+    let mut canonical = format!("schemaVersion={}\n", doc.schema_version);
+    for c in &doc.cases {
+        canonical.push_str("CASE\n");
+        canonical.push_str(&format!("name={}\n", c.name));
+        match &c.producer_inputs {
+            None => canonical.push_str("producerInputs=none\n"),
+            Some(inputs) => {
+                canonical.push_str(&format!("producerInputs={}\n", inputs.len()));
+                for inp in inputs {
+                    canonical.push_str(&format!(
+                        "INPUT\0{}\0{}\0{}\0{}\0{}\n",
+                        inp.relative_path,
+                        inp.is_binary,
+                        inp.language.as_deref().unwrap_or(""),
+                        inp.line_range.as_deref().unwrap_or(""),
+                        inp.content.as_deref().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+        canonical.push_str(&format!("blockClipText={}\n", c.block_clip_text));
+        canonical.push_str(&format!("expectedRustEmpty={}\n", c.expected_rust_empty));
+        canonical.push_str(&format!("expectedFiles={}\n", c.expected_files.len()));
+        for ef in &c.expected_files {
+            canonical.push_str(&format!(
+                "FILE\0{}\0{}\0{}\0{}\0{}\0{}\n",
+                ef.relative_path,
+                ef.is_binary,
+                ef.language,
+                ef.snippet_count,
+                ef.is_sensitive,
+                ef.content,
+            ));
+        }
+    }
+    for sp in &doc.sensitive_path_cases {
+        canonical.push_str(&format!(
+            "SENSITIVE\0{}\0{}\0{}\n",
+            sp.path, sp.block_clip_expected, sp.clip_relay_expected
+        ));
+    }
+    assert_eq!(
+        sha256_hex(canonical.as_bytes()),
+        doc.checksum,
+        "blockclip-vectors.json canonical checksum mismatch"
+    );
+
+    // Verify parse_blockclip_text parity for every golden case
+    for tc in &doc.cases {
+        let parsed = parse_blockclip_text(&tc.block_clip_text);
+        if tc.expected_rust_empty {
+            assert!(
+                parsed.is_empty(),
+                "expected Rust prose guard to reject {}",
+                tc.name
+            );
+            continue;
+        }
+        assert_eq!(
+            parsed.len(),
+            tc.expected_files.len(),
+            "parsed file count mismatch for {}",
+            tc.name
+        );
+        for (idx, (actual, expected)) in parsed.iter().zip(tc.expected_files.iter()).enumerate() {
+            assert_eq!(
+                actual.relative_path, expected.relative_path,
+                "relative_path mismatch in {}[{}]",
+                tc.name, idx
+            );
+            let actual_text = String::from_utf8(actual.bytes.clone())
+                .unwrap_or_else(|e| panic!("non-UTF8 output in {}[{}]: {e}", tc.name, idx));
+            assert_eq!(
+                actual_text, expected.content,
+                "content mismatch in {}[{}]",
+                tc.name, idx
+            );
+            assert_eq!(
+                is_sensitive_path(&actual.relative_path),
+                expected.is_sensitive,
+                "is_sensitive mismatch in {}[{}]",
+                tc.name, idx
+            );
+        }
+    }
+
+    // Verify sensitive-path policy cases
+    for sp in &doc.sensitive_path_cases {
+        assert_eq!(
+            is_sensitive_path(&sp.path),
+            sp.clip_relay_expected,
+            "is_sensitive_path({}) mismatch ({})",
+            sp.path,
+            sp.policy_note
+        );
+    }
+}
+
+
