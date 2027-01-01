@@ -20,6 +20,9 @@ use register::{
     FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME,
 };
 use relay_core::clipboard::{write_clipboard_png_as_image, write_clipboard_text};
+use relay_core::hotkey::{
+    normalize_optional_hotkey, GlobalHotkeyManager, HotkeySpec, HotkeyStatus, DEFAULT_READER_HOTKEY,
+};
 use relay_core::ingest::{
     apply_redacted_manifest_view, build_outbound_payload_from_loaded,
     collect_redaction_auto_recheck_paths, is_plain_text_excluded,
@@ -47,9 +50,9 @@ use relay_ui_common::tree::{
     build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
 };
 use relay_ui_common::{
-    app_locale, decode_bitmap_from_bytes, format_short_time, kind_icon, kind_label,
-    render_window_controls, MultipartState, PendingToast, SearchDebounceController,
-    SearchSyncOutcome, ThemeChoice, WindowControlAction,
+    app_locale, cpui_shortcut_to_hotkey_spec, decode_bitmap_from_bytes, format_short_time,
+    format_tray_toggle_label, kind_icon, kind_label, render_window_controls, MultipartState,
+    PendingToast, SearchDebounceController, SearchSyncOutcome, ThemeChoice, WindowControlAction,
 };
 use watcher::{fingerprint_db, read_db_snapshot, spawn_db_watcher, DbFingerprint, DbWatcherGuard};
 
@@ -429,6 +432,14 @@ struct ClipRelayReaderApp {
     tray: Option<Tray>,
     tray_init_attempted: bool,
     tray_menu_dirty: bool,
+    hotkey_manager: Option<GlobalHotkeyManager>,
+    hotkey_init_attempted: bool,
+    hotkey_toggle_requested: Arc<AtomicBool>,
+    hotkey_status: HotkeyStatus,
+    hotkey_enabled: bool,
+    hotkey_input: String,
+    hotkey_error: Option<String>,
+    hotkey_recording: bool,
     app_logo: Option<Bitmap>,
     latest_normal_size: Option<(f32, f32)>,
     latest_mini_size: Option<(f32, f32)>,
@@ -508,6 +519,42 @@ impl ClipRelayReaderApp {
         let current_exe = std::env::current_exe().unwrap_or_default();
         let reg_status = inspect_registration_status(&current_exe);
 
+        let (hotkey_enabled, hotkey_input, hotkey_status, hotkey_error) =
+            match normalize_optional_hotkey(config.global_hotkey.as_deref()) {
+                Ok(Some(spec)) => {
+                    let canonical = spec.canonical();
+                    #[cfg(windows)]
+                    let status = HotkeyStatus::Active(canonical.clone());
+                    #[cfg(not(windows))]
+                    let status = HotkeyStatus::UnsupportedPlatform {
+                        configured: Some(canonical.clone()),
+                    };
+                    (true, canonical, status, None)
+                }
+                Ok(None) => (
+                    false,
+                    DEFAULT_READER_HOTKEY.to_string(),
+                    HotkeyStatus::Disabled,
+                    None,
+                ),
+                Err(err) => {
+                    let raw = config
+                        .global_hotkey
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_READER_HOTKEY.to_string());
+                    let msg = err.to_string();
+                    (
+                        true,
+                        raw.clone(),
+                        HotkeyStatus::Conflict {
+                            shortcut: raw,
+                            reason: msg.clone(),
+                        },
+                        Some(msg),
+                    )
+                }
+            };
+
         Self {
             config,
             db_path,
@@ -545,6 +592,14 @@ impl ClipRelayReaderApp {
             tray: None,
             tray_init_attempted: false,
             tray_menu_dirty: false,
+            hotkey_manager: None,
+            hotkey_init_attempted: false,
+            hotkey_toggle_requested: Arc::new(AtomicBool::new(false)),
+            hotkey_status,
+            hotkey_enabled,
+            hotkey_input,
+            hotkey_error,
+            hotkey_recording: false,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
             latest_normal_size: None,
             latest_mini_size: None,
@@ -715,9 +770,10 @@ impl ClipRelayReaderApp {
     }
 
     fn build_tray_menu(&self) -> TrayMenu {
+        let toggle_label = format_tray_toggle_label(self.hotkey_status.active_shortcut());
         TrayMenu::new()
             .item(TrayItem::new("show", "显示只读伴侣"))
-            .item(TrayItem::new("toggle", "显示 / 隐藏窗口"))
+            .item(TrayItem::new("toggle", toggle_label))
             .separator()
             .item(TrayItem::new("mini", "简约小窗模式").checked(self.mini_mode))
             .item(TrayItem::new("pin", "窗口始终置顶").checked(self.config.always_on_top))
@@ -734,7 +790,85 @@ impl ClipRelayReaderApp {
         }
     }
 
+    fn ensure_hotkey_manager(&mut self) {
+        if self.hotkey_init_attempted {
+            return;
+        }
+        self.hotkey_init_attempted = true;
+        let initial_spec = match normalize_optional_hotkey(self.config.global_hotkey.as_deref()) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.hotkey_error = Some(err.to_string());
+                None
+            }
+        };
+        let toggle_flag = Arc::clone(&self.hotkey_toggle_requested);
+        let shared_waker = Arc::clone(&self.shared_waker);
+        let (mgr, status) = GlobalHotkeyManager::start(initial_spec, move || {
+            toggle_flag.store(true, Ordering::SeqCst);
+            if let Ok(slot) = shared_waker.lock() {
+                if let Some(w) = slot.as_ref() {
+                    w.wake();
+                }
+            }
+        });
+        self.hotkey_manager = Some(mgr);
+        if self.hotkey_error.is_none() {
+            self.hotkey_status = status;
+        }
+        self.tray_menu_dirty = true;
+    }
+
+    fn apply_global_hotkey(&mut self, next: Option<HotkeySpec>) {
+        self.hotkey_recording = false;
+        self.hotkey_error = None;
+        match next {
+            Some(spec) => {
+                let canonical = spec.canonical();
+                self.hotkey_enabled = true;
+                self.hotkey_input = canonical.clone();
+                self.config.global_hotkey = Some(canonical.clone());
+                self.hotkey_status = if let Some(mgr) = self.hotkey_manager.as_mut() {
+                    mgr.update(Some(spec))
+                } else {
+                    #[cfg(windows)]
+                    {
+                        HotkeyStatus::Active(canonical)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        HotkeyStatus::UnsupportedPlatform {
+                            configured: Some(canonical),
+                        }
+                    }
+                };
+            }
+            None => {
+                self.hotkey_enabled = false;
+                self.config.global_hotkey = None;
+                self.hotkey_status = if let Some(mgr) = self.hotkey_manager.as_mut() {
+                    mgr.update(None)
+                } else {
+                    HotkeyStatus::Disabled
+                };
+            }
+        }
+        self.tray_menu_dirty = true;
+        self.save_config();
+    }
+
+    fn apply_hotkey_input_text(&mut self) {
+        match normalize_optional_hotkey(Some(&self.hotkey_input)) {
+            Ok(Some(spec)) => self.apply_global_hotkey(Some(spec)),
+            Ok(None) => self.apply_global_hotkey(None),
+            Err(err) => {
+                self.hotkey_error = Some(err.to_string());
+            }
+        }
+    }
+
     fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.hotkey_manager.take();
         self.archive_cache.clear();
         self.tray.take();
         self.single_instance.take();
@@ -4318,7 +4452,32 @@ impl ClipRelayReaderApp {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let mut save_needed = false;
+        let mut do_hotkey_toggle: Option<bool> = None;
+        let mut do_hotkey_apply = false;
+        let mut do_hotkey_reset = false;
+        let mut do_hotkey_captured: Option<HotkeySpec> = None;
         let cfg_path = ReaderConfig::config_path().to_string_lossy().into_owned();
+
+        if self.hotkey_recording {
+            *any_input_focused = true;
+            if ui.take_key(Key::Escape) {
+                self.hotkey_recording = false;
+                self.hotkey_error = None;
+            } else {
+                let captured: Vec<Shortcut> = ui.input().shortcuts.clone();
+                for sc in captured {
+                    if let Some(spec) = cpui_shortcut_to_hotkey_spec(sc) {
+                        do_hotkey_captured = Some(spec);
+                        break;
+                    } else if sc.key != cpui::KeyCode::Named(Key::Escape) {
+                        self.hotkey_error = Some(
+                            "请按下包含至少一个修饰键（Ctrl / Alt / Shift / Win）的组合键"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
 
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(22).gap(18).children(|ui| {
@@ -4400,7 +4559,124 @@ impl ClipRelayReaderApp {
                         });
                 });
 
-                // Group 2: Refresh & Clipboard Export
+                // Group 2: Global Hotkey
+                ui.column().w_fill().gap(6).children(|ui| {
+                    section_label(ui, "全局快捷键");
+                    ui.column()
+                        .w_fill()
+                        .rounded_lg()
+                        .bg(pal.card_bg)
+                        .border(1, pal.card_border)
+                        .children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(16)
+                                .py(12)
+                                .items_center()
+                                .justify_between()
+                                .gap(12)
+                                .children(|ui| {
+                                    let mut hk_on = self.hotkey_enabled;
+                                    if ui
+                                        .switch(
+                                            &mut hk_on,
+                                            "启用全局呼出快捷键（任意窗口显示 / 隐藏并聚焦搜索）",
+                                        )
+                                        .changed()
+                                    {
+                                        do_hotkey_toggle = Some(hk_on);
+                                    }
+                                    reader_hotkey_status_pill(ui, &self.hotkey_status, &pal);
+                                });
+
+                            if self.hotkey_enabled {
+                                ui.separator();
+                                ui.row()
+                                    .w_fill()
+                                    .px(16)
+                                    .py(12)
+                                    .items_center()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        let hk_resp = ui
+                                            .text_input(&mut self.hotkey_input)
+                                            .placeholder("例如：Ctrl+Alt+R")
+                                            .w_fill()
+                                            .response();
+                                        if hk_resp.focused() {
+                                            *any_input_focused = true;
+                                        }
+                                        if hk_resp.submitted() {
+                                            do_hotkey_apply = true;
+                                        }
+                                        let rec_label = if self.hotkey_recording {
+                                            "请按键… (Esc)"
+                                        } else {
+                                            "录制"
+                                        };
+                                        let rec_clicked = if self.hotkey_recording {
+                                            ui.button(rec_label)
+                                                .icon(IconName::Keyboard)
+                                                .primary()
+                                                .small()
+                                                .clicked()
+                                        } else {
+                                            ui.button(rec_label)
+                                                .icon(IconName::Keyboard)
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                        };
+                                        if rec_clicked {
+                                            self.hotkey_recording = !self.hotkey_recording;
+                                            if self.hotkey_recording {
+                                                self.hotkey_error = None;
+                                            }
+                                        }
+                                        if ui.button("应用").outline().small().clicked() {
+                                            do_hotkey_apply = true;
+                                        }
+                                        if ui
+                                            .button("恢复默认")
+                                            .icon(IconName::RotateCcw)
+                                            .outline()
+                                            .small()
+                                            .clicked()
+                                        {
+                                            do_hotkey_reset = true;
+                                        }
+                                    });
+                            }
+
+                            let conflict_msg = self.hotkey_error.as_deref().or_else(|| {
+                                match &self.hotkey_status {
+                                    HotkeyStatus::Conflict { reason, .. } => Some(reason.as_str()),
+                                    _ => None,
+                                }
+                            });
+                            if let Some(msg) = conflict_msg {
+                                ui.separator();
+                                ui.row()
+                                    .w_fill()
+                                    .px(16)
+                                    .py(10)
+                                    .gap(8)
+                                    .items_center()
+                                    .bg(pal.pill_danger_bg)
+                                    .children(|ui| {
+                                        ui.icon(IconName::Alert)
+                                            .size(14)
+                                            .text_color(pal.pill_danger_fg);
+                                        ui.text(msg)
+                                            .text_sm()
+                                            .text_color(pal.pill_danger_fg)
+                                            .w_fill();
+                                    });
+                            }
+                        });
+                });
+
+                // Group 3: Refresh & Clipboard Export
                 ui.column().w_fill().gap(6).children(|ui| {
                     section_label(ui, "读库刷新与复制导出");
                     ui.column()
@@ -4494,6 +4770,28 @@ impl ClipRelayReaderApp {
             });
         });
 
+        if let Some(spec) = do_hotkey_captured {
+            self.apply_global_hotkey(Some(spec));
+        } else if let Some(enable) = do_hotkey_toggle {
+            if enable {
+                let candidate = if self.hotkey_input.trim().is_empty() {
+                    DEFAULT_READER_HOTKEY.to_string()
+                } else {
+                    self.hotkey_input.clone()
+                };
+                self.hotkey_input = candidate;
+                self.apply_hotkey_input_text();
+            } else {
+                self.apply_global_hotkey(None);
+            }
+        } else if do_hotkey_apply {
+            self.apply_hotkey_input_text();
+        } else if do_hotkey_reset {
+            if let Ok(spec) = HotkeySpec::parse(DEFAULT_READER_HOTKEY) {
+                self.apply_global_hotkey(Some(spec));
+            }
+        }
+
         if save_needed {
             self.save_config();
         }
@@ -4567,6 +4865,20 @@ impl App for ClipRelayReaderApp {
             }
         }
         self.ensure_background_services();
+        self.ensure_hotkey_manager();
+
+        if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) {
+            if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
+                self.archive_cache.clear();
+                app.hide_window(Window::MAIN);
+            } else {
+                if !self.mini_mode && !self.nav.is_item_view() {
+                    self.nav = NavSection::AllItems;
+                }
+                self.focus_search_requested = true;
+                app.focus_window(Window::MAIN);
+            }
+        }
 
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
@@ -4788,19 +5100,67 @@ impl App for ClipRelayReaderApp {
                 }
             });
 
-        if ui.shortcut_pressed(Shortcut::command('m').shift()) {
-            self.set_mini_mode(!self.mini_mode);
-        } else if ui.shortcut_pressed(Shortcut::command('f')) {
-            if !self.mini_mode && !self.nav.is_item_view() {
-                self.nav = NavSection::AllItems;
+        if self.nav != NavSection::Preferences {
+            self.hotkey_recording = false;
+        }
+
+        if !any_input_focused && !self.hotkey_recording {
+            if ui.shortcut_pressed(Shortcut::command('m').shift()) {
+                self.set_mini_mode(!self.mini_mode);
+            } else if ui.shortcut_pressed(Shortcut::command('f')) {
+                if !self.mini_mode && !self.nav.is_item_view() {
+                    self.nav = NavSection::AllItems;
+                }
+                self.focus_search_requested = true;
+            } else if ui.shortcut_pressed(Shortcut::command('r')) {
+                self.trigger_refresh(false);
+            } else if ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
+                self.checked_ids.clear();
             }
-            self.focus_search_requested = true;
-        } else if ui.shortcut_pressed(Shortcut::command('r')) {
-            self.trigger_refresh(false);
-        } else if !any_input_focused && ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
-            self.checked_ids.clear();
         }
     }
+}
+
+fn reader_hotkey_status_pill(ui: &mut Ui<'_>, status: &HotkeyStatus, pal: &MacPalette) {
+    let (bg, border, fg, label) = match status {
+        HotkeyStatus::Active(sc) => (
+            pal.pill_ok_bg,
+            pal.pill_ok_border,
+            pal.pill_ok_fg,
+            format!("已生效 · {sc}"),
+        ),
+        HotkeyStatus::Conflict { .. } => (
+            pal.pill_danger_bg,
+            pal.pill_danger_border,
+            pal.pill_danger_fg,
+            "快捷键冲突".to_string(),
+        ),
+        HotkeyStatus::Disabled => (
+            pal.pill_idle_bg,
+            pal.pill_idle_border,
+            pal.pill_idle_fg,
+            "已关闭".to_string(),
+        ),
+        HotkeyStatus::UnsupportedPlatform { configured } => (
+            pal.pill_idle_bg,
+            pal.pill_idle_border,
+            pal.pill_idle_fg,
+            match configured {
+                Some(sc) => format!("仅 Windows · {sc}"),
+                None => "仅 Windows".to_string(),
+            },
+        ),
+    };
+    ui.row()
+        .px(9)
+        .py(3)
+        .items_center()
+        .rounded_sm()
+        .bg(bg)
+        .border(1, border)
+        .children(|ui| {
+            ui.text(label).text_sm().font_medium().text_color(fg);
+        });
 }
 
 fn section_label(ui: &mut Ui<'_>, title: &str) {
@@ -6116,6 +6476,94 @@ mod tests {
         ctx_dark_std.frame(&mut target_390, &mut app);
         if dump {
             save_png(&target_390, "mini_mode_390_dark_redacted.png");
+        }
+    }
+
+    #[test]
+    fn global_hotkey_preferences_ui_suspends_app_shortcuts_and_renders_offscreen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_hotkey_ui.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.nav = NavSection::Preferences;
+        assert!(app.hotkey_enabled);
+        assert_eq!(app.hotkey_input, DEFAULT_READER_HOTKEY);
+        assert_eq!(
+            app.config.global_hotkey.as_deref(),
+            Some(DEFAULT_READER_HOTKEY)
+        );
+
+        let mut target = Offscreen::new(1080.0, 720.0, 1.0).expect("offscreen");
+        let mut ctx_light = Context::new(theme::macos_light());
+        let mut ctx_dark = Context::new(theme::macos_dark());
+
+        // While recording a hotkey in Preferences, Ctrl+Shift+M must be captured as the new hotkey
+        // and must NOT toggle mini_mode (focused-only shortcuts are suspended).
+        app.hotkey_recording = true;
+        ctx_light.input.push_shortcut(Shortcut {
+            mods: cpui::Mods {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                cmd: false,
+            },
+            key: cpui::KeyCode::Char('m'),
+        });
+        ctx_light.frame(&mut target, &mut app);
+        assert!(!app.mini_mode, "recording hotkey must suspend Ctrl+Shift+M");
+        assert!(!app.hotkey_recording);
+        assert_eq!(app.hotkey_input, "Ctrl+Shift+M");
+        assert_eq!(app.config.global_hotkey.as_deref(), Some("Ctrl+Shift+M"));
+
+        // Disable hotkey
+        app.apply_global_hotkey(None);
+        assert!(!app.hotkey_enabled);
+        assert_eq!(app.config.global_hotkey, None);
+        assert_eq!(app.hotkey_status, HotkeyStatus::Disabled);
+
+        // Render Preferences view in light (active) and dark (conflict) states
+        let dump = std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some();
+        let dump_dir = std::env::temp_dir();
+        let save_png = |target: &Offscreen, filename: &str| {
+            let snap = target.snapshot();
+            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
+            for &px in &snap.pixels {
+                rgba.extend_from_slice(&[
+                    ((px >> 16) & 0xff) as u8,
+                    ((px >> 8) & 0xff) as u8,
+                    (px & 0xff) as u8,
+                    255,
+                ]);
+            }
+            image::save_buffer(
+                dump_dir.join(filename),
+                &rgba,
+                snap.width,
+                snap.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("save screenshot png");
+        };
+
+        app.hotkey_enabled = true;
+        app.hotkey_input = DEFAULT_READER_HOTKEY.to_string();
+        app.hotkey_status = HotkeyStatus::Active(DEFAULT_READER_HOTKEY.to_string());
+        ctx_light.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "clip_relay_reader_prefs_hotkey_light_active.png");
+        }
+
+        app.hotkey_status = HotkeyStatus::Conflict {
+            shortcut: DEFAULT_READER_HOTKEY.to_string(),
+            reason: "快捷键 Ctrl+Alt+R 已被其他程序占用，请更换其他组合".to_string(),
+        };
+        ctx_dark.frame(&mut target, &mut app);
+        if dump {
+            save_png(&target, "clip_relay_reader_prefs_hotkey_dark_conflict.png");
         }
     }
 }

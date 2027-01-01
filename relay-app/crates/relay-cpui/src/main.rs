@@ -11,6 +11,9 @@ use cpui::{
 };
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use relay_core::clipboard::parse_excluded_apps_input;
+use relay_core::hotkey::{
+    normalize_optional_hotkey, GlobalHotkeyManager, HotkeySpec, HotkeyStatus, DEFAULT_RELAY_HOTKEY,
+};
 use relay_core::ingest_pipe::IngestPipeServer;
 use relay_core::ipc::{
     parse_cli_action, should_start_hidden, should_start_hidden_from, signal_graceful_quit_and_wait,
@@ -43,8 +46,9 @@ use relay_ui_common::tree::{
     FlatTreeRowKind,
 };
 use relay_ui_common::{
-    app_locale, format_short_time, kind_icon, kind_label, render_window_controls, MultipartState,
-    PendingToast, SearchDebounceController, SearchSyncOutcome, ThemeChoice, WindowControlAction,
+    app_locale, cpui_shortcut_to_hotkey_spec, format_short_time, format_tray_toggle_label,
+    kind_icon, kind_label, render_window_controls, MultipartState, PendingToast,
+    SearchDebounceController, SearchSyncOutcome, ThemeChoice, WindowControlAction,
 };
 use worker::{
     handle_ingest_pipe_request, persist_pinned_async, persist_unchecked_async,
@@ -141,6 +145,14 @@ struct ClipRelayApp {
     tray_init_attempted: bool,
     tray_menu_dirty: bool,
     pending_hide_to_tray: bool,
+    hotkey_manager: Option<GlobalHotkeyManager>,
+    hotkey_init_attempted: bool,
+    hotkey_toggle_requested: Arc<AtomicBool>,
+    hotkey_status: HotkeyStatus,
+    hotkey_enabled: bool,
+    hotkey_input: String,
+    hotkey_error: Option<String>,
+    hotkey_recording: bool,
     ingest_pipe: Option<IngestPipeServer>,
     watcher_started: bool,
     initial_preview_requested: bool,
@@ -247,6 +259,42 @@ impl ClipRelayApp {
         let browser_reg_status = inspect_registration_status(&target_exe);
         let browser_chrome_ids_input = load_saved_chrome_extension_ids().join(", ");
 
+        let (hotkey_enabled, hotkey_input, hotkey_status, hotkey_error) =
+            match normalize_optional_hotkey(initial_settings.global_hotkey.as_deref()) {
+                Ok(Some(spec)) => {
+                    let canonical = spec.canonical();
+                    #[cfg(windows)]
+                    let status = HotkeyStatus::Active(canonical.clone());
+                    #[cfg(not(windows))]
+                    let status = HotkeyStatus::UnsupportedPlatform {
+                        configured: Some(canonical.clone()),
+                    };
+                    (true, canonical, status, None)
+                }
+                Ok(None) => (
+                    false,
+                    DEFAULT_RELAY_HOTKEY.to_string(),
+                    HotkeyStatus::Disabled,
+                    None,
+                ),
+                Err(err) => {
+                    let raw = initial_settings
+                        .global_hotkey
+                        .clone()
+                        .unwrap_or_else(|| DEFAULT_RELAY_HOTKEY.to_string());
+                    let msg = err.to_string();
+                    (
+                        true,
+                        raw.clone(),
+                        HotkeyStatus::Conflict {
+                            shortcut: raw,
+                            reason: msg.clone(),
+                        },
+                        Some(msg),
+                    )
+                }
+            };
+
         Self {
             core,
             tx,
@@ -260,6 +308,14 @@ impl ClipRelayApp {
             tray_init_attempted: false,
             tray_menu_dirty: false,
             pending_hide_to_tray: false,
+            hotkey_manager: None,
+            hotkey_init_attempted: false,
+            hotkey_toggle_requested: Arc::new(AtomicBool::new(false)),
+            hotkey_status,
+            hotkey_enabled,
+            hotkey_input,
+            hotkey_error,
+            hotkey_recording: false,
             ingest_pipe: None,
             watcher_started: false,
             initial_preview_requested: false,
@@ -338,9 +394,10 @@ impl ClipRelayApp {
     }
 
     fn build_tray_menu(&self) -> TrayMenu {
+        let toggle_label = format_tray_toggle_label(self.hotkey_status.active_shortcut());
         TrayMenu::new()
             .item(TrayItem::new("show", "显示主窗口"))
-            .item(TrayItem::new("toggle", "显示 / 隐藏窗口"))
+            .item(TrayItem::new("toggle", toggle_label))
             .separator()
             .item(
                 TrayItem::new("pin", "窗口始终置顶")
@@ -363,7 +420,85 @@ impl ClipRelayApp {
         }
     }
 
+    fn ensure_hotkey_manager(&mut self) {
+        if self.hotkey_init_attempted {
+            return;
+        }
+        self.hotkey_init_attempted = true;
+        let initial_spec = match normalize_optional_hotkey(self.settings.global_hotkey.as_deref()) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.hotkey_error = Some(err.to_string());
+                None
+            }
+        };
+        let toggle_flag = Arc::clone(&self.hotkey_toggle_requested);
+        let shared_waker = Arc::clone(&self.shared_waker);
+        let (mgr, status) = GlobalHotkeyManager::start(initial_spec, move || {
+            toggle_flag.store(true, Ordering::SeqCst);
+            if let Ok(slot) = shared_waker.lock() {
+                if let Some(w) = slot.as_ref() {
+                    w.wake();
+                }
+            }
+        });
+        self.hotkey_manager = Some(mgr);
+        if self.hotkey_error.is_none() {
+            self.hotkey_status = status;
+        }
+        self.tray_menu_dirty = true;
+    }
+
+    fn apply_global_hotkey(&mut self, next: Option<HotkeySpec>) {
+        self.hotkey_recording = false;
+        self.hotkey_error = None;
+        match next {
+            Some(spec) => {
+                let canonical = spec.canonical();
+                self.hotkey_enabled = true;
+                self.hotkey_input = canonical.clone();
+                self.settings.global_hotkey = Some(canonical.clone());
+                self.hotkey_status = if let Some(mgr) = self.hotkey_manager.as_mut() {
+                    mgr.update(Some(spec))
+                } else {
+                    #[cfg(windows)]
+                    {
+                        HotkeyStatus::Active(canonical)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        HotkeyStatus::UnsupportedPlatform {
+                            configured: Some(canonical),
+                        }
+                    }
+                };
+            }
+            None => {
+                self.hotkey_enabled = false;
+                self.settings.global_hotkey = None;
+                self.hotkey_status = if let Some(mgr) = self.hotkey_manager.as_mut() {
+                    mgr.update(None)
+                } else {
+                    HotkeyStatus::Disabled
+                };
+            }
+        }
+        self.tray_menu_dirty = true;
+        self.save_settings_async(false);
+    }
+
+    fn apply_hotkey_input_text(&mut self) {
+        match normalize_optional_hotkey(Some(&self.hotkey_input)) {
+            Ok(Some(spec)) => self.apply_global_hotkey(Some(spec)),
+            Ok(None) => self.apply_global_hotkey(None),
+            Err(err) => {
+                self.hotkey_error = Some(err.to_string());
+            }
+        }
+    }
+
     fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.hotkey_manager.take();
         self.ingest_pipe.take();
         self.tray.take();
         self.single_instance.take();
@@ -2983,6 +3118,29 @@ impl ClipRelayApp {
         let mut do_browser_connect = false;
         let mut do_browser_recheck = false;
         let mut do_browser_disconnect = false;
+        let mut do_hotkey_toggle: Option<bool> = None;
+        let mut do_hotkey_apply = false;
+        let mut do_hotkey_reset = false;
+        let mut do_hotkey_captured: Option<HotkeySpec> = None;
+
+        if self.hotkey_recording {
+            *any_input_focused = true;
+            if ui.take_key(Key::Escape) {
+                self.hotkey_recording = false;
+                self.hotkey_error = None;
+            } else {
+                let captured: Vec<Shortcut> = ui.input().shortcuts.clone();
+                for sc in captured {
+                    if let Some(spec) = cpui_shortcut_to_hotkey_spec(sc) {
+                        do_hotkey_captured = Some(spec);
+                        break;
+                    } else if sc.key != cpui::KeyCode::Named(Key::Escape) {
+                        self.hotkey_error =
+                            Some("请按下包含至少一个修饰键（Ctrl / Alt / Shift / Win）的组合键".to_string());
+                    }
+                }
+            }
+        }
 
         ui.dialog("settings").children(|ui| {
             ui.column().w_fill().gap(12).children(|ui| {
@@ -3022,6 +3180,121 @@ impl ClipRelayApp {
                 ui.separator();
 
                 ui.column().w_fill().gap(14).children(|ui| {
+                        // Global summon hotkey card (immediately visible without scrolling)
+                        ui.column()
+                            .w_fill()
+                            .p(12)
+                            .gap(8)
+                            .bg(t.muted)
+                            .border(1, t.border)
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        let mut hk_on = self.hotkey_enabled;
+                                        if ui
+                                            .switch(&mut hk_on, "全局呼出快捷键")
+                                            .changed()
+                                        {
+                                            do_hotkey_toggle = Some(hk_on);
+                                        }
+                                        hotkey_status_badge(ui, &self.hotkey_status, &sem);
+                                    });
+
+                                ui.text("任意窗口按快捷键显示 / 隐藏主窗口并自动聚焦搜索栏")
+                                    .text_sm()
+                                    .muted();
+
+                                if self.hotkey_enabled {
+                                    ui.row()
+                                        .w_fill()
+                                        .items_center()
+                                        .gap(6)
+                                        .children(|ui| {
+                                            let hk_resp = ui
+                                                .text_input(&mut self.hotkey_input)
+                                                .placeholder("例如：Ctrl+Alt+V")
+                                                .w_fill()
+                                                .response();
+                                            if hk_resp.focused() {
+                                                *any_input_focused = true;
+                                            }
+                                            if hk_resp.submitted() {
+                                                do_hotkey_apply = true;
+                                            }
+                                            let rec_label = if self.hotkey_recording {
+                                                "请按键… (Esc)"
+                                            } else {
+                                                "录制"
+                                            };
+                                            let rec_clicked = if self.hotkey_recording {
+                                                ui.button(rec_label)
+                                                    .icon(IconName::Keyboard)
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                            } else {
+                                                ui.button(rec_label)
+                                                    .icon(IconName::Keyboard)
+                                                    .outline()
+                                                    .small()
+                                                    .clicked()
+                                            };
+                                            if rec_clicked {
+                                                self.hotkey_recording = !self.hotkey_recording;
+                                                if self.hotkey_recording {
+                                                    self.hotkey_error = None;
+                                                }
+                                            }
+                                            if ui.button("应用").outline().small().clicked() {
+                                                do_hotkey_apply = true;
+                                            }
+                                            if ui
+                                                .button("重置")
+                                                .icon(IconName::RotateCcw)
+                                                .outline()
+                                                .small()
+                                                .clicked()
+                                            {
+                                                do_hotkey_reset = true;
+                                            }
+                                        });
+                                }
+
+                                let conflict_msg = self.hotkey_error.as_deref().or_else(|| {
+                                    match &self.hotkey_status {
+                                        HotkeyStatus::Conflict { reason, .. } => {
+                                            Some(reason.as_str())
+                                        }
+                                        _ => None,
+                                    }
+                                });
+                                if let Some(msg) = conflict_msg {
+                                    ui.row()
+                                        .w_fill()
+                                        .px(8)
+                                        .py(6)
+                                        .gap(6)
+                                        .items_center()
+                                        .rounded_sm()
+                                        .bg(sem.red_bg)
+                                        .border(1, sem.red_border)
+                                        .children(|ui| {
+                                            ui.icon(IconName::Alert)
+                                                .size(13)
+                                                .text_color(sem.red_fg);
+                                            ui.text(msg)
+                                                .text_sm()
+                                                .text_color(sem.red_fg)
+                                                .w_fill();
+                                        });
+                                }
+                            });
+
                         // Browser Connection unified pairing card
                         let any_reg = self.browser_reg_status.any_registered();
                         let stale_path = any_reg && !self.browser_reg_status.exe_matches;
@@ -3414,12 +3687,37 @@ impl ClipRelayApp {
             }
         }
 
+        if let Some(spec) = do_hotkey_captured {
+            self.apply_global_hotkey(Some(spec));
+        } else if let Some(enable) = do_hotkey_toggle {
+            if enable {
+                let candidate = if self.hotkey_input.trim().is_empty() {
+                    DEFAULT_RELAY_HOTKEY.to_string()
+                } else {
+                    self.hotkey_input.clone()
+                };
+                self.hotkey_input = candidate;
+                self.apply_hotkey_input_text();
+            } else {
+                self.apply_global_hotkey(None);
+            }
+        } else if do_hotkey_apply {
+            self.apply_hotkey_input_text();
+        } else if do_hotkey_reset {
+            if let Ok(spec) = HotkeySpec::parse(DEFAULT_RELAY_HOTKEY) {
+                self.apply_global_hotkey(Some(spec));
+            }
+        }
+
         if close_now {
             ui.close_dialog("settings");
         }
         let dialog_open_now = ui.is_dialog_open("settings");
         let dialog_just_closed = self.settings_dialog_open && !dialog_open_now;
         self.settings_dialog_open = dialog_open_now;
+        if dialog_just_closed {
+            self.hotkey_recording = false;
+        }
 
         if (excluded_apps_commit || close_now || dialog_just_closed)
             && parse_excluded_apps_input(&self.set_excluded_apps_input)
@@ -3633,6 +3931,18 @@ impl App for ClipRelayApp {
             self.ingest_pipe = Some(IngestPipeServer::start(move |req| {
                 handle_ingest_pipe_request(&core_bg, req, &tx_bg, &waker_bg)
             }));
+        }
+        self.ensure_hotkey_manager();
+
+        if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) {
+            if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
+                self.flush_pending_excluded_apps_if_dirty();
+                self.core.archive_cache.clear();
+                app.hide_window(Window::MAIN);
+            } else {
+                self.focus_search_requested = true;
+                app.focus_window(Window::MAIN);
+            }
         }
 
         if self.pending_hide_to_tray {
@@ -3875,6 +4185,49 @@ impl App for ClipRelayApp {
             }
         }
     }
+}
+
+fn hotkey_status_badge(ui: &mut Ui<'_>, status: &HotkeyStatus, sem: &SemanticPalette) {
+    let t = ui.theme();
+    let (bg, border, fg, label) = match status {
+        HotkeyStatus::Active(sc) => (
+            sem.emerald_bg,
+            sem.emerald_border,
+            sem.emerald_fg,
+            format!("已生效 · {sc}"),
+        ),
+        HotkeyStatus::Conflict { .. } => (
+            sem.red_bg,
+            sem.red_border,
+            sem.red_fg,
+            "快捷键冲突".to_string(),
+        ),
+        HotkeyStatus::Disabled => (
+            t.surface,
+            t.border,
+            t.muted_foreground,
+            "已关闭".to_string(),
+        ),
+        HotkeyStatus::UnsupportedPlatform { configured } => (
+            t.surface,
+            t.border,
+            t.muted_foreground,
+            match configured {
+                Some(sc) => format!("仅 Windows · {sc}"),
+                None => "仅 Windows".to_string(),
+            },
+        ),
+    };
+    ui.row()
+        .px(8)
+        .py(3)
+        .items_center()
+        .rounded_sm()
+        .bg(bg)
+        .border(1, border)
+        .children(|ui| {
+            ui.text(label).text_sm().font_medium().text_color(fg);
+        });
 }
 
 fn browser_status_badge(
@@ -4936,5 +5289,127 @@ mod tests {
             d_cpui, d_reader,
             "relay-cpui and relay-reader must pin the same cpui-desktop version"
         );
+    }
+
+    #[test]
+    fn global_hotkey_settings_ui_rebinds_disables_handles_conflicts_and_renders_offscreen() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_hotkey_test.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        assert_eq!(
+            settings.global_hotkey.as_deref(),
+            Some(DEFAULT_RELAY_HOTKEY)
+        );
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        assert!(app.hotkey_enabled);
+        assert_eq!(app.hotkey_input, DEFAULT_RELAY_HOTKEY);
+
+        // Invalid bare key sets inline error and preserves previous setting
+        app.hotkey_input = "V".to_string();
+        app.apply_hotkey_input_text();
+        assert!(app.hotkey_error.is_some());
+        assert_eq!(
+            app.settings.global_hotkey.as_deref(),
+            Some(DEFAULT_RELAY_HOTKEY)
+        );
+
+        // Valid rebind canonicalizes, clears error, updates persisted settings, and marks tray dirty
+        app.hotkey_input = "alt + shift + k".to_string();
+        app.apply_hotkey_input_text();
+        assert!(app.hotkey_error.is_none());
+        assert_eq!(app.hotkey_input, "Alt+Shift+K");
+        assert_eq!(app.settings.global_hotkey.as_deref(), Some("Alt+Shift+K"));
+        assert!(app.tray_menu_dirty);
+
+        // Disable hotkey clears persisted value and sets Disabled status
+        app.apply_global_hotkey(None);
+        assert!(!app.hotkey_enabled);
+        assert_eq!(app.settings.global_hotkey, None);
+        assert_eq!(app.hotkey_status, HotkeyStatus::Disabled);
+
+        // Open settings dialog and test shortcut recording + Escape cancellation
+        app.open_settings_requested = true;
+        let mut target = Offscreen::new(1060.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx_dark = Context::new(zinc_dark());
+        ctx_dark.frame(&mut target, &mut app);
+        ctx_dark.frame(&mut target, &mut app);
+
+        app.hotkey_enabled = true;
+        app.hotkey_recording = true;
+        ctx_dark.input.push_key(Key::Escape);
+        ctx_dark.frame(&mut target, &mut app);
+        assert!(!app.hotkey_recording, "Escape must cancel hotkey recording");
+        assert!(
+            app.settings_dialog_open,
+            "Escape during recording must not close settings dialog"
+        );
+
+        // Recording a valid modifier+key combination applies it immediately
+        app.hotkey_recording = true;
+        ctx_dark.input.push_shortcut(Shortcut {
+            mods: cpui::Mods {
+                ctrl: true,
+                alt: false,
+                shift: true,
+                cmd: false,
+            },
+            key: cpui::KeyCode::Char('j'),
+        });
+        ctx_dark.frame(&mut target, &mut app);
+        assert!(!app.hotkey_recording);
+        assert_eq!(app.hotkey_input, "Ctrl+Shift+J");
+        assert_eq!(app.settings.global_hotkey.as_deref(), Some("Ctrl+Shift+J"));
+
+        // Render both Active and Conflict visual states in dark & light themes
+        let dump = std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some();
+        let dump_dir = std::env::temp_dir();
+        let save_png = |target: &Offscreen, filename: &str| {
+            let snap = target.snapshot();
+            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
+            for &px in &snap.pixels {
+                rgba.extend_from_slice(&[
+                    ((px >> 16) & 0xff) as u8,
+                    ((px >> 8) & 0xff) as u8,
+                    (px & 0xff) as u8,
+                    255,
+                ]);
+            }
+            let png = relay_core::ingest::encode_rgba_to_png(
+                snap.width as usize,
+                snap.height as usize,
+                rgba,
+            )
+            .expect("encode png");
+            std::fs::write(dump_dir.join(filename), png).expect("write png");
+        };
+
+        app.hotkey_status = HotkeyStatus::Active("Ctrl+Alt+V".to_string());
+        app.hotkey_input = "Ctrl+Alt+V".to_string();
+        if dump {
+            std::thread::sleep(Duration::from_millis(260));
+            ctx_dark.frame(&mut target, &mut app);
+            save_png(&target, "clip_relay_settings_hotkey_dark_active.png");
+        } else {
+            ctx_dark.frame(&mut target, &mut app);
+        }
+
+        let mut ctx_light = Context::new(zinc_light());
+        app.open_settings_requested = true;
+        app.hotkey_status = HotkeyStatus::Conflict {
+            shortcut: "Ctrl+Alt+V".to_string(),
+            reason: "快捷键 Ctrl+Alt+V 已被其他程序占用，请更换其他组合".to_string(),
+        };
+        ctx_light.frame(&mut target, &mut app);
+        if dump {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(16));
+                ctx_light.frame(&mut target, &mut app);
+            }
+            save_png(&target, "clip_relay_settings_hotkey_light_conflict.png");
+        } else {
+            ctx_light.frame(&mut target, &mut app);
+        }
     }
 }

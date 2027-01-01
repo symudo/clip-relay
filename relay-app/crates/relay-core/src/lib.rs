@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod hotkey;
 pub mod ingest;
 pub mod ingest_pipe;
 pub mod ipc;

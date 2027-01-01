@@ -261,6 +261,11 @@ pub fn default_excluded_apps() -> Vec<String> {
 fn default_minimize_to_tray() -> bool {
     true
 }
+
+fn default_global_hotkey() -> Option<String> {
+    Some(crate::hotkey::DEFAULT_RELAY_HOTKEY.to_string())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
@@ -270,6 +275,8 @@ pub struct RelaySettings {
     pub always_on_top: bool,
     #[serde(default = "default_minimize_to_tray")]
     pub minimize_to_tray: bool,
+    #[serde(default = "default_global_hotkey")]
+    pub global_hotkey: Option<String>,
     pub max_items: usize,
     pub max_total_mb: usize,
     pub max_archive_mb: usize,
@@ -301,6 +308,7 @@ impl Default for RelaySettings {
             auto_capture: false,
             always_on_top: false,
             minimize_to_tray: default_minimize_to_tray(),
+            global_hotkey: default_global_hotkey(),
             max_items: DEFAULT_MAX_ITEMS,
             max_total_mb: DEFAULT_MAX_TOTAL_MB,
             max_archive_mb: DEFAULT_MAX_ARCHIVE_MB,
@@ -1726,6 +1734,10 @@ mod tests {
         assert_eq!(loaded.max_items, 150);
         assert!(loaded.respect_privacy_formats);
         assert_eq!(loaded.excluded_apps, default_excluded_apps());
+        assert_eq!(
+            loaded.global_hotkey.as_deref(),
+            Some(crate::hotkey::DEFAULT_RELAY_HOTKEY)
+        );
 
         // Verify loading from SQLite app_state with legacy settings_v1 row
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1741,19 +1753,30 @@ mod tests {
         assert!(from_db.auto_capture);
         assert!(from_db.respect_privacy_formats);
         assert_eq!(from_db.excluded_apps, default_excluded_apps());
+        assert_eq!(
+            from_db.global_hotkey.as_deref(),
+            Some(crate::hotkey::DEFAULT_RELAY_HOTKEY)
+        );
 
-        // Verify explicit overrides (false + custom/empty list) persist cleanly
+        // Verify explicit overrides (false + custom/empty list + disabled/custom global_hotkey) persist cleanly
         let mut updated = from_db;
         updated.respect_privacy_formats = false;
         updated.excluded_apps = vec!["custom-vault.exe".to_string()];
+        updated.global_hotkey = None;
         db.save_settings(&updated).expect("save updated settings");
         let reloaded = db.load_settings();
         assert!(!reloaded.respect_privacy_formats);
         assert_eq!(reloaded.excluded_apps, vec!["custom-vault.exe".to_string()]);
+        assert_eq!(reloaded.global_hotkey, None);
 
+        updated.global_hotkey = Some("Ctrl+Shift+K".to_string());
         updated.excluded_apps.clear();
         db.save_settings(&updated).expect("save empty excluded_apps");
         let reloaded_empty = db.load_settings();
         assert!(reloaded_empty.excluded_apps.is_empty());
+        assert_eq!(
+            reloaded_empty.global_hotkey.as_deref(),
+            Some("Ctrl+Shift+K")
+        );
     }
 }
