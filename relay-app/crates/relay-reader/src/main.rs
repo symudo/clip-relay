@@ -1804,7 +1804,7 @@ impl ClipRelayReaderApp {
         let mut send_browser_ids: Option<Vec<String>> = None;
         let mut toggle_check_id: Option<String> = None;
         let mut toggle_redact_item: Option<(String, bool)> = None;
-        let mut toggle_override_item: Option<(String, bool)> = None;
+        let mut restore_block_item: Option<String> = None;
         let mut batch_redact_ids: Option<Vec<String>> = None;
         let mut select_and_expand_id: Option<String> = None;
         let mut clear_checked = false;
@@ -2142,7 +2142,7 @@ impl ClipRelayReaderApp {
                         if is_redacted {
                             format!("已脱敏 · {base_meta_str}")
                         } else if is_overridden {
-                            format!("已放行原样 · {base_meta_str}")
+                            format!("已放行 · {base_meta_str}")
                         } else {
                             format!("含密钥 · {base_meta_str}")
                         }
@@ -2209,7 +2209,7 @@ impl ClipRelayReaderApp {
                                                             pal.pill_danger_border,
                                                             pal.pill_danger_fg,
                                                             IconName::Shield,
-                                                            "检测到敏感密钥并已默认拦截，可点击右侧按钮一键脱敏或误报放行",
+                                                            "检测到敏感密钥并已默认拦截，可点击右侧按钮一键脱敏，或点击条目在详情页确认允许原样导出",
                                                         )
                                                     };
                                                 let (_, badge_resp) = ui
@@ -2249,125 +2249,87 @@ impl ClipRelayReaderApp {
                                             .w_fill();
                                     });
 
-                                    // Fast Redact & Allow-Original (if secret plain text), Copy & Inject buttons
+                                    // Fast Redact / Restore-Block (if secret plain text), Copy & Inject buttons (max 3 buttons)
                                     ui.row().gap(4).items_center().children(|ui| {
                                         if show_secret_controls {
-                                            let (_, redact_resp) = ui
-                                                .row()
-                                                .size(28, 28)
-                                                .center()
-                                                .rounded_sm()
-                                                .bg(if is_redacted {
-                                                    pal.pill_ok_bg
-                                                } else if is_overridden {
-                                                    pal.btn_bg
-                                                } else {
-                                                    pal.pill_danger_bg
-                                                })
-                                                .border(
-                                                    1,
-                                                    if is_redacted {
-                                                        pal.pill_ok_border
-                                                    } else if is_overridden {
-                                                        pal.btn_border
-                                                    } else {
-                                                        pal.pill_danger_border
-                                                    },
-                                                )
-                                                .hover(|s| {
-                                                    if is_redacted {
-                                                        s.bg(pal.pill_ok_border)
-                                                            .border(1, pal.pill_ok_fg)
-                                                    } else if is_overridden {
-                                                        s.bg(pal.btn_hover_bg)
-                                                            .border(1, pal.btn_hover_border)
-                                                    } else {
-                                                        s.bg(pal.pill_danger_border)
-                                                            .border(1, pal.pill_danger_fg)
-                                                    }
-                                                })
-                                                .children_with_response(|ui| {
-                                                    ui.icon(if is_redacted {
-                                                        IconName::ShieldCheck
-                                                    } else {
-                                                        IconName::Shield
-                                                    })
-                                                    .size(13)
-                                                    .text_color(if is_redacted {
-                                                        pal.pill_ok_fg
-                                                    } else if is_overridden {
-                                                        t.foreground
-                                                    } else {
-                                                        pal.pill_danger_fg
-                                                    });
-                                                });
-                                            ui.tooltip_with(
-                                                &redact_resp,
-                                                if is_redacted {
-                                                    "已开启出站脱敏（点击撤销，恢复默认拦截）"
-                                                } else {
-                                                    "一键脱敏（替换为 [REDACTED:RULE]，不修改数据库）"
-                                                },
-                                            )
-                                            .align(Align::End);
-                                            if redact_resp.clicked() {
-                                                toggle_redact_item =
-                                                    Some((item.id.clone(), !is_redacted));
-                                            }
-
-                                            if item.plain_text_secret_excluded || is_overridden {
+                                            if is_overridden {
                                                 let (_, ov_resp) = ui
                                                     .row()
                                                     .size(28, 28)
                                                     .center()
                                                     .rounded_sm()
-                                                    .bg(if is_overridden {
-                                                        pal.pill_warn_bg
-                                                    } else {
-                                                        pal.btn_bg
-                                                    })
-                                                    .border(
-                                                        1,
-                                                        if is_overridden {
-                                                            pal.pill_warn_border
-                                                        } else {
-                                                            pal.btn_border
-                                                        },
-                                                    )
+                                                    .bg(pal.pill_warn_bg)
+                                                    .border(1, pal.pill_warn_border)
                                                     .hover(|s| {
-                                                        if is_overridden {
-                                                            s.bg(pal.pill_warn_border)
-                                                                .border(1, pal.pill_warn_fg)
-                                                        } else {
-                                                            s.bg(pal.btn_hover_bg)
-                                                                .border(1, pal.btn_hover_border)
-                                                        }
+                                                        s.bg(pal.pill_warn_border)
+                                                            .border(1, pal.pill_warn_fg)
                                                     })
                                                     .children_with_response(|ui| {
-                                                        ui.icon(if is_overridden {
-                                                            IconName::Lock
-                                                        } else {
-                                                            IconName::Unlock
-                                                        })
-                                                        .size(13)
-                                                        .text_color(if is_overridden {
-                                                            pal.pill_warn_fg
-                                                        } else {
-                                                            t.foreground
-                                                        });
+                                                        ui.icon(IconName::Lock)
+                                                            .size(13)
+                                                            .text_color(pal.pill_warn_fg);
                                                     });
                                                 ui.tooltip_with(
                                                     &ov_resp,
-                                                    if is_overridden {
-                                                        "已临时放行原样（点击恢复默认拦截）"
-                                                    } else {
-                                                        "允许原样导出（误报放行：仅本次会话生效，不修改数据库）"
-                                                    },
+                                                    "已临时放行原样（点击恢复默认拦截）",
                                                 )
                                                 .align(Align::End);
                                                 if ov_resp.clicked() {
-                                                    toggle_override_item =
-                                                        Some((item.id.clone(), !is_overridden));
+                                                    restore_block_item = Some(item.id.clone());
+                                                }
+                                            } else {
+                                                let (_, redact_resp) = ui
+                                                    .row()
+                                                    .size(28, 28)
+                                                    .center()
+                                                    .rounded_sm()
+                                                    .bg(if is_redacted {
+                                                        pal.pill_ok_bg
+                                                    } else {
+                                                        pal.pill_danger_bg
+                                                    })
+                                                    .border(
+                                                        1,
+                                                        if is_redacted {
+                                                            pal.pill_ok_border
+                                                        } else {
+                                                            pal.pill_danger_border
+                                                        },
+                                                    )
+                                                    .hover(|s| {
+                                                        if is_redacted {
+                                                            s.bg(pal.pill_ok_border)
+                                                                .border(1, pal.pill_ok_fg)
+                                                        } else {
+                                                            s.bg(pal.pill_danger_border)
+                                                                .border(1, pal.pill_danger_fg)
+                                                        }
+                                                    })
+                                                    .children_with_response(|ui| {
+                                                        ui.icon(if is_redacted {
+                                                            IconName::ShieldCheck
+                                                        } else {
+                                                            IconName::Shield
+                                                        })
+                                                        .size(13)
+                                                        .text_color(if is_redacted {
+                                                            pal.pill_ok_fg
+                                                        } else {
+                                                            pal.pill_danger_fg
+                                                        });
+                                                    });
+                                                ui.tooltip_with(
+                                                    &redact_resp,
+                                                    if is_redacted {
+                                                        "已开启出站脱敏（点击撤销，恢复默认拦截）"
+                                                    } else {
+                                                        "一键脱敏（替换为 [REDACTED:RULE]，不修改数据库）；如需原样放行请点击条目进入详情页确认"
+                                                    },
+                                                )
+                                                .align(Align::End);
+                                                if redact_resp.clicked() {
+                                                    toggle_redact_item =
+                                                        Some((item.id.clone(), !is_redacted));
                                                 }
                                             }
                                         }
@@ -2515,7 +2477,7 @@ impl ClipRelayReaderApp {
 
         let row_action_clicked = toggle_check_id.is_some()
             || toggle_redact_item.is_some()
-            || toggle_override_item.is_some()
+            || restore_block_item.is_some()
             || batch_redact_ids.is_some()
             || copy_native_id.is_some()
             || copy_ai_ids.is_some()
@@ -2542,20 +2504,13 @@ impl ClipRelayReaderApp {
                 self.push_toast("已撤销脱敏，恢复原始内容", false);
             }
         }
-        if let Some((id, allow_original)) = toggle_override_item {
-            self.apply_plain_text_override_toggle(&id, allow_original);
+        if let Some(id) = restore_block_item {
+            self.apply_plain_text_override_toggle(&id, false);
             self.detail_cache.remove(&id);
             if self.selected_id.as_deref() == Some(id.as_str()) {
                 self.active_preview = None;
             }
-            if allow_original {
-                self.push_toast(
-                    "已临时放行原样导出（仅本次会话生效，重启后恢复默认拦截，不修改数据库）",
-                    false,
-                );
-            } else {
-                self.push_toast("已恢复敏感密钥默认拦截", false);
-            }
+            self.push_toast("已恢复敏感密钥默认拦截", false);
         }
         if let Some(ids) = batch_redact_ids {
             let count = self.batch_redact_plain_text_items(&ids);
@@ -4320,6 +4275,13 @@ impl ClipRelayReaderApp {
     }
 
     fn apply_plain_text_override_toggle(&mut self, item_id: &str, allow_original: bool) {
+        let is_text = self
+            .items
+            .iter()
+            .any(|it| it.id == item_id && it.kind == ItemKind::Text);
+        if !is_text {
+            return;
+        }
         if allow_original {
             self.redacted_items.remove(item_id);
             self.redaction_auto_rechecked.remove(item_id);
@@ -4338,7 +4300,11 @@ impl ClipRelayReaderApp {
     fn batch_redact_plain_text_items(&mut self, ids: &[String]) -> usize {
         let mut count = 0usize;
         for id in ids {
-            if self.redacted_items.contains(id) {
+            let is_text = self
+                .items
+                .iter()
+                .any(|it| it.id == *id && it.kind == ItemKind::Text);
+            if !is_text || self.redacted_items.contains(id) {
                 continue;
             }
             self.apply_redaction_toggle(id, ItemKind::Text, true);
@@ -6718,6 +6684,56 @@ mod tests {
     }
 
     #[test]
+    fn plain_text_override_and_batch_redact_ignore_non_text_archives() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_archive_guard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        let src_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&src_dir).expect("mkdir");
+        std::fs::write(src_dir.join(".env"), "API_KEY=secret\n").expect("write .env");
+        std::fs::write(src_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        let (archive_item, _) =
+            relay_core::ingest::ingest_paths(&mut db, &[src_dir], &settings).expect("ingest dir");
+        assert_ne!(archive_item.kind, ItemKind::Text);
+        assert!(
+            archive_item
+                .unchecked_paths
+                .iter()
+                .any(|p| p.ends_with(".env")),
+            ".env must be default excluded in archive"
+        );
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path.clone()));
+        app.bg_started = true;
+
+        // Non-UI callers passing an archive ID must not clear .env exclusions
+        app.apply_plain_text_override_toggle(&archive_item.id, true);
+        assert!(!app.plain_text_override_items.contains(&archive_item.id));
+        assert!(!app.temp_unchecked_overrides.contains_key(&archive_item.id));
+
+        let batch_count =
+            app.batch_redact_plain_text_items(std::slice::from_ref(&archive_item.id));
+        assert_eq!(batch_count, 0);
+        assert!(!app.redacted_items.contains(&archive_item.id));
+        assert!(!app.temp_unchecked_overrides.contains_key(&archive_item.id));
+
+        // Even with custom temp_unchecked_overrides on an archive, disable toggle is a no-op
+        app.temp_unchecked_overrides.insert(
+            archive_item.id.clone(),
+            archive_item.unchecked_paths.clone(),
+        );
+        app.apply_plain_text_override_toggle(&archive_item.id, false);
+        assert_eq!(
+            app.temp_unchecked_overrides.get(&archive_item.id),
+            Some(&archive_item.unchecked_paths)
+        );
+    }
+
+    #[test]
     fn renders_plain_text_override_and_batch_redaction_in_full_and_mini_modes() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("reader_override_batch_ui.db");
@@ -6815,7 +6831,7 @@ mod tests {
             save_png(&full_target, "reader_full_overridden_dark.png");
         }
 
-        // 3. Mini mode: blocked multi-select bar + both row buttons (390px and 320px)
+        // 3. Mini mode: blocked multi-select bar + 3-button row (390px and 320px)
         app.apply_plain_text_override_toggle(&secret_item.id, false);
         app.mini_mode = true;
         let mut mini_390 = Offscreen::new(390.0, 560.0, 1.0).expect("390 offscreen");
@@ -6827,6 +6843,17 @@ mod tests {
         ctx_dark.frame(&mut mini_320, &mut app);
         if dump {
             save_png(&mini_320, "reader_mini_blocked_320_dark.png");
+        }
+
+        // 4. Mini mode: item overridden from full view shows amber Lock restore-block button (3 buttons)
+        app.apply_plain_text_override_toggle(&secret_item.id, true);
+        ctx_light.frame(&mut mini_320, &mut app);
+        if dump {
+            save_png(&mini_320, "reader_mini_overridden_320_light.png");
+        }
+        ctx_dark.frame(&mut mini_320, &mut app);
+        if dump {
+            save_png(&mini_320, "reader_mini_overridden_320_dark.png");
         }
     }
 }

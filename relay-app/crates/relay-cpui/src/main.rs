@@ -679,7 +679,9 @@ impl ClipRelayApp {
                     enabled,
                 } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
-                    self.detail_cache.insert(item_id.clone(), detail);
+                    if self.items.iter().any(|it| it.id == item_id) {
+                        self.detail_cache.insert(item_id.clone(), detail);
+                    }
                     self.tree_version = self.tree_version.wrapping_add(1);
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
                         let preview_path = self

@@ -18,7 +18,7 @@ use relay_core::protocol::{
 };
 use relay_core::secret_scanner::redact_secrets_in_text;
 use relay_core::storage::{
-    ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
+    ItemKind, RelayDb, RelayItemMeta, RelayItemSummary, RelaySettings, StorageStats,
 };
 use relay_ui_common::decode_bitmap_from_bytes;
 use std::collections::{HashMap, HashSet};
@@ -438,6 +438,20 @@ fn build_snapshot(
     })
 }
 
+fn build_snapshot_and_sync_core(
+    core: &SharedCore,
+    db: &RelayDb,
+    select_id: Option<String>,
+    status: Option<String>,
+    is_error: bool,
+    toast: bool,
+) -> Result<SnapshotPayload, String> {
+    let snap = build_snapshot(db, select_id, status, is_error, toast)?;
+    let remaining_ids: HashSet<String> = snap.items.iter().map(|it| it.id.clone()).collect();
+    core.retain_redacted_items(&remaining_ids);
+    Ok(snap)
+}
+
 fn read_clipboard_locked_with<FSeq, FSkip, FRead>(
     core: &SharedCore,
     only_if_changed: bool,
@@ -516,7 +530,7 @@ pub fn ingest_clipboard_payload(
                         String::new()
                     }
                 );
-                build_snapshot(db, Some(item.id), Some(msg), false, toast)
+                build_snapshot_and_sync_core(core, db, Some(item.id), Some(msg), false, toast)
             })
         }
         ClipboardPayload::Image {
@@ -533,7 +547,7 @@ pub fn ingest_clipboard_payload(
                     item.title,
                     format_bytes(item.raw_size)
                 );
-                build_snapshot(db, Some(item.id), Some(msg), false, toast)
+                build_snapshot_and_sync_core(core, db, Some(item.id), Some(msg), false, toast)
             })
         }
         ClipboardPayload::Text(text) => {
@@ -549,7 +563,7 @@ pub fn ingest_clipboard_payload(
                     let latest = db.load_settings();
                     let item = commit_prepared_item(db, input, &latest)?;
                     let msg = format!("已入库 {} ({})", item.title, format_bytes(item.raw_size));
-                    build_snapshot(db, Some(item.id), Some(msg), false, toast)
+                    build_snapshot_and_sync_core(core, db, Some(item.id), Some(msg), false, toast)
                 }),
                 PreparedTextIngest::PartialPart {
                     name,
@@ -687,7 +701,7 @@ pub fn spawn_ingest_paths(
                         String::new()
                     }
                 );
-                build_snapshot(db, Some(item.id), Some(msg), false, true)
+                build_snapshot_and_sync_core(&core, db, Some(item.id), Some(msg), false, true)
             })
         })();
         match res {
@@ -1083,36 +1097,44 @@ pub fn spawn_load_item_detail(
     });
 }
 
-fn apply_set_item_redacted_in_db(
+fn apply_set_item_redacted_with_meta(
     core: &SharedCore,
-    db: &mut RelayDb,
-    item_id: &str,
+    mut meta: RelayItemMeta,
     enabled: bool,
-) -> Result<(ItemDetail, usize), String> {
-    let mut meta = db
-        .get_item_meta(item_id)?
-        .ok_or_else(|| "条目不存在".to_string())?;
+) -> (ItemDetail, usize) {
     let secret_count: usize = meta.manifest.iter().map(|m| m.secret_match_count).sum();
-    core.set_item_redacted(item_id, enabled);
+    core.set_item_redacted(&meta.id, enabled);
     if enabled {
         let recheck = collect_redaction_auto_recheck_paths(
             meta.kind,
             &meta.manifest,
             &meta.unchecked_paths,
         );
-        core.record_auto_rechecked_paths(item_id, recheck);
-        meta.unchecked_paths = core.effective_unchecked_paths(item_id, &meta.unchecked_paths);
+        core.record_auto_rechecked_paths(&meta.id, recheck);
+        meta.unchecked_paths = core.effective_unchecked_paths(&meta.id, &meta.unchecked_paths);
         apply_redacted_manifest_view(meta.kind, &mut meta.manifest);
     } else {
-        let _ = core.take_auto_rechecked_paths(item_id);
+        let _ = core.take_auto_rechecked_paths(&meta.id);
     }
-    Ok((
+    (
         ItemDetail {
             manifest: meta.manifest,
             unchecked_paths: meta.unchecked_paths,
         },
         secret_count,
-    ))
+    )
+}
+
+fn apply_set_item_redacted_in_db(
+    core: &SharedCore,
+    db: &mut RelayDb,
+    item_id: &str,
+    enabled: bool,
+) -> Result<(ItemDetail, usize), String> {
+    let meta = db
+        .get_item_meta(item_id)?
+        .ok_or_else(|| "条目不存在".to_string())?;
+    Ok(apply_set_item_redacted_with_meta(core, meta, enabled))
 }
 
 pub fn spawn_set_item_redacted(
@@ -1211,11 +1233,24 @@ pub fn spawn_batch_set_items_redacted(
     std::thread::spawn(move || {
         let res = core.with_db(|db| {
             let mut updated = Vec::with_capacity(item_ids.len());
+            let mut seen = HashSet::with_capacity(item_ids.len());
             let mut total_redacted = 0usize;
             for id in &item_ids {
-                let (detail, count) = apply_set_item_redacted_in_db(&core, db, id, true)?;
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                let Some(meta) = db.get_item_meta(id)? else {
+                    continue;
+                };
+                if meta.kind != ItemKind::Text {
+                    continue;
+                }
+                let (detail, count) = apply_set_item_redacted_with_meta(&core, meta, true);
                 total_redacted = total_redacted.saturating_add(count);
                 updated.push((id.clone(), detail));
+            }
+            if updated.is_empty() {
+                return Err("所选条目不存在或不支持批量纯文本脱敏".to_string());
             }
             Ok((updated, total_redacted))
         });
@@ -1734,7 +1769,14 @@ pub fn handle_ingest_pipe_request(
                 String::new()
             }
         );
-        let snap = build_snapshot(db, Some(item.id.clone()), Some(msg), false, true)?;
+        let snap = build_snapshot_and_sync_core(
+            core,
+            db,
+            Some(item.id.clone()),
+            Some(msg),
+            false,
+            true,
+        )?;
         Ok((item, snap))
     });
 
@@ -2998,5 +3040,135 @@ mod tests {
         spawn_delete_item(Arc::clone(&core), id1.clone(), tx, None);
         let _ = rx.recv_timeout(Duration::from_secs(5)).expect("delete snap");
         assert!(!core.is_plain_text_overridden(&id1));
+    }
+
+    #[test]
+    fn batch_redaction_skips_missing_and_non_text_items_without_state_tear() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("batch_missing.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let aws_key = ["AKIA", "7777888899990000"].concat();
+        let text_id = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(format!("SECRET={aws_key}\n")),
+            false,
+        )
+        .expect("ingest text")
+        .select_id
+        .expect("text_id");
+
+        // Create a non-Text archive item (Directory)
+        let dir = tmp.path().join("folder_item");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join(".env"), "TOKEN=abc\n").expect("write .env");
+        let folder_id = ingest_clipboard_payload(&core, ClipboardPayload::Files(vec![dir]), false)
+            .expect("ingest folder")
+            .select_id
+            .expect("folder_id");
+
+        // Pre-set override on text_id so we verify it gets atomically cleared and UI event emitted
+        core.set_plain_text_overridden(&text_id, true);
+
+        spawn_batch_set_items_redacted(
+            Arc::clone(&core),
+            vec![
+                text_id.clone(),
+                "deleted-or-evicted-id".to_string(),
+                folder_id.clone(),
+                text_id.clone(),
+            ],
+            tx.clone(),
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch partial event")
+        {
+            AppEvent::BatchRedactionUpdated {
+                updated,
+                redacted_count,
+            } => {
+                assert_eq!(updated.len(), 1);
+                assert_eq!(updated[0].0, text_id);
+                assert_eq!(redacted_count, 1);
+            }
+            _ => panic!("expected BatchRedactionUpdated"),
+        }
+        assert!(core.is_item_redacted(&text_id));
+        assert!(!core.is_plain_text_overridden(&text_id));
+        assert!(!core.is_item_redacted(&folder_id));
+
+        // If all targets are missing or non-Text, return an error message
+        spawn_batch_set_items_redacted(
+            Arc::clone(&core),
+            vec!["missing-id".to_string(), folder_id],
+            tx,
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch empty error")
+        {
+            AppEvent::Message { is_error, .. } => assert!(is_error),
+            _ => panic!("expected error Message"),
+        }
+    }
+
+    #[test]
+    fn commit_prepared_item_retention_eviction_syncs_session_overrides_in_worker() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("retention_sync.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        core.with_db(|db| {
+            let mut settings = db.load_settings();
+            settings.max_items = 2;
+            db.save_settings(&settings)
+        })
+        .expect("set max_items=2");
+
+        let aws_key = ["AKIA", "1234567890ABCDEF"].concat();
+        let id1 = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text(format!("OLD_KEY={aws_key}\n")),
+            false,
+        )
+        .expect("ingest 1")
+        .select_id
+        .expect("id1");
+        let id2 = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text("second item\n".to_string()),
+            false,
+        )
+        .expect("ingest 2")
+        .select_id
+        .expect("id2");
+
+        core.set_plain_text_overridden(&id1, true);
+        core.set_item_redacted(&id2, true);
+        assert!(core.is_plain_text_overridden(&id1));
+        assert!(core.is_item_redacted(&id2));
+
+        // Ingesting a 3rd item evicts id1 via retention; worker layer must drop id1 immediately
+        let _id3 = ingest_clipboard_payload(
+            &core,
+            ClipboardPayload::Text("third item\n".to_string()),
+            false,
+        )
+        .expect("ingest 3");
+
+        assert!(
+            !core.is_plain_text_overridden(&id1),
+            "evicted id1 must be removed from plain_text_override_items in worker layer"
+        );
+        assert!(
+            core.is_item_redacted(&id2),
+            "retained id2 must remain in redacted_items"
+        );
     }
 }
