@@ -20,4 +20,4 @@
 - **UI 视觉底线**：
   - 主软件使用 shadcn/ui Zinc 双主题，只读伴侣与浏览器扩展保持 macOS System Settings 低对比度柔和配色；
   - 所有悬停按钮背景与边框在浅色、深色模式下均须使用不透明实色且与父容器/行悬停背景保持清晰色差，杜绝悬停融色消失；
-  - 桌面端禁用 `.popups_outside(true)`，所有 `.icon_only()` 按钮必须提供 `.tooltip(...)`，`ui.dialog` 内不得再嵌套 `ui.scroll()`。
+  - 桌面端禁用 `.popups_outside(true)`，所有 `.icon_only()` 按钮必须提供 `.tooltip(...)`；`ui.dialog` 若使用内层 `ui.scroll().fill()`（用于固定 Header/Footer、仅主体滚动），外层必须通过 `.panel(|s| s.h(...).max_h(...).p(0).gap(0))` 显式定高并配合三段式 `ui.column().w_fill().h_fill().gap(0)`，禁止在未定高的自适应 `ui.dialog` 内裸嵌 `ui.scroll()`（避免双滚动条）。

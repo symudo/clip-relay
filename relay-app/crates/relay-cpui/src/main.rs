@@ -7,7 +7,7 @@ mod worker;
 
 use cpui::{
     Align, App, AppControl, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options,
-    Shortcut, Style, Ui, Waker, Window,
+    Shortcut, Sizing, Style, Ui, Waker, Window,
 };
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use relay_core::clipboard::parse_excluded_apps_input;
@@ -3836,44 +3836,49 @@ impl ClipRelayApp {
             }
         }
 
-        ui.dialog("settings").children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
-                // Custom dialog header with clear title, description, and top-right close button (×)
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .gap(12)
-                    .children(|ui| {
-                        ui.column().w_fill().gap(3).children(|ui| {
-                            ui.heading("设置");
-                            ui.text("管理本地资料库、浏览器连接、传输设置与外观主题")
-                                .text_sm()
-                                .muted();
-                        });
-                        let (_, x_resp) = ui
-                            .row()
-                            .size(30, 30)
-                            .center()
-                            .bg(t.muted.alpha(0.0))
-                            .border(1, t.border)
-                            .rounded_sm()
-                            .hover(|s| s.bg(t.muted))
-                            .children_with_response(|ui| {
-                                ui.icon(IconName::Close)
-                                    .size(14)
-                                    .text_color(t.foreground);
+        ui.dialog("settings")
+            .panel(|s| s.h(Sizing::Percent(0.84)).max_h(680).p(0).gap(0))
+            .children(|ui| {
+                ui.column().w_fill().h_fill().gap(0).children(|ui| {
+                    // Fixed dialog header with clear title, description, and top-right close button (×)
+                    ui.row()
+                        .w_fill()
+                        .px(20)
+                        .py(14)
+                        .items_center()
+                        .justify_between()
+                        .gap(12)
+                        .children(|ui| {
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.heading("设置");
+                                ui.text("管理本地资料库、浏览器连接、传输设置与外观主题")
+                                    .text_sm()
+                                    .muted();
                             });
-                        ui.tooltip_with(&x_resp, "关闭设置 (Esc)")
-                            .align(Align::End);
-                        if x_resp.clicked() {
-                            close_now = true;
-                        }
-                    });
+                            let (_, x_resp) = ui
+                                .row()
+                                .size(30, 30)
+                                .center()
+                                .bg(t.muted.alpha(0.0))
+                                .border(1, t.border)
+                                .rounded_sm()
+                                .hover(|s| s.bg(t.muted))
+                                .children_with_response(|ui| {
+                                    ui.icon(IconName::Close)
+                                        .size(14)
+                                        .text_color(t.foreground);
+                                });
+                            ui.tooltip_with(&x_resp, "关闭设置 (Esc)")
+                                .align(Align::End);
+                            if x_resp.clicked() {
+                                close_now = true;
+                            }
+                        });
 
-                ui.separator();
+                    ui.separator();
 
-                ui.column().w_fill().gap(14).children(|ui| {
+                    ui.scroll().fill().children(|ui| {
+                        ui.column().w_fill().px(20).py(16).gap(14).children(|ui| {
                         // Global summon hotkey card (immediately visible without scrolling)
                         ui.column()
                             .w_fill()
@@ -4471,21 +4476,24 @@ impl ClipRelayApp {
                                     });
                                 }
                             });
-                });
-
-                ui.separator();
-
-                ui.row()
-                    .w_fill()
-                    .justify_end()
-                    .gap(8)
-                    .children(|ui| {
-                        if ui.button("完成").primary().w(104).clicked() {
-                            close_now = true;
-                        }
+                        });
                     });
+
+                    ui.separator();
+
+                    ui.row()
+                        .w_fill()
+                        .px(20)
+                        .py(12)
+                        .justify_end()
+                        .gap(8)
+                        .children(|ui| {
+                            if ui.button("完成").primary().w(104).clicked() {
+                                close_now = true;
+                            }
+                        });
+                });
             });
-        });
 
         if do_browser_connect {
             let ids = parse_chrome_extension_ids(&self.browser_chrome_ids_input);
@@ -6274,7 +6282,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_dialog_has_no_nested_scroll_and_renders_with_advanced_expanded() {
+    fn settings_dialog_uses_fixed_header_footer_with_single_inner_scroll() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let db_path = tmp.path().join("cpui_settings_single_scroll.db");
         let db = RelayDb::open_path(&db_path).expect("open db");
@@ -6284,13 +6292,21 @@ mod tests {
         app.open_settings_requested = true;
         app.settings_show_advanced = true;
 
-        let mut target = Offscreen::new(980.0, 620.0, 1.0).expect("offscreen");
-        let mut ctx = Context::new(zinc_dark());
-        ctx.frame(&mut target, &mut app);
-        ctx.frame(&mut target, &mut app);
+        // Exercise short, standard, and tall viewports across both themes so the fixed-height
+        // dialog panel + single inner scroll body never panics or regresses layout.
+        for (w, h) in [(820.0, 480.0), (980.0, 620.0), (1200.0, 900.0)] {
+            for theme in [zinc_dark(), zinc_light()] {
+                app.open_settings_requested = true;
+                let mut target = Offscreen::new(w, h, 1.0).expect("offscreen");
+                let mut ctx = Context::new(theme);
+                ctx.frame(&mut target, &mut app);
+                ctx.frame(&mut target, &mut app);
+            }
+        }
 
-        // Static guard: render_settings_dialog relies on ui.dialog()'s built-in scroll layer
-        // and must never reintroduce a nested `ui.scroll()` (which caused double scrollbars).
+        // Static guard: settings dialog must pin height on `.panel(...)`, lay out a 3-part
+        // `ui.column().w_fill().h_fill().gap(0)`, and keep exactly one `ui.scroll().fill()`
+        // strictly between the fixed Header and Footer (preventing double scrollbars).
         let src = include_str!("main.rs");
         let start = src
             .find("fn render_settings_dialog(")
@@ -6299,9 +6315,32 @@ mod tests {
             .find("fn render_pending_delete_bar(")
             .expect("render_pending_delete_bar present");
         let body = &src[start..start + end];
+
         assert!(
-            !body.contains("ui.scroll("),
-            "render_settings_dialog must not nest ui.scroll() inside ui.dialog()"
+            body.contains(".panel(|s| s.h(Sizing::Percent(0.84)).max_h(680).p(0).gap(0))"),
+            "settings dialog must size its panel explicitly to prevent outer dialog scrollbar"
+        );
+        assert!(
+            body.contains("ui.column().w_fill().h_fill().gap(0)"),
+            "settings dialog must use a 3-part w_fill/h_fill column to pin header and footer"
+        );
+        assert_eq!(
+            body.matches("ui.scroll()").count(),
+            1,
+            "settings dialog must contain exactly one inner ui.scroll() region"
+        );
+        let scroll_pos = body
+            .find("ui.scroll().fill()")
+            .expect("settings dialog body must use ui.scroll().fill()");
+        let header_pos = body
+            .find("ui.heading(\"设置\")")
+            .expect("settings dialog header present");
+        let footer_pos = body
+            .find("ui.button(\"完成\")")
+            .expect("settings dialog footer present");
+        assert!(
+            header_pos < scroll_pos && scroll_pos < footer_pos,
+            "Header must stay above ui.scroll().fill() and Footer must stay below it"
         );
     }
 
