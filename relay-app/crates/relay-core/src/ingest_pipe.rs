@@ -1,4 +1,4 @@
-use crate::protocol::{normalize_rel_path, ZipBuildEntry};
+use crate::protocol::{detect_binary, normalize_rel_path, ZipBuildEntry};
 use crate::register::config_dir;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -196,9 +196,48 @@ impl IngestPipeResponse {
     }
 }
 
+fn is_mergeable_utf8_text(clean_path: &str, bytes: &[u8]) -> bool {
+    !detect_binary(clean_path, bytes) && std::str::from_utf8(bytes).is_ok()
+}
+
+/// Normalize entry paths and guard against duplicate normalized paths:
+/// - Duplicate valid UTF-8 text entries are merged in arrival order separated by `\n\n`.
+/// - Duplicate binary or non-UTF-8 entries fail explicitly instead of being silently dropped.
+pub fn coalesce_duplicate_entries(entries: Vec<ZipBuildEntry>) -> Result<Vec<ZipBuildEntry>, String> {
+    let mut out: Vec<ZipBuildEntry> = Vec::with_capacity(entries.len());
+    let mut index_by_path: HashMap<String, usize> = HashMap::with_capacity(entries.len());
+
+    for ent in entries {
+        let clean = normalize_rel_path(&ent.relative_path);
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(&idx) = index_by_path.get(&clean) {
+            if is_mergeable_utf8_text(&clean, &out[idx].bytes)
+                && is_mergeable_utf8_text(&clean, &ent.bytes)
+            {
+                out[idx].bytes.extend_from_slice(b"\n\n");
+                out[idx].bytes.extend_from_slice(&ent.bytes);
+            } else {
+                return Err(format!(
+                    "直推条目包含重复的二进制路径，无法安全合并: {clean}"
+                ));
+            }
+        } else {
+            index_by_path.insert(clean.clone(), out.len());
+            out.push(ZipBuildEntry {
+                relative_path: clean,
+                bytes: ent.bytes,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
 /// Decode pipe entries (UTF-8 text or Base64 binary) into normalized `ZipBuildEntry` values.
 pub fn decode_pipe_entries(entries: Vec<IngestPipeEntry>) -> Result<Vec<ZipBuildEntry>, String> {
-    let mut out = Vec::with_capacity(entries.len());
+    let mut raw = Vec::with_capacity(entries.len());
     for ent in entries {
         let clean = normalize_rel_path(&ent.relative_path);
         if clean.is_empty() {
@@ -213,11 +252,12 @@ pub fn decode_pipe_entries(entries: Vec<IngestPipeEntry>) -> Result<Vec<ZipBuild
         } else {
             Vec::new()
         };
-        out.push(ZipBuildEntry {
+        raw.push(ZipBuildEntry {
             relative_path: clean,
             bytes,
         });
     }
+    let out = coalesce_duplicate_entries(raw)?;
     if out.is_empty() {
         return Err("直推条目列表为空".to_string());
     }
@@ -1147,5 +1187,129 @@ mod tests {
             vec![IngestPipeState::Degraded],
             "status callback must fire when transitioning out of Starting"
         );
+    }
+
+    #[test]
+    fn decode_pipe_entries_merges_duplicate_utf8_paths_in_order() {
+        let decoded = decode_pipe_entries(vec![
+            IngestPipeEntry {
+                relative_path: "src/service.ts".to_string(),
+                content_utf8: Some("const first = 1;".to_string()),
+                content_base64: None,
+            },
+            IngestPipeEntry {
+                relative_path: "README.md".to_string(),
+                content_utf8: Some("# Docs".to_string()),
+                content_base64: None,
+            },
+            IngestPipeEntry {
+                relative_path: r"src\service.ts".to_string(),
+                content_utf8: Some("const second = 2;".to_string()),
+                content_base64: None,
+            },
+            IngestPipeEntry {
+                relative_path: "./src/service.ts".to_string(),
+                content_utf8: None,
+                content_base64: Some(BASE64.encode(b"const third = 3;")),
+            },
+        ])
+        .expect("duplicate UTF-8 paths should merge cleanly");
+
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].relative_path, "src/service.ts");
+        assert_eq!(
+            String::from_utf8(decoded[0].bytes.clone()).unwrap(),
+            "const first = 1;\n\nconst second = 2;\n\nconst third = 3;"
+        );
+        assert_eq!(decoded[1].relative_path, "README.md");
+        assert_eq!(
+            String::from_utf8(decoded[1].bytes.clone()).unwrap(),
+            "# Docs"
+        );
+    }
+
+    #[test]
+    fn decode_pipe_entries_rejects_duplicate_binary_collisions() {
+        let png_b64 = BASE64.encode([0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00]);
+        let err = decode_pipe_entries(vec![
+            IngestPipeEntry {
+                relative_path: "assets/logo.png".to_string(),
+                content_utf8: None,
+                content_base64: Some(png_b64.clone()),
+            },
+            IngestPipeEntry {
+                relative_path: r"assets\logo.png".to_string(),
+                content_utf8: None,
+                content_base64: Some(png_b64),
+            },
+        ])
+        .expect_err("duplicate binary paths must return an explicit error");
+        assert!(err.contains("assets/logo.png"));
+
+        // Mixed UTF-8 and non-UTF-8/binary collision on the same normalized path must also fail
+        let err_mixed = decode_pipe_entries(vec![
+            IngestPipeEntry {
+                relative_path: "data/blob.txt".to_string(),
+                content_utf8: Some("plain text".to_string()),
+                content_base64: None,
+            },
+            IngestPipeEntry {
+                relative_path: "./data/blob.txt".to_string(),
+                content_utf8: None,
+                content_base64: Some(BASE64.encode([0xff, 0xfe, 0x00, 0x01])),
+            },
+        ])
+        .expect_err("mixed text and binary collision must return an explicit error");
+        assert!(err_mixed.contains("data/blob.txt"));
+    }
+
+    #[test]
+    fn prepare_entries_ingest_merges_duplicate_utf8_and_rejects_binary_collision() {
+        use crate::ingest::prepare_entries_ingest;
+        use crate::protocol::extract_zip_entry;
+        use crate::storage::RelaySettings;
+
+        let settings = RelaySettings::default();
+        let merged = prepare_entries_ingest(
+            "clip_stack",
+            vec![
+                ZipBuildEntry {
+                    relative_path: "src/app.ts".to_string(),
+                    bytes: b"// Snippet (lines 1-2)\nconst a = 1;".to_vec(),
+                },
+                ZipBuildEntry {
+                    relative_path: r"src\app.ts".to_string(),
+                    bytes: b"// Snippet (lines 5-6)\nconst b = 2;".to_vec(),
+                },
+            ],
+            &settings,
+        )
+        .expect("prepare_entries_ingest should merge duplicate UTF-8 paths");
+
+        assert_eq!(merged.file_count, 1);
+        assert_eq!(merged.manifest.len(), 1);
+        let extracted = extract_zip_entry(&merged.raw_bytes, "src/app.ts")
+            .expect("merged entry should exist in packed ZIP");
+        assert_eq!(
+            String::from_utf8(extracted).unwrap(),
+            "// Snippet (lines 1-2)\nconst a = 1;\n\n// Snippet (lines 5-6)\nconst b = 2;"
+        );
+
+        let bin_err = prepare_entries_ingest(
+            "clip_stack_bin",
+            vec![
+                ZipBuildEntry {
+                    relative_path: "img/a.png".to_string(),
+                    bytes: vec![0x89, b'P', b'N', b'G', 0x00, 0x01],
+                },
+                ZipBuildEntry {
+                    relative_path: "./img/a.png".to_string(),
+                    bytes: vec![0x89, b'P', b'N', b'G', 0x00, 0x02],
+                },
+            ],
+            &settings,
+        )
+        .expect_err("prepare_entries_ingest must reject duplicate binary paths");
+        assert!(bin_err.contains("img/a.png"));
     }
 }
