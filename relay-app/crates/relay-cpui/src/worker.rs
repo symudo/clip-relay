@@ -11,7 +11,9 @@ use relay_core::ingest::{
     redact_loaded_item, save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest,
     MAX_TEXT_PREVIEW_BYTES,
 };
-use relay_core::ingest_pipe::{decode_pipe_entries, IngestPipeRequest, IngestPipeResponse};
+use relay_core::ingest_pipe::{
+    decode_pipe_entries, IngestPipeRequest, IngestPipeResponse, IngestPipeServer, IngestPipeStatus,
+};
 use relay_core::protocol::{
     format_bytes, format_tokens, truncate_utf8_preview, ActiveArchiveCache, ArchiveEntryMeta,
     ArchiveReassembler, IndexedZipArchive,
@@ -327,11 +329,20 @@ impl SharedCore {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundIngestNotice {
+    pub item_id: String,
+    pub title: String,
+    pub source: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SnapshotPayload {
     pub items: Vec<RelayItemSummary>,
     pub stats: StorageStats,
     pub select_id: Option<String>,
+    pub background_ingest: Option<BackgroundIngestNotice>,
     pub status: Option<String>,
     pub is_error: bool,
     pub toast: bool,
@@ -419,6 +430,11 @@ pub enum AppEvent {
         seq: u64,
         error: String,
     },
+    IngestPipeStatusChanged,
+    IngestPipeRestarted {
+        server: IngestPipeServer,
+        status: IngestPipeStatus,
+    },
 }
 
 fn build_snapshot(
@@ -432,6 +448,7 @@ fn build_snapshot(
         items: db.list_item_summaries()?,
         stats: db.stats()?,
         select_id,
+        background_ingest: None,
         status,
         is_error,
         toast,
@@ -825,6 +842,46 @@ pub fn spawn_export_ai(
             parts: parts_for_ui,
             status,
         }))
+    });
+}
+
+pub fn spawn_copy_text(
+    core: Arc<SharedCore>,
+    text: String,
+    success_msg: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = {
+            let _clip_guard = core.clip_io_lock.lock().unwrap_or_else(|e| e.into_inner());
+            write_clipboard_text(&text).map(|seq| {
+                core.last_clip_seq.store(seq, Ordering::SeqCst);
+                success_msg
+            })
+        };
+        match res {
+            Ok(msg) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: msg,
+                    is_error: false,
+                    toast: true,
+                    clears_busy: false,
+                },
+            ),
+            Err(err) => send_event(
+                &tx,
+                &waker,
+                AppEvent::Message {
+                    text: err,
+                    is_error: true,
+                    toast: true,
+                    clears_busy: false,
+                },
+            ),
+        }
     });
 }
 
@@ -1546,14 +1603,14 @@ pub fn handle_ingest_pipe_request(
                 String::new()
             }
         );
-        let snap = build_snapshot_and_sync_core(
-            core,
-            db,
-            Some(item.id.clone()),
-            Some(msg),
-            false,
-            true,
-        )?;
+        let mut snap =
+            build_snapshot_and_sync_core(core, db, None, Some(msg.clone()), false, false)?;
+        snap.background_ingest = Some(BackgroundIngestNotice {
+            item_id: item.id.clone(),
+            title: item.title.clone(),
+            source: source_tag,
+            summary: msg,
+        });
         Ok((item, snap))
     });
 

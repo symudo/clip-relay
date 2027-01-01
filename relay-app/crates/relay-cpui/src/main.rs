@@ -15,7 +15,10 @@ use relay_core::hotkey::{
     normalize_optional_hotkey, GlobalHotkeyManager, HotkeyParseError, HotkeySpec, HotkeyStatus,
     DEFAULT_RELAY_HOTKEY,
 };
-use relay_core::ingest_pipe::IngestPipeServer;
+use relay_core::ingest_pipe::{
+    ingest_endpoint_path, ingest_pipe_name, EndpointPublishState, IngestPipeServer,
+    IngestPipeState, IngestPipeStatus,
+};
 use relay_core::ipc::{
     parse_cli_action, should_start_hidden, should_start_hidden_from, signal_graceful_quit_and_wait,
     spawn_quit_listener, CliAction, QuitSignalGuard,
@@ -54,11 +57,11 @@ use relay_ui_common::{
 use worker::{
     handle_ingest_pipe_request, persist_pinned_async, persist_unchecked_async,
     spawn_auto_capture_thread, spawn_batch_set_items_redacted, spawn_clear_unpinned,
-    spawn_copy_native, spawn_copy_part, spawn_delete_item, spawn_export_ai,
+    spawn_copy_native, spawn_copy_part, spawn_copy_text, spawn_delete_item, spawn_export_ai,
     spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
     spawn_save_item, spawn_save_settings, spawn_search_items, spawn_set_item_redacted,
-    spawn_set_plain_text_override, AppEvent, ItemDetail, PreviewLoaded, SharedCore,
-    SnapshotPayload,
+    spawn_set_plain_text_override, AppEvent, BackgroundIngestNotice, ItemDetail, PreviewLoaded,
+    SharedCore, SnapshotPayload,
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
@@ -156,6 +159,8 @@ struct ClipRelayApp {
     hotkey_error: Option<String>,
     hotkey_recording: bool,
     ingest_pipe: Option<IngestPipeServer>,
+    ingest_pipe_restarting: bool,
+    ingest_pipe_restart_thread: Option<std::thread::JoinHandle<()>>,
     watcher_started: bool,
     initial_preview_requested: bool,
 
@@ -218,7 +223,14 @@ struct ClipRelayApp {
     open_settings_requested: bool,
     open_confirm_clear_requested: bool,
     pending_delete: Option<(String, Instant)>,
+    ide_ingest_banner: Option<BackgroundIngestNotice>,
     scroll_to_selected: bool,
+    #[cfg(test)]
+    ingest_pipe_status_override: Option<IngestPipeStatus>,
+    #[cfg(test)]
+    ingest_pipe_test_name_override: Option<String>,
+    #[cfg(test)]
+    ingest_pipe_test_publish_endpoint: bool,
 
     // Settings dialog editing fields (u32 for CPUI NumberInput)
     set_max_archive_mb: u32,
@@ -321,6 +333,8 @@ impl ClipRelayApp {
             hotkey_error,
             hotkey_recording: false,
             ingest_pipe: None,
+            ingest_pipe_restarting: false,
+            ingest_pipe_restart_thread: None,
             watcher_started: false,
             initial_preview_requested: false,
             items,
@@ -377,7 +391,14 @@ impl ClipRelayApp {
             open_settings_requested: false,
             open_confirm_clear_requested: false,
             pending_delete: None,
+            ide_ingest_banner: None,
             scroll_to_selected: true,
+            #[cfg(test)]
+            ingest_pipe_status_override: None,
+            #[cfg(test)]
+            ingest_pipe_test_name_override: Some(unique_test_ingest_pipe_name()),
+            #[cfg(test)]
+            ingest_pipe_test_publish_endpoint: false,
             browser_reg_status,
             reader_exe_path,
             browser_chrome_ids_input,
@@ -385,6 +406,159 @@ impl ClipRelayApp {
             #[cfg(test)]
             test_export_log: None,
         }
+    }
+
+    fn ingest_pipe_spawn_config(&self) -> (Option<String>, bool) {
+        #[cfg(test)]
+        {
+            (
+                self.ingest_pipe_test_name_override.clone(),
+                self.ingest_pipe_test_publish_endpoint,
+            )
+        }
+        #[cfg(not(test))]
+        {
+            (None, true)
+        }
+    }
+
+    fn start_ingest_pipe(&mut self) {
+        if self.core.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        let (pipe_name_override, publish_endpoint) = self.ingest_pipe_spawn_config();
+        self.ingest_pipe = Some(spawn_ingest_pipe_server_with_options(
+            Arc::clone(&self.core),
+            self.tx.clone(),
+            Arc::clone(&self.shared_waker),
+            pipe_name_override,
+            publish_endpoint,
+        ));
+    }
+
+    fn restart_ingest_pipe(&mut self) {
+        if self.ingest_pipe_restarting || self.core.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(prev_handle) = self.ingest_pipe_restart_thread.take() {
+            let _ = prev_handle.join();
+        }
+        self.ingest_pipe_restarting = true;
+        // Move the previous server off the UI thread so dropping/joining worker threads
+        // (or tearing down an active client pipe) never blocks a UI frame.
+        let old_pipe = self.ingest_pipe.take();
+        let (pipe_name_override, publish_endpoint) = self.ingest_pipe_spawn_config();
+        let core_bg = Arc::clone(&self.core);
+        let tx_bg = self.tx.clone();
+        let waker_bg = Arc::clone(&self.shared_waker);
+        match std::thread::Builder::new()
+            .name("clip-relay-ingest-restart".to_string())
+            .spawn(move || {
+                drop(old_pipe);
+                if core_bg.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
+                let server = spawn_ingest_pipe_server_with_options(
+                    Arc::clone(&core_bg),
+                    tx_bg.clone(),
+                    Arc::clone(&waker_bg),
+                    pipe_name_override,
+                    publish_endpoint,
+                );
+                let status = server.wait_until_settled(Duration::from_secs(5));
+                if core_bg.shutting_down.load(Ordering::SeqCst) {
+                    drop(server);
+                    return;
+                }
+                let _ = tx_bg.send(AppEvent::IngestPipeRestarted { server, status });
+                wake_shared_waker(&waker_bg);
+            }) {
+            Ok(handle) => {
+                self.ingest_pipe_restart_thread = Some(handle);
+            }
+            Err(err) => {
+                self.ingest_pipe_restarting = false;
+                self.push_toast(format!("无法启动 IDE 管道重启线程（{err}）"), true);
+            }
+        }
+    }
+
+    fn current_ingest_pipe_status(&self) -> IngestPipeStatus {
+        #[cfg(test)]
+        if let Some(status) = &self.ingest_pipe_status_override {
+            return status.clone();
+        }
+        let (pipe_name_override, publish_endpoint) = self.ingest_pipe_spawn_config();
+        let pipe_name = pipe_name_override.unwrap_or_else(ingest_pipe_name);
+        if self.ingest_pipe_restarting {
+            return IngestPipeStatus::starting(pipe_name, ingest_endpoint_path(), publish_endpoint);
+        }
+        if let Some(pipe) = &self.ingest_pipe {
+            pipe.status()
+        } else {
+            #[cfg(windows)]
+            {
+                IngestPipeStatus::starting(pipe_name, ingest_endpoint_path(), publish_endpoint)
+            }
+            #[cfg(not(windows))]
+            {
+                IngestPipeStatus::unsupported(pipe_name, ingest_endpoint_path())
+            }
+        }
+    }
+
+    fn item_matches_active_search(&self, item: &RelayItemSummary) -> bool {
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if let Some(matched) = &self.search_match_ids {
+            return matched.contains(&item.id);
+        }
+        item.title.to_lowercase().contains(&q) || item.preview_text.to_lowercase().contains(&q)
+    }
+
+    fn jump_to_ide_ingest_item(&mut self) {
+        let Some(notice) = self.ide_ingest_banner.take() else {
+            return;
+        };
+        let Some(target) = self
+            .items
+            .iter()
+            .find(|it| it.id == notice.item_id && !self.is_pending_delete(&it.id))
+            .cloned()
+        else {
+            return;
+        };
+
+        if !self.filter_kind.matches(&target) {
+            self.filter_kind = FilterKind::All;
+        }
+        if !self.search_query.trim().is_empty() && !self.item_matches_active_search(&target) {
+            self.search_query.clear();
+            self.search_debounce.reset();
+            self.search_match_ids = None;
+            self.search_version = self.search_version.wrapping_add(1);
+        }
+
+        let id = target.id.clone();
+        let changed = self.selected_id.as_deref() != Some(id.as_str());
+        self.selected_id = Some(id.clone());
+        self.settings.selected_item_id = Some(id);
+        self.scroll_to_selected = true;
+        if changed {
+            self.collapsed_dirs.clear();
+            self.tree_filter.clear();
+            self.tree_version = self.tree_version.wrapping_add(1);
+            self.active_preview = None;
+            self.sync_archive_cache_for_selection();
+            self.save_settings_async(false);
+            self.request_default_preview_for_selected();
+        }
+    }
+
+    fn dismiss_ide_ingest_banner(&mut self) {
+        self.ide_ingest_banner = None;
     }
 
     fn refresh_browser_bridge_state(&mut self, reload_saved_ids: bool) {
@@ -564,9 +738,25 @@ impl ClipRelayApp {
         }
     }
 
-    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
-        self.hotkey_manager.take();
+    fn stop_ingest_pipe_for_shutdown(&mut self) {
+        // Signal shutdown before stopping/joining the pipe restart thread so an in-flight
+        // restart cannot spawn a fresh pipe server or publish an endpoint file for an exiting PID.
+        self.core.mark_shutting_down();
         self.ingest_pipe.take();
+        if let Some(handle) = self.ingest_pipe_restart_thread.take() {
+            let _ = handle.join();
+        }
+        self.ingest_pipe_restarting = false;
+        while let Ok(ev) = self.rx.try_recv() {
+            if let AppEvent::IngestPipeRestarted { server, .. } = ev {
+                drop(server);
+            }
+        }
+    }
+
+    fn perform_clean_shutdown(&mut self, app: &mut AppControl<'_>) {
+        self.stop_ingest_pipe_for_shutdown();
+        self.hotkey_manager.take();
         self.tray.take();
         self.single_instance.take();
         self.flush_pending_delete_sync();
@@ -1025,11 +1215,26 @@ impl ClipRelayApp {
                         is_error: true,
                     });
                 }
+                AppEvent::IngestPipeStatusChanged => {}
+                AppEvent::IngestPipeRestarted { server, status } => {
+                    self.ingest_pipe_restarting = false;
+                    if let Some(handle) = self.ingest_pipe_restart_thread.take() {
+                        let _ = handle.join();
+                    }
+                    if self.core.shutting_down.load(Ordering::SeqCst) {
+                        drop(server);
+                        continue;
+                    }
+                    self.ingest_pipe = Some(server);
+                    let (msg, is_error) = restart_ingest_pipe_toast(&status);
+                    self.push_toast(msg, is_error);
+                }
             }
         }
     }
 
     fn apply_snapshot(&mut self, snap: SnapshotPayload) {
+        let had_visible_items = self.items.iter().any(|i| !self.is_pending_delete(&i.id));
         self.items = snap.items;
         self.stats = snap.stats;
         self.pin_mutation_seq.clear();
@@ -1078,12 +1283,13 @@ impl ClipRelayApp {
             }
         } else {
             self.checked_ids.retain(|id| valid_ids.contains(id.as_str()));
-            if self
-                .selected_id
-                .as_deref()
-                .map(|id| !valid_ids.contains(id))
-                .unwrap_or(true)
-            {
+            let needs_fallback_selection = !had_visible_items
+                || self
+                    .selected_id
+                    .as_deref()
+                    .map(|id| !valid_ids.contains(id))
+                    .unwrap_or(true);
+            if needs_fallback_selection {
                 self.selected_id = self
                     .items
                     .iter()
@@ -1097,6 +1303,24 @@ impl ClipRelayApp {
                 selection_changed = true;
                 self.save_settings_async(false);
             }
+        }
+
+        if let Some(notice) = snap.background_ingest {
+            let notice_valid = !self.is_pending_delete(&notice.item_id)
+                && self.items.iter().any(|i| i.id == notice.item_id);
+            if notice_valid {
+                self.ide_ingest_banner = Some(notice);
+            }
+        } else if self
+            .ide_ingest_banner
+            .as_ref()
+            .map(|n| {
+                self.is_pending_delete(&n.item_id)
+                    || !self.items.iter().any(|i| i.id == n.item_id)
+            })
+            .unwrap_or(false)
+        {
+            self.ide_ingest_banner = None;
         }
 
         if let Some(status) = snap.status {
@@ -3540,6 +3764,9 @@ impl ClipRelayApp {
             .firefox_manifest_path
             .display()
             .to_string();
+        let ide_pipe_status = self.current_ingest_pipe_status();
+        let ide_pipe_name_display = ide_pipe_status.pipe_name.clone();
+        let ide_endpoint_path_display = ide_pipe_status.endpoint_path.display().to_string();
 
         let mut save_regular = false;
         let mut save_with_retention = false;
@@ -3548,6 +3775,8 @@ impl ClipRelayApp {
         let mut do_browser_connect = false;
         let mut do_browser_recheck = false;
         let mut do_browser_disconnect = false;
+        let mut do_copy_ide_pipe = false;
+        let mut do_restart_ide_pipe = false;
         let mut do_hotkey_toggle: Option<bool> = None;
         let mut do_hotkey_apply = false;
         let mut do_hotkey_reset = false;
@@ -3871,6 +4100,125 @@ impl ClipRelayApp {
                                 });
                             });
 
+                        // IDE Direct Ingest pipe diagnostics card
+                        ui.column()
+                            .w_fill()
+                            .p(12)
+                            .gap(10)
+                            .bg(t.muted)
+                            .border(1, t.border)
+                            .rounded_md()
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(8)
+                                    .children(|ui| {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            ui.text("IDE 直推连接").font_semibold();
+                                            ui.text("供 VS Code / JetBrains 插件通过本地命名管道直推代码与文件，无需开放网络端口")
+                                                .text_sm()
+                                                .muted();
+                                        });
+                                        ide_pipe_status_badge(ui, ide_pipe_status.state, &sem);
+                                    });
+
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    let endpoint_hint = match ide_pipe_status.endpoint_state {
+                                        EndpointPublishState::Published => "端点发现文件已就绪",
+                                        EndpointPublishState::Failed => "端点发现文件写入失败",
+                                        EndpointPublishState::Disabled => "已禁用端点发现文件写入",
+                                        EndpointPublishState::NotPublished => match ide_pipe_status.state {
+                                            IngestPipeState::Unsupported => {
+                                                "仅 Windows 平台支持本地命名管道直推"
+                                            }
+                                            IngestPipeState::Starting => "正在初始化本地命名管道…",
+                                            _ => "端点发现文件尚未生成",
+                                        },
+                                    };
+                                    ui.text(endpoint_hint).text_sm().muted();
+                                });
+
+                                if ide_pipe_status.state == IngestPipeState::Degraded {
+                                    let guidance = ide_pipe_status
+                                        .last_error
+                                        .as_deref()
+                                        .unwrap_or("命名管道已监听，但端点发现文件写入失败，IDE 插件可能无法自动发现当前实例。");
+                                    ui.row()
+                                        .w_fill()
+                                        .px(10)
+                                        .py(8)
+                                        .rounded_sm()
+                                        .bg(sem.amber_bg)
+                                        .border(1, sem.amber_border)
+                                        .children(|ui| {
+                                            ui.text(guidance)
+                                                .text_sm()
+                                                .text_color(sem.amber_fg)
+                                                .w_fill();
+                                        });
+                                } else if ide_pipe_status.state == IngestPipeState::Failed {
+                                    let guidance = ide_pipe_status
+                                        .last_error
+                                        .as_deref()
+                                        .unwrap_or("IDE 命名管道未能正常启动，请点击下方「重启管道」重试。");
+                                    ui.row()
+                                        .w_fill()
+                                        .px(10)
+                                        .py(8)
+                                        .rounded_sm()
+                                        .bg(sem.red_bg)
+                                        .border(1, sem.red_border)
+                                        .children(|ui| {
+                                            ui.text(guidance)
+                                                .text_sm()
+                                                .text_color(sem.red_fg)
+                                                .w_fill();
+                                        });
+                                }
+
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    if opaque_muted_card_button(
+                                        ui,
+                                        Some(IconName::Copy),
+                                        "复制管道名称",
+                                        false,
+                                        &t,
+                                        &sem,
+                                    ) {
+                                        do_copy_ide_pipe = true;
+                                    }
+                                    let restart_label = if self.ingest_pipe_restarting {
+                                        "重启中…"
+                                    } else {
+                                        "重启管道"
+                                    };
+                                    let emphasize_restart = !self.ingest_pipe_restarting
+                                        && matches!(
+                                            ide_pipe_status.state,
+                                            IngestPipeState::Failed
+                                                | IngestPipeState::Degraded
+                                                | IngestPipeState::Stopped
+                                        );
+                                    let restart_clicked = if emphasize_restart {
+                                        ui.button(restart_label).primary().small().clicked()
+                                    } else {
+                                        opaque_muted_card_button(
+                                            ui,
+                                            None,
+                                            restart_label,
+                                            self.ingest_pipe_restarting,
+                                            &t,
+                                            &sem,
+                                        )
+                                    };
+                                    if restart_clicked {
+                                        do_restart_ide_pipe = true;
+                                    }
+                                });
+                            });
+
                         // Appearance setting row
                         ui.row()
                             .w_fill()
@@ -4085,6 +4433,18 @@ impl ClipRelayApp {
                                             .text_sm()
                                             .selectable()
                                             .w_fill();
+                                        ui.text("IDE 直推管道名称").text_sm().muted();
+                                        ui.text(&ide_pipe_name_display)
+                                            .mono()
+                                            .text_sm()
+                                            .selectable()
+                                            .w_fill();
+                                        ui.text("IDE 端点发现文件").text_sm().muted();
+                                        ui.text(&ide_endpoint_path_display)
+                                            .mono()
+                                            .text_sm()
+                                            .selectable()
+                                            .w_fill();
                                     });
                                 }
                             });
@@ -4136,6 +4496,18 @@ impl ClipRelayApp {
                 Err(err) => self.push_toast(err, true),
             }
         }
+        if do_copy_ide_pipe {
+            spawn_copy_text(
+                Arc::clone(&self.core),
+                ide_pipe_name_display,
+                "已复制 IDE 直推管道名称".to_string(),
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+        if do_restart_ide_pipe {
+            self.restart_ingest_pipe();
+        }
 
         if let Some(spec) = do_hotkey_captured {
             self.apply_global_hotkey(Some(spec));
@@ -4169,6 +4541,63 @@ impl ClipRelayApp {
             self.save_settings_async(true);
         } else if save_regular {
             self.save_settings_async(false);
+        }
+    }
+
+    /// 后台 IDE 直推到达时的非侵入式内联提示条（不打断当前勾选、筛选、搜索与选中项）
+    fn render_ide_ingest_banner(&mut self, ui: &mut Ui<'_>) {
+        let Some(notice) = self.ide_ingest_banner.clone() else {
+            return;
+        };
+        if self.is_pending_delete(&notice.item_id)
+            || !self.items.iter().any(|it| it.id == notice.item_id)
+        {
+            self.ide_ingest_banner = None;
+            return;
+        }
+        let t = ui.theme();
+        let sem = SemanticPalette::for_theme(&t);
+        let mut do_jump = false;
+        let mut do_dismiss = false;
+
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .px(14)
+            .py(7)
+            .gap(10)
+            .items_center()
+            .justify_between()
+            .bg(sem.emerald_bg)
+            .children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.icon(IconName::Zap)
+                        .size(14)
+                        .text_color(sem.emerald_fg);
+                    ui.text(format!(
+                        "收到 {} 直推：「{}」",
+                        notice.source, notice.title
+                    ))
+                    .text_sm()
+                    .font_medium()
+                    .text_color(t.foreground)
+                    .truncate()
+                    .w_fill();
+                });
+                ui.row().gap(6).items_center().children(|ui| {
+                    if ui.button("跳转到条目").primary().small().clicked() {
+                        do_jump = true;
+                    }
+                    if opaque_emerald_banner_button(ui, "忽略", &t, &sem) {
+                        do_dismiss = true;
+                    }
+                });
+            });
+
+        if do_jump {
+            self.jump_to_ide_ingest_item();
+        } else if do_dismiss {
+            self.dismiss_ide_ingest_banner();
         }
     }
 
@@ -4364,13 +4793,11 @@ impl App for ClipRelayApp {
                 self.waker.clone(),
             );
         }
-        if self.ingest_pipe.is_none() {
-            let core_bg = Arc::clone(&self.core);
-            let tx_bg = self.tx.clone();
-            let waker_bg = Arc::clone(&self.shared_waker);
-            self.ingest_pipe = Some(IngestPipeServer::start(move |req| {
-                handle_ingest_pipe_request(&core_bg, req, &tx_bg, &waker_bg)
-            }));
+        if self.ingest_pipe.is_none()
+            && !self.ingest_pipe_restarting
+            && !self.core.shutting_down.load(Ordering::SeqCst)
+        {
+            self.start_ingest_pipe();
         }
         self.ensure_hotkey_manager();
 
@@ -4612,6 +5039,7 @@ impl App for ClipRelayApp {
             });
             self.sidebar_width = sidebar_w;
 
+            self.render_ide_ingest_banner(ui);
             self.render_pending_delete_bar(ui);
             self.render_status_bar(ui);
         });
@@ -4645,6 +5073,14 @@ impl App for ClipRelayApp {
             } else if ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
                 self.checked_ids.clear();
             }
+        }
+    }
+}
+
+impl Drop for ClipRelayApp {
+    fn drop(&mut self) {
+        if self.ingest_pipe_restart_thread.is_some() || self.ingest_pipe.is_some() {
+            self.stop_ingest_pipe_for_shutdown();
         }
     }
 }
@@ -4699,13 +5135,169 @@ fn hotkey_status_badge(ui: &mut Ui<'_>, status: &HotkeyStatus, sem: &SemanticPal
             ui.text(label).text_sm().font_medium().text_color(fg);
         });
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ListNavStep {
     Up,
     Down,
     Home,
     End,
+}
+
+#[cfg(test)]
+fn unique_test_ingest_pipe_name() -> String {
+    static NEXT_TEST_PIPE_ID: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT_TEST_PIPE_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        r"\\.\pipe\ClipRelay_Test_Cpui_{}_{}",
+        std::process::id(),
+        seq
+    )
+}
+
+fn wake_shared_waker(shared_waker: &Arc<Mutex<Option<Waker>>>) {
+    if let Ok(guard) = shared_waker.lock() {
+        if let Some(w) = guard.as_ref() {
+            w.wake();
+        }
+    }
+}
+
+fn spawn_ingest_pipe_server_with_options(
+    core: Arc<SharedCore>,
+    tx: mpsc::Sender<AppEvent>,
+    shared_waker: Arc<Mutex<Option<Waker>>>,
+    pipe_name_override: Option<String>,
+    publish_endpoint: bool,
+) -> IngestPipeServer {
+    let tx_status = tx.clone();
+    let waker_status = Arc::clone(&shared_waker);
+    IngestPipeServer::start_with_options_and_callback(
+        pipe_name_override,
+        publish_endpoint,
+        move |req| handle_ingest_pipe_request(&core, req, &tx, &shared_waker),
+        move |_| {
+            let _ = tx_status.send(AppEvent::IngestPipeStatusChanged);
+            wake_shared_waker(&waker_status);
+        },
+    )
+}
+
+fn restart_ingest_pipe_toast(status: &IngestPipeStatus) -> (String, bool) {
+    match status.state {
+        IngestPipeState::Listening => ("已重启 IDE 直推命名管道，当前监听正常".to_string(), false),
+        IngestPipeState::Degraded => (
+            status.last_error.clone().unwrap_or_else(|| {
+                "管道已监听，但端点发现文件写入失败，IDE 插件可能无法自动发现当前实例".to_string()
+            }),
+            true,
+        ),
+        IngestPipeState::Failed => (
+            status
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "重启 IDE 命名管道失败".to_string()),
+            true,
+        ),
+        IngestPipeState::Unsupported => ("当前平台不支持 IDE 命名管道直推".to_string(), true),
+        IngestPipeState::Starting => (
+            "IDE 命名管道仍在启动中，请稍候查看设置页状态".to_string(),
+            false,
+        ),
+        IngestPipeState::Stopped => ("IDE 命名管道已停止".to_string(), true),
+    }
+}
+
+/// Secondary button inside `.bg(t.muted)` cards with explicit opaque hover bg & border
+/// so hovering never blends into `t.muted` in light or dark mode.
+fn opaque_muted_card_button(
+    ui: &mut Ui<'_>,
+    icon: Option<IconName>,
+    label: &str,
+    disabled: bool,
+    t: &cpui::Theme,
+    sem: &SemanticPalette,
+) -> bool {
+    let bg = if disabled { t.surface } else { t.background };
+    let border = if disabled { t.border } else { t.border_strong };
+    let hover_bg = if disabled { bg } else { sem.btn_hover_bg };
+    let hover_border = if disabled {
+        border
+    } else {
+        sem.btn_hover_border
+    };
+    let fg = if disabled {
+        t.muted_foreground
+    } else {
+        t.foreground
+    };
+    let (_, resp) = ui
+        .row()
+        .h(t.control_height_sm)
+        .px(10)
+        .gap(6)
+        .center()
+        .bg(bg)
+        .border(1, border)
+        .rounded_sm()
+        .hover(|s| s.bg(hover_bg).border(1, hover_border))
+        .children_with_response(|ui| {
+            if let Some(ic) = icon {
+                ui.icon(ic).size(13).text_color(fg);
+            }
+            ui.text(label).text_sm().text_color(fg);
+        });
+    !disabled && resp.clicked()
+}
+
+/// Secondary dismiss button inside `.bg(sem.emerald_bg)` banner with explicit opaque hover
+/// bg & border (zero transparent alpha mixing).
+fn opaque_emerald_banner_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    t: &cpui::Theme,
+    sem: &SemanticPalette,
+) -> bool {
+    let (_, resp) = ui
+        .row()
+        .h(t.control_height_sm)
+        .px(10)
+        .center()
+        .bg(sem.emerald_bg)
+        .border(1, sem.emerald_border)
+        .rounded_sm()
+        .hover(|s| s.bg(sem.emerald_hover).border(1, sem.emerald_hover_border))
+        .children_with_response(|ui| {
+            ui.text(label).text_sm().text_color(t.foreground);
+        });
+    resp.clicked()
+}
+
+fn ide_pipe_status_badge(
+    ui: &mut Ui<'_>,
+    state: IngestPipeState,
+    sem: &SemanticPalette,
+) {
+    let t = ui.theme();
+    let (bg, border, fg, label) = match state {
+        IngestPipeState::Listening => (sem.emerald_bg, sem.emerald_border, sem.emerald_fg, "监听中"),
+        IngestPipeState::Starting => (t.surface, t.border, t.muted_foreground, "启动中"),
+        IngestPipeState::Degraded => (sem.amber_bg, sem.amber_border, sem.amber_fg, "部分异常"),
+        IngestPipeState::Failed => (sem.red_bg, sem.red_border, sem.red_fg, "启动失败"),
+        IngestPipeState::Stopped => (t.surface, t.border, t.muted_foreground, "已停止"),
+        IngestPipeState::Unsupported => (t.surface, t.border, t.muted_foreground, "当前平台不支持"),
+    };
+    ui.row()
+        .px(10)
+        .py(5)
+        .gap(6)
+        .items_center()
+        .rounded_sm()
+        .bg(bg)
+        .border(1, border)
+        .children(|ui| {
+            ui.text(label).text_sm().font_medium().text_color(fg);
+        });
 }
 
 fn browser_status_badge(
@@ -4903,6 +5495,7 @@ mod tests {
             items: app.items.clone(),
             stats: app.stats.clone(),
             select_id: Some(new_id.clone()),
+            background_ingest: None,
             status: Some("已入库".to_string()),
             is_error: false,
             toast: true,
@@ -5536,6 +6129,8 @@ mod tests {
         for (name, theme) in [("light", zinc_light()), ("dark", zinc_dark())] {
             let sem = SemanticPalette::for_theme(&theme);
             for (label, c) in [
+                ("emerald_hover", sem.emerald_hover),
+                ("emerald_hover_border", sem.emerald_hover_border),
                 ("amber_hover", sem.amber_hover),
                 ("amber_hover_border", sem.amber_hover_border),
                 ("btn_hover_bg", sem.btn_hover_bg),
@@ -5547,6 +6142,14 @@ mod tests {
                     "{name} {label} must be opaque to prevent alpha hover flash"
                 );
             }
+            assert!(
+                color_dist(sem.emerald_hover, sem.emerald_bg) >= 0.06,
+                "{name} emerald banner button hover bg must not blend into emerald_bg"
+            );
+            assert!(
+                color_dist(sem.emerald_hover_border, sem.emerald_bg) >= 0.15,
+                "{name} emerald banner button hover border must stay clearly visible"
+            );
             assert!(
                 color_dist(sem.amber_hover, theme.muted) >= 0.06,
                 "{name} pinned star hover bg must not blend into hovered card (theme.muted)"
@@ -6055,6 +6658,460 @@ mod tests {
         } else {
             ctx_light.frame(&mut target, &mut app);
         }
+    }
+
+    #[test]
+    fn background_ide_push_preserves_curation_state_and_supports_one_click_jump() {
+        use relay_core::ingest::TextIngestOutcome;
+        use relay_core::ingest_pipe::IngestPipeRequest;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_ide_non_intrusive.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+
+        let existing_archive = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/app.rs\n```rust\npub fn curating() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest archive")
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored archive"),
+        };
+        let existing_note = match ingest_text(
+            &mut db,
+            &mut ra,
+            "Existing text note for multi-select".to_string(),
+            &settings,
+        )
+        .expect("ingest note")
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored note"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+        // User is actively curating: selected archive, multi-selected checkboxes, filtered by Archive,
+        // searching, with collapsed directory and tree filter active.
+        app.selected_id = Some(existing_archive.id.clone());
+        app.checked_ids.insert(existing_archive.id.clone());
+        app.checked_ids.insert(existing_note.id.clone());
+        app.filter_kind = FilterKind::Archive;
+        app.search_query = "curating".to_string();
+        app.collapsed_dirs.insert("src".to_string());
+        app.tree_filter = "app".to_string();
+
+        // Background IDE push arrives via handle_ingest_pipe_request
+        let resp = handle_ingest_pipe_request(
+            &core,
+            IngestPipeRequest::IngestText {
+                text: "fn from_vscode() -> i32 { 7 }".to_string(),
+                title: Some("vscode_snippet.rs".to_string()),
+                source: Some("VS Code".to_string()),
+            },
+            &app.tx,
+            &app.shared_waker,
+        );
+        assert!(resp.ok);
+        let pushed_id = resp.item_id.expect("pushed item_id");
+
+        app.drain_events();
+
+        // Background IDE push must preserve all active curation state and populate inline banner
+        assert_eq!(app.selected_id.as_deref(), Some(existing_archive.id.as_str()));
+        assert_eq!(app.checked_ids.len(), 2);
+        assert!(app.checked_ids.contains(&existing_archive.id));
+        assert!(app.checked_ids.contains(&existing_note.id));
+        assert_eq!(app.filter_kind, FilterKind::Archive);
+        assert_eq!(app.search_query, "curating");
+        assert!(app.collapsed_dirs.contains("src"));
+        assert_eq!(app.tree_filter, "app");
+        let banner = app
+            .ide_ingest_banner
+            .as_ref()
+            .expect("expected inline IDE ingest banner");
+        assert_eq!(banner.item_id, pushed_id);
+        assert_eq!(banner.title, "vscode_snippet.rs");
+        assert_eq!(banner.source, "VS Code");
+
+        // Clicking Jump to item selects the pushed item, resets incompatible filter/search,
+        // requests scroll, and dismisses the banner.
+        app.scroll_to_selected = false;
+        app.jump_to_ide_ingest_item();
+        assert_eq!(app.selected_id.as_deref(), Some(pushed_id.as_str()));
+        assert_eq!(app.filter_kind, FilterKind::All);
+        assert!(app.search_query.is_empty());
+        assert!(app.scroll_to_selected);
+        assert!(app.ide_ingest_banner.is_none());
+
+        // Foreground paste snapshot still selects the new item, clears checked_ids, and resets filters
+        app.checked_ids.insert(existing_note.id.clone());
+        app.filter_kind = FilterKind::Image;
+        app.search_query = "other".to_string();
+        app.apply_snapshot(SnapshotPayload {
+            items: app.items.clone(),
+            stats: app.stats.clone(),
+            select_id: Some(existing_note.id.clone()),
+            background_ingest: None,
+            status: Some("已从剪贴板入库".to_string()),
+            is_error: false,
+            toast: true,
+        });
+        assert_eq!(app.selected_id.as_deref(), Some(existing_note.id.as_str()));
+        assert!(app.checked_ids.is_empty());
+        assert_eq!(app.filter_kind, FilterKind::All);
+        assert!(app.search_query.is_empty());
+    }
+
+    #[test]
+    fn background_ide_push_on_empty_list_selects_new_item() {
+        use relay_core::ingest_pipe::IngestPipeRequest;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_ide_empty_list.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+        assert!(app.items.is_empty());
+        assert!(app.selected_id.is_none());
+
+        let resp = handle_ingest_pipe_request(
+            &core,
+            IngestPipeRequest::IngestText {
+                text: "first ide item".to_string(),
+                title: Some("first.rs".to_string()),
+                source: Some("JetBrains".to_string()),
+            },
+            &app.tx,
+            &app.shared_waker,
+        );
+        assert!(resp.ok);
+        let pushed_id = resp.item_id.expect("pushed id");
+
+        app.drain_events();
+        assert_eq!(app.selected_id.as_deref(), Some(pushed_id.as_str()));
+        assert!(app.ide_ingest_banner.is_some());
+    }
+
+    #[test]
+    fn offscreen_renders_ide_ingest_banner_and_settings_pipe_diagnostics_in_light_and_dark() {
+        use relay_core::ingest::TextIngestOutcome;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_ide_ui_render.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+
+        let item = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/lib.rs\n```rust\npub fn demo() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest")
+        {
+            TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.ide_ingest_banner = Some(BackgroundIngestNotice {
+            item_id: item.id.clone(),
+            title: item.title.clone(),
+            source: "VS Code".to_string(),
+            summary: "已接收 VS Code 直推".to_string(),
+        });
+
+        let states = [
+            IngestPipeStatus {
+                state: IngestPipeState::Listening,
+                pipe_name: r"\\.\pipe\ClipRelay_Ingest_v1_S-1-5-21-1-2-3-1001".to_string(),
+                endpoint_path: tmp.path().join("ingest-endpoint.json"),
+                endpoint_state: EndpointPublishState::Published,
+                last_error: None,
+            },
+            IngestPipeStatus {
+                state: IngestPipeState::Degraded,
+                pipe_name: r"\\.\pipe\ClipRelay_Ingest_v1_S-1-5-21-1-2-3-1001".to_string(),
+                endpoint_path: tmp.path().join("ingest-endpoint.json"),
+                endpoint_state: EndpointPublishState::Failed,
+                last_error: Some("管道已监听，但写入发现文件失败".to_string()),
+            },
+            IngestPipeStatus {
+                state: IngestPipeState::Failed,
+                pipe_name: r"\\.\pipe\ClipRelay_Ingest_v1_S-1-5-21-1-2-3-1001".to_string(),
+                endpoint_path: tmp.path().join("ingest-endpoint.json"),
+                endpoint_state: EndpointPublishState::NotPublished,
+                last_error: Some("命名管道创建被拒绝，请关闭重复实例后点击「重启管道」".to_string()),
+            },
+            IngestPipeStatus::unsupported(
+                r"\\.\pipe\ClipRelay_Ingest_v1".to_string(),
+                tmp.path().join("ingest-endpoint.json"),
+            ),
+        ];
+
+        let dump_dir = std::env::var("CLIP_RELAY_DUMP_SCREENSHOTS").ok();
+        let save_snap = |target: &Offscreen, name: &str| {
+            if let Some(dir) = &dump_dir {
+                let snap = target.snapshot();
+                let mut rgba = Vec::with_capacity(snap.pixels.len() * 4);
+                for &p in &snap.pixels {
+                    rgba.push(((p >> 16) & 0xff) as u8);
+                    rgba.push(((p >> 8) & 0xff) as u8);
+                    rgba.push((p & 0xff) as u8);
+                    rgba.push(255);
+                }
+                let png = relay_core::ingest::encode_rgba_to_png(
+                    snap.width as usize,
+                    snap.height as usize,
+                    rgba,
+                )
+                .expect("encode png");
+                let out = std::path::Path::new(dir).join(name);
+                std::fs::write(out, png).expect("write screenshot");
+            }
+        };
+
+        let mut target = Offscreen::new(1060.0, 740.0, 1.0).expect("offscreen");
+        for (theme_name, theme) in [("light", zinc_light()), ("dark", zinc_dark())] {
+            let mut ctx = Context::new(theme);
+            let mut now = Instant::now();
+            ctx.input.time = Some(now);
+            // Render main window with inline IDE ingest banner visible
+            app.open_settings_requested = false;
+            ctx.frame(&mut target, &mut app);
+            save_snap(&target, &format!("ide_banner_{theme_name}.png"));
+
+            // Render Settings dialog with IDE diagnostics card + expanded Advanced details
+            app.open_settings_requested = true;
+            app.settings_show_advanced = true;
+            for (idx, st) in states.iter().enumerate() {
+                app.ingest_pipe_status_override = Some(st.clone());
+                now += Duration::from_millis(500);
+                ctx.input.time = Some(now);
+                ctx.frame(&mut target, &mut app);
+                now += Duration::from_millis(500);
+                ctx.input.time = Some(now);
+                ctx.frame(&mut target, &mut app);
+                if idx == 0 || idx == 2 {
+                    let state_name = if idx == 0 { "listening" } else { "failed" };
+                    save_snap(
+                        &target,
+                        &format!("settings_ide_pipe_{state_name}_{theme_name}.png"),
+                    );
+                }
+            }
+            // Also verify rendering while async restart is in progress
+            app.ingest_pipe_status_override = None;
+            app.ingest_pipe_restarting = true;
+            now += Duration::from_millis(500);
+            ctx.input.time = Some(now);
+            ctx.frame(&mut target, &mut app);
+            app.ingest_pipe_restarting = false;
+
+            // Verify opaque hover contrast for both .bg(t.muted) card secondary buttons and
+            // .bg(sem.emerald_bg) banner dismiss button in both light and dark themes.
+            let sem = SemanticPalette::for_theme(&theme);
+            assert!(sem.btn_hover_bg.a >= 0.99 && sem.btn_hover_border.a >= 0.99);
+            assert!(sem.emerald_hover.a >= 0.99 && sem.emerald_hover_border.a >= 0.99);
+            assert!(
+                color_dist(sem.btn_hover_bg, theme.muted) >= 0.05
+                    && color_dist(sem.btn_hover_border, theme.muted) >= 0.15,
+                "{theme_name} IDE diagnostics card secondary button hover must stay distinct from t.muted"
+            );
+            assert!(
+                color_dist(sem.emerald_hover, sem.emerald_bg) >= 0.06
+                    && color_dist(sem.emerald_hover_border, sem.emerald_bg) >= 0.15,
+                "{theme_name} IDE banner dismiss button hover must stay distinct from emerald_bg"
+            );
+        }
+
+        // Static guard: IDE banner & diagnostics card secondary buttons must use explicit opaque
+        // hover helpers instead of default `.ghost().small()` / `.outline().small()`.
+        let src = include_str!("main.rs");
+        let ide_card_start = src
+            .find("// IDE Direct Ingest pipe diagnostics card")
+            .expect("IDE diagnostics card present");
+        let ide_card_end = src[ide_card_start..]
+            .find("// Appearance setting row")
+            .expect("Appearance setting row present");
+        let ide_card_src = &src[ide_card_start..ide_card_start + ide_card_end];
+        assert!(
+            !ide_card_src.contains(".outline().small()"),
+            "IDE diagnostics card inside .bg(t.muted) must not use default .outline().small()"
+        );
+        let banner_start = src
+            .find("fn render_ide_ingest_banner(")
+            .expect("render_ide_ingest_banner present");
+        let banner_end = src[banner_start..]
+            .find("fn render_pending_delete_bar(")
+            .expect("render_pending_delete_bar present");
+        let banner_src = &src[banner_start..banner_start + banner_end];
+        assert!(
+            !banner_src.contains(".ghost().small()"),
+            "render_ide_ingest_banner inside .bg(sem.emerald_bg) must not use default .ghost().small()"
+        );
+    }
+
+    #[test]
+    fn async_restart_ingest_pipe_guards_duplicate_clicks_and_emits_settled_toasts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_async_restart_pipe.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+
+        // 1. Verify restart_ingest_pipe_toast never emits false success for Degraded/Failed/Unsupported
+        let pipe_name = r"\\.\pipe\ClipRelay_Ingest_v1_S-1-5-21-1-2-3-1001".to_string();
+        let ep = tmp.path().join("ingest-endpoint.json");
+
+        let (msg, is_err) = restart_ingest_pipe_toast(&IngestPipeStatus {
+            state: IngestPipeState::Listening,
+            pipe_name: pipe_name.clone(),
+            endpoint_path: ep.clone(),
+            endpoint_state: EndpointPublishState::Published,
+            last_error: None,
+        });
+        assert!(!is_err);
+        assert!(msg.contains("已重启"));
+
+        let (msg, is_err) = restart_ingest_pipe_toast(&IngestPipeStatus {
+            state: IngestPipeState::Degraded,
+            pipe_name: pipe_name.clone(),
+            endpoint_path: ep.clone(),
+            endpoint_state: EndpointPublishState::Failed,
+            last_error: Some("写入发现文件失败".to_string()),
+        });
+        assert!(is_err, "Degraded restart must emit error/warning toast, never false green success");
+        assert!(msg.contains("写入发现文件失败"));
+
+        let (msg, is_err) = restart_ingest_pipe_toast(&IngestPipeStatus {
+            state: IngestPipeState::Failed,
+            pipe_name: pipe_name.clone(),
+            endpoint_path: ep.clone(),
+            endpoint_state: EndpointPublishState::NotPublished,
+            last_error: Some("命名管道创建被拒绝".to_string()),
+        });
+        assert!(is_err);
+        assert!(msg.contains("命名管道创建被拒绝"));
+
+        let (_, is_err) = restart_ingest_pipe_toast(&IngestPipeStatus::unsupported(pipe_name, ep));
+        assert!(is_err);
+
+        // 2. Verify async restart runs off UI thread with isolated test pipe config (never touching
+        // host production pipe or %APPDATA% endpoint file), guards duplicate calls, and settles cleanly
+        let expected_test_pipe = app
+            .ingest_pipe_test_name_override
+            .clone()
+            .expect("tests must default to an isolated random pipe name");
+        assert!(
+            expected_test_pipe.contains("ClipRelay_Test_Cpui_"),
+            "test pipe name must be isolated from production pipe"
+        );
+        assert!(
+            !app.ingest_pipe_test_publish_endpoint,
+            "tests must disable publishing to %APPDATA% ingest-endpoint.json"
+        );
+        app.start_ingest_pipe();
+        assert_eq!(app.current_ingest_pipe_status().pipe_name, expected_test_pipe);
+        assert_ne!(
+            app.current_ingest_pipe_status().endpoint_state,
+            EndpointPublishState::Published
+        );
+        app.restart_ingest_pipe();
+        assert!(app.ingest_pipe_restarting);
+        assert!(app.ingest_pipe_restart_thread.is_some());
+        assert_eq!(app.current_ingest_pipe_status().state, IngestPipeState::Starting);
+        assert_eq!(app.current_ingest_pipe_status().pipe_name, expected_test_pipe);
+        assert!(
+            app.pending_toasts.is_empty(),
+            "restart_ingest_pipe must not emit a premature toast before background thread settles"
+        );
+
+        // Duplicate click while restarting is ignored
+        app.restart_ingest_pipe();
+        assert!(app.ingest_pipe_restarting);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && app.ingest_pipe_restarting {
+            app.drain_events();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!app.ingest_pipe_restarting, "async restart must complete and clear flag");
+        assert!(
+            app.ingest_pipe_restart_thread.is_none(),
+            "completed restart thread handle must be joined and cleared"
+        );
+        assert!(app.ingest_pipe.is_some());
+        assert_eq!(app.current_ingest_pipe_status().pipe_name, expected_test_pipe);
+        assert_ne!(
+            app.current_ingest_pipe_status().endpoint_state,
+            EndpointPublishState::Published
+        );
+        assert_eq!(app.pending_toasts.len(), 1);
+        #[cfg(not(windows))]
+        assert!(
+            app.pending_toasts[0].is_error,
+            "non-Windows settled restart must report Unsupported error toast"
+        );
+        #[cfg(windows)]
+        assert!(
+            !app.pending_toasts[0].is_error
+                || app.current_ingest_pipe_status().state != IngestPipeState::Listening
+        );
+    }
+
+    #[test]
+    fn clean_shutdown_marks_shutting_down_joins_restart_thread_and_drops_residual_events() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_shutdown_pipe_race.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+        // 1. Trigger an async restart and immediately invoke the shutdown cleanup path
+        app.start_ingest_pipe();
+        app.restart_ingest_pipe();
+        assert!(app.ingest_pipe_restarting);
+        assert!(app.ingest_pipe_restart_thread.is_some());
+
+        app.stop_ingest_pipe_for_shutdown();
+
+        assert!(
+            core.shutting_down.load(Ordering::SeqCst),
+            "shutdown must mark core.shutting_down immediately"
+        );
+        assert!(
+            app.ingest_pipe.is_none(),
+            "shutdown must drop active ingest pipe"
+        );
+        assert!(
+            app.ingest_pipe_restart_thread.is_none(),
+            "shutdown must join and clear the async restart thread before releasing single_instance"
+        );
+        assert!(!app.ingest_pipe_restarting);
+        assert!(
+            app.rx.try_recv().is_err(),
+            "shutdown must drain residual IngestPipeRestarted events so no server lingers in channel"
+        );
+
+        // 2. Subsequent start/restart calls after shutting_down must be no-ops
+        app.start_ingest_pipe();
+        app.restart_ingest_pipe();
+        assert!(app.ingest_pipe.is_none());
+        assert!(app.ingest_pipe_restart_thread.is_none());
+        assert!(!app.ingest_pipe_restarting);
     }
 
     #[test]
