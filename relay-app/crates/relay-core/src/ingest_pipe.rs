@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub const INGEST_PIPE_PREFIX: &str = r"\\.\pipe\ClipRelay_Ingest_v1";
 pub const INGEST_PROTOCOL_VERSION: u32 = 1;
@@ -328,12 +329,73 @@ impl IngestPipeStatus {
     }
 }
 
-fn update_pipe_status<F>(status: &Arc<Mutex<IngestPipeStatus>>, f: F)
-where
-    F: FnOnce(&mut IngestPipeStatus),
-{
-    let mut guard = status.lock().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard);
+type StatusChangeCallback = Arc<dyn Fn(&IngestPipeStatus) + Send + Sync>;
+
+struct PipeStatusShared {
+    status: Mutex<IngestPipeStatus>,
+    cv: Condvar,
+    on_change: Option<StatusChangeCallback>,
+}
+
+impl PipeStatusShared {
+    fn new(initial: IngestPipeStatus, on_change: Option<StatusChangeCallback>) -> Arc<Self> {
+        Arc::new(Self {
+            status: Mutex::new(initial),
+            cv: Condvar::new(),
+            on_change,
+        })
+    }
+
+    fn snapshot(&self) -> IngestPipeStatus {
+        self.status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn update<F>(&self, f: F)
+    where
+        F: FnOnce(&mut IngestPipeStatus),
+    {
+        let updated = {
+            let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.clone();
+            f(&mut guard);
+            let changed = *guard != prev;
+            let snap = guard.clone();
+            self.cv.notify_all();
+            if changed {
+                Some(snap)
+            } else {
+                None
+            }
+        };
+        if let (Some(snap), Some(cb)) = (updated, &self.on_change) {
+            cb(&snap);
+        }
+    }
+
+    fn wait_until_settled(&self, timeout: Duration) -> IngestPipeStatus {
+        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        while guard.state == IngestPipeState::Starting {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next_guard, wait_res) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                break;
+            }
+        }
+        guard.clone()
+    }
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -346,7 +408,7 @@ fn publish_endpoint_info(pipe_name: &str, endpoint_path: &Path) -> Result<(), St
 
 pub struct IngestPipeServer {
     shutdown: Arc<AtomicBool>,
-    status: Arc<Mutex<IngestPipeStatus>>,
+    status: Arc<PipeStatusShared>,
     #[cfg(windows)]
     shutdown_event: Option<Arc<crate::win32_pipe::WinEvent>>,
     #[cfg(windows)]
@@ -358,19 +420,31 @@ impl IngestPipeServer {
     where
         F: Fn(IngestPipeRequest) -> IngestPipeResponse + Send + Sync + 'static,
     {
-        Self::start_with_options(None, true, handler)
+        Self::start_with_options(None, true, None, handler)
+    }
+
+    pub fn start_with_status_callback<F, S>(handler: F, on_status_change: S) -> Self
+    where
+        F: Fn(IngestPipeRequest) -> IngestPipeResponse + Send + Sync + 'static,
+        S: Fn(&IngestPipeStatus) + Send + Sync + 'static,
+    {
+        Self::start_with_options(None, true, Some(Arc::new(on_status_change)), handler)
     }
 
     pub fn status(&self) -> IngestPipeStatus {
-        self.status
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.status.snapshot()
+    }
+
+    /// Blocks until the server leaves `IngestPipeState::Starting` (e.g. reaches `Listening`,
+    /// `Degraded`, `Failed`, `Stopped`, or `Unsupported`) or `timeout` elapses.
+    pub fn wait_until_settled(&self, timeout: Duration) -> IngestPipeStatus {
+        self.status.wait_until_settled(timeout)
     }
 
     fn start_with_options<F>(
         pipe_name_override: Option<String>,
         publish_endpoint: bool,
+        on_status_change: Option<StatusChangeCallback>,
         handler: F,
     ) -> Self
     where
@@ -384,17 +458,16 @@ impl IngestPipeServer {
             .unwrap_or_else(ingest_pipe_name);
 
         #[cfg(windows)]
-        let status = Arc::new(Mutex::new(IngestPipeStatus::starting(
-            initial_pipe_name,
-            endpoint_path.clone(),
-            publish_endpoint,
-        )));
+        let status = PipeStatusShared::new(
+            IngestPipeStatus::starting(initial_pipe_name, endpoint_path.clone(), publish_endpoint),
+            on_status_change,
+        );
 
         #[cfg(not(windows))]
-        let status = Arc::new(Mutex::new(IngestPipeStatus::unsupported(
-            initial_pipe_name,
-            endpoint_path,
-        )));
+        let status = PipeStatusShared::new(
+            IngestPipeStatus::unsupported(initial_pipe_name, endpoint_path),
+            on_status_change,
+        );
 
         #[cfg(windows)]
         let (shutdown_event, server_thread) = match crate::win32_pipe::WinEvent::new_manual_reset()
@@ -419,7 +492,7 @@ impl IngestPipeServer {
                     }) {
                     Ok(handle) => (Some(shutdown_ev), Some(handle)),
                     Err(e) => {
-                        update_pipe_status(&status, |s| {
+                        status.update(|s| {
                             s.mark_failed(format!(
                                 "无法启动 IDE 直推管道监听线程，请稍后重试（{e}）"
                             ));
@@ -429,7 +502,7 @@ impl IngestPipeServer {
                 }
             }
             Err(e) => {
-                update_pipe_status(&status, |s| {
+                status.update(|s| {
                     s.mark_failed(format!(
                         "无法初始化 IDE 管道关闭事件，请尝试点击「重启管道」（{e}）"
                     ));
@@ -466,7 +539,7 @@ impl Drop for IngestPipeServer {
                 let _ = handle.join();
             }
         }
-        update_pipe_status(&self.status, |s| s.mark_stopped());
+        self.status.update(|s| s.mark_stopped());
     }
 }
 
@@ -525,6 +598,7 @@ mod win_pipe {
     struct ServerPipeHandle {
         handle: HANDLE,
         connected: bool,
+        shutdown: Arc<AtomicBool>,
     }
     unsafe impl Send for ServerPipeHandle {}
 
@@ -533,7 +607,11 @@ mod win_pipe {
             if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
                 unsafe {
                     if self.connected {
-                        let _ = FlushFileBuffers(self.handle);
+                        // Avoid blocking teardown indefinitely if a client stopped reading while
+                        // shutdown/restart is in progress.
+                        if !self.shutdown.load(Ordering::SeqCst) {
+                            let _ = FlushFileBuffers(self.handle);
+                        }
                         let _ = DisconnectNamedPipe(self.handle);
                     }
                     CloseHandle(self.handle);
@@ -581,7 +659,7 @@ mod win_pipe {
         endpoint_path: PathBuf,
         shutdown: Arc<AtomicBool>,
         shutdown_event: Arc<WinEvent>,
-        status: Arc<Mutex<IngestPipeStatus>>,
+        status: Arc<PipeStatusShared>,
         handler: Arc<F>,
     ) where
         F: Fn(IngestPipeRequest) -> IngestPipeResponse + Send + Sync + 'static,
@@ -589,7 +667,7 @@ mod win_pipe {
         let user_sid = match current_process_user_sid() {
             Ok(sid) => sid,
             Err(e) => {
-                update_pipe_status(&status, |s| {
+                status.update(|s| {
                     s.mark_failed(format!(
                         "无法获取当前 Windows 用户身份，IDE 管道未能启动（{e}）"
                     ));
@@ -602,7 +680,7 @@ mod win_pipe {
             None => match format_ingest_pipe_name_for_sid(&user_sid) {
                 Ok(n) => n,
                 Err(e) => {
-                    update_pipe_status(&status, |s| {
+                    status.update(|s| {
                         s.mark_failed(format!(
                             "无法生成当前用户专属 IDE 管道名称（{e}）"
                         ));
@@ -611,13 +689,13 @@ mod win_pipe {
                 }
             },
         };
-        update_pipe_status(&status, |s| {
+        status.update(|s| {
             s.pipe_name = scoped_name.clone();
         });
         let sd = match create_pipe_security_descriptor(&user_sid) {
             Ok(sd) => sd,
             Err(e) => {
-                update_pipe_status(&status, |s| {
+                status.update(|s| {
                     s.mark_failed(format!(
                         "无法配置 IDE 命名管道访问权限（{e}）"
                     ));
@@ -628,7 +706,7 @@ mod win_pipe {
         let connect_event = match WinEvent::new_manual_reset() {
             Ok(ev) => ev,
             Err(e) => {
-                update_pipe_status(&status, |s| {
+                status.update(|s| {
                     s.mark_failed(format!(
                         "无法创建 IDE 命名管道异步等待事件（{e}）"
                     ));
@@ -674,7 +752,7 @@ mod win_pipe {
                             "无法创建 IDE 命名管道，请尝试点击「重启管道」（系统详情：{os_err}）"
                         )
                     };
-                    update_pipe_status(&status, |s| s.mark_failed(msg));
+                    status.update(|s| s.mark_failed(msg));
                     break;
                 }
                 if shutdown_event.wait_timeout(300) {
@@ -689,7 +767,7 @@ mod win_pipe {
                 } else {
                     None
                 };
-                update_pipe_status(&status, |s| {
+                status.update(|s| {
                     s.mark_listening(scoped_name.clone(), publish_res);
                 });
             }
@@ -697,6 +775,7 @@ mod win_pipe {
             let mut pipe = ServerPipeHandle {
                 handle: raw_handle,
                 connected: false,
+                shutdown: Arc::clone(&shutdown),
             };
             match connect_named_pipe_overlapped(pipe.handle, &connect_event, &shutdown_event) {
                 Ok(true) => {
@@ -914,6 +993,7 @@ mod tests {
         let server = IngestPipeServer::start_with_options(
             Some(custom_pipe.clone()),
             false,
+            None,
             |req| match req {
                 IngestPipeRequest::IngestText { text, title, .. } => IngestPipeResponse::stored(
                     "item-123".to_string(),
@@ -1022,11 +1102,50 @@ mod tests {
     #[test]
     fn non_windows_ingest_pipe_server_reports_unsupported_status() {
         let server = IngestPipeServer::start(|_| IngestPipeResponse::pong());
-        let st = server.status();
+        let st = server.wait_until_settled(Duration::from_secs(1));
         assert_eq!(st.state, IngestPipeState::Unsupported);
         assert_eq!(st.pipe_name, ingest_pipe_name());
         assert_eq!(st.endpoint_path, ingest_endpoint_path());
         assert_eq!(st.endpoint_state, EndpointPublishState::NotPublished);
         assert!(st.last_error.is_none());
+    }
+
+    #[test]
+    fn pipe_status_shared_notifies_callbacks_and_wait_until_settled() {
+        let observed = Arc::new(Mutex::new(Vec::<IngestPipeState>::new()));
+        let observed_bg = Arc::clone(&observed);
+        let shared = PipeStatusShared::new(
+            IngestPipeStatus::starting(
+                r"\\.\pipe\ClipRelay_Ingest_v1_test".to_string(),
+                PathBuf::from("/tmp/ingest-endpoint.json"),
+                true,
+            ),
+            Some(Arc::new(move |st: &IngestPipeStatus| {
+                observed_bg.lock().unwrap().push(st.state);
+            })),
+        );
+
+        let shared_bg = Arc::clone(&shared);
+        let updater = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            shared_bg.update(|s| {
+                s.mark_listening(
+                    r"\\.\pipe\ClipRelay_Ingest_v1_test".to_string(),
+                    Some(Err("写入发现文件失败".to_string())),
+                );
+            });
+        });
+
+        let settled = shared.wait_until_settled(Duration::from_secs(2));
+        updater.join().unwrap();
+
+        assert_eq!(settled.state, IngestPipeState::Degraded);
+        assert_eq!(settled.endpoint_state, EndpointPublishState::Failed);
+        assert_eq!(settled.last_error.as_deref(), Some("写入发现文件失败"));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![IngestPipeState::Degraded],
+            "status callback must fire when transitioning out of Starting"
+        );
     }
 }

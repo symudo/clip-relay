@@ -11,7 +11,9 @@ use relay_core::ingest::{
     redact_loaded_item, save_item_bytes_to_disk, LoadedRelayItem, PreparedTextIngest,
     MAX_TEXT_PREVIEW_BYTES,
 };
-use relay_core::ingest_pipe::{decode_pipe_entries, IngestPipeRequest, IngestPipeResponse};
+use relay_core::ingest_pipe::{
+    decode_pipe_entries, IngestPipeRequest, IngestPipeResponse, IngestPipeServer, IngestPipeStatus,
+};
 use relay_core::protocol::{
     format_bytes, format_tokens, truncate_utf8_preview, ActiveArchiveCache, ArchiveEntryMeta,
     ArchiveReassembler, IndexedZipArchive,
@@ -374,6 +376,11 @@ pub enum AppEvent {
         unchecked: Vec<String>,
         seq: u64,
         error: String,
+    },
+    IngestPipeStatusChanged,
+    IngestPipeRestarted {
+        server: IngestPipeServer,
+        status: IngestPipeStatus,
     },
 }
 

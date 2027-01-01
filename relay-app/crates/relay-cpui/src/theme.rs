@@ -122,7 +122,9 @@ pub fn appearance_from_mode(mode: Option<&str>, dark_mode_fallback: bool) -> App
 #[derive(Debug, Clone, Copy)]
 pub struct SemanticPalette {
     pub emerald_bg: Color,
+    pub emerald_hover: Color,
     pub emerald_border: Color,
+    pub emerald_hover_border: Color,
     pub emerald_fg: Color,
     pub amber_bg: Color,
     pub amber_hover: Color,
@@ -142,7 +144,9 @@ pub struct SemanticPalette {
 impl SemanticPalette {
     const LIGHT: Self = Self {
         emerald_bg: Color::hex(0xecfdf5),
+        emerald_hover: Color::hex(0xd1fae5),
         emerald_border: Color::hex(0xa7f3d0),
+        emerald_hover_border: Color::hex(0x34d399),
         emerald_fg: Color::hex(0x047857),
         amber_bg: Color::hex(0xfffbeb),
         amber_hover: Color::hex(0xfef3c7),
@@ -161,7 +165,9 @@ impl SemanticPalette {
 
     const DARK: Self = Self {
         emerald_bg: Color::hex(0x0d2620),
+        emerald_hover: Color::hex(0x164035),
         emerald_border: Color::hex(0x164e3e),
+        emerald_hover_border: Color::hex(0x2f856a),
         emerald_fg: Color::hex(0x34d399),
         amber_bg: Color::hex(0x282112),
         amber_hover: Color::hex(0x3f3116),
@@ -203,7 +209,11 @@ impl SemanticPalette {
         }
         Self {
             emerald_bg: Self::LIGHT.emerald_bg.mix(Self::DARK.emerald_bg, t),
+            emerald_hover: Self::LIGHT.emerald_hover.mix(Self::DARK.emerald_hover, t),
             emerald_border: Self::LIGHT.emerald_border.mix(Self::DARK.emerald_border, t),
+            emerald_hover_border: Self::LIGHT
+                .emerald_hover_border
+                .mix(Self::DARK.emerald_hover_border, t),
             emerald_fg: Self::LIGHT.emerald_fg.mix(Self::DARK.emerald_fg, t),
             amber_bg: Self::LIGHT.amber_bg.mix(Self::DARK.amber_bg, t),
             amber_hover: Self::LIGHT.amber_hover.mix(Self::DARK.amber_hover, t),
