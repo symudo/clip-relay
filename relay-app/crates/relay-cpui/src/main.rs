@@ -462,10 +462,7 @@ impl ClipRelayApp {
                 let _ = mgr.set_suspended(true);
             }
         } else if let Some(mgr) = self.hotkey_manager.as_mut() {
-            let status = mgr.set_suspended(false);
-            if self.hotkey_error.is_none() {
-                self.hotkey_status = status;
-            }
+            self.hotkey_status = mgr.set_suspended(false);
             self.tray_menu_dirty = true;
         }
     }
@@ -513,8 +510,37 @@ impl ClipRelayApp {
             Ok(Some(spec)) => self.apply_global_hotkey(Some(spec)),
             Ok(None) => self.apply_global_hotkey(None),
             Err(err) => {
+                self.set_hotkey_recording(false);
                 self.hotkey_error = Some(err.to_string());
             }
+        }
+    }
+
+    fn should_hide_to_tray(&self) -> bool {
+        !self.quit_requested.load(Ordering::SeqCst)
+            && self.settings.minimize_to_tray
+            && self.tray.is_some()
+    }
+
+    fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.set_hotkey_recording(false);
+        self.flush_pending_excluded_apps_if_dirty();
+        self.core.archive_cache.clear();
+        ui.minimize_window();
+    }
+
+    fn close_or_hide_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.close_or_hide_main_window_with(self.should_hide_to_tray(), ui);
+    }
+
+    fn close_or_hide_main_window_with(&mut self, hide_to_tray: bool, ui: &mut Ui<'_>) {
+        if hide_to_tray {
+            self.set_hotkey_recording(false);
+            self.flush_pending_excluded_apps_if_dirty();
+            self.core.archive_cache.clear();
+            ui.hide_window();
+        } else {
+            ui.request_close();
         }
     }
 
@@ -1525,26 +1551,11 @@ impl ClipRelayApp {
         ui.separator();
 
         match window_action {
-            WindowControlAction::Minimize => {
-                self.flush_pending_excluded_apps_if_dirty();
-                self.core.archive_cache.clear();
-                ui.minimize_window();
-            }
+            WindowControlAction::Minimize => self.minimize_main_window(ui),
             WindowControlAction::ToggleMaximize => {
                 ui.set_window_maximized(!maximized);
             }
-            WindowControlAction::Close => {
-                if !self.quit_requested.load(Ordering::SeqCst)
-                    && self.settings.minimize_to_tray
-                    && self.tray.is_some()
-                {
-                    self.flush_pending_excluded_apps_if_dirty();
-                    self.core.archive_cache.clear();
-                    ui.hide_window();
-                } else {
-                    ui.request_close();
-                }
-            }
+            WindowControlAction::Close => self.close_or_hide_main_window(ui),
             WindowControlAction::None => {}
         }
     }
@@ -3162,14 +3173,15 @@ impl ClipRelayApp {
         if self.hotkey_recording {
             *any_input_focused = true;
             if ui.take_key(Key::Escape) {
-                self.set_hotkey_recording(false);
                 self.hotkey_error = None;
+                self.set_hotkey_recording(false);
             } else {
                 let captured: Vec<Shortcut> = ui.input().shortcuts.clone();
                 // Consume Space/Enter before rendering the focused "录制" button so pressing
                 // bare Space/Enter does not accidentally activate the button and exit recording.
                 let took_space = ui.take_key(Key::Space);
                 let took_enter = ui.take_key(Key::Enter);
+                let mut saw_shortcut_error = false;
                 for sc in captured {
                     if sc.key == cpui::KeyCode::Named(Key::Escape)
                         && !sc.mods.ctrl
@@ -3186,12 +3198,13 @@ impl ClipRelayApp {
                         }
                         Err(err) => {
                             self.hotkey_error = Some(err.to_string());
+                            saw_shortcut_error = true;
                         }
                     }
                 }
                 if do_hotkey_captured.is_none()
                     && (took_space || took_enter)
-                    && self.hotkey_error.is_none()
+                    && !saw_shortcut_error
                 {
                     self.hotkey_error = Some(HotkeyParseError::MissingModifier.to_string());
                 }
@@ -5474,10 +5487,90 @@ mod tests {
                 .contains("系统保留"),
             "Alt+F4 must report system-reserved error"
         );
-        app.set_hotkey_recording(false);
 
-        // Recording suspends GlobalHotkeyManager and restores it on exit / hide
+        // Pressing bare Space when a prior hotkey_error is already present must refresh the error
+        // to MissingModifier instead of leaving the stale system-reserved message.
+        ctx_dark.input.push_key(Key::Space);
+        ctx_dark.frame(&mut target, &mut app);
+        assert!(app.hotkey_recording);
+        assert_eq!(
+            app.hotkey_error.as_deref(),
+            Some(HotkeyParseError::MissingModifier.to_string().as_str()),
+            "bare Space after prior error must refresh to MissingModifier"
+        );
+
+        // Exiting recording via Escape after a validation error must clear the error and
+        // unconditionally resync hotkey_status from GlobalHotkeyManager::set_suspended(false).
         app.ensure_hotkey_manager();
+        app.set_hotkey_recording(false);
+        app.set_hotkey_recording(true);
+        app.hotkey_error = Some("stale error".to_string());
+        app.hotkey_status = HotkeyStatus::Disabled;
+        ctx_dark.input.push_key(Key::Escape);
+        ctx_dark.frame(&mut target, &mut app);
+        assert!(!app.hotkey_recording);
+        assert!(app.hotkey_error.is_none());
+        assert!(!app.hotkey_manager.as_ref().unwrap().is_suspended());
+        assert_eq!(
+            &app.hotkey_status,
+            app.hotkey_manager.as_ref().unwrap().status(),
+            "Escape cancel must resync hotkey_status from manager"
+        );
+
+        // Exiting recording while hotkey_error is still Some (e.g. closing dialog / switching away)
+        // must still unconditionally resync hotkey_status from manager.
+        app.set_hotkey_recording(true);
+        app.hotkey_error = Some("validation error".to_string());
+        app.hotkey_status = HotkeyStatus::Disabled;
+        app.set_hotkey_recording(false);
+        assert!(!app.hotkey_recording);
+        assert!(!app.hotkey_manager.as_ref().unwrap().is_suspended());
+        assert_eq!(
+            &app.hotkey_status,
+            app.hotkey_manager.as_ref().unwrap().status(),
+            "set_hotkey_recording(false) must resync hotkey_status even when hotkey_error is Some"
+        );
+
+        // apply_hotkey_input_text failure while recording must exit recording and unsuspend manager
+        app.set_hotkey_recording(true);
+        app.hotkey_input = "V".to_string();
+        app.apply_hotkey_input_text();
+        assert!(!app.hotkey_recording);
+        assert!(!app.hotkey_manager.as_ref().unwrap().is_suspended());
+        assert!(app.hotkey_error.is_some());
+
+        // Titlebar Minimize and Close (hide-to-tray) while recording must exit recording and restore hotkey
+        struct WindowActionHarness {
+            app: ClipRelayApp,
+            action: fn(&mut ClipRelayApp, &mut Ui<'_>),
+        }
+        impl cpui::App for WindowActionHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                (self.action)(&mut self.app, ui);
+            }
+        }
+
+        app.set_hotkey_recording(true);
+        assert!(app.hotkey_manager.as_ref().unwrap().is_suspended());
+        let mut harness = WindowActionHarness {
+            app,
+            action: |a, ui| a.minimize_main_window(ui),
+        };
+        let min_out = ctx_dark.frame(&mut target, &mut harness);
+        assert!(min_out.minimize_window);
+        assert!(!harness.app.hotkey_recording);
+        assert!(!harness.app.hotkey_manager.as_ref().unwrap().is_suspended());
+
+        harness.app.set_hotkey_recording(true);
+        assert!(harness.app.hotkey_manager.as_ref().unwrap().is_suspended());
+        harness.action = |a, ui| a.close_or_hide_main_window_with(true, ui);
+        let hide_out = ctx_dark.frame(&mut target, &mut harness);
+        app = harness.app;
+        assert!(hide_out.hide_window);
+        assert!(!app.hotkey_recording);
+        assert!(!app.hotkey_manager.as_ref().unwrap().is_suspended());
+
+        // Recording suspends GlobalHotkeyManager and restores it on pending_hide_to_tray
         app.set_hotkey_recording(true);
         assert!(app.hotkey_manager.as_ref().unwrap().is_suspended());
         app.pending_hide_to_tray = true;
