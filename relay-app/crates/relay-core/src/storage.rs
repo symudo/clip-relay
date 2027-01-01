@@ -1549,13 +1549,15 @@ impl RelayDb {
     ) -> Result<usize, String> {
         let max_bytes = max_total_mb.saturating_mul(1024 * 1024);
 
-        // Lightweight scalar query: avoids deserializing manifest_json & thumb_png for every item
+        // Lightweight scalar query: avoids deserializing manifest_json & thumb_png for every item.
+        // Include `rowid DESC` tie-breaker so bursts inserted within the same millisecond always
+        // retain newer rows and evict older rows deterministically.
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, pinned, updated_at, raw_size
+                "SELECT id, pinned, updated_at, raw_size, rowid
                  FROM items
-                 ORDER BY pinned DESC, updated_at DESC",
+                 ORDER BY pinned DESC, updated_at DESC, rowid DESC",
             )
             .map_err(|e| format!("Prepare retention query failed: {e}"))?;
         let rows = stmt
@@ -1565,33 +1567,34 @@ impl RelayDb {
                     row.get::<_, i64>(1)? != 0,
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?.max(0) as usize,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(|e| format!("Query retention rows failed: {e}"))?;
 
         let mut pinned_count = 0usize;
         let mut pinned_bytes = 0usize;
-        let mut unpinned: Vec<(String, i64, usize)> = Vec::new();
+        let mut unpinned: Vec<(String, i64, usize, i64)> = Vec::new();
         for r in rows {
-            let (id, pinned, updated_at, raw_size) =
+            let (id, pinned, updated_at, raw_size, rowid) =
                 r.map_err(|e| format!("Read retention row failed: {e}"))?;
             if pinned {
                 pinned_count += 1;
                 pinned_bytes = pinned_bytes.saturating_add(raw_size);
             } else {
-                unpinned.push((id, updated_at, raw_size));
+                unpinned.push((id, updated_at, raw_size, rowid));
             }
         }
         drop(stmt);
 
-        unpinned.sort_by(|a, b| b.1.cmp(&a.1));
+        unpinned.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.3.cmp(&a.3)));
 
         let mut to_delete: HashSet<String> = HashSet::new();
         let mut kept_count = pinned_count;
         let mut kept_unpinned_count = 0usize;
         let mut kept_bytes = pinned_bytes;
 
-        for (id, _, raw_size) in unpinned {
+        for (id, _, raw_size, _) in unpinned {
             if protect_id == Some(id.as_str()) {
                 kept_count += 1;
                 kept_unpinned_count += 1;
@@ -1778,5 +1781,50 @@ mod tests {
             reloaded_empty.global_hotkey.as_deref(),
             Some("Ctrl+Shift+K")
         );
+    }
+
+    #[test]
+    fn enforce_retention_evicts_oldest_rowid_when_timestamps_tie() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut db = RelayDb::open_path(tmp.path().join("retention_tie.db")).expect("open db");
+
+        let mut ids = Vec::new();
+        for idx in 1..=3 {
+            let raw = format!("payload-{idx}\n").into_bytes();
+            let item = db
+                .insert_item(NewItemInput {
+                    kind: ItemKind::Text,
+                    title: format!("note-{idx}.txt"),
+                    mime: "text/plain".to_string(),
+                    raw_bytes: raw,
+                    file_count: 1,
+                    media_count: 0,
+                    estimated_tokens: 4,
+                    preview_text: format!("payload-{idx}"),
+                    thumb_png: None,
+                    manifest: Vec::new(),
+                    unchecked_paths: Vec::new(),
+                })
+                .expect("insert item");
+            ids.push(item.id);
+        }
+
+        // Force identical updated_at across all 3 rows to reproduce same-millisecond burst ingest
+        db.conn
+            .execute("UPDATE items SET updated_at = 1700000000000", [])
+            .expect("tie updated_at");
+
+        let evicted = db.enforce_retention(2, 500).expect("enforce retention");
+        assert_eq!(evicted, 1);
+
+        let remaining: HashSet<String> = db
+            .list_item_summaries()
+            .expect("list summaries")
+            .into_iter()
+            .map(|it| it.id)
+            .collect();
+        assert!(!remaining.contains(&ids[0]), "oldest row (id1) must be evicted on timestamp tie");
+        assert!(remaining.contains(&ids[1]), "newer row (id2) must be retained");
+        assert!(remaining.contains(&ids[2]), "newest row (id3) must be retained");
     }
 }
