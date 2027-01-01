@@ -5,6 +5,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import test from 'node:test'
 import {
+  buildIngestRequestFromTargets,
   type IngestPipeRequest,
   loadIngestEndpoint,
   pushToRelayWithAutoStart,
@@ -510,4 +511,105 @@ test('sendIngestPipeRequest flushes trailing UTF-8 bytes on EOF without a traili
   } finally {
     await closeServer(server, pipeAddr)
   }
+})
+
+test('pushToRelayWithAutoStart returns TRANSPORT_ERROR instead of READY_TIMEOUT when post-ping request fails', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cliprelay-postping-'))
+  const pipeAddr = makeTestPipeAddress('postping')
+  const fakeExe = path.join(tmpDir, 'clip-relay-bin')
+  const epFile = path.join(tmpDir, 'ingest-endpoint.json')
+  fs.writeFileSync(fakeExe, 'stub', 'utf8')
+  fs.writeFileSync(
+    epFile,
+    JSON.stringify({
+      protocolVersion: 1,
+      pipeName: pipeAddr,
+      exePath: fakeExe,
+      pid: 9999
+    }),
+    'utf8'
+  )
+
+  let server: net.Server | null = null
+  let ingestAttempts = 0
+  try {
+    const res = await pushToRelayWithAutoStart(
+      { method: 'ingestText', text: 'hello' },
+      {
+        endpointPath: epFile,
+        launchWaitMs: 1500,
+        pollIntervalMs: 20,
+        spawnApp: async () => {
+          server = await new Promise<net.Server>((resolve, reject) => {
+            const s = net.createServer((socket) => {
+              let buf = ''
+              socket.on('data', (chunk) => {
+                buf += chunk.toString('utf8')
+                const nl = buf.indexOf('\n')
+                if (nl === -1) return
+                const req = JSON.parse(buf.slice(0, nl).trim()) as IngestPipeRequest
+                if (req.method === 'ping') {
+                  socket.end(`${JSON.stringify({ ok: true, protocolVersion: 1, pid: process.pid })}\n`, 'utf8')
+                } else {
+                  ingestAttempts += 1
+                  // Return malformed JSON so sendIngestPipeRequest throws a transport/parse error
+                  socket.end('{broken-json\n', 'utf8')
+                }
+              })
+            })
+            s.once('error', reject)
+            s.listen(pipeAddr, () => resolve(s))
+          })
+        }
+      }
+    )
+
+    assert.equal(res.ok, false)
+    assert.equal(res.autoLaunched, true)
+    assert.equal(res.errorCode, 'TRANSPORT_ERROR')
+    assert.equal(ingestAttempts, 1, 'real request must not be retried inside ping loop')
+  } finally {
+    if (server) {
+      await closeServer(server, pipeAddr)
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('buildIngestRequestFromTargets preserves both disk files and untitled entries in mixed selections', async () => {
+  const mixed = await buildIngestRequestFromTargets({
+    fileTargets: ['/workspace/src/main.ts', '/workspace/src/util.ts'],
+    untitledEntries: [{ relativePath: 'Untitled-1', contentUtf8: 'draft note' }],
+    getFilePath: (p) => p,
+    getDirtyOverrides: () => ({}),
+    collectMixedFileEntries: async (paths) =>
+      paths.map((p) => ({
+        relativePath: p.replace('/workspace/', ''),
+        contentBase64: Buffer.from(`content:${p}`, 'utf8').toString('base64')
+      })),
+    workspaceName: 'demo-ws',
+    source: 'VS Code'
+  })
+
+  assert.ok(mixed)
+  assert.equal(mixed.method, 'ingestEntries')
+  assert.equal(mixed.entries?.length, 3)
+  assert.deepEqual(
+    mixed.entries?.map((e) => e.relativePath),
+    ['src/main.ts', 'src/util.ts', 'Untitled-1']
+  )
+
+  const diskOnly = await buildIngestRequestFromTargets({
+    fileTargets: ['/workspace/src/main.ts'],
+    untitledEntries: [],
+    getFilePath: (p) => p,
+    getDirtyOverrides: () => ({ '/workspace/src/main.ts': 'unsaved' }),
+    collectMixedFileEntries: async () => {
+      throw new Error('disk-only selections should keep zero-copy ingestPaths')
+    },
+    workspaceName: 'demo-ws'
+  })
+  assert.ok(diskOnly)
+  assert.equal(diskOnly.method, 'ingestPaths')
+  assert.deepEqual(diskOnly.paths, ['/workspace/src/main.ts'])
 })

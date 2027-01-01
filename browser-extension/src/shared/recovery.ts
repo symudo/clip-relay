@@ -160,7 +160,7 @@ export async function reconstructNativeExportRecoveryPayload(
     settings.restoreMode,
     settings.excludeSensitiveByDefault,
     '',
-    { maxAttachmentBytes }
+    { maxAttachmentBytes, preScanned: true }
   )
   return {
     attachments: restored.attachments,

@@ -815,4 +815,81 @@ describe('Native Messaging reader bridge', () => {
     assert.equal(mock.posted.length, NATIVE_MAX_LIST_PAGES)
     assert.equal(result.items.length, 200)
   })
+
+  it('clears stale errorCode before synchronous connectNative throw in ensurePort', async () => {
+    let runtimeErr: string | undefined = 'Specified native messaging host not found.'
+    let attempt = 0
+    const mock = createMockPort()
+
+    const bridge = new NativeReaderBridge(
+      {},
+      {
+        connectNative: () => {
+          attempt += 1
+          if (attempt === 1) {
+            return mock.port
+          }
+          throw new Error('Browser runtime does not support connectNative.')
+        },
+        getLastRuntimeError: () => runtimeErr
+      }
+    )
+
+    // First attempt connects then disconnects with host_not_found
+    const p1 = bridge.getStatus('ext-1')
+    mock.emitDisconnect()
+    const status1 = await p1
+    assert.equal(status1.connected, false)
+    assert.equal(status1.errorCode, 'host_not_found')
+
+    // Second attempt throws synchronously in connectNative; must NOT reuse stale host_not_found
+    runtimeErr = undefined
+    const status2 = await bridge.getStatus('ext-1')
+    assert.equal(status2.connected, false)
+    assert.equal(status2.errorCode, 'browser_unsupported')
+    assert.match(status2.error || '', /does not support connectNative/)
+  })
+
+  it('gracefully disconnects port and fails pending RPCs on hostShutdown event, then reconnects on demand', async () => {
+    let connectCount = 0
+    let disconnectCalls = 0
+    const mocks = [createMockPort(), createMockPort()]
+    for (const m of mocks) {
+      const origDisconnect = m.port.disconnect
+      m.port.disconnect = () => {
+        disconnectCalls += 1
+        origDisconnect?.()
+      }
+    }
+
+    const bridge = new NativeReaderBridge(
+      {},
+      {
+        connectNative: () => mocks[connectCount++].port
+      }
+    )
+
+    const inFlight = bridge.listOrSearchItems('all', '')
+    assert.equal(connectCount, 1)
+    assert.equal(mocks[0].posted.length, 1)
+
+    mocks[0].emitMessage({ type: 'event', event: 'hostShutdown' })
+    await assert.rejects(() => inFlight, /disconnected/i)
+    assert.equal(disconnectCalls, 1)
+
+    // Subsequent call reconnects lazily with a fresh port
+    const p2 = bridge.getStatus('ext-1')
+    assert.equal(connectCount, 2)
+    const reqId = mocks[1].posted[0].id
+    mocks[1].emitMessage({
+      id: reqId,
+      type: 'response',
+      ok: true,
+      version: '1.0.0',
+      dbPath: 'C:\\relay.db',
+      dbExists: true
+    })
+    const status = await p2
+    assert.equal(status.connected, true)
+  })
 })

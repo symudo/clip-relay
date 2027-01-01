@@ -227,6 +227,66 @@ function defaultSpawnDetached(exePath: string): Promise<void> {
   })
 }
 
+export interface BuildIngestRequestOptions<TUri> {
+  fileTargets: TUri[]
+  untitledEntries: IngestPipeEntry[]
+  getFilePath: (uri: TUri) => string
+  getDirtyOverrides: () => Record<string, string>
+  collectMixedFileEntries: (fileTargets: TUri[]) => Promise<IngestPipeEntry[]>
+  workspaceName?: string
+  source?: string
+}
+
+export async function buildIngestRequestFromTargets<TUri>(
+  options: BuildIngestRequestOptions<TUri>
+): Promise<IngestPipeRequest | null> {
+  const {
+    fileTargets,
+    untitledEntries,
+    getFilePath,
+    getDirtyOverrides,
+    collectMixedFileEntries,
+    workspaceName,
+    source = 'VS Code'
+  } = options
+
+  if (fileTargets.length > 0 && untitledEntries.length === 0) {
+    const filePaths = fileTargets.map(getFilePath)
+    const inferredTitle =
+      filePaths.length === 1 ? path.basename(filePaths[0]) : workspaceName || `vscode_${filePaths.length}_items`
+    return {
+      method: 'ingestPaths',
+      paths: filePaths,
+      dirtyOverrides: getDirtyOverrides(),
+      title: inferredTitle,
+      source
+    }
+  }
+
+  if (fileTargets.length > 0 && untitledEntries.length > 0) {
+    const diskEntries = await collectMixedFileEntries(fileTargets)
+    const mergedEntries = [...diskEntries, ...untitledEntries]
+    if (mergedEntries.length === 0) return null
+    return {
+      method: 'ingestEntries',
+      title: workspaceName || `vscode_${mergedEntries.length}_items`,
+      entries: mergedEntries,
+      source
+    }
+  }
+
+  if (untitledEntries.length > 0) {
+    return {
+      method: 'ingestEntries',
+      title: untitledEntries.length === 1 ? untitledEntries[0].relativePath : 'vscode_untitled',
+      entries: untitledEntries,
+      source
+    }
+  }
+
+  return null
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
@@ -291,32 +351,47 @@ export async function pushToRelayWithAutoStart(
   }
 
   const deadline = Date.now() + launchWaitMs
+  let readyPipeName: string | null = null
   while (Date.now() < deadline) {
     await sleep(pollIntervalMs)
     const latest = loadIngestEndpoint(endpointPath) ?? endpoint
     try {
       const pong = await sendIngestPipeRequest(latest.pipeName, { method: 'ping' }, 1500)
       if (pong.ok) {
-        const response = await sendIngestPipeRequest(latest.pipeName, request, timeoutMs)
-        if (response.ok) {
-          return { ok: true, autoLaunched: true, response }
-        }
-        return {
-          ok: false,
-          autoLaunched: true,
-          response,
-          errorCode: 'INGEST_FAILED',
-          errorDetail: response.error?.trim() ? response.error : undefined
-        }
+        readyPipeName = latest.pipeName
+        break
       }
     } catch {
       // keep polling until deadline
     }
   }
 
-  return {
-    ok: false,
-    autoLaunched: true,
-    errorCode: 'READY_TIMEOUT'
+  if (!readyPipeName) {
+    return {
+      ok: false,
+      autoLaunched: true,
+      errorCode: 'READY_TIMEOUT'
+    }
+  }
+
+  try {
+    const response = await sendIngestPipeRequest(readyPipeName, request, timeoutMs)
+    if (response.ok) {
+      return { ok: true, autoLaunched: true, response }
+    }
+    return {
+      ok: false,
+      autoLaunched: true,
+      response,
+      errorCode: 'INGEST_FAILED',
+      errorDetail: response.error?.trim() ? response.error : undefined
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      autoLaunched: true,
+      errorCode: 'TRANSPORT_ERROR',
+      errorDetail: err instanceof Error ? err.message : String(err)
+    }
   }
 }

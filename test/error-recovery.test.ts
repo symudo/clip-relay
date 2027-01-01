@@ -669,4 +669,49 @@ describe('Sidepanel recovery payload reconstruction for quick-inject & Local Lib
     assert.match(html, /id="btn-recovery-retry"[^>]*>重试<\/button>/)
     assert.match(html, /id="btn-recovery-download"[^>]*>下载 \.zip<\/button>/)
   })
+
+  it('passes preScanned=true for local library ZIP recovery so pre-approved archives keep zero-repack fast path', async () => {
+    const secretContent = new TextEncoder().encode('GITHUB_TOKEN=ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j\n')
+    const zip = await buildZipArchive([{ relativePath: 'notes.txt', content: secretContent }])
+    const zipBytes = zip.bytes
+    const res: BgNativeExportResponse = {
+      ok: true,
+      intent: 'inject',
+      archiveName: 'approved.zip',
+      isPlainText: false,
+      zipBase64: bytesToBase64(zipBytes),
+      injectResult: { ok: false, error: '当前标签页未接收附件' }
+    }
+
+    const payload = await reconstructNativeExportRecoveryPayload(
+      res,
+      'approved.zip',
+      { ...DEFAULT_SETTINGS, restoreMode: 'zip', excludeSensitiveByDefault: true },
+      async () => zipBytes
+    )
+
+    assert.ok(payload, 'recovery payload should be reconstructed with preScanned fast path')
+    assert.equal(payload.attachments.length, 1)
+    assert.deepEqual(payload.attachments[0].bytes, zipBytes)
+  })
+
+  it('resets plainTextBeforeRedaction via setPasteInputValue and preserves paste box when loading library plain text', () => {
+    const mainPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts')
+    const src = fs.readFileSync(mainPath, 'utf8')
+
+    // Every programmatic overwrite of #bc-paste-input must go through setPasteInputValue (which clears plainTextBeforeRedaction)
+    assert.match(
+      src,
+      /function setPasteInputValue\(value: string\): void \{\s*plainTextBeforeRedaction = null\s*\$<HTMLTextAreaElement>\('bc-paste-input'\)\.value = value/
+    )
+    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = ''"), false)
+    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = txt"), false)
+    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = md"), false)
+
+    // Loading plain text from local library into workbench must not route through addPlainTextAsSingleWorkbenchFile
+    const libBranchMatch = src.match(/if \(res\.isPlainText\) \{[\s\S]{0,600}activateTab\('pack'\)/)
+    assert.ok(libBranchMatch, 'expected local library res.isPlainText branch')
+    assert.equal(libBranchMatch[0].includes('addPlainTextAsSingleWorkbenchFile'), false)
+    assert.match(libBranchMatch[0], /res\.archiveName \|\| item\.title/)
+  })
 })

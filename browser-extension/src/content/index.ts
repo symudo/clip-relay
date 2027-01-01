@@ -1,6 +1,7 @@
 import { base64ToBytes, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
 import { estimateBlockClipForChat, mergeParsedFiles, parseBlockClipText } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
+import { scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import type { BgPushArchivePartResponse, ContentInjectResponse, ContentRequest } from '../shared/messages'
@@ -336,6 +337,18 @@ export function initContentScript(): void {
 
   async function deliverPlainTextAsFile(text: string, customName = ''): Promise<boolean> {
     const settings = await loadFreshSettings()
+    if (settings.excludeSensitiveByDefault) {
+      const scan = scanTextForSecrets(text)
+      if (scan.matchCount > 0) {
+        const rulesLabel = scan.rules.slice(0, 3).join(', ')
+        overlay.showToast(
+          `⚠️ 检测到纯文本包含 ${scan.matchCount} 处敏感密钥（${rulesLabel}），已拦截自动注入，请打开侧边栏一键脱敏或确认后发送`,
+          'error',
+          5000
+        )
+        return false
+      }
+    }
     const { fileName } = makeTextFileName(text, customName, settings.defaultTextExt, settings.smartFileName)
     const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
     const attachments = splitPlainTextAttachment(text, fileName, maxAttachmentBytes)

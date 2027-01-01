@@ -359,6 +359,7 @@ interface ContentTestHarness {
   deliveredFiles: File[][]
   getSettingsReadCount: () => number
   dispatchPaste: (ev: SyntheticPasteEvent) => void
+  dispatchRuntimeMessage: (msg: any) => Promise<any>
   cleanup: () => void
 }
 
@@ -444,6 +445,7 @@ function setupContentHarness(options: {
   })
 
   const pasteListeners: Array<(e: any) => void> = []
+  const messageListeners: Array<(msg: any, sender: any, sendResponse: (res: any) => void) => unknown> = []
   const sentMessages: any[] = []
   let settingsReadCount = 0
   const settings: ExtensionSettings = { ...DEFAULT_SETTINGS, ...options.settings }
@@ -479,7 +481,9 @@ function setupContentHarness(options: {
         return { ok: true }
       },
       onMessage: {
-        addListener() {}
+        addListener(fn: (msg: any, sender: any, sendResponse: (res: any) => void) => unknown) {
+          messageListeners.push(fn)
+        }
       }
     },
     storage: {
@@ -536,6 +540,27 @@ function setupContentHarness(options: {
     getSettingsReadCount: () => settingsReadCount,
     dispatchPaste(ev: SyntheticPasteEvent) {
       for (const fn of [...pasteListeners]) fn(ev)
+    },
+    async dispatchRuntimeMessage(msg: any): Promise<any> {
+      return await new Promise((resolve) => {
+        let handled = false
+        for (const fn of [...messageListeners]) {
+          const ret = fn(msg, {}, (res) => {
+            handled = true
+            resolve(res)
+          })
+          if (ret && typeof (ret as Promise<unknown>).then === 'function') {
+            handled = true
+            void (ret as Promise<unknown>).then(resolve)
+            return
+          }
+          if (ret === true) {
+            handled = true
+            return
+          }
+        }
+        if (!handled) resolve(undefined)
+      })
     },
     cleanup() {
       for (const id of activeTimers) {
@@ -711,5 +736,66 @@ describe('Content script onPaste trusted event guard', () => {
     assert.equal(pushMsgs.length, 1)
     const pendingAfterTrusted = await store.getPending()
     assert.equal(pendingAfterTrusted?.id, 'trusted-control')
+  })
+
+  it('blocks plain-text secret injection via cs:triggerClipboardAsFile and long-text paste when excludeSensitiveByDefault is enabled', async () => {
+    const secretText = `${'Normal context line for upload.\n'.repeat(8)}GITHUB_TOKEN=ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j\n`
+    const origNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        clipboard: {
+          readText: async () => secretText
+        }
+      }
+    })
+
+    try {
+      harness = setupContentHarness({
+        settings: {
+          excludeSensitiveByDefault: true,
+          autoInterceptLongText: true,
+          longTextThreshold: 50
+        }
+      })
+      await waitFor(() => harness!.getSettingsReadCount() > 0)
+      await flushMicrotasks()
+
+      // 1. Hotkey / context-menu trigger must intercept secret plain text and show warning toast
+      const triggerRes = await harness.dispatchRuntimeMessage({ type: 'cs:triggerClipboardAsFile' })
+      assert.equal(triggerRes?.ok, false)
+      assert.equal(harness.deliveredFiles.length, 0)
+      assert.ok(harness.doc.getElementById(OVERLAY_HOST_ID), 'warning toast should be shown on secret block')
+
+      // 2. Trusted long-text paste must also block attachment injection when secrets are detected
+      const trustedPaste = makePasteEvent(secretText, harness.editor, true)
+      harness.dispatchPaste(trustedPaste)
+      await flushMicrotasks()
+      assert.equal(trustedPaste.defaultPrevented, true)
+      assert.equal(harness.deliveredFiles.length, 0)
+
+      // 3. When excludeSensitiveByDefault is disabled, plain-text trigger proceeds normally
+      harness.cleanup()
+      harness = setupContentHarness({
+        settings: {
+          excludeSensitiveByDefault: false,
+          autoInterceptLongText: true,
+          longTextThreshold: 50
+        }
+      })
+      await waitFor(() => harness!.getSettingsReadCount() > 0)
+      await flushMicrotasks()
+
+      const allowedRes = await harness.dispatchRuntimeMessage({ type: 'cs:triggerClipboardAsFile' })
+      assert.equal(allowedRes?.ok, true)
+      assert.equal(harness.deliveredFiles.length, 1)
+    } finally {
+      if (origNavigator) {
+        Object.defineProperty(globalThis, 'navigator', origNavigator)
+      } else {
+        delete (globalThis as any).navigator
+      }
+    }
   })
 })

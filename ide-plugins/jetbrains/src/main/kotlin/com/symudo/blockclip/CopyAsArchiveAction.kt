@@ -36,127 +36,136 @@ class CopyAsArchiveAction : AnAction(), DumbAware {
             BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.error.no.path"), NotificationType.WARNING)
             return
         }
-
-        val archiveBase = if (targets.size == 1) {
-            if (targets[0].isDirectory) {
-                targets[0].name
-            } else {
-                targets[0].nameWithoutExtension.ifEmpty { targets[0].name }
-            }
-        } else {
-            project?.name ?: "cliprelay_archive"
-        }
-
-        ProgressManager.getInstance().run(object : Task.Backgroundable(
-            project,
-            BlockClipBundle.message("progress.copying.archive", archiveBase),
-            true
-        ) {
-            override fun run(indicator: ProgressIndicator) {
-                indicator.isIndeterminate = true
-                try {
-                    val projectBaseDir = project?.basePath?.let { File(it) }
-                    val collected = GitIgnoreFilter.collectFilesFromTargets(
-                        targets,
-                        projectBaseDir,
-                        indicator,
-                        project
-                    )
-
-                    if (collected.isEmpty()) {
-                        BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
-                        return
-                    }
-
-                    val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
-                    val enforceLimit = maxSizeMB > 0
-                    val maxArchiveBytes = if (enforceLimit) maxSizeMB.toLong() * 1024L * 1024L else Long.MAX_VALUE
-                    // Allow up to 4x raw bytes during filtered scan (code compresses ~75-85%), enforce exact cap on packed ZIP
-                    val rawScanLimit = if (enforceLimit) maxArchiveBytes.coerceAtMost(Long.MAX_VALUE / 4) * 4 else Long.MAX_VALUE
-                    var runningBytes = 0L
-                    val entries = mutableListOf<ArchivePackEntry>()
-
-                    val fallbackRoots = targets.mapNotNull { target ->
-                        if (target.isDirectory) target else target.parent
-                    }
-
-                    for (vf in collected) {
-                        indicator.checkCanceled()
-                        val relPath = resolveArchiveRelativePath(vf, project, fallbackRoots)
-                        val remaining = if (enforceLimit) (rawScanLimit - runningBytes).coerceAtLeast(0L) else Long.MAX_VALUE
-                        val bytes = readBytesDirtyFirst(vf, remaining)
-                        if (bytes === SIZE_LIMIT_EXCEEDED) {
-                            BlockClipActionSupport.notify(
-                                project,
-                                BlockClipBundle.message("notification.error.too.large", maxSizeMB),
-                                NotificationType.WARNING
-                            )
-                            return
-                        }
-                        if (bytes == null) continue
-                        runningBytes += bytes.size
-                        if (enforceLimit && runningBytes > rawScanLimit) {
-                            BlockClipActionSupport.notify(
-                                project,
-                                BlockClipBundle.message("notification.error.too.large", maxSizeMB),
-                                NotificationType.WARNING
-                            )
-                            return
-                        }
-                        entries.add(ArchivePackEntry(relPath, bytes))
-                    }
-
-                    if (entries.isEmpty()) {
-                        BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
-                        return
-                    }
-
-                    val output = ArchiveEnvelopePacker.packToEnvelope(entries, "$archiveBase.zip") {
-                        indicator.checkCanceled()
-                    }
-                    if (enforceLimit && output.zipBytes.size.toLong() > maxArchiveBytes) {
-                        BlockClipActionSupport.notify(
-                            project,
-                            BlockClipBundle.message("notification.error.too.large", maxSizeMB),
-                            NotificationType.WARNING
-                        )
-                        return
-                    }
-                    if (project != null && project.isDisposed) return
-                    CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
-
-                    val formattedSize = ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())
-                    val successMsg = if (output.mediaCount > 0) {
-                        BlockClipBundle.message(
-                            "notification.archive.copied.media",
-                            output.archiveName,
-                            output.fileCount,
-                            output.mediaCount,
-                            formattedSize
-                        )
-                    } else {
-                        BlockClipBundle.message(
-                            "notification.archive.copied",
-                            output.archiveName,
-                            output.fileCount,
-                            formattedSize
-                        )
-                    }
-                    BlockClipActionSupport.notify(project, successMsg, NotificationType.INFORMATION)
-                } catch (ex: Exception) {
-                    if (ex is ProcessCanceledException) throw ex
-                    BlockClipActionSupport.notify(
-                        project,
-                        BlockClipBundle.message("notification.archive.error", ex.message ?: "Unknown error"),
-                        NotificationType.ERROR
-                    )
-                }
-            }
-        })
+        copyTargetsAsArchive(project, targets)
     }
 
     companion object {
         internal val SIZE_LIMIT_EXCEEDED = ByteArray(0)
+
+        fun copyTargetsAsArchive(project: Project?, targets: List<VirtualFile>) {
+            if (project != null && project.isDisposed) return
+            if (targets.isEmpty()) {
+                BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.error.no.path"), NotificationType.WARNING)
+                return
+            }
+
+            val archiveBase = if (targets.size == 1) {
+                if (targets[0].isDirectory) {
+                    targets[0].name
+                } else {
+                    targets[0].nameWithoutExtension.ifEmpty { targets[0].name }
+                }
+            } else {
+                project?.name ?: "cliprelay_archive"
+            }
+
+            ProgressManager.getInstance().run(object : Task.Backgroundable(
+                project,
+                BlockClipBundle.message("progress.copying.archive", archiveBase),
+                true
+            ) {
+                override fun run(indicator: ProgressIndicator) {
+                    indicator.isIndeterminate = true
+                    try {
+                        val projectBaseDir = project?.basePath?.let { File(it) }
+                        val collected = GitIgnoreFilter.collectFilesFromTargets(
+                            targets,
+                            projectBaseDir,
+                            indicator,
+                            project
+                        )
+
+                        if (collected.isEmpty()) {
+                            BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
+                            return
+                        }
+
+                        val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
+                        val enforceLimit = maxSizeMB > 0
+                        val maxArchiveBytes = if (enforceLimit) maxSizeMB.toLong() * 1024L * 1024L else Long.MAX_VALUE
+                        // Allow up to 4x raw bytes during filtered scan (code compresses ~75-85%), enforce exact cap on packed ZIP
+                        val rawScanLimit = if (enforceLimit) maxArchiveBytes.coerceAtMost(Long.MAX_VALUE / 4) * 4 else Long.MAX_VALUE
+                        var runningBytes = 0L
+                        val entries = mutableListOf<ArchivePackEntry>()
+
+                        val fallbackRoots = targets.mapNotNull { target ->
+                            if (target.isDirectory) target else target.parent
+                        }
+
+                        for (vf in collected) {
+                            indicator.checkCanceled()
+                            val relPath = resolveArchiveRelativePath(vf, project, fallbackRoots)
+                            val remaining = if (enforceLimit) (rawScanLimit - runningBytes).coerceAtLeast(0L) else Long.MAX_VALUE
+                            val bytes = readBytesDirtyFirst(vf, remaining)
+                            if (bytes === SIZE_LIMIT_EXCEEDED) {
+                                BlockClipActionSupport.notify(
+                                    project,
+                                    BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                                    NotificationType.WARNING
+                                )
+                                return
+                            }
+                            if (bytes == null) continue
+                            runningBytes += bytes.size
+                            if (enforceLimit && runningBytes > rawScanLimit) {
+                                BlockClipActionSupport.notify(
+                                    project,
+                                    BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                                    NotificationType.WARNING
+                                )
+                                return
+                            }
+                            entries.add(ArchivePackEntry(relPath, bytes))
+                        }
+
+                        if (entries.isEmpty()) {
+                            BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.empty.folder"), NotificationType.WARNING)
+                            return
+                        }
+
+                        val output = ArchiveEnvelopePacker.packToEnvelope(entries, "$archiveBase.zip") {
+                            indicator.checkCanceled()
+                        }
+                        if (enforceLimit && output.zipBytes.size.toLong() > maxArchiveBytes) {
+                            BlockClipActionSupport.notify(
+                                project,
+                                BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                                NotificationType.WARNING
+                            )
+                            return
+                        }
+                        if (project != null && project.isDisposed) return
+                        CopyPasteManager.getInstance().setContents(StringSelection(output.envelopeText))
+
+                        val formattedSize = ArchiveEnvelopePacker.formatBytes(output.zipBytes.size.toLong())
+                        val successMsg = if (output.mediaCount > 0) {
+                            BlockClipBundle.message(
+                                "notification.archive.copied.media",
+                                output.archiveName,
+                                output.fileCount,
+                                output.mediaCount,
+                                formattedSize
+                            )
+                        } else {
+                            BlockClipBundle.message(
+                                "notification.archive.copied",
+                                output.archiveName,
+                                output.fileCount,
+                                formattedSize
+                            )
+                        }
+                        BlockClipActionSupport.notify(project, successMsg, NotificationType.INFORMATION)
+                    } catch (ex: Exception) {
+                        if (ex is ProcessCanceledException) throw ex
+                        BlockClipActionSupport.notify(
+                            project,
+                            BlockClipBundle.message("notification.archive.error", ex.message ?: "Unknown error"),
+                            NotificationType.ERROR
+                        )
+                    }
+                }
+            })
+        }
 
         /**
          * Resolves a lossless relative path inside the archive:

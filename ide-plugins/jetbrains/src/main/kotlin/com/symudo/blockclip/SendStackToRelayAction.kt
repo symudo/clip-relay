@@ -2,7 +2,6 @@ package com.symudo.blockclip
 
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationType
-import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
@@ -41,7 +40,24 @@ class SendStackToRelayAction : AnAction(), DumbAware {
         ) {
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
-                val buildResult = StackEntryBuilder.buildEntries(items = items)
+                val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
+                val enforceLimit = maxSizeMB > 0
+                val maxArchiveBytes = if (enforceLimit) maxSizeMB.toLong() * 1024L * 1024L else Long.MAX_VALUE
+                val rawScanLimit = if (enforceLimit) maxArchiveBytes.coerceAtMost(Long.MAX_VALUE / 4) * 4 else Long.MAX_VALUE
+
+                val buildResult = StackEntryBuilder.buildEntries(
+                    items = items,
+                    rawScanLimit = rawScanLimit,
+                    enforceLimit = enforceLimit
+                )
+                if (buildResult.sizeLimitExceeded) {
+                    BlockClipActionSupport.notify(
+                        project,
+                        BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                        NotificationType.WARNING
+                    )
+                    return
+                }
                 val entries = StackEntryBuilder.toIngestPipeEntries(buildResult.entries)
                 if (entries.isEmpty()) {
                     BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.no.readable"), NotificationType.WARNING)
@@ -68,9 +84,10 @@ class SendStackToRelayAction : AnAction(), DumbAware {
                     val fallbackBtn = NotificationAction.createSimpleExpiring(
                         BlockClipBundle.message("notification.relay.fallback.copy")
                     ) {
-                        ActionManager.getInstance()
-                            .getAction("com.symudo.blockclip.CopyStackAsArchiveAction")
-                            ?.actionPerformed(e)
+                        if (!project.isDisposed) {
+                            val currentItems = ClipStackService.getInstance(project).getItems().ifEmpty { items }
+                            CopyStackAsArchiveAction.copyStackAsArchive(project, currentItems)
+                        }
                     }
                     BlockClipActionSupport.notify(
                         project,

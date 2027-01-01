@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.File
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 import java.text.MessageFormat
@@ -101,5 +102,41 @@ class BlockClipBundleTest {
         assertTrue(enUnknown.isNotBlank())
         assertTrue(zhUnknown.isNotBlank())
         assertFalse(cjkRegex.containsMatchIn(enUnknown))
+    }
+
+    @Test
+    fun allKotlinBundleMessageKeysExistInBothBundlesAndFallbacksAvoidStaleEvent() {
+        val en = loadProperties("messages/BlockClipBundle.properties")
+        val zh = loadProperties("messages/BlockClipBundle_zh_CN.properties")
+
+        val srcDir = listOf(
+            File("src/main/kotlin"),
+            File("ide-plugins/jetbrains/src/main/kotlin")
+        ).firstOrNull { it.isDirectory }
+        assertNotNull(srcDir, "Expected JetBrains Kotlin source directory to exist")
+
+        val ktFiles = srcDir!!.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
+        assertTrue(ktFiles.isNotEmpty(), "Expected at least one Kotlin source file")
+
+        val keyRegex = Regex("""BlockClipBundle\.message\(\s*"([^"]+)"""")
+        val missingEn = mutableListOf<String>()
+        val missingZh = mutableListOf<String>()
+
+        for (file in ktFiles) {
+            val content = file.readText(StandardCharsets.UTF_8)
+            for (match in keyRegex.findAll(content)) {
+                val key = match.groupValues[1]
+                if (en.getProperty(key) == null) missingEn.add("${file.name}:$key")
+                if (zh.getProperty(key) == null) missingZh.add("${file.name}:$key")
+            }
+        }
+        assertEquals(emptyList<String>(), missingEn, "Missing keys in BlockClipBundle.properties")
+        assertEquals(emptyList<String>(), missingZh, "Missing keys in BlockClipBundle_zh_CN.properties")
+
+        val sendToRelaySrc = ktFiles.first { it.name == "SendToRelayAction.kt" }.readText(StandardCharsets.UTF_8)
+        val sendStackSrc = ktFiles.first { it.name == "SendStackToRelayAction.kt" }.readText(StandardCharsets.UTF_8)
+        assertFalse(sendToRelaySrc.contains(".actionPerformed(e)"), "SendToRelayAction must not reuse stale AnActionEvent in async notification callback")
+        assertFalse(sendStackSrc.contains(".actionPerformed(e)"), "SendStackToRelayAction must not reuse stale AnActionEvent in async notification callback")
+        assertTrue(sendStackSrc.contains("BlockClipSettings.getCurrentMaxSizeMB()"), "SendStackToRelayAction must enforce maxSizeMB")
     }
 }

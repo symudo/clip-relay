@@ -4,8 +4,10 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicReference
 
 data class IngestEndpointInfo(
     val protocolVersion: Int,
@@ -171,35 +173,97 @@ object RelayPipeClient {
         )
     }
 
+    const val DEFAULT_REQUEST_TIMEOUT_MS = 30_000L
+
+    internal fun isPipeUnavailableError(e: IOException): Boolean {
+        if (e is SocketTimeoutException) return false
+        val msg = e.message?.lowercase().orEmpty()
+        if (msg.contains("timed out") || msg.contains("empty response")) return false
+        return true
+    }
+
     @Throws(IOException::class)
     fun sendRawPipeRequest(pipeName: String, requestJson: String): IngestPipeResponse {
+        return sendRawPipeRequest(pipeName, requestJson, DEFAULT_REQUEST_TIMEOUT_MS)
+    }
+
+    @Throws(IOException::class)
+    fun sendRawPipeRequest(pipeName: String, requestJson: String, timeoutMs: Long): IngestPipeResponse {
         val payload = (requestJson + "\n").toByteArray(StandardCharsets.UTF_8)
-        RandomAccessFile(pipeName, "rw").use { pipe ->
-            pipe.write(payload)
-            val lineBytes = ByteArrayOutputStream(256)
-            val chunk = ByteArray(4096)
-            while (true) {
-                val n = pipe.read(chunk)
-                if (n <= 0) break
-                var nlIdx = -1
-                for (i in 0 until n) {
-                    if (chunk[i] == '\n'.code.toByte()) {
-                        nlIdx = i
-                        break
+        val pipeRef = AtomicReference<RandomAccessFile?>(null)
+        val resultRef = AtomicReference<IngestPipeResponse?>(null)
+        val errorRef = AtomicReference<Throwable?>(null)
+
+        val worker = Thread({
+            try {
+                val pipe = RandomAccessFile(pipeName, "rw")
+                pipeRef.set(pipe)
+                pipe.use { p ->
+                    p.write(payload)
+                    val lineBytes = ByteArrayOutputStream(256)
+                    val chunk = ByteArray(4096)
+                    while (true) {
+                        val n = p.read(chunk)
+                        if (n <= 0) break
+                        var nlIdx = -1
+                        for (i in 0 until n) {
+                            if (chunk[i] == '\n'.code.toByte()) {
+                                nlIdx = i
+                                break
+                            }
+                        }
+                        if (nlIdx >= 0) {
+                            lineBytes.write(chunk, 0, nlIdx)
+                            break
+                        }
+                        lineBytes.write(chunk, 0, n)
                     }
+                    val text = lineBytes.toString(StandardCharsets.UTF_8.name()).trim()
+                    if (text.isEmpty()) {
+                        throw IOException("Empty response from ClipRelay pipe")
+                    }
+                    resultRef.set(parseResponse(text))
                 }
-                if (nlIdx >= 0) {
-                    lineBytes.write(chunk, 0, nlIdx)
-                    break
-                }
-                lineBytes.write(chunk, 0, n)
+            } catch (t: Throwable) {
+                errorRef.set(t)
+            } finally {
+                pipeRef.set(null)
             }
-            val text = lineBytes.toString(StandardCharsets.UTF_8.name()).trim()
-            if (text.isEmpty()) {
-                throw IOException("Empty response from ClipRelay pipe")
-            }
-            return parseResponse(text)
+        }, "cliprelay-pipe-io").apply {
+            isDaemon = true
+            start()
         }
+
+        val effectiveTimeout = timeoutMs.coerceAtLeast(1L)
+        try {
+            worker.join(effectiveTimeout)
+        } catch (ie: InterruptedException) {
+            Thread.currentThread().interrupt()
+            try {
+                pipeRef.getAndSet(null)?.close()
+            } catch (_: Exception) {
+            }
+            worker.interrupt()
+            throw IOException("ClipRelay pipe request interrupted", ie)
+        }
+
+        if (worker.isAlive) {
+            try {
+                pipeRef.getAndSet(null)?.close()
+            } catch (_: Exception) {
+            }
+            worker.interrupt()
+            throw SocketTimeoutException("ClipRelay pipe request timed out after ${effectiveTimeout}ms")
+        }
+
+        errorRef.get()?.let { err ->
+            when (err) {
+                is IOException -> throw err
+                is Error -> throw err
+                else -> throw IOException(err.message ?: err.javaClass.simpleName, err)
+            }
+        }
+        return resultRef.get() ?: throw IOException("Empty response from ClipRelay pipe")
     }
 
     fun pushWithAutoStart(
@@ -231,7 +295,14 @@ object RelayPipeClient {
                     errorDetail = resp.error?.takeIf { it.isNotBlank() }
                 )
             }
-        } catch (_: IOException) {
+        } catch (e: IOException) {
+            if (!isPipeUnavailableError(e)) {
+                return PushToRelayResult(
+                    ok = false,
+                    errorCode = RelayPipeErrorCode.TRANSPORT_ERROR,
+                    errorDetail = e.message ?: e.javaClass.simpleName
+                )
+            }
             // Pipe unavailable -> fall through to silent auto-launch
         } catch (e: Exception) {
             return PushToRelayResult(
@@ -260,6 +331,7 @@ object RelayPipeClient {
         }
 
         val deadline = System.currentTimeMillis() + launchWaitMs
+        var readyPipeName: String? = null
         while (System.currentTimeMillis() < deadline) {
             try {
                 Thread.sleep(pollIntervalMs)
@@ -271,18 +343,8 @@ object RelayPipeClient {
             try {
                 val pong = transport(latest.pipeName, buildPingJson())
                 if (pong.ok) {
-                    val resp = transport(latest.pipeName, requestJson)
-                    return if (resp.ok) {
-                        PushToRelayResult(ok = true, autoLaunched = true, response = resp)
-                    } else {
-                        PushToRelayResult(
-                            ok = false,
-                            autoLaunched = true,
-                            response = resp,
-                            errorCode = RelayPipeErrorCode.INGEST_FAILED,
-                            errorDetail = resp.error?.takeIf { it.isNotBlank() }
-                        )
-                    }
+                    readyPipeName = latest.pipeName
+                    break
                 }
             } catch (_: IOException) {
                 // keep waiting until deadline
@@ -296,11 +358,35 @@ object RelayPipeClient {
             }
         }
 
-        return PushToRelayResult(
-            ok = false,
-            autoLaunched = true,
-            errorCode = RelayPipeErrorCode.READY_TIMEOUT
-        )
+        if (readyPipeName == null) {
+            return PushToRelayResult(
+                ok = false,
+                autoLaunched = true,
+                errorCode = RelayPipeErrorCode.READY_TIMEOUT
+            )
+        }
+
+        return try {
+            val resp = transport(readyPipeName, requestJson)
+            if (resp.ok) {
+                PushToRelayResult(ok = true, autoLaunched = true, response = resp)
+            } else {
+                PushToRelayResult(
+                    ok = false,
+                    autoLaunched = true,
+                    response = resp,
+                    errorCode = RelayPipeErrorCode.INGEST_FAILED,
+                    errorDetail = resp.error?.takeIf { it.isNotBlank() }
+                )
+            }
+        } catch (e: Exception) {
+            PushToRelayResult(
+                ok = false,
+                autoLaunched = true,
+                errorCode = RelayPipeErrorCode.TRANSPORT_ERROR,
+                errorDetail = e.message ?: e.javaClass.simpleName
+            )
+        }
     }
 
     internal fun jsonQuote(s: String): String {

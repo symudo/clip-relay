@@ -117,6 +117,25 @@ describe('stackEntryBuilder', () => {
     assert.strictEqual(formatStackSnippetHeader('CONFIG.JSON', 'json', 'lines 1-4'), '')
   })
 
+  it('does not misclassify extensionless filenames like json or sql as file extensions', () => {
+    assert.strictEqual(
+      formatStackSnippetHeader('scripts/json', 'plaintext', 'lines 1-3'),
+      '// ==================== Snippet (lines 1-3) ====================\n'
+    )
+    assert.strictEqual(
+      formatStackSnippetHeader('tools/sql', 'plaintext', 'lines 4-6'),
+      '// ==================== Snippet (lines 4-6) ====================\n'
+    )
+    assert.strictEqual(
+      formatStackSnippetHeader('Dockerfile', undefined, 'lines 1-2'),
+      '# ==================== Snippet (lines 1-2) ====================\n'
+    )
+    assert.strictEqual(
+      formatStackSnippetHeader('Makefile', undefined, 'lines 1-2'),
+      '# ==================== Snippet (lines 1-2) ====================\n'
+    )
+  })
+
   it('gives whole-file entries precedence over earlier and later snippets for the same normalized path', async () => {
     const rawFileBytes = new Uint8Array([0xef, 0xbb, 0xbf, ...Buffer.from('const full = true;\r\n', 'utf8')])
     const items: StackEntry[] = [

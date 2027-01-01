@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 
 class RelayPipeClientTest {
@@ -201,6 +202,77 @@ class RelayPipeClientTest {
             assertFalse(transportError.ok)
             assertEquals(RelayPipeErrorCode.TRANSPORT_ERROR, transportError.errorCode)
             assertEquals("corrupt frame", transportError.errorDetail)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun returnsTransportErrorInsteadOfReadyTimeoutWhenPostPingRequestFails() {
+        val dir = Files.createTempDirectory("cliprelay-jb-postping").toFile()
+        try {
+            val fakeExe = File(dir, "clip-relay-bin").apply { writeText("stub") }
+            val epFile = File(dir, "valid-endpoint.json").apply {
+                writeText(
+                    """{"protocolVersion":1,"pipeName":"\\\\.\\pipe\\test_pipe","exePath":${RelayPipeClient.jsonQuote(fakeExe.absolutePath)},"pid":99}"""
+                )
+            }
+            val reqJson = RelayPipeClient.buildIngestTextJson(text = "hello", title = "hello.txt")
+
+            var launched = false
+            var postPingIngestCalls = 0
+            val res = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = epFile,
+                launchWaitMs = 1500L,
+                pollIntervalMs = 20L,
+                transport = { _, body ->
+                    if (!launched) throw IOException("pipe not listening")
+                    if (body.contains(""""method":"ping"""")) {
+                        IngestPipeResponse(ok = true)
+                    } else {
+                        postPingIngestCalls++
+                        throw IOException("Empty response from ClipRelay pipe")
+                    }
+                },
+                spawnApp = { launched = true }
+            )
+
+            assertFalse(res.ok)
+            assertTrue(res.autoLaunched)
+            assertEquals(RelayPipeErrorCode.TRANSPORT_ERROR, res.errorCode)
+            assertEquals("Empty response from ClipRelay pipe", res.errorDetail)
+            assertEquals(1, postPingIngestCalls, "real request must not be retried inside ping polling loop")
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun initialTimeoutDoesNotTriggerAutoLaunch() {
+        val dir = Files.createTempDirectory("cliprelay-jb-timeout-nospawn").toFile()
+        try {
+            val fakeExe = File(dir, "clip-relay-bin").apply { writeText("stub") }
+            val epFile = File(dir, "valid-endpoint.json").apply {
+                writeText(
+                    """{"protocolVersion":1,"pipeName":"\\\\.\\pipe\\test_pipe","exePath":${RelayPipeClient.jsonQuote(fakeExe.absolutePath)},"pid":99}"""
+                )
+            }
+            val reqJson = RelayPipeClient.buildIngestTextJson(text = "hello", title = "hello.txt")
+
+            var spawned = false
+            val res = RelayPipeClient.pushWithAutoStart(
+                requestJson = reqJson,
+                endpointFile = epFile,
+                transport = { _, _ -> throw SocketTimeoutException("ClipRelay pipe request timed out after 30000ms") },
+                spawnApp = { spawned = true }
+            )
+
+            assertFalse(spawned, "timeout on an existing pipe must not spawn a duplicate app instance")
+            assertFalse(res.ok)
+            assertFalse(res.autoLaunched)
+            assertEquals(RelayPipeErrorCode.TRANSPORT_ERROR, res.errorCode)
+            assertTrue(res.errorDetail?.contains("timed out") == true)
         } finally {
             dir.deleteRecursively()
         }

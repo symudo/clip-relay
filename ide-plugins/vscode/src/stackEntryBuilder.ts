@@ -19,8 +19,10 @@ export function formatStackSnippetHeader(
   lineRange: string | undefined
 ): string {
   if (!lineRange) return ''
-  const ext = (relativePath.split('/').pop() || '').split('.').pop()?.toLowerCase() || ''
-  if (ext === 'json') return ''
+  const baseName = relativePath.split('/').pop() || ''
+  const dotIdx = baseName.lastIndexOf('.')
+  const ext = dotIdx > 0 ? baseName.slice(dotIdx + 1).toLowerCase() : ''
+  if (ext === 'json' || (!ext && language?.toLowerCase() === 'json')) return ''
   return `${getCommentBlock(relativePath, language || ext, `Snippet (${lineRange})`)}\n`
 }
 

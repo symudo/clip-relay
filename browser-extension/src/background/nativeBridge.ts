@@ -159,11 +159,11 @@ export class NativeReaderBridge {
 
   private ensurePort(): NativePortLike {
     if (this.port) return this.port
-    const port = this.connectFn(NATIVE_HOST_NAME)
-    this.port = port
     this.lastError = null
     this.lastErrorCode = null
     this.lastDiagnosticDetail = null
+    const port = this.connectFn(NATIVE_HOST_NAME)
+    this.port = port
 
     port.onMessage.addListener((msg: any) => {
       void this.handleMessage(msg)
@@ -321,6 +321,10 @@ export class NativeReaderBridge {
           if (typeof msg.transferId === 'string') {
             this.pushAssembler.abort(msg.transferId)
           }
+          return
+
+        case 'hostShutdown':
+          this.disconnect()
           return
       }
       return
@@ -505,9 +509,18 @@ export class NativeReaderBridge {
   }
 
   disconnect(): void {
-    try {
-      this.port?.disconnect?.()
-    } catch {}
+    const port = this.port
     this.port = null
+    this.exportAssembler.clear()
+    this.pushAssembler.clear()
+    this.activeExports.clear()
+    for (const [, pending] of this.pendingRpcs) {
+      clearTimeout(pending.timer)
+      pending.reject(new Error('Desktop companion host disconnected.'))
+    }
+    this.pendingRpcs.clear()
+    try {
+      port?.disconnect?.()
+    } catch {}
   }
 }

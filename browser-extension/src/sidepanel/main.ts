@@ -326,6 +326,11 @@ let plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null = null
 let plainTextBeforeRedaction: string | null = null
 const PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS = 200
 
+function setPasteInputValue(value: string): void {
+  plainTextBeforeRedaction = null
+  $<HTMLTextAreaElement>('bc-paste-input').value = value
+}
+
 function renderPlainTextSecretBanner(text: string): void {
   const secretBanner = document.getElementById('plain-text-secret-banner')
   if (!secretBanner) return
@@ -657,34 +662,37 @@ function importBlockClipText(rawText: string): number {
   return merged.length
 }
 
+function createPlainTextWorkbenchItem(rawText: string, customName: string, ext: string): WorkbenchItem {
+  const { fileName } = makeTextFileName(rawText, customName, ext, settings.smartFileName)
+  const bytes = new TextEncoder().encode(rawText)
+  const scan = scanTextForSecrets(rawText)
+  return {
+    id: `raw_${++itemSeq}`,
+    relativePath: fileName,
+    bytes,
+    isBinary: false,
+    isMedia: false,
+    isSensitive: isSensitivePath(fileName) || scan.matchCount > 0,
+    mimeType: inferMimeFromPath(fileName),
+    language: inferLanguageFromPath(fileName),
+    textContent: rawText,
+    snippetCount: 1,
+    estimatedTokens: estimateTokens(rawText),
+    secretMatchCount: scan.matchCount,
+    secretRules: scan.rules
+  }
+}
+
 function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
   if (!rawText.trim()) return
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
   const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
-  const { fileName } = makeTextFileName(rawText, customName, ext, settings.smartFileName)
-  const bytes = new TextEncoder().encode(rawText)
-  const scan = scanTextForSecrets(rawText)
+  const entry = createPlainTextWorkbenchItem(rawText, customName, ext)
   lastArchiveSource = null
-  mergeIntoWorkbench([
-    {
-      id: `raw_${++itemSeq}`,
-      relativePath: fileName,
-      bytes,
-      isBinary: false,
-      isMedia: false,
-      isSensitive: isSensitivePath(fileName) || scan.matchCount > 0,
-      mimeType: inferMimeFromPath(fileName),
-      language: inferLanguageFromPath(fileName),
-      textContent: rawText,
-      snippetCount: 1,
-      estimatedTokens: estimateTokens(rawText),
-      secretMatchCount: scan.matchCount,
-      secretRules: scan.rules
-    }
-  ])
-  $<HTMLTextAreaElement>('bc-paste-input').value = ''
+  mergeIntoWorkbench([entry])
+  setPasteInputValue('')
   $('plain-text-controls').classList.add('hidden')
-  setStatus(`✅ 已作为单文件 ${fileName} 加入列表（当前共 ${items.length} 个）`)
+  setStatus(`✅ 已作为单文件 ${entry.relativePath} 加入列表（当前共 ${items.length} 个）`)
 }
 
 const prefersDarkMedia =
@@ -1295,7 +1303,7 @@ async function handleClipboardQuickInject(): Promise<void> {
     const plainScan = scanTextForSecrets(txt)
     if (settings.excludeSensitiveByDefault && plainScan.matchCount > 0) {
       setManualPasteExpanded(true, false)
-      $<HTMLTextAreaElement>('bc-paste-input').value = txt
+      setPasteInputValue(txt)
       updatePlainTextControls()
       const rulesLabel = plainScan.rules.slice(0, 3).join(', ')
       setStatus(
@@ -1370,7 +1378,7 @@ async function handleReadClipboardIntoWorkbench(): Promise<void> {
     const count = importBlockClipText(txt)
     if (count === 0) {
       setManualPasteExpanded(true, false)
-      $<HTMLTextAreaElement>('bc-paste-input').value = txt
+      setPasteInputValue(txt)
       updatePlainTextControls()
       setStatus('已读取纯文本，可在下方设置文件名与后缀后直接注入或导出')
     }
@@ -1400,7 +1408,7 @@ async function handleCopyMergedMarkdown(): Promise<void> {
     setStatus(`✅ 已复制单文件 Markdown (${chosen.length} 文件 · ${formatBytes(utf8ByteLength(md))})`)
   } catch {
     setManualPasteExpanded(true, true)
-    $<HTMLTextAreaElement>('bc-paste-input').value = md
+    setPasteInputValue(md)
     updatePlainTextControls()
     setStatus('自动写剪贴板受限，已放入下方文本框供手动复制或直接注入')
   }
@@ -1417,14 +1425,14 @@ async function tryParsePasteBox(): Promise<void> {
     if (probeArchiveEnvelope(raw).match) {
       const outcome = await importArchiveEnvelope(raw)
       if (outcome !== 'error') {
-        pasteInput.value = ''
+        setPasteInputValue('')
         $('plain-text-controls').classList.add('hidden')
       }
       return
     }
     const count = importBlockClipText(raw)
     if (count > 0) {
-      pasteInput.value = ''
+      setPasteInputValue('')
       $('plain-text-controls').classList.add('hidden')
     } else {
       updatePlainTextControls()
@@ -1908,9 +1916,17 @@ async function handleLocalLibraryExport(
     }
 
     if (res.isPlainText) {
-      addPlainTextAsSingleWorkbenchFile(res.text || '')
+      const rawText = res.text || ''
+      if (!rawText.trim()) {
+        setStatus(`⚠️ 纯文本「${item.title}」内容为空，未加入工作台`)
+        return
+      }
+      const preferredTitle = (res.archiveName || item.title || '').trim()
+      const entry = createPlainTextWorkbenchItem(rawText, preferredTitle, settings.defaultTextExt)
+      lastArchiveSource = null
+      mergeIntoWorkbench([entry])
       activateTab('pack')
-      setStatus(`✅ 已将纯文本「${item.title}」载入工作台`)
+      setStatus(`✅ 已将纯文本「${item.title}」作为 ${entry.relativePath} 载入工作台（当前共 ${items.length} 个）`)
       return
     }
 

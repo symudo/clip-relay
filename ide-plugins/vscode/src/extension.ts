@@ -23,7 +23,12 @@ import {
   sanitizeForClipboard
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
-import { type IngestPipeEntry, type IngestPipeRequest, pushToRelayWithAutoStart } from './relayPipeClient'
+import {
+  buildIngestRequestFromTargets,
+  type IngestPipeEntry,
+  type IngestPipeRequest,
+  pushToRelayWithAutoStart
+} from './relayPipeClient'
 import { formatRelayPipeError } from './relayPipeMessages'
 import { buildMergedStackEntries, toIngestPipeEntries } from './stackEntryBuilder'
 import { collectMixedTargets, type ResolvedTarget } from './targetCollector'
@@ -1277,11 +1282,11 @@ export function activate(context: vscode.ExtensionContext) {
           return
         }
 
-        const filePaths: string[] = []
+        const fileTargets: vscode.Uri[] = []
         const untitledEntries: IngestPipeEntry[] = []
         for (const target of targetUris) {
           if (target.scheme === 'file') {
-            filePaths.push(target.fsPath)
+            fileTargets.push(target)
           } else {
             const doc = findOpenDocument(target)
             if (doc) {
@@ -1291,31 +1296,51 @@ export function activate(context: vscode.ExtensionContext) {
           }
         }
 
-        if (filePaths.length > 0 && untitledEntries.length === 0) {
-          const dirtyOverrides: Record<string, string> = {}
-          for (const doc of vscode.workspace.textDocuments) {
-            if (doc.isDirty && doc.uri.scheme === 'file') {
-              dirtyOverrides[doc.uri.fsPath] = doc.getText()
-            }
-          }
-          const inferredTitle =
-            filePaths.length === 1
-              ? path.basename(filePaths[0])
-              : vscode.workspace.name || `vscode_${filePaths.length}_items`
-          request = {
-            method: 'ingestPaths',
-            paths: filePaths,
-            dirtyOverrides,
-            title: inferredTitle,
+        const { sizeMB } = getMaxContentConfig()
+        const maxBytes = sizeMB > 0 ? sizeMB * 1024 * 1024 : 0
+        const scanBudget = maxBytes > 0 ? maxBytes * 4 : Number.MAX_SAFE_INTEGER
+        const overflowMsg = vscode.l10n.t('No files copied. Content exceeds the {0}MB limit.', sizeMB)
+
+        try {
+          request = await buildIngestRequestFromTargets({
+            fileTargets,
+            untitledEntries,
+            getFilePath: (u) => u.fsPath,
+            getDirtyOverrides: () => {
+              const dirtyOverrides: Record<string, string> = {}
+              for (const doc of vscode.workspace.textDocuments) {
+                if (doc.isDirty && doc.uri.scheme === 'file') {
+                  dirtyOverrides[doc.uri.fsPath] = doc.getText()
+                }
+              }
+              return dirtyOverrides
+            },
+            collectMixedFileEntries: async (diskTargets) => {
+              const resolvedTargets = await classifyTargetUris(diskTargets)
+              const collected = await collectTargetFileUris(resolvedTargets)
+              let runningRaw = 0
+              const entries: IngestPipeEntry[] = []
+              for (const fileUri of collected.files) {
+                const remaining = maxBytes > 0 ? Math.max(0, scanBudget - runningRaw) : Number.MAX_SAFE_INTEGER
+                const bytes = await readUriBytesDirtyFirst(fileUri, remaining, overflowMsg)
+                if (!bytes) continue
+                runningRaw += bytes.byteLength
+                if (maxBytes > 0 && runningRaw > scanBudget) {
+                  throw new Error(overflowMsg)
+                }
+                entries.push({
+                  relativePath: getRelativePath(fileUri),
+                  contentBase64: Buffer.from(bytes).toString('base64')
+                })
+              }
+              return entries
+            },
+            workspaceName: vscode.workspace.name,
             source: 'VS Code'
-          }
-        } else if (untitledEntries.length > 0) {
-          request = {
-            method: 'ingestEntries',
-            title: untitledEntries.length === 1 ? untitledEntries[0].relativePath : 'vscode_untitled',
-            entries: untitledEntries,
-            source: 'VS Code'
-          }
+          })
+        } catch (err) {
+          vscode.window.showWarningMessage(getErrorMessage(err))
+          return
         }
       }
 
@@ -1373,6 +1398,10 @@ export function activate(context: vscode.ExtensionContext) {
       return
     }
 
+    const { sizeMB } = getMaxContentConfig()
+    const maxBytes = sizeMB > 0 ? sizeMB * 1024 * 1024 : 0
+    const overflowMessage = vscode.l10n.t('No items copied from clip stack. Content exceeds the {0}MB limit.', sizeMB)
+
     await vscode.window.withProgress(
       {
         location: vscode.ProgressLocation.Notification,
@@ -1380,46 +1409,57 @@ export function activate(context: vscode.ExtensionContext) {
         cancellable: false
       },
       async () => {
-        const built = await buildMergedStackEntries(items, {
-          readWholeFile: (item, remaining) => readUriBytesDirtyFirst(item.uri, remaining, 'Stack size limit exceeded')
-        })
-        const entries: IngestPipeEntry[] = built ? toIngestPipeEntries(built) : []
+        try {
+          const built = await buildMergedStackEntries(items, {
+            maxBytes,
+            overflowMessage,
+            readWholeFile: (item, remaining) => readUriBytesDirtyFirst(item.uri, remaining, overflowMessage)
+          })
+          const entries: IngestPipeEntry[] = built ? toIngestPipeEntries(built) : []
 
-        if (entries.length === 0) {
-          vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
-          return
-        }
+          if (entries.length === 0) {
+            vscode.window.showWarningMessage(vscode.l10n.t('No valid files found in the selection.'))
+            return
+          }
 
-        const pushRes = await pushToRelayWithAutoStart({
-          method: 'ingestEntries',
-          title: `clip_stack_${entries.length}_items`,
-          entries,
-          source: vscode.l10n.t('VS Code Clip Stack')
-        })
+          const pushRes = await pushToRelayWithAutoStart({
+            method: 'ingestEntries',
+            title: `clip_stack_${entries.length}_items`,
+            entries,
+            source: vscode.l10n.t('VS Code Clip Stack')
+          })
 
-        if (pushRes.ok && pushRes.response) {
-          const r = pushRes.response
-          const sizeLabel = typeof r.totalBytes === 'number' ? formatBytes(r.totalBytes) : ''
-          const launchNote = pushRes.autoLaunched ? vscode.l10n.t(' (auto-started in tray)') : ''
-          const sizeSuffix = sizeLabel ? ` · ${sizeLabel}` : ''
-          vscode.window.showInformationMessage(
-            vscode.l10n.t(
-              'Sent clip stack directly to ClipRelay{0}: {1} ({2} item(s){3})',
-              launchNote,
-              r.title || vscode.l10n.t('Clip Stack'),
-              r.fileCount ?? entries.length,
-              sizeSuffix
+          if (pushRes.ok && pushRes.response) {
+            const r = pushRes.response
+            const sizeLabel = typeof r.totalBytes === 'number' ? formatBytes(r.totalBytes) : ''
+            const launchNote = pushRes.autoLaunched ? vscode.l10n.t(' (auto-started in tray)') : ''
+            const sizeSuffix = sizeLabel ? ` · ${sizeLabel}` : ''
+            vscode.window.showInformationMessage(
+              vscode.l10n.t(
+                'Sent clip stack directly to ClipRelay{0}: {1} ({2} item(s){3})',
+                launchNote,
+                r.title || vscode.l10n.t('Clip Stack'),
+                r.fileCount ?? entries.length,
+                sizeSuffix
+              )
             )
-          )
-        } else {
-          const fallbackLabel = vscode.l10n.t('Copy Archive to Clipboard Instead')
-          const errorMessage = formatRelayPipeError(pushRes, (msg, ...args) => vscode.l10n.t(msg, ...args))
-          const action = await vscode.window.showWarningMessage(
-            vscode.l10n.t('Failed to send clip stack directly to ClipRelay: {0}', errorMessage),
-            fallbackLabel
-          )
-          if (action === fallbackLabel) {
-            await vscode.commands.executeCommand('copy-code-with-path.copyStackAsArchive')
+          } else {
+            const fallbackLabel = vscode.l10n.t('Copy Archive to Clipboard Instead')
+            const errorMessage = formatRelayPipeError(pushRes, (msg, ...args) => vscode.l10n.t(msg, ...args))
+            const action = await vscode.window.showWarningMessage(
+              vscode.l10n.t('Failed to send clip stack directly to ClipRelay: {0}', errorMessage),
+              fallbackLabel
+            )
+            if (action === fallbackLabel) {
+              await vscode.commands.executeCommand('copy-code-with-path.copyStackAsArchive')
+            }
+          }
+        } catch (err) {
+          const msg = getErrorMessage(err)
+          if (msg === overflowMessage) {
+            vscode.window.showWarningMessage(msg)
+          } else {
+            vscode.window.showErrorMessage(vscode.l10n.t('Failed to send clip stack directly to ClipRelay: {0}', msg))
           }
         }
       }

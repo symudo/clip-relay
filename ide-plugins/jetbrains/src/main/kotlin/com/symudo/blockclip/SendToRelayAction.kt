@@ -2,17 +2,25 @@ package com.symudo.blockclip
 
 import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationType
-import com.intellij.openapi.actionSystem.ActionManager
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.DumbAware
+import java.awt.datatransfer.StringSelection
 import java.io.File
+
+private data class RelaySelectionPayload(
+    val block: String,
+    val title: String,
+    val fileName: String,
+    val lineRange: String
+)
 
 class SendToRelayAction : AnAction(), DumbAware {
 
@@ -31,10 +39,10 @@ class SendToRelayAction : AnAction(), DumbAware {
         val selectionEditor = BlockClipActionSupport.getSelectionEditor(e)
 
         val requestJson: String
-        val fallbackActionId: String
+        val fallbackCopy: () -> Unit
 
         if (selectionEditor != null) {
-            val snippetPayload = ReadAction.compute<Pair<String, String>?, Throwable> {
+            val snippetPayload = ReadAction.compute<RelaySelectionPayload?, Throwable> {
                 val doc = selectionEditor.document
                 val vf = FileDocumentManager.getInstance().getFile(doc) ?: return@compute null
                 val sel = selectionEditor.selectionModel
@@ -46,18 +54,43 @@ class SendToRelayAction : AnAction(), DumbAware {
                 val block = MarkdownFormatter.formatSelection(vf, project, selectedText, lineRange)
                 val relPath = MarkdownFormatter.getRelativePath(vf, project)
                 val title = "${File(relPath).name} ($lineRange)"
-                block to title
+                RelaySelectionPayload(
+                    block = block,
+                    title = title,
+                    fileName = vf.name,
+                    lineRange = lineRange
+                )
             }
             if (snippetPayload == null) {
                 BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.error.no.selection"), NotificationType.WARNING)
                 return
             }
             requestJson = RelayPipeClient.buildIngestTextJson(
-                text = snippetPayload.first,
-                title = snippetPayload.second,
+                text = snippetPayload.block,
+                title = snippetPayload.title,
                 source = "JetBrains"
             )
-            fallbackActionId = "com.symudo.blockclip.CopySelectionAction"
+            fallbackCopy = {
+                if (project == null || !project.isDisposed) {
+                    val maxSizeMB = BlockClipSettings.getCurrentMaxSizeMB()
+                    val maxLength = BlockClipSettings.getCurrentMaxLength()
+                    if (snippetPayload.block.length.toLong() > maxLength) {
+                        BlockClipActionSupport.notify(
+                            project,
+                            BlockClipBundle.message("notification.error.too.large", maxSizeMB),
+                            NotificationType.WARNING
+                        )
+                    } else {
+                        CopyPasteManager.getInstance().setContents(StringSelection(snippetPayload.block))
+                        val stats = MarkdownFormatter.formatStats(snippetPayload.block)
+                        BlockClipActionSupport.notify(
+                            project,
+                            BlockClipBundle.message("notification.copied.snippet", snippetPayload.fileName, snippetPayload.lineRange, stats),
+                            NotificationType.INFORMATION
+                        )
+                    }
+                }
+            }
         } else {
             val targets = BlockClipActionSupport.getTargetEntries(e, requireValid = false, includeEditorFallback = true)
             if (targets.isEmpty()) {
@@ -87,7 +120,9 @@ class SendToRelayAction : AnAction(), DumbAware {
                 title = title,
                 source = "JetBrains"
             )
-            fallbackActionId = "com.symudo.blockclip.CopyAsArchiveAction"
+            fallbackCopy = {
+                CopyAsArchiveAction.copyTargetsAsArchive(project, targets)
+            }
         }
 
         ProgressManager.getInstance().run(object : Task.Backgroundable(
@@ -112,8 +147,7 @@ class SendToRelayAction : AnAction(), DumbAware {
                     val fallbackBtn = NotificationAction.createSimpleExpiring(
                         BlockClipBundle.message("notification.relay.fallback.copy")
                     ) {
-                        val fallback = ActionManager.getInstance().getAction(fallbackActionId)
-                        fallback?.actionPerformed(e)
+                        fallbackCopy()
                     }
                     BlockClipActionSupport.notify(
                         project,
