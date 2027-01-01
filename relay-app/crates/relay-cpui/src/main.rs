@@ -860,6 +860,68 @@ impl ClipRelayApp {
         self.request_default_preview_for_selected();
     }
 
+    fn step_selection(&mut self, step: ListNavStep) {
+        self.ensure_filtered_cache();
+        let len = self.cached_filtered_indices.len();
+        if len == 0 {
+            return;
+        }
+        let current_pos = self.selected_id.as_deref().and_then(|sel| {
+            self.cached_filtered_indices
+                .iter()
+                .position(|&idx| self.items[idx].id == sel)
+        });
+        let next_pos = match step {
+            ListNavStep::Down => current_pos.map_or(0, |pos| (pos + 1).min(len - 1)),
+            ListNavStep::Up => current_pos.map_or(len - 1, |pos| pos.saturating_sub(1)),
+            ListNavStep::Home => 0,
+            ListNavStep::End => len - 1,
+        };
+        let next_id = self.items[self.cached_filtered_indices[next_pos]]
+            .id
+            .clone();
+        self.select_item(next_id);
+        self.scroll_to_selected = true;
+    }
+
+    fn active_filtered_selected_id(&mut self) -> Option<String> {
+        self.ensure_filtered_cache();
+        let sel = self.selected_id.as_deref()?;
+        self.cached_filtered_indices
+            .iter()
+            .any(|&idx| self.items[idx].id == sel)
+            .then(|| sel.to_string())
+    }
+
+    fn toggle_selected_checked(&mut self) {
+        let Some(id) = self.active_filtered_selected_id() else {
+            return;
+        };
+        if !self.checked_ids.remove(&id) {
+            self.checked_ids.insert(id);
+        }
+    }
+
+    fn delete_selected_item(&mut self) {
+        let Some(id) = self.active_filtered_selected_id() else {
+            return;
+        };
+        self.schedule_delete(id);
+    }
+
+    fn trigger_keyboard_export(&mut self) {
+        self.ensure_filtered_cache();
+        if self.cached_filtered_indices.is_empty() {
+            return;
+        }
+        if self.checked_ids.is_empty() && self.active_filtered_selected_id().is_none() {
+            let first_id = self.items[self.cached_filtered_indices[0]].id.clone();
+            self.select_item(first_id);
+            self.scroll_to_selected = true;
+        }
+        self.trigger_export_ai(None);
+    }
+
     fn request_preview(&mut self, item_id: String, entry_path: String) {
         self.preview_seq = self.preview_seq.wrapping_add(1);
         let seq = self.preview_seq;
@@ -1379,7 +1441,12 @@ impl ClipRelayApp {
     }
 
     /// 左侧中转队列栏（搜索 + 6 项带计数快捷筛选 + 多选横幅 + 卡片式队列 + 底脚自动捕获/清未置顶）
-    fn render_sidebar(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+    fn render_sidebar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        any_input_focused: &mut bool,
+        search_input_focused: &mut bool,
+    ) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         self.ensure_filtered_cache();
@@ -1402,6 +1469,7 @@ impl ClipRelayApp {
                         .response();
                     if search_resp.focused() {
                         *any_input_focused = true;
+                        *search_input_focused = true;
                     }
                     if self.focus_search_requested {
                         self.focus_search_requested = false;
@@ -3807,6 +3875,7 @@ impl App for ClipRelayApp {
         }
 
         let mut any_input_focused = false;
+        let mut search_input_focused = false;
         let t = ui.theme();
         let outer_border = if ui.window_maximized() {
             t.border.alpha(0.0)
@@ -3846,7 +3915,7 @@ impl App for ClipRelayApp {
                     .min(256.0)
                     .max(460.0)
                     .first(|ui| {
-                        self.render_sidebar(ui, &mut any_input_focused);
+                        self.render_sidebar(ui, &mut any_input_focused, &mut search_input_focused);
                     })
                     .second(|ui| {
                         self.render_inspector(ui, &mut any_input_focused);
@@ -3868,13 +3937,33 @@ impl App for ClipRelayApp {
                 self.focus_search_requested = true;
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
-            } else if !any_input_focused && ui.take_key(Key::Enter) {
-                self.trigger_export_ai(None);
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {
+                self.step_selection(ListNavStep::Up);
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Down) {
+                self.step_selection(ListNavStep::Down);
+            } else if !any_input_focused && ui.take_key(Key::Home) {
+                self.step_selection(ListNavStep::Home);
+            } else if !any_input_focused && ui.take_key(Key::End) {
+                self.step_selection(ListNavStep::End);
+            } else if !any_input_focused && ui.take_key(Key::Space) {
+                self.toggle_selected_checked();
+            } else if !any_input_focused && ui.take_key(Key::Delete) {
+                self.delete_selected_item();
+            } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Enter) {
+                self.trigger_keyboard_export();
             } else if ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
                 self.checked_ids.clear();
             }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListNavStep {
+    Up,
+    Down,
+    Home,
+    End,
 }
 
 fn browser_status_badge(
@@ -4936,5 +5025,202 @@ mod tests {
             d_cpui, d_reader,
             "relay-cpui and relay-reader must pin the same cpui-desktop version"
         );
+    }
+
+    #[test]
+    fn keyboard_list_navigation_multiselect_delete_and_search_non_interference() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_keyboard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let item_a = match ingest_text(&mut db, &mut ra, "alpha text note".to_string(), &settings)
+            .expect("ingest a")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        let item_b = match ingest_text(&mut db, &mut ra, "beta text note".to_string(), &settings)
+            .expect("ingest b")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        let item_c = match ingest_text(&mut db, &mut ra, "gamma text note".to_string(), &settings)
+            .expect("ingest c")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        // Pin item_a so it sorts first and lets us test pinned Delete protection
+        db.set_pinned(&item_a.id, true).expect("pin a");
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        assert_eq!(app.items.len(), 3);
+        let id0 = app.items[0].id.clone(); // pinned item_a
+        let id1 = app.items[1].id.clone(); // item_c (newest unpinned)
+        let id2 = app.items[2].id.clone(); // item_b (oldest unpinned)
+        assert_eq!(id0, item_a.id);
+        assert_eq!(id1, item_c.id);
+        assert_eq!(id2, item_b.id);
+
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        // ArrowDown -> id1, ArrowDown -> id2, ArrowDown clamps at id2
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+        assert!(!app.scroll_to_selected, "scroll_to_selected consumed during settle pass");
+
+        // Direct step_selection sets scroll_to_selected, which the next frame consumes via ui.scroll_to_row
+        app.step_selection(ListNavStep::Down);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+        assert!(app.scroll_to_selected);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.scroll_to_selected);
+
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        // Home -> id0, End -> id2, Up -> id1
+        ctx.input.push_key(Key::Home);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        ctx.input.push_key(Key::End);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        ctx.input.push_key(Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+
+        // Absent selected_id fallback: Down -> first, Up -> last
+        app.selected_id = None;
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        app.selected_id = None;
+        ctx.input.push_key(Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        // Space toggles checked_ids; Escape clears checked_ids
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.is_empty());
+
+        // Delete on pinned item_a preserves pinned protection
+        ctx.input.push_key(Key::Home);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+        ctx.input.push_key(Key::Delete);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.pending_delete.is_none());
+        assert!(app.status_is_error);
+        assert!(app.status_text.contains("已置顶条目受保护"));
+
+        // Delete on unpinned item schedules soft delete
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+        ctx.input.push_key(Key::Delete);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(id1.as_str())
+        );
+        app.undo_pending_delete();
+
+        // Enter triggers export when unfocused
+        app.drain_events();
+        app.status_text.clear();
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.status_text.contains("正在编码并写入剪贴板") || app.busy_count > 0,
+            "Enter unfocused must trigger export, got status={:?}",
+            app.status_text
+        );
+
+        // Focus search input via Ctrl+F: Up/Down and Enter work; Home/End/Space/Delete do not interfere
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app); // focus applied to search text_input
+
+        app.selected_id = Some(id0.clone());
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.is_empty(), "Space in search input must not toggle selection");
+
+        ctx.input.push_key(Key::End);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()), "End in search input must not jump list");
+
+        ctx.input.push_key(Key::Delete);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.pending_delete.is_none(), "Delete in search input must not delete list item");
+
+        // Enter while search input is focused with matching items triggers export
+        app.drain_events();
+        app.search_query = "beta".to_string();
+        app.status_text.clear();
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+        assert!(
+            app.status_text.contains("正在编码并写入剪贴板") || app.busy_count > 0,
+            "Enter in search input with matches must trigger export, got status={:?}",
+            app.status_text
+        );
+
+        // Empty filtered list safely no-ops on navigation, Space, Delete, Enter
+        app.search_query = "___no_matching_item___".to_string();
+        let mut ctx_empty = Context::new(zinc_light());
+        ctx_empty.frame(&mut target, &mut app);
+        app.drain_events();
+        app.status_text.clear();
+        for key in [Key::Down, Key::Up, Key::Home, Key::End, Key::Space, Key::Delete, Key::Enter] {
+            ctx_empty.input.push_key(key);
+            ctx_empty.frame(&mut target, &mut app);
+        }
+        assert!(app.checked_ids.is_empty());
+        assert!(app.pending_delete.is_none());
+        assert!(
+            !app.status_text.contains("正在编码并写入剪贴板"),
+            "Empty filtered list must not trigger export"
+        );
+
+        // Open settings dialog blocks list shortcuts
+        app.search_query.clear();
+        app.selected_id = Some(id0.clone());
+        app.open_settings_requested = true;
+        let mut ctx_modal = Context::new(zinc_light());
+        ctx_modal.frame(&mut target, &mut app);
+        ctx_modal.input.push_key(Key::Down);
+        ctx_modal.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
     }
 }

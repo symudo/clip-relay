@@ -435,6 +435,7 @@ struct ClipRelayReaderApp {
 
     // Item browsing, temporary filter & preview
     selected_id: Option<String>,
+    scroll_to_selected: bool,
     checked_ids: HashSet<String>,
     search_query: String,
     search_debounce: SearchDebounceController,
@@ -549,6 +550,7 @@ impl ClipRelayReaderApp {
             latest_normal_size: None,
             latest_mini_size: None,
             selected_id,
+            scroll_to_selected: false,
             checked_ids: HashSet::new(),
             search_query: String::new(),
             search_debounce: SearchDebounceController::new(),
@@ -822,6 +824,106 @@ impl ClipRelayReaderApp {
         self.active_preview = None;
         self.sync_archive_cache_for_selection();
         self.load_item_detail_async(item_id);
+    }
+
+    fn visible_filtered_item_ids(&self) -> Vec<String> {
+        if self.mini_mode {
+            self.filtered_mini_items()
+                .into_iter()
+                .map(|it| it.id)
+                .collect()
+        } else if self.nav.is_item_view() {
+            self.filtered_items()
+                .into_iter()
+                .map(|idx| self.items[idx].id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn step_selection(&mut self, step: ListNavStep) {
+        let ids = self.visible_filtered_item_ids();
+        let len = ids.len();
+        if len == 0 {
+            return;
+        }
+        let current_pos = self
+            .selected_id
+            .as_deref()
+            .and_then(|sel| ids.iter().position(|id| id == sel));
+        let next_pos = match step {
+            ListNavStep::Down => current_pos.map_or(0, |pos| (pos + 1).min(len - 1)),
+            ListNavStep::Up => current_pos.map_or(len - 1, |pos| pos.saturating_sub(1)),
+            ListNavStep::Home => 0,
+            ListNavStep::End => len - 1,
+        };
+        let next_id = ids[next_pos].clone();
+        self.select_item(next_id);
+        self.scroll_to_selected = true;
+    }
+
+    fn toggle_selected_checked(&mut self) {
+        let ids = self.visible_filtered_item_ids();
+        let Some(sel) = self.selected_id.as_deref() else {
+            return;
+        };
+        if !ids.iter().any(|id| id == sel) {
+            return;
+        }
+        let id = sel.to_string();
+        if !self.checked_ids.remove(&id) {
+            self.checked_ids.insert(id);
+        }
+    }
+
+    fn ensure_visible_target_for_action(&mut self) -> bool {
+        let ids = self.visible_filtered_item_ids();
+        if ids.is_empty() {
+            return false;
+        }
+        if self.checked_ids.is_empty() {
+            let selected_visible = self
+                .selected_id
+                .as_deref()
+                .is_some_and(|sel| ids.iter().any(|id| id == sel));
+            if !selected_visible {
+                self.select_item(ids[0].clone());
+                self.scroll_to_selected = true;
+            }
+        }
+        true
+    }
+
+    fn trigger_keyboard_enter(&mut self) {
+        if !self.ensure_visible_target_for_action() {
+            return;
+        }
+        if self.mini_mode {
+            if !self.checked_ids.is_empty() {
+                self.trigger_copy_for_ai();
+            } else if let Some(sel_id) = self.selected_id.clone() {
+                let is_plain_native = self
+                    .items
+                    .iter()
+                    .find(|it| it.id == sel_id)
+                    .is_some_and(|it| matches!(it.kind, ItemKind::Text | ItemKind::Image));
+                if is_plain_native {
+                    self.trigger_copy_native(sel_id);
+                } else {
+                    self.trigger_copy_for_ai_ids(vec![sel_id]);
+                }
+            }
+        } else {
+            self.trigger_copy_for_ai();
+        }
+    }
+
+    fn trigger_keyboard_send_to_browser(&mut self) {
+        if !self.ensure_visible_target_for_action() {
+            return;
+        }
+        self.trigger_send_to_browser();
     }
 
     fn sync_archive_cache_for_selection(&self) {
@@ -1780,7 +1882,12 @@ impl ClipRelayReaderApp {
     }
 
     /// 简约小窗模式：极简顶栏 + 搜索筛选 + 单栏高频列表（每行一键复制 / 注入对话）+ 底部状态条
-    fn render_mini_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+    fn render_mini_view(
+        &mut self,
+        ui: &mut Ui<'_>,
+        any_input_focused: &mut bool,
+        search_input_focused: &mut bool,
+    ) {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let is_dark = t.is_dark();
@@ -1961,6 +2068,7 @@ impl ClipRelayReaderApp {
                         .response();
                     if search_resp.focused() {
                         *any_input_focused = true;
+                        *search_input_focused = true;
                     }
                     if self.focus_search_requested {
                         self.focus_search_requested = false;
@@ -2072,7 +2180,8 @@ impl ClipRelayReaderApp {
                     .muted();
             });
         } else {
-            ui.list(filtered.len())
+            let list_resp = ui
+                .list(filtered.len())
                 .row_height(60.0)
                 .fill()
                 .show(|ui, idx| {
@@ -2347,6 +2456,15 @@ impl ClipRelayReaderApp {
                         });
                     });
                 });
+
+            if self.scroll_to_selected {
+                self.scroll_to_selected = false;
+                if let Some(sel) = self.selected_id.as_deref() {
+                    if let Some(row_idx) = filtered.iter().position(|it| it.id == sel) {
+                        ui.scroll_to_row(&list_resp, row_idx);
+                    }
+                }
+            }
         }
 
         // 5. Minimal footer bar
@@ -2860,7 +2978,12 @@ impl ClipRelayReaderApp {
         }
     }
 
-    fn render_items_view(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
+    fn render_items_view(
+        &mut self,
+        ui: &mut Ui<'_>,
+        any_input_focused: &mut bool,
+        search_input_focused: &mut bool,
+    ) {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let filtered = self.filtered_items();
@@ -2902,6 +3025,7 @@ impl ClipRelayReaderApp {
                         .response();
                     if search_resp.focused() {
                         *any_input_focused = true;
+                        *search_input_focused = true;
                     }
                     if self.focus_search_requested {
                         self.focus_search_requested = false;
@@ -2997,7 +3121,8 @@ impl ClipRelayReaderApp {
                             });
                         } else {
                             let selected_cur = self.selected_id.clone();
-                            ui.list(filtered.len())
+                            let list_resp = ui
+                                .list(filtered.len())
                                 .row_height(64.0)
                                 .fill()
                                 .show(|ui, row_idx| {
@@ -3062,6 +3187,18 @@ impl ClipRelayReaderApp {
                                         clicked_id = Some(item.id.clone());
                                     }
                                 });
+
+                            if self.scroll_to_selected {
+                                self.scroll_to_selected = false;
+                                if let Some(sel) = self.selected_id.as_deref() {
+                                    if let Some(row_idx) = filtered
+                                        .iter()
+                                        .position(|&item_idx| self.items[item_idx].id == sel)
+                                    {
+                                        ui.scroll_to_row(&list_resp, row_idx);
+                                    }
+                                }
+                            }
                         }
                     });
 
@@ -4731,6 +4868,7 @@ impl App for ClipRelayReaderApp {
         }
 
         let mut any_input_focused = false;
+        let mut search_input_focused = false;
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let outer_border = if ui.window_maximized() {
@@ -4745,7 +4883,7 @@ impl App for ClipRelayReaderApp {
             .border(1, outer_border)
             .children(|ui| {
                 if self.mini_mode {
-                    self.render_mini_view(ui, &mut any_input_focused);
+                    self.render_mini_view(ui, &mut any_input_focused, &mut search_input_focused);
                 } else {
                     self.render_title_bar(ui);
 
@@ -4775,7 +4913,11 @@ impl App for ClipRelayReaderApp {
                             | NavSection::Archives
                             | NavSection::MediaFiles
                             | NavSection::TextPinned => {
-                                self.render_items_view(ui, &mut any_input_focused);
+                                self.render_items_view(
+                                    ui,
+                                    &mut any_input_focused,
+                                    &mut search_input_focused,
+                                );
                             }
                             NavSection::Bridge => self.render_bridge_view(ui, &mut any_input_focused),
                             NavSection::Preferences => {
@@ -4788,6 +4930,11 @@ impl App for ClipRelayReaderApp {
                 }
             });
 
+        let in_item_list = self.mini_mode || self.nav.is_item_view();
+        let ctrl_enter_pressed = ui
+            .input()
+            .shortcuts
+            .contains(&Shortcut::command(Key::Enter));
         if ui.shortcut_pressed(Shortcut::command('m').shift()) {
             self.set_mini_mode(!self.mini_mode);
         } else if ui.shortcut_pressed(Shortcut::command('f')) {
@@ -4797,10 +4944,45 @@ impl App for ClipRelayReaderApp {
             self.focus_search_requested = true;
         } else if ui.shortcut_pressed(Shortcut::command('r')) {
             self.trigger_refresh(false);
+        } else if in_item_list
+            && (!any_input_focused || search_input_focused)
+            && ctrl_enter_pressed
+        {
+            let _ = ui.take_key(Key::Enter);
+            self.trigger_keyboard_send_to_browser();
+        } else if in_item_list
+            && (!any_input_focused || search_input_focused)
+            && ui.take_key(Key::Up)
+        {
+            self.step_selection(ListNavStep::Up);
+        } else if in_item_list
+            && (!any_input_focused || search_input_focused)
+            && ui.take_key(Key::Down)
+        {
+            self.step_selection(ListNavStep::Down);
+        } else if in_item_list && !any_input_focused && ui.take_key(Key::Home) {
+            self.step_selection(ListNavStep::Home);
+        } else if in_item_list && !any_input_focused && ui.take_key(Key::End) {
+            self.step_selection(ListNavStep::End);
+        } else if in_item_list && !any_input_focused && ui.take_key(Key::Space) {
+            self.toggle_selected_checked();
+        } else if in_item_list
+            && (!any_input_focused || search_input_focused)
+            && ui.take_key(Key::Enter)
+        {
+            self.trigger_keyboard_enter();
         } else if !any_input_focused && ui.take_key(Key::Escape) && !self.checked_ids.is_empty() {
             self.checked_ids.clear();
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListNavStep {
+    Up,
+    Down,
+    Home,
+    End,
 }
 
 fn section_label(ui: &mut Ui<'_>, title: &str) {
@@ -6117,5 +6299,217 @@ mod tests {
         if dump {
             save_png(&target_390, "mini_mode_390_dark_redacted.png");
         }
+    }
+
+    #[test]
+    fn keyboard_list_navigation_and_actions_in_full_and_mini_mode() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_keyboard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+
+        let _ = ingest_text(&mut db, &mut ra, "first plain text entry".to_string(), &settings)
+            .expect("ingest text 1");
+        std::thread::sleep(Duration::from_millis(5));
+        let bc = "File: src/lib.rs\n```rust\npub fn hi() {}\n```\n";
+        let _ = ingest_text(&mut db, &mut ra, bc.to_string(), &settings).expect("ingest code");
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = ingest_text(&mut db, &mut ra, "third plain text entry".to_string(), &settings)
+            .expect("ingest text 3");
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.nav = NavSection::AllItems;
+        assert_eq!(app.items.len(), 3);
+        let id0 = app.items[0].id.clone();
+        let id1 = app.items[1].id.clone();
+        let id2 = app.items[2].id.clone();
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        let mut target = Offscreen::new(1080.0, 720.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+        ctx.frame(&mut target, &mut app);
+
+        // ArrowDown -> id1, ArrowDown -> id2, ArrowDown clamps at id2
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+        assert!(!app.scroll_to_selected, "scroll_to_selected consumed during settle pass");
+
+        // Direct step_selection sets scroll_to_selected, which the next frame consumes via ui.scroll_to_row
+        app.step_selection(ListNavStep::Down);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+        assert!(app.scroll_to_selected);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.scroll_to_selected);
+
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        // Home -> id0, End -> id2, Up -> id1
+        ctx.input.push_key(Key::Home);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        ctx.input.push_key(Key::End);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        ctx.input.push_key(Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+
+        // Absent selected_id fallback: Down -> first, Up -> last
+        app.selected_id = None;
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        app.selected_id = None;
+        ctx.input.push_key(Key::Up);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+
+        // Space toggles checked_ids; Escape clears checked_ids
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(!app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.contains(&id2));
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.is_empty());
+
+        // Full-mode Enter triggers copy_for_ai
+        app.drain_events();
+        app.busy_count = 0;
+        app.status_text.clear();
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.busy_count > 0 || !app.status_text.is_empty());
+
+        // Full-mode Ctrl+Enter triggers send_to_browser (sets bridge status when pipe_server is None)
+        app.status_text.clear();
+        ctx.input.push_shortcut(Shortcut::command(Key::Enter));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.status_text.contains("本地桥接服务尚未就绪"),
+            "Expected bridge status, got {:?}",
+            app.status_text
+        );
+
+        // Focus search input via Ctrl+F: Up/Down/Enter/Ctrl+Enter work, Space/Home/End do not hijack
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app); // focus applied to search text_input
+
+        app.selected_id = Some(id0.clone());
+        ctx.input.push_key(Key::Down);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+
+        ctx.input.push_key(Key::Space);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.checked_ids.is_empty(), "Space in search input must not toggle selection");
+
+        ctx.input.push_key(Key::End);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()), "End in search input must not jump list");
+
+        // Ctrl+Enter while search input is focused still dispatches send_to_browser (not plain Enter)
+        app.drain_events();
+        app.status_text.clear();
+        let busy_before_ctrl_enter = app.busy_count;
+        ctx.input.push_shortcut(Shortcut::command(Key::Enter));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.status_text.contains("本地桥接服务尚未就绪"),
+            "Expected bridge status on Ctrl+Enter in search input, got {:?}",
+            app.status_text
+        );
+        assert!(
+            app.busy_count <= busy_before_ctrl_enter,
+            "Ctrl+Enter must not also fire plain Enter copy"
+        );
+
+        // Non-item views (Bridge, Overview, Preferences) ignore list shortcuts
+        app.search_query.clear();
+        app.nav = NavSection::Bridge;
+        app.selected_id = Some(id0.clone());
+        let mut ctx_bridge = Context::new(macos_light_for(FontScalePreset::Standard));
+        ctx_bridge.frame(&mut target, &mut app);
+        ctx_bridge.input.push_key(Key::Down);
+        ctx_bridge.frame(&mut target, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id0.as_str()));
+
+        // Empty filtered list safely no-ops
+        app.nav = NavSection::AllItems;
+        app.search_query = "___no_matching_item___".to_string();
+        let mut ctx_empty = Context::new(macos_light_for(FontScalePreset::Standard));
+        ctx_empty.frame(&mut target, &mut app);
+        app.drain_events();
+        app.status_text.clear();
+        let busy_empty = app.busy_count;
+        for key in [Key::Down, Key::Up, Key::Home, Key::End, Key::Space, Key::Enter] {
+            ctx_empty.input.push_key(key);
+            ctx_empty.frame(&mut target, &mut app);
+        }
+        assert!(app.checked_ids.is_empty());
+        assert!(app.busy_count <= busy_empty);
+        assert!(!app.status_text.contains("本地桥接服务尚未就绪"));
+
+        // Mini-mode navigation, Space, Enter (native text vs archive AI copy), and Ctrl+Enter
+        app.search_query.clear();
+        app.mini_mode = true;
+        app.selected_id = Some(id0.clone());
+        let mut target_mini = Offscreen::new(390.0, 580.0, 1.0).expect("mini offscreen");
+        let mut ctx_mini = Context::new(macos_light_for(FontScalePreset::Standard));
+        ctx_mini.frame(&mut target_mini, &mut app);
+
+        // Navigate down to code item (id1) and verify Enter triggers AI copy
+        app.step_selection(ListNavStep::Down);
+        assert_eq!(app.selected_id.as_deref(), Some(id1.as_str()));
+        assert!(app.scroll_to_selected);
+
+        app.drain_events();
+        app.busy_count = 0;
+        app.status_text.clear();
+        ctx_mini.input.push_key(Key::Enter);
+        ctx_mini.frame(&mut target_mini, &mut app);
+        assert!(!app.scroll_to_selected, "scroll_to_selected consumed by mini list");
+        assert!(app.busy_count > 0 || !app.status_text.is_empty());
+
+        // Navigate to text item (id2) and verify Enter triggers native copy
+        ctx_mini.input.push_key(Key::Down);
+        ctx_mini.frame(&mut target_mini, &mut app);
+        assert_eq!(app.selected_id.as_deref(), Some(id2.as_str()));
+        app.drain_events();
+        app.busy_count = 0;
+        app.status_text.clear();
+        ctx_mini.input.push_key(Key::Enter);
+        ctx_mini.frame(&mut target_mini, &mut app);
+        assert!(app.busy_count > 0 || !app.status_text.is_empty());
+
+        // Space and Ctrl+Enter in mini-mode
+        ctx_mini.input.push_key(Key::Space);
+        ctx_mini.frame(&mut target_mini, &mut app);
+        assert!(app.checked_ids.contains(&id2));
+
+        app.status_text.clear();
+        ctx_mini.input.push_shortcut(Shortcut::command(Key::Enter));
+        ctx_mini.frame(&mut target_mini, &mut app);
+        assert!(
+            app.status_text.contains("本地桥接服务尚未就绪"),
+            "Expected bridge status in mini-mode Ctrl+Enter, got {:?}",
+            app.status_text
+        );
     }
 }
