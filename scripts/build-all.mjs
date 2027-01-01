@@ -119,6 +119,7 @@ async function buildTests() {
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'extensionSymlink.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'vscodeFileUtils.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'relayPipeClient.test.ts'),
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'stackEntryBuilder.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'l10nBundle.test.ts')
   ]
 

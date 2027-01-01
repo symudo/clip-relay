@@ -1,4 +1,4 @@
-use crate::ingest_pipe::normalize_fs_lookup_key;
+use crate::ingest_pipe::{coalesce_duplicate_entries, normalize_fs_lookup_key};
 use crate::protocol::{
     build_zip_from_entries, build_zip_from_entries_with_cancel, detect_binary,
     encode_archive_parts, estimate_tokens, extract_all_zip_entries_filtered_with_cancel,
@@ -318,6 +318,7 @@ pub fn prepare_entries_ingest(
     entries: Vec<ZipBuildEntry>,
     settings: &RelaySettings,
 ) -> Result<NewItemInput, String> {
+    let entries = coalesce_duplicate_entries(entries)?;
     if entries.is_empty() {
         return Err("没有可入库的文件条目".to_string());
     }

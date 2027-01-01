@@ -3,6 +3,7 @@ import * as fs from 'node:fs'
 import * as net from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 
 export interface IngestEndpointInfo {
   protocolVersion: number
@@ -77,7 +78,7 @@ export interface PushToRelayOptions {
   timeoutMs?: number
   launchWaitMs?: number
   pollIntervalMs?: number
-  spawnApp?: (exePath: string) => void
+  spawnApp?: (exePath: string) => void | Promise<void>
 }
 
 export function defaultIngestEndpointPath(
@@ -118,6 +119,7 @@ export function sendIngestPipeRequest(
   return new Promise((resolve, reject) => {
     let settled = false
     let buffer = ''
+    const decoder = new StringDecoder('utf8')
     const socket = net.createConnection(pipeName)
 
     const timer = setTimeout(() => {
@@ -152,7 +154,8 @@ export function sendIngestPipeRequest(
     })
 
     socket.on('data', (chunk: Buffer | string) => {
-      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      if (settled) return
+      buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk)
       const nl = buffer.indexOf('\n')
       if (nl !== -1) {
         const line = buffer.slice(0, nl).trim()
@@ -166,6 +169,7 @@ export function sendIngestPipeRequest(
 
     socket.once('end', () => {
       if (settled) return
+      buffer += decoder.end()
       const trimmed = buffer.trim()
       if (trimmed) {
         try {
@@ -190,13 +194,37 @@ function isPipeUnavailableError(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ECONNREFUSED' || code === 'EPIPE' || code === 'ENOEXEC'
 }
 
-function defaultSpawnDetached(exePath: string): void {
-  const child = spawn(exePath, ['--tray'], {
-    detached: true,
-    stdio: 'ignore',
-    windowsHide: true
+function isExistingFile(filePath: string): boolean {
+  if (!filePath) return false
+  try {
+    return fs.statSync(filePath).isFile()
+  } catch {
+    return false
+  }
+}
+
+function defaultSpawnDetached(exePath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const child = spawn(exePath, ['--tray'], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true
+    })
+
+    child.on('error', (err) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    })
+
+    child.once('spawn', () => {
+      if (settled) return
+      settled = true
+      child.unref()
+      resolve()
+    })
   })
-  child.unref()
 }
 
 function sleep(ms: number): Promise<void> {
@@ -244,7 +272,7 @@ export async function pushToRelayWithAutoStart(
   }
 
   // Main app is not currently running: try silent auto-launch into system tray if exePath exists
-  if (!endpoint.exePath || !fs.existsSync(endpoint.exePath)) {
+  if (!isExistingFile(endpoint.exePath)) {
     return {
       ok: false,
       endpointMissing: true,
@@ -253,7 +281,7 @@ export async function pushToRelayWithAutoStart(
   }
 
   try {
-    spawnApp(endpoint.exePath)
+    await spawnApp(endpoint.exePath)
   } catch (err) {
     return {
       ok: false,
