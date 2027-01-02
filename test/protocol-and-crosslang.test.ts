@@ -44,7 +44,7 @@ import {
   hasRealExtension,
   inferArchiveFileName,
   makeTextFileName,
-  RECOGNIZED_TEXT_EXTENSIONS,
+  NON_FILE_EXTENSION_TLDS,
   sanitizeBaseName
 } from '../protocol/ts/fileNaming'
 import { estimateEntryTokens, estimateTokens, formatTokens } from '../protocol/ts/tokenEstimator'
@@ -1870,10 +1870,11 @@ describe('Protocol fileNaming & Rust sanitize_suggested_filename parity', () => 
     assert.equal(Array.from(sanitizedLong).length, 80)
   })
 
-  it('matches only the Rust-aligned text and code extension allowlist in hasRealExtension', () => {
-    const rustAllowlist = [
+  it('recognizes common code/text extensions consistently with PURE_EXT_RE while excluding URL/domain TLDs in hasRealExtension', () => {
+    const commonExtensions = [
       'txt',
       'md',
+      'markdown',
       'json',
       'log',
       'yaml',
@@ -1884,20 +1885,39 @@ describe('Protocol fileNaming & Rust sanitize_suggested_filename parity', () => 
       'html',
       'htm',
       'css',
+      'scss',
       'js',
+      'jsx',
       'ts',
+      'tsx',
+      'vue',
+      'svelte',
       'rs',
       'py',
       'go',
       'java',
       'kt',
       'sh',
+      'ps1',
       'sql',
       'ini',
-      'conf'
+      'conf',
+      'c',
+      'h',
+      'cc',
+      'cpp',
+      'hpp',
+      'cs',
+      'swift',
+      'php',
+      'rb',
+      'pl',
+      'lua',
+      'dart',
+      'zig',
+      'graphql'
     ]
-    assert.equal(RECOGNIZED_TEXT_EXTENSIONS.size, rustAllowlist.length)
-    for (const ext of rustAllowlist) {
+    for (const ext of commonExtensions) {
       assert.equal(hasRealExtension(`sample.${ext}`), true, `expected .${ext} to be recognized`)
       assert.equal(
         hasRealExtension(`SAMPLE.${ext.toUpperCase()}`),
@@ -1906,16 +1926,24 @@ describe('Protocol fileNaming & Rust sanitize_suggested_filename parity', () => 
       )
     }
 
-    // URL domains, version numbers, dotfiles, and non-text extensions must NOT match
+    // URL/domain TLDs, numeric-only suffixes, overly long suffixes, dotfiles, and trailing dots must NOT match
+    assert.ok(NON_FILE_EXTENSION_TLDS.has('com'))
+    assert.ok(NON_FILE_EXTENSION_TLDS.has('io'))
+    assert.ok(NON_FILE_EXTENSION_TLDS.has('dev'))
+    assert.ok(NON_FILE_EXTENSION_TLDS.has('org'))
     for (const nonExt of [
       'https___example.com',
+      'https___example.COM',
       'docs.io',
       'service.dev',
       'portal.org',
-      'release.v2',
-      'archive.zip',
-      'photo.png',
+      'site.net',
+      'demo.vercel.app',
+      'example.cn',
+      'version.2026',
+      'file.toolongext',
       '.txt',
+      '.tsx',
       'trailing.',
       'noextension'
     ]) {
@@ -1961,14 +1989,25 @@ describe('Protocol fileNaming & Rust sanitize_suggested_filename parity', () => 
     )
     assert.equal(makeTextFileName('body', 'cliprelay.io', '.md', true, t2).fileName, 'cliprelay.io.md')
 
-    // Recognized text/code extensions are preserved without double extension
+    // Recognized text/code extensions are preserved without double extension (including common non-23-list extensions)
     assert.equal(makeTextFileName('body', 'notes.md', '.txt', true, t2).fileName, 'notes.md')
     assert.equal(makeTextFileName('body', 'config.yaml', '.txt', true, t2).fileName, 'config.yaml')
     assert.equal(makeTextFileName('body', 'main.rs', '.txt', true, t2).fileName, 'main.rs')
+    assert.equal(makeTextFileName('body', 'App.tsx', '.txt', true, t2).fileName, 'App.tsx')
+    assert.equal(makeTextFileName('body', 'Button.jsx', '.txt', true, t2).fileName, 'Button.jsx')
+    assert.equal(makeTextFileName('body', 'View.vue', '.txt', true, t2).fileName, 'View.vue')
+    assert.equal(makeTextFileName('body', 'main.cpp', '.txt', true, t2).fileName, 'main.cpp')
+    assert.equal(makeTextFileName('body', 'README.markdown', '.txt', true, t2).fileName, 'README.markdown')
+    assert.equal(makeTextFileName('body', 'script.ps1', '.txt', true, t2).fileName, 'script.ps1')
+    assert.equal(makeTextFileName('body', 'App.swift', '.txt', true, t2).fileName, 'App.swift')
+    assert.equal(makeTextFileName('body', 'index.php', '.txt', true, t2).fileName, 'index.php')
 
-    // Pure-extension custom names override defaultExt and fall back to smart title or paste timestamp
+    // Pure-extension custom names override defaultExt and stay consistent with hasRealExtension
     const pureExtSmart = makeTextFileName('# Release Notes\nbody', '.md', '.txt', true, t3)
     assert.equal(pureExtSmart.fileName, 'Release_Note_112235.md')
+
+    const pureTsx = makeTextFileName('export default function App() {}', '.tsx', '.txt', false, t3)
+    assert.equal(pureTsx.fileName, 'paste_20260502_112235_2.tsx')
 
     const pureExtNoSmart = makeTextFileName('body', '  .PY  ', '.txt', false, t4)
     assert.equal(pureExtNoSmart.fileName, 'paste_20260502_112236.py')

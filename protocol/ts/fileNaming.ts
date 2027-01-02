@@ -1,4 +1,5 @@
 const ILLEGAL_NAME_CHARS = /[\\/:*?"<>|\p{Cc}]/gu
+const EXTENSION_TOKEN_RE = /^[A-Za-z][A-Za-z0-9]{0,7}$/
 const PURE_EXT_RE = /^\s*\.([A-Za-z][A-Za-z0-9]{0,7})\s*$/
 
 let lastStamp = ''
@@ -46,37 +47,62 @@ export function sanitizeBaseName(raw: string): string {
   return Array.from(cleaned).slice(0, 80).join('')
 }
 
-export const RECOGNIZED_TEXT_EXTENSIONS: ReadonlySet<string> = new Set([
-  'txt',
-  'md',
-  'json',
-  'log',
-  'yaml',
-  'yml',
-  'toml',
-  'xml',
-  'csv',
-  'html',
-  'htm',
-  'css',
-  'js',
-  'ts',
-  'rs',
-  'py',
-  'go',
-  'java',
-  'kt',
-  'sh',
-  'sql',
-  'ini',
-  'conf'
+/**
+ * Common web/domain TLDs that should not be mistaken for file extensions when
+ * naming snippets derived from URLs or hostnames (e.g. `https://example.com`,
+ * `docs.io`, `app.vercel.app`). Deliberately omits TLDs that collide with
+ * common code or text file extensions (e.g. `.rs`, `.py`, `.go`, `.sh`, `.md`,
+ * `.cc`, `.pl`, `.ml`, `.in`, `.am`, `.ac`, `.pro`, `.run`, `.ly`).
+ */
+export const NON_FILE_EXTENSION_TLDS: ReadonlySet<string> = new Set([
+  'com',
+  'org',
+  'net',
+  'edu',
+  'gov',
+  'mil',
+  'int',
+  'io',
+  'dev',
+  'app',
+  'xyz',
+  'info',
+  'biz',
+  'site',
+  'online',
+  'store',
+  'tech',
+  'cloud',
+  'page',
+  'link',
+  'live',
+  'news',
+  'blog',
+  'wiki',
+  'chat',
+  'cn',
+  'uk',
+  'jp',
+  'co',
+  'tv',
+  'eu',
+  'ca',
+  'kr',
+  'tw',
+  'hk',
+  'sg',
+  'top',
+  'vip',
+  'icu',
+  'gg'
 ])
 
 export function hasRealExtension(name: string): boolean {
   const dotIdx = name.lastIndexOf('.')
   if (dotIdx <= 0 || dotIdx === name.length - 1) return false
-  const ext = name.slice(dotIdx + 1).toLowerCase()
-  return RECOGNIZED_TEXT_EXTENSIONS.has(ext)
+  const ext = name.slice(dotIdx + 1)
+  if (!EXTENSION_TOKEN_RE.test(ext)) return false
+  return !NON_FILE_EXTENSION_TLDS.has(ext.toLowerCase())
 }
 
 export function getMimeType(fileName: string): string {
