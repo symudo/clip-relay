@@ -10,6 +10,8 @@
    - **有合并价值**：完成代码与 CI 审查后**不得擅自合并**，须先汇总改动要点、影响范围与审查结论向用户报告，**经用户明确确认后再执行合并**；
    - **有合并异议**：直接回复结构化修改意见（`REQUEST_CHANGES`）打回，要求作者按意见重新修改；
    - **没有合并价值**：说明清晰客观的理由后直接拒绝并关闭 PR。
+4. **静态检查零警告门禁**：
+   - 提交 Rust 变更前须通过 `pnpm run lint:rust`（即 `cargo clippy --manifest-path relay-app/Cargo.toml --workspace --all-targets -- -D warnings`），与 TypeScript 的 `pnpm run lint && pnpm run typecheck` 一同作为 CI 静态门禁。
 
 ## 架构红线
 

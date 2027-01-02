@@ -13,6 +13,7 @@
     "test:all": "pnpm run test:ts && pnpm run test:rust",
     "lint": "biome check --no-errors-on-unmatched",
     "lint:fix": "biome check --write --no-errors-on-unmatched",
+    "lint:rust": "cargo clippy --manifest-path relay-app/Cargo.toml --workspace --all-targets -- -D warnings",
     "typecheck": "tsc --noEmit",
     "package:vscode": "pnpm run build:vscode -- --production && cd ide-plugins/vscode && pnpm exec vsce package --no-dependencies"
   },

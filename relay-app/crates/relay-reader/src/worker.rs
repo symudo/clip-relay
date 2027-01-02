@@ -21,7 +21,9 @@ use relay_ui_common::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub(crate) fn wake_ui(waker: &Option<Waker>) {
@@ -806,6 +808,16 @@ impl ClipRelayReaderApp {
     }
 }
 
+struct SnapshotLoadedPayload {
+    db_path: PathBuf,
+    items: Vec<relay_core::storage::RelayItemSummary>,
+    stats: relay_core::storage::StorageStats,
+    excluded_apps: Vec<String>,
+    fingerprint: crate::watcher::DbFingerprint,
+    broadcast_to_browser: bool,
+    silent: bool,
+}
+
 impl ClipRelayReaderApp {
     pub(crate) fn drain_events(&mut self) {
         self.flush_debounced_search_if_due();
@@ -819,7 +831,7 @@ impl ClipRelayReaderApp {
                     fingerprint,
                     broadcast_to_browser,
                     silent,
-                } => self.handle_snapshot_loaded(
+                } => self.handle_snapshot_loaded(SnapshotLoadedPayload {
                     db_path,
                     items,
                     stats,
@@ -827,7 +839,7 @@ impl ClipRelayReaderApp {
                     fingerprint,
                     broadcast_to_browser,
                     silent,
-                ),
+                }),
                 ReaderEvent::SnapshotFailed { db_path, error } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
                     if db_path != self.db_path {
@@ -906,16 +918,16 @@ impl ClipRelayReaderApp {
         }
     }
 
-    fn handle_snapshot_loaded(
-        &mut self,
-        db_path: PathBuf,
-        items: Vec<relay_core::storage::RelayItemSummary>,
-        stats: relay_core::storage::StorageStats,
-        excluded_apps: Vec<String>,
-        fingerprint: crate::watcher::DbFingerprint,
-        broadcast_to_browser: bool,
-        silent: bool,
-    ) {
+    fn handle_snapshot_loaded(&mut self, payload: SnapshotLoadedPayload) {
+        let SnapshotLoadedPayload {
+            db_path,
+            items,
+            stats,
+            excluded_apps,
+            fingerprint,
+            broadcast_to_browser,
+            silent,
+        } = payload;
         if !silent {
             self.busy_count = self.busy_count.saturating_sub(1);
         }

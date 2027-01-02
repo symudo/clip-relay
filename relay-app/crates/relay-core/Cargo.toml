@@ -44,3 +44,6 @@ windows-sys = { version = "0.59", features = [
 
 [dev-dependencies]
 tempfile = "3.19"
+
+[lints]
+workspace = true

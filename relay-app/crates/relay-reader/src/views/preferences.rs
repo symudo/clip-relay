@@ -300,7 +300,7 @@ impl ClipRelayReaderApp {
                     }
 
                     let conflict_msg =
-                        self.hotkey_error.as_deref().or_else(|| match &self.hotkey_status {
+                        self.hotkey_error.as_deref().or(match &self.hotkey_status {
                             HotkeyStatus::Conflict { reason, .. } => Some(reason.as_str()),
                             _ => None,
                         });
