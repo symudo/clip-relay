@@ -13,7 +13,7 @@ pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
         muted: Color::hex(0xf4f4f5),
         muted_foreground: Color::hex(0x52525b),
         border: Color::hex(0xe4e4e7),
-        border_strong: Color::hex(0xd4d4d8),
+        border_strong: Color::hex(0x71717a),
         accent: Color::hex(0x18181b),
         accent_hover: Color::hex(0x27272a),
         accent_active: Color::hex(0x09090b),
@@ -28,7 +28,7 @@ pub fn zinc_light_for(preset: FontScalePreset) -> Theme {
         success_foreground: Color::hex(0xffffff),
         warning: Color::hex(0xb45309),
         warning_foreground: Color::hex(0xffffff),
-        ring: Color::hex(0x18181b).alpha(0.16),
+        ring: Color::hex(0x52525b),
         selection: Color::hex(0x18181b).alpha(0.16),
         font_size: fs,
         font_size_sm: fs_sm,
@@ -59,7 +59,7 @@ pub fn zinc_dark_for(preset: FontScalePreset) -> Theme {
         muted: Color::hex(0x27272a),
         muted_foreground: Color::hex(0xb4b4bd),
         border: Color::hex(0x27272a),
-        border_strong: Color::hex(0x3f3f46),
+        border_strong: Color::hex(0x7e7e87),
         accent: Color::hex(0xfafafa),
         accent_hover: Color::hex(0xe4e4e7),
         accent_active: Color::hex(0xd4d4d8),
@@ -68,13 +68,13 @@ pub fn zinc_dark_for(preset: FontScalePreset) -> Theme {
         secondary_foreground: Color::hex(0xfafafa),
         danger: Color::hex(0xf87171),
         danger_hover: Color::hex(0xef4444),
-        danger_active: Color::hex(0xdc2626),
+        danger_active: Color::hex(0xe83e3e),
         danger_foreground: Color::hex(0x09090b),
         success: Color::hex(0x34d399),
         success_foreground: Color::hex(0x052e16),
         warning: Color::hex(0xfbbf24),
         warning_foreground: Color::hex(0x18181b),
-        ring: Color::hex(0xd4d4d8).alpha(0.22),
+        ring: Color::hex(0xa1a1aa),
         selection: Color::hex(0xfafafa).alpha(0.22),
         font_size: fs,
         font_size_sm: fs_sm,
@@ -233,5 +233,109 @@ impl SemanticPalette {
             sidebar_bg: theme.surface,
             card_bg: theme.background,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linearize_channel(c: f32) -> f64 {
+        let s = f64::from(c.clamp(0.0, 1.0));
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn composite_over(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        Color {
+            r: fg.r * a + bg.r * (1.0 - a),
+            g: fg.g * a + bg.g * (1.0 - a),
+            b: fg.b * a + bg.b * (1.0 - a),
+            a: 1.0,
+        }
+    }
+
+    fn relative_luminance(c: Color) -> f64 {
+        0.2126 * linearize_channel(c.r)
+            + 0.7152 * linearize_channel(c.g)
+            + 0.0722 * linearize_channel(c.b)
+    }
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f64 {
+        let eff_fg = composite_over(fg, bg);
+        let l1 = relative_luminance(eff_fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn assert_theme_wcag_aa(name: &str, t: &Theme, sem: &SemanticPalette) {
+        let text_pairs: &[(&str, Color, Color)] = &[
+            ("foreground on background", t.foreground, t.background),
+            ("foreground on surface", t.foreground, t.surface),
+            ("foreground on muted", t.foreground, t.muted),
+            ("muted_foreground on background", t.muted_foreground, t.background),
+            ("muted_foreground on surface", t.muted_foreground, t.surface),
+            ("muted_foreground on muted", t.muted_foreground, t.muted),
+            ("accent_foreground on accent", t.accent_foreground, t.accent),
+            ("accent_foreground on accent_hover", t.accent_foreground, t.accent_hover),
+            ("accent_foreground on accent_active", t.accent_foreground, t.accent_active),
+            ("secondary_foreground on secondary", t.secondary_foreground, t.secondary),
+            ("danger_foreground on danger", t.danger_foreground, t.danger),
+            ("danger_foreground on danger_hover", t.danger_foreground, t.danger_hover),
+            ("danger_foreground on danger_active", t.danger_foreground, t.danger_active),
+            ("success_foreground on success", t.success_foreground, t.success),
+            ("warning_foreground on warning", t.warning_foreground, t.warning),
+            ("semantic emerald_fg on emerald_bg", sem.emerald_fg, sem.emerald_bg),
+            ("semantic amber_fg on amber_bg", sem.amber_fg, sem.amber_bg),
+            ("semantic red_fg on red_bg", sem.red_fg, sem.red_bg),
+        ];
+        for &(label, fg, bg) in text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name}: {label} contrast {ratio:.2}:1 < 4.5:1 (WCAG 2.2 SC 1.4.3)"
+            );
+        }
+
+        assert!(
+            (t.ring.a - 1.0).abs() < f32::EPSILON,
+            "{name}: ring must be opaque (got alpha={})",
+            t.ring.a
+        );
+        assert!(
+            (t.border_strong.a - 1.0).abs() < f32::EPSILON,
+            "{name}: border_strong must be opaque (got alpha={})",
+            t.border_strong.a
+        );
+
+        let non_text_pairs: &[(&str, Color, Color)] = &[
+            ("ring on background", t.ring, t.background),
+            ("ring on surface", t.ring, t.surface),
+            ("border_strong on background", t.border_strong, t.background),
+            ("border_strong on surface", t.border_strong, t.surface),
+        ];
+        for &(label, fg, bg) in non_text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 3.0,
+                "{name}: {label} contrast {ratio:.2}:1 < 3.0:1 (WCAG 2.2 SC 1.4.11)"
+            );
+        }
+    }
+
+    #[test]
+    fn zinc_light_and_dark_themes_meet_wcag_aa_contrast() {
+        let light = zinc_light();
+        let light_sem = SemanticPalette::for_theme(&light);
+        assert_theme_wcag_aa("zinc_light", &light, &light_sem);
+
+        let dark = zinc_dark();
+        let dark_sem = SemanticPalette::for_theme(&dark);
+        assert_theme_wcag_aa("zinc_dark", &dark, &dark_sem);
     }
 }

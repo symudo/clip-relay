@@ -260,7 +260,7 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
     )
   })
 
-  it('keeps form field focus indicators slim without stacking thick box-shadow and outline rings', () => {
+  it('renders crisp 2px focus-visible outlines on form fields without stacking box-shadow rings', () => {
     const rules = parseCssRuleBlocks(css)
     const findRule = (selector: string): string => {
       const rule = rules.find((r) => r.selectors.includes(selector))
@@ -284,18 +284,200 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
       assertNoBoxShadowRing(focusBody, `${field}:focus`)
 
       const focusVisibleBody = findRule(`${field}:focus-visible`)
-      const outlineMatch = focusVisibleBody.match(/\boutline\s*:\s*([0-9.]+)px\s+solid\b/)
-      assert.ok(outlineMatch, `${field}:focus-visible must keep an explicit solid outline for accessibility`)
+      const outlineMatch = focusVisibleBody.match(/\boutline\s*:\s*([0-9.]+)px\s+solid\s+var\(--focus-ring\)/)
       assert.ok(
-        Number(outlineMatch[1]) <= 1.5,
-        `${field}:focus-visible outline (${outlineMatch[1]}px) must stay slim (<= 1.5px)`
+        outlineMatch,
+        `${field}:focus-visible must keep an explicit solid var(--focus-ring) outline for accessibility`
+      )
+      assert.ok(
+        Number(outlineMatch[1]) >= 2,
+        `${field}:focus-visible outline (${outlineMatch[1]}px) must be at least 2px for WCAG 2.2 SC 2.4.7`
       )
       assert.match(
         focusVisibleBody,
-        /\boutline-offset\s*:\s*0(?:px)?\b/,
-        `${field}:focus-visible should keep outline-offset: 0 so the ring stays tight`
+        /\boutline-offset\s*:\s*2px\b/,
+        `${field}:focus-visible should use outline-offset: 2px for two-color separation`
       )
       assertNoBoxShadowRing(focusVisibleBody, `${field}:focus-visible`)
     }
+  })
+
+  it('meets WCAG 2.2 AA contrast minimums across light and dark CSS theme tokens', () => {
+    interface RgbaColor {
+      r: number
+      g: number
+      b: number
+      a: number
+    }
+
+    const parseColor = (raw: string, tokenName: string): RgbaColor => {
+      const value = raw.trim().toLowerCase()
+      const hexMatch = value.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/)
+      if (hexMatch) {
+        const hex = hexMatch[1]
+        if (hex.length === 3) {
+          return {
+            r: Number.parseInt(hex[0] + hex[0], 16),
+            g: Number.parseInt(hex[1] + hex[1], 16),
+            b: Number.parseInt(hex[2] + hex[2], 16),
+            a: 1
+          }
+        }
+        return {
+          r: Number.parseInt(hex.slice(0, 2), 16),
+          g: Number.parseInt(hex.slice(2, 4), 16),
+          b: Number.parseInt(hex.slice(4, 6), 16),
+          a: 1
+        }
+      }
+      const rgbaMatch = value.match(
+        /^rgba?\(\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)\s*,\s*(\d+(?:\.\d+)?)(?:\s*,\s*(\d+(?:\.\d+)?))?\s*\)$/
+      )
+      if (rgbaMatch) {
+        return {
+          r: Number(rgbaMatch[1]),
+          g: Number(rgbaMatch[2]),
+          b: Number(rgbaMatch[3]),
+          a: rgbaMatch[4] !== undefined ? Number(rgbaMatch[4]) : 1
+        }
+      }
+      assert.fail(`Unsupported CSS color value "${raw}" for ${tokenName}`)
+    }
+
+    const compositeOver = (fg: RgbaColor, bg: RgbaColor): RgbaColor => {
+      const a = Math.max(0, Math.min(1, fg.a))
+      return {
+        r: fg.r * a + bg.r * (1 - a),
+        g: fg.g * a + bg.g * (1 - a),
+        b: fg.b * a + bg.b * (1 - a),
+        a: 1
+      }
+    }
+
+    const relativeLuminance = (c: RgbaColor): number => {
+      const linearize = (ch: number): number => {
+        const s = ch / 255
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+      }
+      return 0.2126 * linearize(c.r) + 0.7152 * linearize(c.g) + 0.0722 * linearize(c.b)
+    }
+
+    const contrastRatio = (fg: RgbaColor, bg: RgbaColor): number => {
+      const effFg = compositeOver(fg, bg)
+      const l1 = relativeLuminance(effFg)
+      const l2 = relativeLuminance(bg)
+      const hi = Math.max(l1, l2)
+      const lo = Math.min(l1, l2)
+      return (hi + 0.05) / (lo + 0.05)
+    }
+
+    const parseCustomProps = (body: string): Record<string, string> => {
+      const props: Record<string, string> = {}
+      for (const match of body.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+        props[match[1].trim()] = match[2].trim()
+      }
+      return props
+    }
+
+    const rules = parseCssRuleBlocks(css)
+    const rootRule = rules.find((r) => r.selectors.includes(':root'))
+    const darkAttrRule = rules.find((r) => r.selectors.includes('html[data-theme="dark"]'))
+    const darkMediaRule = rules.find((r) => r.selectors.includes('html:not([data-theme="light"])'))
+    assert.ok(rootRule, 'Expected :root token block in styles.css')
+    assert.ok(darkAttrRule, 'Expected html[data-theme="dark"] token block in styles.css')
+    assert.ok(darkMediaRule, 'Expected @media prefers-color-scheme dark token block in styles.css')
+
+    const lightTokens = parseCustomProps(rootRule.body)
+    const darkAttrTokens = parseCustomProps(darkAttrRule.body)
+    const darkMediaTokens = parseCustomProps(darkMediaRule.body)
+
+    assert.deepEqual(
+      darkMediaTokens,
+      darkAttrTokens,
+      'html[data-theme="dark"] and @media (prefers-color-scheme: dark) token blocks must stay in sync'
+    )
+
+    const tokenColor = (tokens: Record<string, string>, name: string): RgbaColor => {
+      const raw = tokens[name]
+      assert.ok(raw, `Expected CSS custom property "${name}"`)
+      return parseColor(raw, name)
+    }
+
+    const assertThemeContrast = (themeName: string, tokens: Record<string, string>): void => {
+      const bg = tokenColor(tokens, '--bg')
+      const surface = tokenColor(tokens, '--surface')
+      const fill = tokenColor(tokens, '--fill')
+      const segBg = tokenColor(tokens, '--seg-bg')
+      const segActive = tokenColor(tokens, '--seg-active')
+
+      const onSurface = (name: string): RgbaColor => compositeOver(tokenColor(tokens, name), surface)
+      const onBg = (name: string): RgbaColor => compositeOver(tokenColor(tokens, name), bg)
+
+      const textPairs: Array<[string, RgbaColor, RgbaColor]> = [
+        ['--text on --bg', tokenColor(tokens, '--text'), bg],
+        ['--text on --surface', tokenColor(tokens, '--text'), surface],
+        ['--text on --seg-active', tokenColor(tokens, '--text'), segActive],
+        ['--nav-text on --bg', tokenColor(tokens, '--nav-text'), bg],
+        ['--muted on --bg', tokenColor(tokens, '--muted'), bg],
+        ['--muted on --surface', tokenColor(tokens, '--muted'), surface],
+        ['--muted on --fill', tokenColor(tokens, '--muted'), fill],
+        ['--muted on --seg-bg', tokenColor(tokens, '--muted'), segBg],
+        ['--fill-fg on --fill', tokenColor(tokens, '--fill-fg'), fill],
+        ['--accent on --bg', tokenColor(tokens, '--accent'), bg],
+        ['--accent on --surface', tokenColor(tokens, '--accent'), surface],
+        ['--accent on --accent-soft (over --surface)', tokenColor(tokens, '--accent'), onSurface('--accent-soft')],
+        ['--accent on --accent-soft (over --bg)', tokenColor(tokens, '--accent'), onBg('--accent-soft')],
+        ['--accent-contrast on --accent', tokenColor(tokens, '--accent-contrast'), tokenColor(tokens, '--accent')],
+        [
+          '--accent-contrast on --accent-hover',
+          tokenColor(tokens, '--accent-contrast'),
+          tokenColor(tokens, '--accent-hover')
+        ],
+        ['--success-fg on --surface', tokenColor(tokens, '--success-fg'), surface],
+        ['--success-fg on --bg', tokenColor(tokens, '--success-fg'), bg],
+        ['--success-fg on --success-bg', tokenColor(tokens, '--success-fg'), onSurface('--success-bg')],
+        ['--danger on --surface', tokenColor(tokens, '--danger'), surface],
+        ['--danger on --danger-bg', tokenColor(tokens, '--danger'), onSurface('--danger-bg')],
+        ['--danger-contrast on --danger', tokenColor(tokens, '--danger-contrast'), tokenColor(tokens, '--danger')],
+        ['--tint-blue-fg on --tint-blue-bg', tokenColor(tokens, '--tint-blue-fg'), onSurface('--tint-blue-bg')],
+        ['--tint-indigo-fg on --tint-indigo-bg', tokenColor(tokens, '--tint-indigo-fg'), onSurface('--tint-indigo-bg')],
+        ['--tint-teal-fg on --tint-teal-bg', tokenColor(tokens, '--tint-teal-fg'), onSurface('--tint-teal-bg')],
+        ['--tint-amber-fg on --tint-amber-bg', tokenColor(tokens, '--tint-amber-fg'), onSurface('--tint-amber-bg')],
+        ['--tint-gray-fg on --tint-gray-bg', tokenColor(tokens, '--tint-gray-fg'), onSurface('--tint-gray-bg')],
+        ['--tint-green-fg on --tint-green-bg', tokenColor(tokens, '--tint-green-fg'), onSurface('--tint-green-bg')],
+        ['--tint-red-fg on --tint-red-bg', tokenColor(tokens, '--tint-red-fg'), onSurface('--tint-red-bg')]
+      ]
+
+      for (const [label, fg, bgColor] of textPairs) {
+        const ratio = contrastRatio(fg, bgColor)
+        assert.ok(ratio >= 4.5, `${themeName}: ${label} contrast ${ratio.toFixed(2)}:1 < 4.5:1 (WCAG 2.2 SC 1.4.3)`)
+      }
+
+      for (const tokenName of ['--focus-ring', '--focus-ring-strong', '--border-strong']) {
+        const color = tokenColor(tokens, tokenName)
+        assert.equal(color.a, 1, `${themeName}: ${tokenName} must be opaque (no translucent alpha)`)
+        for (const [bgName, bgColor] of [
+          ['--surface', surface],
+          ['--bg', bg]
+        ] as const) {
+          const ratio = contrastRatio(color, bgColor)
+          assert.ok(
+            ratio >= 3.0,
+            `${themeName}: ${tokenName} on ${bgName} contrast ${ratio.toFixed(2)}:1 < 3.0:1 (WCAG 2.2 SC 1.4.11)`
+          )
+        }
+      }
+    }
+
+    assertThemeContrast('light', lightTokens)
+    assertThemeContrast('dark', { ...lightTokens, ...darkAttrTokens })
+
+    const btnDangerRule = rules.find((r) => r.selectors.includes('.btn-danger'))
+    assert.ok(btnDangerRule, 'Expected .btn-danger rule in styles.css')
+    assert.match(
+      btnDangerRule.body,
+      /\bcolor\s*:\s*var\(--danger-contrast\)/,
+      '.btn-danger must use var(--danger-contrast) instead of hardcoded #ffffff'
+    )
   })
 })
