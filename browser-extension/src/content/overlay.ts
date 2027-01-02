@@ -4,6 +4,7 @@ export interface PillAction {
   label: string
   primary?: boolean
   onClick: () => void
+  canClick?: () => boolean
 }
 
 export const OVERLAY_CSS = `
@@ -205,6 +206,30 @@ export class LazyOverlay {
   private readonly toastTimer = new DismissTimer(() => this.hideToast())
   private readonly pillTimer = new DismissTimer(() => this.hideActionPill())
   private toastOnDismiss: (() => void) | null = null
+  private documentEscapeBound = false
+
+  private readonly onDocumentKeyDown = (e: Event): void => {
+    const keyEvent = e as KeyboardEvent
+    if (keyEvent.key !== 'Escape') return
+    if (keyEvent.defaultPrevented || keyEvent.isComposing || keyEvent.keyCode === 229) return
+    if (keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.shiftKey) return
+    if (this.toastEl) {
+      this.hideToast()
+    } else if (this.pillEl) {
+      this.hideActionPill()
+    }
+  }
+
+  private syncDocumentEscapeListener(): void {
+    const shouldBind = Boolean(this.toastEl || this.pillEl)
+    if (shouldBind && !this.documentEscapeBound) {
+      document.addEventListener?.('keydown', this.onDocumentKeyDown)
+      this.documentEscapeBound = true
+    } else if (!shouldBind && this.documentEscapeBound) {
+      document.removeEventListener?.('keydown', this.onDocumentKeyDown)
+      this.documentEscapeBound = false
+    }
+  }
 
   private ensureMounted(): ShadowRoot {
     if (this.host?.isConnected && this.shadow) return this.shadow
@@ -345,6 +370,7 @@ export class LazyOverlay {
     for (const act of actions) {
       const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
       btn.addEventListener('click', () => {
+        if (act.canClick && !act.canClick()) return
         this.hideToast(false)
         act.onClick()
       })
@@ -361,6 +387,7 @@ export class LazyOverlay {
 
     this.toastOnDismiss = onDismiss ?? null
     this.toastTimer.configure(durationMs)
+    this.syncDocumentEscapeListener()
   }
 
   public hideToast(invokeOnDismiss = true): void {
@@ -374,6 +401,7 @@ export class LazyOverlay {
     }
     const dismiss = this.toastOnDismiss
     this.toastOnDismiss = null
+    this.syncDocumentEscapeListener()
     this.maybeUnmount()
     if (invokeOnDismiss && dismiss) {
       dismiss()
@@ -391,6 +419,7 @@ export class LazyOverlay {
     for (const act of actions) {
       const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
       btn.addEventListener('click', () => {
+        if (act.canClick && !act.canClick()) return
         this.hideActionPill()
         act.onClick()
       })
@@ -408,6 +437,7 @@ export class LazyOverlay {
     this.pillEl = pill
 
     this.pillTimer.configure(durationMs)
+    this.syncDocumentEscapeListener()
   }
 
   public hideActionPill(): void {
@@ -416,6 +446,7 @@ export class LazyOverlay {
       this.pillEl.remove()
       this.pillEl = null
     }
+    this.syncDocumentEscapeListener()
     this.maybeUnmount()
   }
 }

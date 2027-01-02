@@ -44,7 +44,8 @@ use relay_core::protocol::{
     ArchiveEntryMeta, IndexedZipArchive,
 };
 use relay_core::storage::{
-    default_db_path, default_excluded_apps, ItemKind, RelayDb, RelayItemSummary, StorageStats,
+    default_db_path, default_excluded_apps, item_matches_query_fallback, ItemKind, RelayDb,
+    RelayItemSummary, StorageStats,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -486,6 +487,9 @@ struct ClipRelayReaderApp {
     nav: NavSection,
     mini_mode: bool,
     mini_filter: MiniFilter,
+    selected_tag: Option<String>,
+    cached_tag_counts: Vec<(String, usize)>,
+    cached_tag_counts_rev: u64,
     theme_choice: ThemeChoice,
     font_scale: FontScalePreset,
     pending_appearance: Option<Appearance>,
@@ -668,6 +672,9 @@ impl ClipRelayReaderApp {
             nav: NavSection::Overview,
             mini_mode,
             mini_filter: MiniFilter::All,
+            selected_tag: None,
+            cached_tag_counts: Vec::new(),
+            cached_tag_counts_rev: 0,
             theme_choice,
             font_scale,
             pending_appearance: None,
@@ -1241,6 +1248,7 @@ impl ClipRelayReaderApp {
         self.checked_ids.clear();
         self.active_preview = None;
         self.selected_id = None;
+        self.selected_tag = None;
         self.search_match_ids = None;
         self.search_debounce.reset();
         self.excluded_apps = default_excluded_apps();
@@ -1977,6 +1985,16 @@ impl ClipRelayReaderApp {
                     self.redaction_auto_rechecked
                         .retain(|id, _| valid_ids.contains(id.as_str()));
 
+                    if let Some(ref active_tag) = self.selected_tag {
+                        if !self
+                            .items
+                            .iter()
+                            .any(|it| it.tags.iter().any(|t| t == active_tag))
+                        {
+                            self.selected_tag = None;
+                        }
+                    }
+
                     if self
                         .selected_id
                         .as_deref()
@@ -2162,8 +2180,31 @@ impl ClipRelayReaderApp {
         }
     }
 
+    fn ensure_tag_counts_cache(&mut self) {
+        if self.cached_tag_counts_rev == self.db_revision {
+            return;
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for it in &self.items {
+            for tag in &it.tags {
+                *counts.entry(tag.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.cached_tag_counts = out;
+        self.cached_tag_counts_rev = self.db_revision;
+    }
+
+    #[cfg(test)]
+    fn tag_counts(&mut self) -> &[(String, usize)] {
+        self.ensure_tag_counts_cache();
+        &self.cached_tag_counts
+    }
+
     fn filtered_items(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim();
+        let active_tag = self.selected_tag.as_deref();
         self.items
             .iter()
             .enumerate()
@@ -2171,14 +2212,18 @@ impl ClipRelayReaderApp {
                 if !self.nav.matches_item(it) {
                     return false;
                 }
+                if let Some(tag) = active_tag {
+                    if !it.tags.iter().any(|t| t == tag) {
+                        return false;
+                    }
+                }
                 if q.is_empty() {
                     return true;
                 }
                 if let Some(ids) = &self.search_match_ids {
                     return ids.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q)
-                    || it.preview_text.to_lowercase().contains(&q)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, q)
             })
             .map(|(i, _)| i)
             .collect()
@@ -2368,19 +2413,23 @@ impl ClipRelayReaderApp {
     }
 
     fn filtered_mini_items(&self) -> Vec<RelayItemSummary> {
-        let q_lower = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim();
+        let active_tag = self.selected_tag.as_deref();
         self.items
             .iter()
             .filter(|it| self.mini_filter.matches(it))
+            .filter(|it| match active_tag {
+                Some(tag) => it.tags.iter().any(|t| t == tag),
+                None => true,
+            })
             .filter(|it| {
-                if q_lower.is_empty() {
+                if q.is_empty() {
                     return true;
                 }
                 if let Some(ref ids) = self.search_match_ids {
                     return ids.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q_lower)
-                    || it.preview_text.to_lowercase().contains(&q_lower)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, q)
             })
             .cloned()
             .collect()
@@ -2625,6 +2674,67 @@ impl ClipRelayReaderApp {
                         }
                     }
                 });
+
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
+                    let mut next_tag_action: Option<Option<String>> = None;
+                    ui.row()
+                        .flex_wrap()
+                        .w_fill()
+                        .gap(4)
+                        .items_center()
+                        .children(|ui| {
+                            for (tag, cnt) in &self.cached_tag_counts {
+                                let active =
+                                    self.selected_tag.as_deref() == Some(tag.as_str());
+                                let (_, tag_r) = ui
+                                    .row()
+                                    .px(7)
+                                    .py(2)
+                                    .gap(3)
+                                    .items_center()
+                                    .rounded_sm()
+                                    .bg(if active { t.accent } else { pal.tile_gray_bg })
+                                    .border(1, if active { t.accent } else { pal.card_border })
+                                    .hover(|s| {
+                                        if active {
+                                            s.bg(t.accent_hover).border(1, t.accent_hover)
+                                        } else {
+                                            s.bg(pal.btn_hover_bg)
+                                                .border(1, pal.btn_hover_border)
+                                        }
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.text(format!("#{tag}"))
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(if active {
+                                                t.accent_foreground
+                                            } else {
+                                                pal.tile_gray_fg
+                                            });
+                                        ui.text(format!("{cnt}"))
+                                            .text_sm()
+                                            .text_color(if active {
+                                                t.accent_foreground
+                                            } else {
+                                                t.muted_foreground
+                                            })
+                                            .tabular_nums(true);
+                                    });
+                                if tag_r.clicked() {
+                                    next_tag_action = if active {
+                                        Some(None)
+                                    } else {
+                                        Some(Some(tag.clone()))
+                                    };
+                                }
+                            }
+                        });
+                    if let Some(next_tag) = next_tag_action {
+                        self.selected_tag = next_tag;
+                    }
+                }
             });
         ui.separator();
 
@@ -3182,6 +3292,7 @@ impl ClipRelayReaderApp {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let mut next_nav: Option<NavSection> = None;
+        let mut next_tag_toggle: Option<Option<String>> = None;
 
         ui.column()
             .w(212)
@@ -3225,6 +3336,34 @@ impl ClipRelayReaderApp {
                         }
                     }
                 });
+
+                // Group 1.5: Read-only Tag Filters
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.row().px(8).pb(2).children(|ui| {
+                            ui.text("标签筛选").text_sm().font_semibold().muted();
+                        });
+                        for (tag, cnt) in &self.cached_tag_counts {
+                            let is_active =
+                                self.selected_tag.as_deref() == Some(tag.as_str());
+                            if nav_row(
+                                ui,
+                                &format!("#{tag}"),
+                                IconName::Tag,
+                                Some(*cnt),
+                                is_active,
+                                &pal,
+                            ) {
+                                next_tag_toggle = if is_active {
+                                    Some(None)
+                                } else {
+                                    Some(Some(tag.clone()))
+                                };
+                            }
+                        }
+                    });
+                }
 
                 // Group 2: System & Bridge
                 ui.column().w_fill().gap(4).children(|ui| {
@@ -3288,6 +3427,22 @@ impl ClipRelayReaderApp {
                         ui.text(refresh_txt).text_sm().muted();
                     });
             });
+
+        if let Some(next_tag) = next_tag_toggle {
+            self.selected_tag = next_tag;
+            if self.selected_tag.is_some() && !self.nav.is_item_view() {
+                self.nav = NavSection::AllItems;
+            }
+            if self.nav.is_item_view() {
+                let filtered = self.filtered_items();
+                if let Some(&first_idx) = filtered.first() {
+                    let id = self.items[first_idx].id.clone();
+                    if self.selected_id.as_deref() != Some(id.as_str()) {
+                        self.select_item(id);
+                    }
+                }
+            }
+        }
 
         if let Some(sec) = next_nav {
             self.nav = sec;
@@ -4261,6 +4416,7 @@ impl ClipRelayReaderApp {
         let mut toggle_override_to: Option<bool> = None;
         let mut toggle_collapse_dir: Option<String> = None;
         let mut toggle_wrap = false;
+        let mut toggle_tag_filter: Option<String> = None;
 
         ui.column()
             .fill()
@@ -4269,40 +4425,87 @@ impl ClipRelayReaderApp {
             .border(1, pal.card_border)
             .children(|ui| {
                 // Header
-                ui.row()
-                    .w_fill()
-                    .px(16)
-                    .py(12)
-                    .gap(10)
-                    .items_center()
-                    .children(|ui| {
-                        let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
-                        tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.text(&item.title)
-                                .text_size(t.font_size_heading)
-                                .font_semibold()
-                                .truncate();
-                            ui.text(format!(
-                                "{} · {} · {} 文件 / {} 媒体 · 更新于 {}",
-                                kind_label(item.kind),
-                                format_bytes(item.raw_size),
-                                item.file_count,
-                                item.media_count,
-                                format_short_time(item.updated_at)
-                            ))
-                            .text_sm()
-                            .muted();
+                ui.column().w_fill().px(16).py(12).gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(10)
+                        .items_center()
+                        .children(|ui| {
+                            let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
+                            tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text(&item.title)
+                                    .text_size(t.font_size_heading)
+                                    .font_semibold()
+                                    .truncate();
+                                ui.text(format!(
+                                    "{} · {} · {} 文件 / {} 媒体 · 更新于 {}",
+                                    kind_label(item.kind),
+                                    format_bytes(item.raw_size),
+                                    item.file_count,
+                                    item.media_count,
+                                    format_short_time(item.updated_at)
+                                ))
+                                .text_sm()
+                                .muted();
+                            });
+                            if matches!(item.kind, ItemKind::Text | ItemKind::Image)
+                                && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
+                            {
+                                do_copy_native = true;
+                            }
+                            if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
+                                do_save_dialog = true;
+                            }
                         });
-                        if matches!(item.kind, ItemKind::Text | ItemKind::Image)
-                            && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
-                        {
-                            do_copy_native = true;
-                        }
-                        if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
-                            do_save_dialog = true;
-                        }
-                    });
+
+                    if !item.tags.is_empty() {
+                        ui.row()
+                            .flex_wrap()
+                            .w_fill()
+                            .gap(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Tag)
+                                    .size(12)
+                                    .text_color(t.muted_foreground);
+                                for tag in &item.tags {
+                                    let is_active =
+                                        self.selected_tag.as_deref() == Some(tag.as_str());
+                                    let (_, badge_resp) = ui
+                                        .row()
+                                        .px(7)
+                                        .py(2)
+                                        .rounded_sm()
+                                        .bg(if is_active { t.accent } else { pal.tile_gray_bg })
+                                        .border(1, if is_active { t.accent } else { pal.card_border })
+                                        .hover(|s| {
+                                            if is_active {
+                                                s.bg(t.accent_hover).border(1, t.accent_hover)
+                                            } else {
+                                                s.bg(pal.btn_hover_bg)
+                                                    .border(1, pal.btn_hover_border)
+                                            }
+                                        })
+                                        .children_with_response(|ui| {
+                                            ui.text(format!("#{tag}"))
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(if is_active {
+                                                    t.accent_foreground
+                                                } else {
+                                                    pal.tile_gray_fg
+                                                });
+                                        });
+                                    ui.tooltip_with(&badge_resp, format!("点击按标签 #{tag} 筛选"))
+                                        .align(Align::Start);
+                                    if badge_resp.clicked() {
+                                        toggle_tag_filter = Some(tag.clone());
+                                    }
+                                }
+                            });
+                    }
+                });
                 ui.separator();
 
                 // Plain-text secret warning, one-click export-time redaction & session-only allow-original toggle
@@ -4808,6 +5011,22 @@ impl ClipRelayReaderApp {
         if toggle_wrap {
             self.preview_word_wrap = !self.preview_word_wrap;
             self.save_config();
+        }
+        if let Some(tag) = toggle_tag_filter {
+            if self.selected_tag.as_deref() == Some(tag.as_str()) {
+                self.selected_tag = None;
+            } else {
+                self.selected_tag = Some(tag);
+            }
+            if self.nav.is_item_view() {
+                let filtered = self.filtered_items();
+                if let Some(&first_idx) = filtered.first() {
+                    let id = self.items[first_idx].id.clone();
+                    if self.selected_id.as_deref() != Some(id.as_str()) {
+                        self.select_item(id);
+                    }
+                }
+            }
         }
         if let Some(dir) = toggle_collapse_dir {
             if !self.collapsed_dirs.remove(&dir) {
@@ -9105,6 +9324,107 @@ mod tests {
         // 10. Preferences view renders cleanly with direct_paste_on_enter toggle
         app.nav = NavSection::Preferences;
         ctx.frame(&mut target, &mut app);
+    }
+
+    #[test]
+    fn read_only_tags_filtering_watcher_reload_and_legacy_db_compat() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_tags_test.db");
+
+        // 1. Seed DB with tagged items
+        let (id1, id2) = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let mut ra = ArchiveReassembler::default();
+            let settings = RelaySettings::default();
+            let item1 = match ingest_text(&mut db, &mut ra, "Deploy script v1".to_string(), &settings)
+                .expect("ingest 1")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored"),
+            };
+            std::thread::sleep(Duration::from_millis(5));
+            let item2 = match ingest_text(&mut db, &mut ra, "Prompt template alpha".to_string(), &settings)
+                .expect("ingest 2")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored"),
+            };
+            db.set_item_tags(&item1.id, &["devops".into(), "shared".into()])
+                .expect("tags 1");
+            db.set_item_tags(&item2.id, &["prompt".into(), "shared".into()])
+                .expect("tags 2");
+            db.prepare_clean_close();
+            (item1.id, item2.id)
+        };
+
+        // 2. Open read-only in ClipRelayReaderApp
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path.clone()));
+        app.bg_started = true;
+        app.nav = NavSection::AllItems;
+
+        let counts = app.tag_counts().to_vec();
+        assert_eq!(
+            app.cached_tag_counts_rev, app.db_revision,
+            "tag_counts must cache by db_revision"
+        );
+        assert!(counts.iter().any(|(t, c)| t == "shared" && *c == 2));
+        assert!(counts.iter().any(|(t, c)| t == "devops" && *c == 1));
+        assert!(counts.iter().any(|(t, c)| t == "prompt" && *c == 1));
+
+        // 3. Filter by tag in both full mode and mini mode
+        app.selected_tag = Some("devops".to_string());
+        assert_eq!(app.filtered_items().len(), 1);
+        assert_eq!(app.items[app.filtered_items()[0]].id, id1);
+        assert_eq!(app.filtered_mini_items().len(), 1);
+        assert_eq!(app.filtered_mini_items()[0].id, id1);
+
+        // Render full mode and mini mode offscreen in light & dark themes
+        let mut full_target = Offscreen::new(1120.0, 700.0, 1.0).expect("offscreen full");
+        let mut ctx_light = Context::new(macos_light_for(FontScalePreset::Standard));
+        let mut ctx_dark = Context::new(macos_dark_for(FontScalePreset::Standard));
+        ctx_light.frame(&mut full_target, &mut app);
+        ctx_dark.frame(&mut full_target, &mut app);
+
+        app.mini_mode = true;
+        let mut mini_target = Offscreen::new(420.0, 620.0, 1.0).expect("offscreen mini");
+        ctx_light.frame(&mut mini_target, &mut app);
+        ctx_dark.frame(&mut mini_target, &mut app);
+        app.mini_mode = false;
+
+        // 4. Verify #tag search works via strictly read-only connection
+        let ro_db = RelayDb::open_read_only(&db_path).expect("open read only");
+        let tag_hits = ro_db.search_item_ids("#prompt").expect("tag search");
+        assert_eq!(tag_hits, vec![id2.clone()]);
+        drop(ro_db);
+
+        // 5. Mutate tags & text from main writer and reload snapshot in reader
+        {
+            let mut db = RelayDb::open_path(&db_path).expect("reopen writer");
+            db.set_item_tags(&id2, &["prompt".into(), "release".into()])
+                .expect("update tags");
+            db.update_text_item_content(&id2, "Prompt template beta updated", true)
+                .expect("update text");
+            db.prepare_clean_close();
+        }
+        let snap = read_db_snapshot(&db_path).expect("read updated snapshot");
+        let _ = app.tx.send(ReaderEvent::SnapshotLoaded {
+            db_path: db_path.clone(),
+            items: snap.items,
+            stats: snap.stats,
+            excluded_apps: snap.excluded_apps,
+            fingerprint: snap.fingerprint,
+            broadcast_to_browser: false,
+            silent: true,
+        });
+        app.drain_events();
+        let reloaded = app.items.iter().find(|it| it.id == id2).expect("reloaded id2");
+        assert_eq!(reloaded.tags, vec!["prompt".to_string(), "release".to_string()]);
+        assert!(reloaded.preview_text.contains("beta updated"));
+
+        // Verify cached tag_counts refreshes on db_revision bump
+        let updated_counts = app.tag_counts().to_vec();
+        assert_eq!(app.cached_tag_counts_rev, app.db_revision);
+        assert!(updated_counts.iter().any(|(t, c)| t == "release" && *c == 1));
     }
 
     #[test]

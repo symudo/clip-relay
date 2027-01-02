@@ -422,6 +422,33 @@ pub enum AppEvent {
         direct_paste: bool,
     },
     Preview(PreviewLoaded),
+    FullTextForEditLoaded {
+        seq: u64,
+        item_id: String,
+        text: String,
+    },
+    FullTextForEditUnavailable {
+        seq: u64,
+        item_id: String,
+        reason: String,
+    },
+    FullTextForEditFailed {
+        seq: u64,
+        item_id: String,
+        error: String,
+    },
+    ItemEdited {
+        seq: u64,
+        payload: SnapshotPayload,
+        item_id: String,
+        detail: ItemDetail,
+        reload_preview: bool,
+    },
+    ItemEditFailed {
+        seq: u64,
+        item_id: String,
+        error: String,
+    },
     Message {
         text: String,
         is_error: bool,
@@ -1331,6 +1358,138 @@ pub fn spawn_load_preview(
             lang: loaded.lang,
             truncated,
         }))
+    });
+}
+
+pub fn spawn_set_item_tags(
+    core: Arc<SharedCore>,
+    item_id: String,
+    tags: Vec<String>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    spawn_snapshot_worker(tx, waker, move || {
+        core.with_db(|db| {
+            db.set_item_tags(&item_id, &tags)?;
+            build_snapshot(db, Some(item_id), Some("已更新标签".to_string()), false, false)
+        })
+    });
+}
+
+/// Maximum plain-text blob size allowed for in-memory F2 inline body editing (256 KiB).
+/// Larger items remain title-editable without allocating multi-MB strings in the textarea.
+pub const MAX_INLINE_TEXT_EDIT_BYTES: usize = 256 * 1024;
+
+pub fn spawn_load_full_text_for_edit(
+    core: Arc<SharedCore>,
+    seq: u64,
+    item_id: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    enum LoadOutcome {
+        Loaded(String),
+        Unavailable(String),
+    }
+
+    std::thread::spawn(move || {
+        let res: Result<LoadOutcome, String> = core.with_db(|db| {
+            let meta = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            if meta.kind != ItemKind::Text {
+                return Ok(LoadOutcome::Unavailable(
+                    "仅纯文本条目支持正文内联编辑（当前仅支持编辑标题）".to_string(),
+                ));
+            }
+            if meta.raw_size > MAX_INLINE_TEXT_EDIT_BYTES {
+                return Ok(LoadOutcome::Unavailable(format!(
+                    "正文大小 {} 超过内联编辑上限 {}，为保障低内存与流畅度当前仅支持编辑标题",
+                    format_bytes(meta.raw_size),
+                    format_bytes(MAX_INLINE_TEXT_EDIT_BYTES)
+                )));
+            }
+            let raw_bytes = db.get_blob_by_sha256(&meta.blob_sha256)?;
+            if raw_bytes.len() > MAX_INLINE_TEXT_EDIT_BYTES {
+                return Ok(LoadOutcome::Unavailable(format!(
+                    "正文大小 {} 超过内联编辑上限 {}，为保障低内存与流畅度当前仅支持编辑标题",
+                    format_bytes(raw_bytes.len()),
+                    format_bytes(MAX_INLINE_TEXT_EDIT_BYTES)
+                )));
+            }
+            match String::from_utf8(raw_bytes) {
+                Ok(text) => Ok(LoadOutcome::Loaded(text)),
+                Err(_) => Ok(LoadOutcome::Unavailable(
+                    "正文包含非 UTF-8 字节，为防止数据损坏已禁止正文内联编辑（当前仅支持编辑标题）"
+                        .to_string(),
+                )),
+            }
+        });
+        let ev = match res {
+            Ok(LoadOutcome::Loaded(text)) => AppEvent::FullTextForEditLoaded { seq, item_id, text },
+            Ok(LoadOutcome::Unavailable(reason)) => AppEvent::FullTextForEditUnavailable {
+                seq,
+                item_id,
+                reason,
+            },
+            Err(error) => AppEvent::FullTextForEditFailed { seq, item_id, error },
+        };
+        send_event(&tx, &waker, ev);
+    });
+}
+
+pub fn spawn_save_inline_edit(
+    core: Arc<SharedCore>,
+    seq: u64,
+    item_id: String,
+    new_title: String,
+    new_text: Option<String>,
+    exclude_sensitive_by_default: bool,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let reload_preview = new_text.is_some();
+        let res: Result<(SnapshotPayload, ItemDetail), String> = core.with_db(|db| {
+            let meta = db.edit_item_inline(
+                &item_id,
+                &new_title,
+                new_text.as_deref(),
+                exclude_sensitive_by_default,
+            )?;
+            // Only clear session redaction/override flags AFTER the SQLite transaction commits
+            // and ONLY when body content actually changed.
+            if reload_preview {
+                core.remove_redacted_item(&item_id);
+            }
+            let detail = ItemDetail {
+                manifest: meta.manifest,
+                unchecked_paths: core.effective_unchecked_paths(&item_id, &meta.unchecked_paths),
+            };
+            let status_msg = if reload_preview {
+                "已保存标题与正文修改".to_string()
+            } else {
+                "已更新标题".to_string()
+            };
+            let payload =
+                build_snapshot(db, Some(item_id.clone()), Some(status_msg), false, true)?;
+            Ok((payload, detail))
+        });
+        let ev = match res {
+            Ok((payload, detail)) => AppEvent::ItemEdited {
+                seq,
+                payload,
+                item_id,
+                detail,
+                reload_preview,
+            },
+            Err(error) => AppEvent::ItemEditFailed {
+                seq,
+                item_id,
+                error,
+            },
+        };
+        send_event(&tx, &waker, ev);
     });
 }
 
@@ -3033,5 +3192,261 @@ mod tests {
             core.is_item_redacted(&id2),
             "retained id2 must remain in redacted_items"
         );
+    }
+
+    #[test]
+    fn inline_edit_loads_untruncated_large_text_and_clears_stale_redaction_flags() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("inline_edit_worker.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        // > 96 KB text with a high-entropy secret token at the end (past the 80 KB preview cap)
+        let prefix = "line of prompt context for inline editor test\n".repeat(2200);
+        assert!(prefix.len() > 90 * 1024);
+        let token = ["ghp_", "Q7mK9vR2xP4nL8wZ3cF6yT5bH1jD0sA9uE4v"].concat();
+        let full_text = format!("{prefix}SECRET={token}\nEND_MARKER_9999\n");
+
+        let item_id = ingest_clipboard_payload(&core, ClipboardPayload::Text(full_text.clone()), false)
+            .expect("ingest large text")
+            .select_id
+            .expect("item_id");
+
+        // Mark session redaction active (mutually exclusive with plain-text override)
+        core.set_item_redacted(&item_id, true);
+        assert!(core.is_item_redacted(&item_id));
+
+        let (tx, rx) = mpsc::channel();
+
+        // 1. Load full text for edit: must NOT truncate at 80 KB
+        spawn_load_full_text_for_edit(Arc::clone(&core), 1, item_id.clone(), tx.clone(), None);
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("full text loaded event")
+        {
+            AppEvent::FullTextForEditLoaded { seq, item_id: got_id, text } => {
+                assert_eq!(seq, 1);
+                assert_eq!(got_id, item_id);
+                assert_eq!(text.len(), full_text.len());
+                assert!(text.ends_with("END_MARKER_9999\n"));
+            }
+            other => panic!("expected FullTextForEditLoaded, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        // 2. Save inline edit removing the secret and renaming the clip
+        let cleaned_text = format!("{prefix}SECRET=removed\nEND_MARKER_EDITED\n");
+        spawn_save_inline_edit(
+            Arc::clone(&core),
+            1,
+            item_id.clone(),
+            "Edited Large Prompt".to_string(),
+            Some(cleaned_text.clone()),
+            true,
+            tx.clone(),
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("item edited event")
+        {
+            AppEvent::ItemEdited {
+                seq,
+                item_id: got_id,
+                payload,
+                ..
+            } => {
+                assert_eq!(seq, 1);
+                assert_eq!(got_id, item_id);
+                let updated = payload
+                    .items
+                    .iter()
+                    .find(|it| it.id == item_id)
+                    .expect("updated item");
+                assert_eq!(updated.title, "Edited Large Prompt");
+                assert_eq!(updated.raw_size, cleaned_text.len());
+                assert!(
+                    !updated.plain_text_secret_excluded,
+                    "secret scan must re-run and clear secret flag after removing secret"
+                );
+            }
+            other => panic!("expected ItemEdited, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        // Stale session redaction flag must be cleared
+        assert!(!core.is_item_redacted(&item_id));
+
+        // 2b. Verify plain-text override flag is also cleared on text edit
+        core.set_plain_text_overridden(&item_id, true);
+        assert!(core.is_plain_text_overridden(&item_id));
+        spawn_save_inline_edit(
+            Arc::clone(&core),
+            2,
+            item_id.clone(),
+            "Edited Large Prompt".to_string(),
+            Some(format!("{cleaned_text}EXTRA_LINE\n")),
+            true,
+            tx.clone(),
+            None,
+        );
+        let _ = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second item edited event");
+        assert!(!core.is_plain_text_overridden(&item_id));
+
+        // 2c. Title-only edit (new_text = None) must preserve session redaction flag
+        core.set_item_redacted(&item_id, true);
+        assert!(core.is_item_redacted(&item_id));
+        spawn_save_inline_edit(
+            Arc::clone(&core),
+            3,
+            item_id.clone(),
+            "Renamed Only Prompt".to_string(),
+            None,
+            true,
+            tx.clone(),
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("title-only edited event")
+        {
+            AppEvent::ItemEdited {
+                seq,
+                reload_preview,
+                ..
+            } => {
+                assert_eq!(seq, 3);
+                assert!(!reload_preview);
+            }
+            other => panic!("expected ItemEdited, got {:?}", std::mem::discriminant(&other)),
+        }
+        assert!(
+            core.is_item_redacted(&item_id),
+            "title-only edit must NOT clear session redaction flag"
+        );
+
+        // 2d. Failed save must emit ItemEditFailed and preserve session redaction flag
+        spawn_save_inline_edit(
+            Arc::clone(&core),
+            4,
+            item_id.clone(),
+            "   ".to_string(),
+            Some("should fail".to_string()),
+            true,
+            tx.clone(),
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("failed edit event")
+        {
+            AppEvent::ItemEditFailed { seq, item_id: got_id, .. } => {
+                assert_eq!(seq, 4);
+                assert_eq!(got_id, item_id);
+            }
+            other => panic!("expected ItemEditFailed, got {:?}", std::mem::discriminant(&other)),
+        }
+        assert!(
+            core.is_item_redacted(&item_id),
+            "failed inline edit must NOT clear session redaction flag"
+        );
+
+        // 3. Assign tags via worker and verify normalization
+        spawn_set_item_tags(
+            Arc::clone(&core),
+            item_id.clone(),
+            vec!["  Prompt ".to_string(), "RUST".to_string(), "prompt".to_string(), "".to_string()],
+            tx,
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tags updated event")
+        {
+            AppEvent::Snapshot { payload, .. } => {
+                let updated = payload
+                    .items
+                    .iter()
+                    .find(|it| it.id == item_id)
+                    .expect("tagged item");
+                assert_eq!(updated.tags, vec!["prompt".to_string(), "rust".to_string()]);
+            }
+            other => panic!("expected Snapshot, got {:?}", std::mem::discriminant(&other)),
+        }
+    }
+
+    #[test]
+    fn inline_edit_rejects_oversized_and_non_utf8_text_blobs_without_corruption() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("inline_edit_limits.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+        let (tx, rx) = mpsc::channel();
+
+        // 1. Oversized text blob (> MAX_INLINE_TEXT_EDIT_BYTES) must return FullTextForEditUnavailable
+        let oversized = "x".repeat(MAX_INLINE_TEXT_EDIT_BYTES + 1024);
+        let big_id = ingest_clipboard_payload(&core, ClipboardPayload::Text(oversized), false)
+            .expect("ingest oversized")
+            .select_id
+            .expect("big_id");
+
+        spawn_load_full_text_for_edit(Arc::clone(&core), 10, big_id.clone(), tx.clone(), None);
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("oversized unavailable event")
+        {
+            AppEvent::FullTextForEditUnavailable { seq, item_id, reason } => {
+                assert_eq!(seq, 10);
+                assert_eq!(item_id, big_id);
+                assert!(
+                    reason.contains("上限"),
+                    "reason should mention byte limit: {reason}"
+                );
+            }
+            other => panic!(
+                "expected FullTextForEditUnavailable for oversized text, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+
+        // 2. Non-UTF-8 text blob must return FullTextForEditUnavailable (never lossy U+FFFD)
+        let bad_utf8: Vec<u8> = vec![b'h', b'i', 0xFF, 0xFE, b'!'];
+        let bad_id = core
+            .with_db(|db| {
+                let meta = db.insert_item(relay_core::storage::NewItemInput {
+                    kind: ItemKind::Text,
+                    title: "Legacy GBK Text".to_string(),
+                    mime: "text/plain".to_string(),
+                    raw_bytes: bad_utf8.clone(),
+                    file_count: 1,
+                    media_count: 0,
+                    estimated_tokens: 1,
+                    preview_text: "hi".to_string(),
+                    thumb_png: None,
+                    manifest: Vec::new(),
+                    unchecked_paths: Vec::new(),
+                })?;
+                Ok(meta.id)
+            })
+            .expect("insert non-utf8 text");
+
+        spawn_load_full_text_for_edit(Arc::clone(&core), 11, bad_id.clone(), tx, None);
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("non-utf8 unavailable event")
+        {
+            AppEvent::FullTextForEditUnavailable { seq, item_id, reason } => {
+                assert_eq!(seq, 11);
+                assert_eq!(item_id, bad_id);
+                assert!(
+                    reason.contains("UTF-8"),
+                    "reason should mention UTF-8: {reason}"
+                );
+            }
+            other => panic!(
+                "expected FullTextForEditUnavailable for non-UTF-8 text, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
     }
 }

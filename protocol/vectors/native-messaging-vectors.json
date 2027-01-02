@@ -47,7 +47,8 @@
       "created_at",
       "updated_at",
       "preview_text",
-      "blob_sha256"
+      "blob_sha256",
+      "tags"
     ],
     "storageStatsKeys": ["total_items", "pinned_items", "total_raw_bytes", "total_stored_bytes"],
     "exportHeaderKeys": [
@@ -107,7 +108,8 @@
             "created_at": 1700000001,
             "updated_at": 1700000001,
             "preview_text": "Hello from ClipRelay golden export vector",
-            "blob_sha256": "6bccf6a04a4f088614b272542776596915f17d298575f044c74d0cd59aa0ca0b"
+            "blob_sha256": "6bccf6a04a4f088614b272542776596915f17d298575f044c74d0cd59aa0ca0b",
+            "tags": []
           },
           {
             "id": "item-text-secret-excluded",
@@ -123,7 +125,8 @@
             "created_at": 1700000002,
             "updated_at": 1700000002,
             "preview_text": "secret-note masked preview",
-            "blob_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            "blob_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "tags": []
           }
         ],
         "stats": {
@@ -167,7 +170,8 @@
             "created_at": 1700000002,
             "updated_at": 1700000002,
             "preview_text": "secret-note masked preview",
-            "blob_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            "blob_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "tags": []
           }
         ],
         "stats": {

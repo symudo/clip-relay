@@ -93,7 +93,10 @@ export class ClipStackManager {
     const count = this.store.count()
     if (count > 0) {
       this.statusBarItem.text = `$(layers) ${vscode.l10n.t('Clip Stack: {0}', count)}`
-      this.statusBarItem.tooltip = vscode.l10n.t('Clip Stack contains {0} item(s). Click to manage or copy.', count)
+      this.statusBarItem.tooltip = vscode.l10n.t(
+        'Clip Stack contains {0} item(s). Click to manage, send, or export.',
+        count
+      )
       this.statusBarItem.show()
     } else {
       this.statusBarItem.hide()
