@@ -1,4 +1,5 @@
 use super::*;
+use crate::events::{compute_archive_tree_stats, ArchiveTreeStats};
 use crate::filter::ListNavStep;
 use crate::platform::restart_ingest_pipe_toast;
 use crate::theme::{zinc_dark, zinc_light, SemanticPalette};
@@ -8,7 +9,7 @@ use cpui::{Color, Context, Key, Offscreen, Shortcut};
 use relay_core::hotkey::{HotkeyParseError, DEFAULT_RELAY_HOTKEY};
 use relay_core::ingest::ingest_text;
 use relay_core::ingest_pipe::{EndpointPublishState, IngestPipeState};
-use relay_core::protocol::ArchiveReassembler;
+use relay_core::protocol::{ArchiveEntryMeta, ArchiveReassembler};
 
 fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
     let len = bytes.len();
@@ -1034,9 +1035,52 @@ fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
         .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
         .unwrap_or(false));
 
+    // Edit and backspace back to the prior query within the debounce window:
+    // Scheduled clears search_match_ids, so backspacing must re-schedule and re-dispatch.
+    app.search_query = "invoice_calc.rsx".to_string();
+    assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+    assert!(app.search_match_ids.is_none());
+    assert_eq!(app.search_debounce.pending_query(), Some("invoice_calc.rsx"));
+
+    app.search_query = "invoice_calc.rs".to_string();
+    let backspace_at = t0 + Duration::from_millis(360);
+    assert!(!app.sync_search_query_at(backspace_at));
+    assert!(app.search_match_ids.is_none());
+    assert_eq!(app.search_debounce.pending_query(), Some("invoice_calc.rs"));
+    assert_eq!(
+        app.search_debounce.pending_deadline(),
+        Some(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW)
+    );
+    assert_eq!(app.search_debounce.seq(), 1);
+
+    // Before the re-scheduled deadline elapses, no dispatch occurs
+    assert!(!app.sync_search_query_at(backspace_at + Duration::from_millis(100)));
+    assert_eq!(app.search_debounce.seq(), 1);
+
+    // Once the re-scheduled deadline elapses, search dispatches again and restores matches
+    assert!(app.sync_search_query_at(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW));
+    assert_eq!(app.search_debounce.seq(), 2);
+    assert_eq!(app.search_debounce.last_dispatched(), "invoice_calc.rs");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.search_match_ids.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app
+        .search_match_ids
+        .as_ref()
+        .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
+        .unwrap_or(false));
+
     // Clearing search resets results immediately without waiting for debounce
     app.search_query.clear();
-    assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+    assert!(!app.sync_search_query_at(
+        backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW + Duration::from_millis(10)
+    ));
     assert!(app.search_match_ids.is_none());
     assert!(app.search_debounce.last_dispatched().is_empty());
     assert!(app.search_debounce.pending_query().is_none());
@@ -2113,10 +2157,10 @@ fn renders_plain_text_override_banner_and_combo_batch_redaction_offscreen() {
     app.selected_id = Some(secret_1.id.clone());
     app.detail_cache.insert(
         secret_1.id.clone(),
-        ItemDetail {
+        Arc::new(ItemDetail {
             manifest: secret_1.manifest.clone(),
             unchecked_paths: secret_1.unchecked_paths.clone(),
-        },
+        }),
     );
     app.active_preview = Some(PreviewLoaded {
         seq: app.preview_seq,
@@ -2587,4 +2631,144 @@ fn prod_after() { let _ = "keep_after"; }
     assert!(stripped.contains("keep_before"));
     assert!(stripped.contains("keep_after"));
     assert!(!stripped.contains(".popups_outside(true)"));
+}
+
+#[test]
+fn archive_tree_stats_matches_multipass_reference_and_caches_across_hits() {
+    let make_entry = |path: &str,
+                      tokens: usize,
+                      is_sensitive: bool,
+                      secret_match_count: usize| {
+        ArchiveEntryMeta {
+            path: path.to_string(),
+            size: 128,
+            estimated_tokens: tokens,
+            mime: "text/plain".to_string(),
+            language: "rs".to_string(),
+            is_binary: false,
+            is_media: false,
+            is_sensitive,
+            secret_match_count,
+            secret_rules: if secret_match_count > 0 {
+                vec!["AWS_ACCESS_KEY".to_string()]
+            } else {
+                Vec::new()
+            },
+        }
+    };
+
+    // 1. Empty manifest parity
+    assert_eq!(
+        compute_archive_tree_stats(&[], &[]),
+        ArchiveTreeStats::default()
+    );
+
+    // 2. Non-empty manifest parity with sensitive files, secret matches, unchecked paths, and saturating_add
+    let manifest = vec![
+        make_entry("src/main.rs", 120, false, 0),
+        make_entry("src/secrets.env", 45, true, 3),
+        make_entry("src/config.toml", usize::MAX - 10, true, 2),
+        make_entry("README.md", 80, false, 0),
+    ];
+    let unchecked = vec!["src/secrets.env".to_string(), "README.md".to_string()];
+
+    let unchecked_set: HashSet<&str> = unchecked.iter().map(String::as_str).collect();
+    let expected = ArchiveTreeStats {
+        total_files: manifest.len(),
+        selected_files: manifest
+            .iter()
+            .filter(|m| !unchecked_set.contains(m.path.as_str()))
+            .count(),
+        total_tokens: manifest
+            .iter()
+            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens)),
+        selected_tokens: manifest
+            .iter()
+            .filter(|m| !unchecked_set.contains(m.path.as_str()))
+            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens)),
+        sensitive_count: manifest.iter().filter(|m| m.is_sensitive).count(),
+        secret_match_total: manifest.iter().map(|m| m.secret_match_count).sum(),
+    };
+    assert_eq!(compute_archive_tree_stats(&manifest, &unchecked), expected);
+
+    // 3. Cache hit / miss / invalidation / rollback / clear in ClipRelayApp::ensure_tree_cache
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("relay.db");
+    let db = RelayDb::open_path(&db_path).expect("open db");
+    let settings = db.load_settings();
+    let core = SharedCore::new(db_path, db, false);
+    let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+    let item_id = "archive-stats-test".to_string();
+    app.selected_id = Some(item_id.clone());
+    app.detail_cache.insert(
+        item_id.clone(),
+        Arc::new(ItemDetail {
+            manifest: manifest.clone(),
+            unchecked_paths: unchecked.clone(),
+        }),
+    );
+
+    app.ensure_tree_cache();
+    assert_eq!(app.tree_cache_rebuilds, 1);
+    assert_eq!(app.cached_tree_stats, expected);
+
+    // Repeated cache hit must not recompute stats or tree rows
+    app.ensure_tree_cache();
+    app.ensure_tree_cache();
+    assert_eq!(
+        app.tree_cache_rebuilds, 1,
+        "steady-state cache hit must not rebuild tree cache or stats"
+    );
+    assert_eq!(app.cached_tree_stats, expected);
+
+    // Mutating unchecked paths via update_unchecked increments tree_version and stays copy-free
+    assert_eq!(
+        Arc::strong_count(app.detail_cache.get(&item_id).unwrap()),
+        1
+    );
+    let ptr_before = Arc::as_ptr(app.detail_cache.get(&item_id).unwrap());
+    app.update_unchecked(&item_id, Vec::new());
+    let ptr_after = Arc::as_ptr(app.detail_cache.get(&item_id).unwrap());
+    assert_eq!(
+        ptr_before, ptr_after,
+        "Arc::make_mut in update_unchecked must mutate in place when strong_count == 1"
+    );
+
+    app.ensure_tree_cache();
+    assert_eq!(app.tree_cache_rebuilds, 2);
+    assert_eq!(app.cached_tree_stats.selected_files, 4);
+    assert_eq!(app.cached_tree_stats.selected_tokens, usize::MAX);
+
+    // RollbackUnchecked restores unchecked_paths and invalidates cached stats
+    let rollback_seq = *app.unchecked_mutation_seq.get(&item_id).unwrap();
+    let _ = app.tx.send(AppEvent::RollbackUnchecked {
+        item_id: item_id.clone(),
+        unchecked: unchecked.clone(),
+        seq: rollback_seq,
+        error: "simulated persist error".to_string(),
+    });
+    app.drain_events();
+    app.ensure_tree_cache();
+    assert_eq!(app.tree_cache_rebuilds, 3);
+    assert_eq!(app.cached_tree_stats, expected);
+
+    // Manual tree_version increment triggers a single recompute
+    app.tree_version = app.tree_version.wrapping_add(1);
+    app.ensure_tree_cache();
+    assert_eq!(app.tree_cache_rebuilds, 4);
+    app.ensure_tree_cache();
+    assert_eq!(app.tree_cache_rebuilds, 4);
+
+    // Clearing selection resets cached_tree_stats and cached_tree_rows
+    app.selected_id = None;
+    app.ensure_tree_cache();
+    assert_eq!(app.cached_tree_stats, ArchiveTreeStats::default());
+    assert!(app.cached_tree_rows.is_empty());
+
+    // Re-selecting the same item recomputes cleanly (no stale tree_cache_sig)
+    app.selected_id = Some(item_id);
+    app.ensure_tree_cache();
+    assert_eq!(app.tree_cache_rebuilds, 5);
+    assert_eq!(app.cached_tree_stats, expected);
 }

@@ -285,6 +285,7 @@ impl ClipRelayApp {
 
     pub(crate) fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
         if let Some(detail) = self.detail_cache.get_mut(item_id) {
+            let detail = Arc::make_mut(detail);
             let prev = detail.unchecked_paths.clone();
             detail.unchecked_paths = next.clone();
             self.tree_version = self.tree_version.wrapping_add(1);

@@ -51,6 +51,7 @@ interface ActiveExportTransfer {
 export interface NativeBridgeCallbacks {
   onDbChanged?: (dbPath: string, revision: number) => void
   onPushPayload?: (header: NativeExportHeader, bytes: Uint8Array) => Promise<{ ok: boolean; summary: string }>
+  onPushError?: (transferId: string, error: string) => void
 }
 
 /**
@@ -317,11 +318,15 @@ export class NativeReaderBridge {
           }
           return
 
-        case 'pushError':
-          if (typeof msg.transferId === 'string') {
-            this.pushAssembler.abort(msg.transferId)
+        case 'pushError': {
+          const transferId = typeof msg.transferId === 'string' ? msg.transferId : ''
+          if (transferId) {
+            this.pushAssembler.abort(transferId)
           }
+          const error = typeof msg.error === 'string' && msg.error.trim().length > 0 ? msg.error.trim() : '推送传输失败'
+          this.callbacks.onPushError?.(transferId, error)
           return
+        }
 
         case 'hostShutdown':
           this.disconnect()

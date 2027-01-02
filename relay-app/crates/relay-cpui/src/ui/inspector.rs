@@ -1,3 +1,4 @@
+use crate::events::ArchiveTreeStats;
 use crate::theme::SemanticPalette;
 use crate::ui::kv_row;
 use crate::worker::{
@@ -538,7 +539,7 @@ impl ClipRelayApp {
     ) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
-        let Some(detail) = self.detail_cache.get(&item.id).cloned() else {
+        let Some(detail) = self.detail_cache.get(&item.id).map(Arc::clone) else {
             let loading_msg = if self.detail_loading_id.as_deref() == Some(item.id.as_str()) {
                 "正在加载目录树…"
             } else {
@@ -557,29 +558,14 @@ impl ClipRelayApp {
             return;
         };
 
-        let total_files = detail.manifest.len();
-        let unchecked_set: HashSet<&str> =
-            detail.unchecked_paths.iter().map(String::as_str).collect();
-        let selected_files = detail
-            .manifest
-            .iter()
-            .filter(|m| !unchecked_set.contains(m.path.as_str()))
-            .count();
-        let total_tokens: usize = detail
-            .manifest
-            .iter()
-            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens));
-        let selected_tokens: usize = detail
-            .manifest
-            .iter()
-            .filter(|m| !unchecked_set.contains(m.path.as_str()))
-            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens));
-        let sensitive_count = detail.manifest.iter().filter(|m| m.is_sensitive).count();
-        let secret_match_total: usize = detail
-            .manifest
-            .iter()
-            .map(|m| m.secret_match_count)
-            .sum();
+        let ArchiveTreeStats {
+            total_files,
+            selected_files,
+            total_tokens,
+            selected_tokens,
+            sensitive_count,
+            secret_match_total,
+        } = self.cached_tree_stats;
         let has_collapsed = !self.collapsed_dirs.is_empty();
 
         let is_redacted = self.core.is_item_redacted(&item.id);
@@ -943,6 +929,10 @@ impl ClipRelayApp {
                         });
                 }
             });
+
+        // Release the temporary Arc handle before mutating detail_cache via update_unchecked
+        // so Arc::make_mut stays copy-free.
+        drop(detail);
 
         if let Some(enable_redact) = toggle_redact_to {
             self.busy_count += 1;

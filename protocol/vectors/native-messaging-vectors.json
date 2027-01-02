@@ -1,0 +1,384 @@
+{
+  "version": 1,
+  "description": "Cross-language golden wire fixtures for ClipRelay Native Messaging (browser extension TypeScript <-> clip-relay-reader Rust host). Locks in 4-byte little-endian framing, the 1 MiB outbound frame ceiling, mixed camelCase envelope + snake_case nested summary/stats keys, all active RPCs and events, and host-only/deprecated getItemDetail metadata.",
+  "framing": {
+    "lengthPrefixBytes": 4,
+    "byteOrder": "little-endian",
+    "maxOutboundFrameBytes": 1048576,
+    "nativeChunkRawBytes": 524288,
+    "sampleFrames": [
+      {
+        "name": "ascii_ping_request",
+        "payload": {
+          "id": "vec-ping-1",
+          "method": "ping"
+        },
+        "expectedByteLength": 35,
+        "expectedLengthPrefixHex": "23000000"
+      },
+      {
+        "name": "utf8_cjk_push_error_event",
+        "payload": {
+          "error": "拒绝推送非当前配置的数据库路径",
+          "event": "pushError",
+          "transferId": "vec-push-err-1",
+          "type": "event"
+        },
+        "expectedByteLength": 122,
+        "expectedLengthPrefixHex": "7a000000"
+      }
+    ]
+  },
+  "keyCasingContract": {
+    "envelopeCasing": "camelCase",
+    "nestedSummaryCasing": "snake_case",
+    "nestedStatsCasing": "snake_case",
+    "relayItemSummaryKeys": [
+      "id",
+      "kind",
+      "title",
+      "mime",
+      "raw_size",
+      "file_count",
+      "media_count",
+      "estimated_tokens",
+      "plain_text_secret_excluded",
+      "pinned",
+      "created_at",
+      "updated_at",
+      "preview_text",
+      "blob_sha256"
+    ],
+    "storageStatsKeys": ["total_items", "pinned_items", "total_raw_bytes", "total_stored_bytes"],
+    "exportHeaderKeys": [
+      "transferId",
+      "archiveName",
+      "isPlainText",
+      "totalBytes",
+      "totalChunks",
+      "sha256",
+      "fileCount",
+      "mediaCount",
+      "restoreMode"
+    ]
+  },
+  "rpcs": {
+    "ping": {
+      "request": {
+        "id": "vec-ping-1",
+        "method": "ping"
+      },
+      "expectedResponseKeys": ["id", "type", "ok", "version", "dbPath", "dbExists"],
+      "response": {
+        "id": "vec-ping-1",
+        "type": "response",
+        "ok": true,
+        "version": "1.3.0",
+        "dbPath": "C:\\Users\\demo\\AppData\\Roaming\\clip-relay\\relay.db",
+        "dbExists": true
+      }
+    },
+    "listItems": {
+      "request": {
+        "id": "vec-list-1",
+        "method": "listItems",
+        "kind": "all",
+        "offset": 0,
+        "limit": 500
+      },
+      "expectedResponseKeys": ["id", "type", "ok", "dbPath", "items", "stats", "totalMatched", "hasMore", "nextOffset"],
+      "response": {
+        "id": "vec-list-1",
+        "type": "response",
+        "ok": true,
+        "dbPath": "C:\\Users\\demo\\AppData\\Roaming\\clip-relay\\relay.db",
+        "items": [
+          {
+            "id": "item-text-plain",
+            "kind": "text",
+            "title": "Golden plain text note",
+            "mime": "text/plain; charset=utf-8",
+            "raw_size": 42,
+            "file_count": 1,
+            "media_count": 0,
+            "estimated_tokens": 9,
+            "plain_text_secret_excluded": false,
+            "pinned": false,
+            "created_at": 1700000001,
+            "updated_at": 1700000001,
+            "preview_text": "Hello from ClipRelay golden export vector",
+            "blob_sha256": "6bccf6a04a4f088614b272542776596915f17d298575f044c74d0cd59aa0ca0b"
+          },
+          {
+            "id": "item-text-secret-excluded",
+            "kind": "text",
+            "title": "secret-note env snippet",
+            "mime": "text/plain; charset=utf-8",
+            "raw_size": 39,
+            "file_count": 1,
+            "media_count": 0,
+            "estimated_tokens": 11,
+            "plain_text_secret_excluded": true,
+            "pinned": true,
+            "created_at": 1700000002,
+            "updated_at": 1700000002,
+            "preview_text": "secret-note masked preview",
+            "blob_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ],
+        "stats": {
+          "total_items": 2,
+          "pinned_items": 1,
+          "total_raw_bytes": 81,
+          "total_stored_bytes": 81
+        },
+        "totalMatched": 2,
+        "hasMore": false,
+        "nextOffset": 2
+      }
+    },
+    "searchItems": {
+      "request": {
+        "id": "vec-search-1",
+        "method": "searchItems",
+        "kind": "text",
+        "query": "secret-note",
+        "offset": 0,
+        "limit": 500
+      },
+      "expectedResponseKeys": ["id", "type", "ok", "dbPath", "items", "stats", "totalMatched", "hasMore", "nextOffset"],
+      "response": {
+        "id": "vec-search-1",
+        "type": "response",
+        "ok": true,
+        "dbPath": "C:\\Users\\demo\\AppData\\Roaming\\clip-relay\\relay.db",
+        "items": [
+          {
+            "id": "item-text-secret-excluded",
+            "kind": "text",
+            "title": "secret-note env snippet",
+            "mime": "text/plain; charset=utf-8",
+            "raw_size": 39,
+            "file_count": 1,
+            "media_count": 0,
+            "estimated_tokens": 11,
+            "plain_text_secret_excluded": true,
+            "pinned": true,
+            "created_at": 1700000002,
+            "updated_at": 1700000002,
+            "preview_text": "secret-note masked preview",
+            "blob_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+          }
+        ],
+        "stats": {
+          "total_items": 2,
+          "pinned_items": 1,
+          "total_raw_bytes": 81,
+          "total_stored_bytes": 81
+        },
+        "totalMatched": 1,
+        "hasMore": false,
+        "nextOffset": 1
+      }
+    },
+    "exportItems": {
+      "request": {
+        "id": "vec-export-1",
+        "method": "exportItems",
+        "itemIds": ["item-text-plain"],
+        "restoreMode": "hybrid_md",
+        "redactSecrets": false,
+        "allowExcludedPlainText": false
+      },
+      "expectedStartKeys": ["id", "type", "event", "header"],
+      "expectedChunkKeys": ["id", "type", "event", "transferId", "chunkIndex", "totalChunks", "dataBase64"],
+      "expectedEndKeys": ["id", "type", "event", "transferId", "ok"],
+      "expectedResponseKeys": [
+        "id",
+        "type",
+        "ok",
+        "transferId",
+        "archiveName",
+        "isPlainText",
+        "totalBytes",
+        "totalChunks"
+      ],
+      "expectedPayloadUtf8": "Hello from ClipRelay golden export vector\n",
+      "events": [
+        {
+          "id": "vec-export-1",
+          "type": "event",
+          "event": "exportStart",
+          "header": {
+            "transferId": "vec-export-1",
+            "archiveName": "golden-note.txt",
+            "isPlainText": true,
+            "totalBytes": 42,
+            "totalChunks": 1,
+            "sha256": "6bccf6a04a4f088614b272542776596915f17d298575f044c74d0cd59aa0ca0b",
+            "fileCount": 1,
+            "mediaCount": 0,
+            "restoreMode": "hybrid_md"
+          }
+        },
+        {
+          "id": "vec-export-1",
+          "type": "event",
+          "event": "exportChunk",
+          "transferId": "vec-export-1",
+          "chunkIndex": 0,
+          "totalChunks": 1,
+          "dataBase64": "SGVsbG8gZnJvbSBDbGlwUmVsYXkgZ29sZGVuIGV4cG9ydCB2ZWN0b3IK"
+        },
+        {
+          "id": "vec-export-1",
+          "type": "event",
+          "event": "exportEnd",
+          "transferId": "vec-export-1",
+          "ok": true
+        }
+      ],
+      "response": {
+        "id": "vec-export-1",
+        "type": "response",
+        "ok": true,
+        "transferId": "vec-export-1",
+        "archiveName": "golden-note.txt",
+        "isPlainText": true,
+        "totalBytes": 42,
+        "totalChunks": 1
+      }
+    },
+    "pushAck": {
+      "request": {
+        "id": "vec-ack-1",
+        "method": "pushAck",
+        "transferId": "vec-push-1",
+        "ok": true,
+        "summary": "已注入 1 个附件"
+      },
+      "expectedResponseKeys": ["id", "type", "ok"],
+      "response": {
+        "id": "vec-ack-1",
+        "type": "response",
+        "ok": true
+      }
+    },
+    "unknownMethod": {
+      "request": {
+        "id": "vec-unknown-1",
+        "method": "nonExistentMethod"
+      },
+      "expectedResponseKeys": ["id", "type", "ok", "error"],
+      "response": {
+        "id": "vec-unknown-1",
+        "type": "response",
+        "ok": false,
+        "error": "未知 Native Messaging 方法: nonExistentMethod"
+      }
+    }
+  },
+  "events": {
+    "dbChanged": {
+      "expectedKeys": ["type", "event", "dbPath", "revision"],
+      "frame": {
+        "type": "event",
+        "event": "dbChanged",
+        "dbPath": "C:\\Users\\demo\\AppData\\Roaming\\clip-relay\\relay.db",
+        "revision": 7
+      }
+    },
+    "pushTransfer": {
+      "expectedStartKeys": ["type", "event", "header"],
+      "expectedChunkKeys": ["type", "event", "transferId", "chunkIndex", "totalChunks", "dataBase64"],
+      "expectedEndKeys": ["type", "event", "transferId", "ok"],
+      "expectedPayloadUtf8": "Hello from ClipRelay golden push vector\n",
+      "frames": [
+        {
+          "type": "event",
+          "event": "pushStart",
+          "header": {
+            "transferId": "vec-push-1",
+            "archiveName": "pushed-note.txt",
+            "isPlainText": true,
+            "totalBytes": 40,
+            "totalChunks": 1,
+            "sha256": "19421eac2bd1b57fd5ce1ed35ab837e655a6951c4b00426063e5d022a4c1e2d6",
+            "fileCount": 1,
+            "mediaCount": 0,
+            "restoreMode": null
+          }
+        },
+        {
+          "type": "event",
+          "event": "pushChunk",
+          "transferId": "vec-push-1",
+          "chunkIndex": 0,
+          "totalChunks": 1,
+          "dataBase64": "SGVsbG8gZnJvbSBDbGlwUmVsYXkgZ29sZGVuIHB1c2ggdmVjdG9yCg=="
+        },
+        {
+          "type": "event",
+          "event": "pushEnd",
+          "transferId": "vec-push-1",
+          "ok": true
+        }
+      ]
+    },
+    "pushError": {
+      "expectedKeys": ["type", "event", "transferId", "error"],
+      "frame": {
+        "type": "event",
+        "event": "pushError",
+        "transferId": "vec-push-err-1",
+        "error": "拒绝推送非当前配置的数据库路径"
+      }
+    },
+    "hostShutdown": {
+      "expectedKeys": ["type", "event"],
+      "frame": {
+        "type": "event",
+        "event": "hostShutdown"
+      }
+    }
+  },
+  "chunkedBoundary": {
+    "description": "Deterministic 1,049,600-byte payload (> 1 MiB raw) generated via byte[i] = (i * 31 + 17) & 0xff, split into 512 KiB chunks so every Native Messaging frame stays strictly under 1 MiB.",
+    "rawBytesLength": 1049600,
+    "chunkRawBytes": 524288,
+    "maxOutboundFrameBytes": 1048576,
+    "expectedChunkCount": 3,
+    "expectedChunkRawSizes": [524288, 524288, 1024],
+    "expectedSha256": "6f39033d3c97184fc6b6b4fa3a604ed329c4de92c9c183ca7b79558b8ce6a779"
+  },
+  "hostOnlyRpcs": {
+    "getItemDetail": {
+      "status": "host-only",
+      "deprecated": true,
+      "reason": "Implemented in Rust native_host.rs with camelCase item fields for host diagnostics/legacy compatibility; not invoked by browser-extension NativeReaderBridge.",
+      "request": {
+        "id": "vec-detail-1",
+        "method": "getItemDetail",
+        "itemId": "item-text-plain"
+      },
+      "expectedResponseKeys": ["id", "type", "ok", "item"],
+      "expectedItemKeys": [
+        "id",
+        "kind",
+        "title",
+        "mime",
+        "rawSize",
+        "fileCount",
+        "mediaCount",
+        "estimatedTokens",
+        "pinned",
+        "createdAt",
+        "updatedAt",
+        "previewText",
+        "thumbBase64",
+        "manifest",
+        "uncheckedPaths"
+      ]
+    }
+  }
+}

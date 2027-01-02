@@ -3,6 +3,7 @@ use crate::platform::restart_ingest_pipe_toast;
 use crate::worker::{spawn_search_items, AppEvent, SnapshotPayload};
 use crate::ClipRelayApp;
 use cpui::Waker;
+use relay_core::protocol::ArchiveEntryMeta;
 use relay_core::storage::{ItemKind, RelayItemSummary};
 use relay_ui_common::tree::build_flat_tree_rows;
 use relay_ui_common::{MultipartState, PendingToast, SearchSyncOutcome};
@@ -10,6 +11,41 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveTreeStats {
+    pub(crate) total_files: usize,
+    pub(crate) selected_files: usize,
+    pub(crate) total_tokens: usize,
+    pub(crate) selected_tokens: usize,
+    pub(crate) sensitive_count: usize,
+    pub(crate) secret_match_total: usize,
+}
+
+pub(crate) fn compute_archive_tree_stats(
+    manifest: &[ArchiveEntryMeta],
+    unchecked_paths: &[String],
+) -> ArchiveTreeStats {
+    let unchecked_set: HashSet<&str> = unchecked_paths.iter().map(String::as_str).collect();
+    let mut stats = ArchiveTreeStats {
+        total_files: manifest.len(),
+        ..ArchiveTreeStats::default()
+    };
+    for m in manifest {
+        stats.total_tokens = stats.total_tokens.saturating_add(m.estimated_tokens);
+        if !unchecked_set.contains(m.path.as_str()) {
+            stats.selected_files += 1;
+            stats.selected_tokens = stats.selected_tokens.saturating_add(m.estimated_tokens);
+        }
+        if m.is_sensitive {
+            stats.sensitive_count += 1;
+        }
+        stats.secret_match_total = stats
+            .secret_match_total
+            .saturating_add(m.secret_match_count);
+    }
+    stats
+}
 
 impl ClipRelayApp {
     pub(crate) fn push_toast(&mut self, text: impl Into<String>, is_error: bool) {
@@ -190,16 +226,22 @@ impl ClipRelayApp {
     }
 
     pub(crate) fn ensure_tree_cache(&mut self) {
-        let Some(item_id) = self.selected_id.clone() else {
+        let Some(item_id) = self.selected_id.as_deref() else {
             self.cached_tree_rows.clear();
+            self.cached_tree_stats = ArchiveTreeStats::default();
+            self.tree_cache_sig = (String::new(), String::new(), u64::MAX);
             return;
         };
-        let Some(detail) = self.detail_cache.get(&item_id) else {
+        let Some(detail) = self.detail_cache.get(item_id) else {
             self.cached_tree_rows.clear();
+            self.cached_tree_stats = ArchiveTreeStats::default();
+            self.tree_cache_sig = (String::new(), String::new(), u64::MAX);
             return;
         };
-        let sig = (item_id, self.tree_filter.clone(), self.tree_version);
-        if self.tree_cache_sig == sig {
+        if self.tree_cache_sig.0 == item_id
+            && self.tree_cache_sig.1 == self.tree_filter
+            && self.tree_cache_sig.2 == self.tree_version
+        {
             return;
         }
         self.cached_tree_rows = build_flat_tree_rows(
@@ -208,7 +250,13 @@ impl ClipRelayApp {
             &self.collapsed_dirs,
             &self.tree_filter,
         );
-        self.tree_cache_sig = sig;
+        self.cached_tree_stats =
+            compute_archive_tree_stats(&detail.manifest, &detail.unchecked_paths);
+        self.tree_cache_sig = (item_id.to_string(), self.tree_filter.clone(), self.tree_version);
+        #[cfg(test)]
+        {
+            self.tree_cache_rebuilds += 1;
+        }
     }
 
     pub(crate) fn drain_events(&mut self) {
@@ -227,7 +275,7 @@ impl ClipRelayApp {
                 AppEvent::ItemDetail(loaded) => {
                     if self.items.iter().any(|it| it.id == loaded.item_id) {
                         self.detail_cache
-                            .insert(loaded.item_id.clone(), loaded.detail);
+                            .insert(loaded.item_id.clone(), Arc::new(loaded.detail));
                     }
                     if loaded.seq == self.detail_seq
                         && self.selected_id.as_deref() == Some(loaded.item_id.as_str())
@@ -295,7 +343,8 @@ impl ClipRelayApp {
                     redacted_count,
                 } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
-                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.detail_cache
+                        .insert(item_id.clone(), Arc::new(detail));
                     self.tree_version = self.tree_version.wrapping_add(1);
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
                         let preview_path = self
@@ -332,7 +381,8 @@ impl ClipRelayApp {
                 } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
                     if self.items.iter().any(|it| it.id == item_id) {
-                        self.detail_cache.insert(item_id.clone(), detail);
+                        self.detail_cache
+                            .insert(item_id.clone(), Arc::new(detail));
                     }
                     self.tree_version = self.tree_version.wrapping_add(1);
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
@@ -369,7 +419,8 @@ impl ClipRelayApp {
                     let mut selected_affected = false;
                     for (item_id, detail) in updated {
                         if self.items.iter().any(|it| it.id == item_id) {
-                            self.detail_cache.insert(item_id.clone(), detail);
+                            self.detail_cache
+                                .insert(item_id.clone(), Arc::new(detail));
                         }
                         if self.selected_id.as_deref() == Some(item_id.as_str()) {
                             selected_affected = true;
@@ -466,7 +517,7 @@ impl ClipRelayApp {
                     }
                     self.unchecked_mutation_seq.remove(&item_id);
                     if let Some(detail) = self.detail_cache.get_mut(&item_id) {
-                        detail.unchecked_paths = unchecked;
+                        Arc::make_mut(detail).unchecked_paths = unchecked;
                         self.tree_version = self.tree_version.wrapping_add(1);
                     }
                     self.status_text = error.clone();

@@ -14,6 +14,7 @@ mod worker;
 
 use cpui::{App, AppControl, Appearance, Bitmap, Options, Style, Ui, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray};
+use events::ArchiveTreeStats;
 use filter::FilterKind;
 use platform::resolve_initial_hotkey_state;
 #[cfg(test)]
@@ -109,12 +110,15 @@ struct ClipRelayApp {
     filter_cache_sig: (FilterKind, String, u64, u64),
     cached_filtered_indices: Vec<usize>,
     cached_filter_counts: [usize; 6],
-    detail_cache: HashMap<String, ItemDetail>,
+    detail_cache: HashMap<String, Arc<ItemDetail>>,
     detail_seq: u64,
     detail_loading_id: Option<String>,
     tree_cache_sig: (String, String, u64),
     tree_version: u64,
     cached_tree_rows: Vec<FlatTreeRow>,
+    cached_tree_stats: ArchiveTreeStats,
+    #[cfg(test)]
+    tree_cache_rebuilds: usize,
 
     // Active preview
     preview_seq: u64,
@@ -256,6 +260,9 @@ impl ClipRelayApp {
             tree_cache_sig: (String::new(), String::new(), u64::MAX),
             tree_version: 0,
             cached_tree_rows: Vec::new(),
+            cached_tree_stats: ArchiveTreeStats::default(),
+            #[cfg(test)]
+            tree_cache_rebuilds: 0,
             preview_seq: 0,
             active_preview: None,
             image_actual_size: false,
