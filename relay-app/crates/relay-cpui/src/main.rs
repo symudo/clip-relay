@@ -67,6 +67,10 @@ use worker::{
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 const TRAY_APP_ID: &str = "io.cliprelay.main";
 const SINGLE_INSTANCE_ID: &str = "io.cliprelay.main.instance";
+const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(10);
+const PENDING_DELETE_EXTEND_STEP: Duration = Duration::from_secs(10);
+const PENDING_DELETE_MAX_EXTENSIONS: u8 = 10;
+const PENDING_DELETE_HARD_CAP: Duration = Duration::from_secs(120);
 
 /// 6 项快捷筛选分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +227,13 @@ struct ClipRelayApp {
     open_settings_requested: bool,
     open_confirm_clear_requested: bool,
     pending_delete: Option<(String, Instant)>,
+    pending_delete_window: Duration,
+    pending_delete_extensions: u8,
+    pending_delete_hovered: bool,
+    pending_delete_hover_since: Option<Instant>,
+    pending_delete_paused_accum: Duration,
+    pending_delete_active: Arc<AtomicBool>,
+    pending_delete_ticker_running: Arc<AtomicBool>,
     ide_ingest_banner: Option<BackgroundIngestNotice>,
     scroll_to_selected: bool,
     #[cfg(test)]
@@ -392,6 +403,13 @@ impl ClipRelayApp {
             open_settings_requested: false,
             open_confirm_clear_requested: false,
             pending_delete: None,
+            pending_delete_window: PENDING_DELETE_UNDO_WINDOW,
+            pending_delete_extensions: 0,
+            pending_delete_hovered: false,
+            pending_delete_hover_since: None,
+            pending_delete_paused_accum: Duration::ZERO,
+            pending_delete_active: Arc::new(AtomicBool::new(false)),
+            pending_delete_ticker_running: Arc::new(AtomicBool::new(false)),
             ide_ingest_banner: None,
             scroll_to_selected: true,
             #[cfg(test)]
@@ -702,10 +720,15 @@ impl ClipRelayApp {
             && self.tray.is_some()
     }
 
-    fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+    fn prepare_window_hide_or_minimize(&mut self) {
         self.set_hotkey_recording(false);
+        self.flush_pending_delete();
         self.flush_pending_excluded_apps_if_dirty();
         self.core.archive_cache.clear();
+    }
+
+    fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.prepare_window_hide_or_minimize();
         ui.minimize_window();
     }
 
@@ -715,9 +738,7 @@ impl ClipRelayApp {
 
     fn close_or_hide_main_window_with(&mut self, hide_to_tray: bool, ui: &mut Ui<'_>) {
         if hide_to_tray {
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
+            self.prepare_window_hide_or_minimize();
             ui.hide_window();
         } else {
             ui.request_close();
@@ -1674,6 +1695,92 @@ impl ClipRelayApp {
         }
     }
 
+    fn reset_pending_delete_timer_state(&mut self) {
+        self.pending_delete_window = PENDING_DELETE_UNDO_WINDOW;
+        self.pending_delete_extensions = 0;
+        self.pending_delete_hovered = false;
+        self.pending_delete_hover_since = None;
+        self.pending_delete_paused_accum = Duration::ZERO;
+        self.pending_delete_active.store(false, Ordering::SeqCst);
+    }
+
+    fn pending_delete_remaining(&self, started: Instant) -> Duration {
+        let total_elapsed = started.elapsed();
+        let hard_remaining = PENDING_DELETE_HARD_CAP.saturating_sub(total_elapsed);
+        let live_pause = self
+            .pending_delete_hover_since
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        let effective_elapsed =
+            total_elapsed.saturating_sub(self.pending_delete_paused_accum.saturating_add(live_pause));
+        let window_remaining = self.pending_delete_window.saturating_sub(effective_elapsed);
+        window_remaining.min(hard_remaining)
+    }
+
+    fn extend_pending_delete(&mut self) {
+        if self.pending_delete.is_some()
+            && self.pending_delete_extensions < PENDING_DELETE_MAX_EXTENSIONS
+        {
+            self.pending_delete_extensions += 1;
+            self.pending_delete_window = self
+                .pending_delete_window
+                .saturating_add(PENDING_DELETE_EXTEND_STEP)
+                .min(PENDING_DELETE_HARD_CAP);
+        }
+    }
+
+    fn check_pending_delete_expiry(&mut self) {
+        let Some((_, started)) = self.pending_delete else {
+            return;
+        };
+        let total_elapsed = started.elapsed();
+        if total_elapsed >= PENDING_DELETE_HARD_CAP {
+            self.flush_pending_delete();
+            return;
+        }
+        if self.pending_delete_hovered {
+            if let Some(prev) = self.pending_delete_hover_since.replace(Instant::now()) {
+                self.pending_delete_paused_accum = self
+                    .pending_delete_paused_accum
+                    .saturating_add(prev.elapsed());
+            }
+            return;
+        } else if let Some(prev) = self.pending_delete_hover_since.take() {
+            self.pending_delete_paused_accum = self
+                .pending_delete_paused_accum
+                .saturating_add(prev.elapsed());
+        }
+        let effective_elapsed = total_elapsed.saturating_sub(self.pending_delete_paused_accum);
+        if effective_elapsed >= self.pending_delete_window {
+            self.flush_pending_delete();
+        }
+    }
+
+    fn spawn_pending_delete_ticker(&self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        if self
+            .pending_delete_ticker_running
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let active = Arc::clone(&self.pending_delete_active);
+        let running = Arc::clone(&self.pending_delete_ticker_running);
+        let max_ticks = PENDING_DELETE_HARD_CAP.as_secs() + 2;
+        std::thread::spawn(move || {
+            for _ in 0..max_ticks {
+                std::thread::sleep(Duration::from_secs(1));
+                if !active.load(Ordering::SeqCst) {
+                    break;
+                }
+                waker.wake();
+            }
+            running.store(false, Ordering::SeqCst);
+        });
+    }
+
     fn schedule_delete(&mut self, id: String) {
         let Some(target) = self.items.iter().find(|it| it.id == id) else {
             return;
@@ -1694,7 +1801,9 @@ impl ClipRelayApp {
         self.core.archive_cache.evict_sha256(&deleted_sha);
         self.checked_ids.remove(&id);
         self.multipart = None;
+        self.reset_pending_delete_timer_state();
         self.pending_delete = Some((id.clone(), Instant::now()));
+        self.pending_delete_active.store(true, Ordering::SeqCst);
         self.items_version = self.items_version.wrapping_add(1);
 
         if self.selected_id.as_deref() == Some(id.as_str()) {
@@ -1712,14 +1821,19 @@ impl ClipRelayApp {
             self.request_default_preview_for_selected();
         }
 
-        self.status_text = format!("已删除「{title}」（可按 Ctrl+Z 或点击撤销恢复）");
+        self.status_text = format!(
+            "已删除「{title}」（{} 秒内可撤销，悬停暂停或按 Ctrl+Z 恢复）",
+            PENDING_DELETE_UNDO_WINDOW.as_secs()
+        );
         self.status_is_error = false;
+        self.spawn_pending_delete_ticker();
     }
 
     fn undo_pending_delete(&mut self) {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         if self.selected_id.is_none() && self.items.iter().any(|it| it.id == id) {
             self.selected_id = Some(id.clone());
@@ -1738,6 +1852,7 @@ impl ClipRelayApp {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         self.busy_count += 1;
         spawn_delete_item(
@@ -1752,6 +1867,7 @@ impl ClipRelayApp {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         let _ = self.core.with_db(|db| {
             let deleted_sha = db
@@ -4616,24 +4732,34 @@ impl ClipRelayApp {
         }
     }
 
-    /// 可随时撤销单条删除的常驻内联提示条（手动撤销/立即删除/下一次删除/关闭应用时提交）
+    /// 有界可撤销单条删除的内联提示条（悬停暂停、可延长、超时/隐藏到托盘/下一次删除/退出时落库）
     fn render_pending_delete_bar(&mut self, ui: &mut Ui<'_>) {
-        let Some((pending_id, _)) = &self.pending_delete else {
+        let Some((pending_id, started)) = &self.pending_delete else {
             return;
         };
+        let remaining = self.pending_delete_remaining(*started).as_secs().max(1);
+        let can_extend = self.pending_delete_extensions < PENDING_DELETE_MAX_EXTENSIONS
+            && remaining < PENDING_DELETE_HARD_CAP.as_secs();
         let title = self
             .items
             .iter()
             .find(|it| it.id == *pending_id)
             .map(|it| it.title.clone())
             .unwrap_or_else(|| "条目".to_string());
+        let label = if self.pending_delete_hovered {
+            format!("已删除「{title}」· 悬停暂停中（{remaining} 秒后永久移除 · Ctrl+Z 撤销）")
+        } else {
+            format!("已删除「{title}」· {remaining} 秒后永久移除（Ctrl+Z 撤销）")
+        };
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         let mut do_undo = false;
+        let mut do_extend = false;
         let mut do_flush = false;
 
         ui.separator();
-        ui.row()
+        let (_, bar_resp) = ui
+            .row()
             .w_fill()
             .px(14)
             .py(7)
@@ -4641,12 +4767,12 @@ impl ClipRelayApp {
             .items_center()
             .justify_between()
             .bg(sem.amber_bg)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.icon(IconName::Trash)
                         .size(14)
                         .text_color(sem.amber_fg);
-                    ui.text(format!("已删除「{title}」· 可随时撤销 (Ctrl+Z)"))
+                    ui.text(label)
                         .text_sm()
                         .font_medium()
                         .text_color(t.foreground)
@@ -4656,6 +4782,9 @@ impl ClipRelayApp {
                 ui.row().gap(6).items_center().children(|ui| {
                     if ui.button("撤销").primary().small().clicked() {
                         do_undo = true;
+                    }
+                    if can_extend && ui.button("延长").outline().small().clicked() {
+                        do_extend = true;
                     }
                     if ui.button("立即删除").ghost().small().clicked() {
                         do_flush = true;
@@ -4667,6 +4796,11 @@ impl ClipRelayApp {
             self.undo_pending_delete();
         } else if do_flush {
             self.flush_pending_delete();
+        } else {
+            if do_extend {
+                self.extend_pending_delete();
+            }
+            self.pending_delete_hovered = bar_resp.hovered();
         }
     }
 
@@ -4814,9 +4948,7 @@ impl App for ClipRelayApp {
 
         if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) && !self.hotkey_recording {
             if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
-                self.set_hotkey_recording(false);
-                self.flush_pending_excluded_apps_if_dirty();
-                self.core.archive_cache.clear();
+                self.prepare_window_hide_or_minimize();
                 app.hide_window(Window::MAIN);
             } else {
                 self.focus_search_requested = true;
@@ -4826,9 +4958,7 @@ impl App for ClipRelayApp {
 
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
+            self.prepare_window_hide_or_minimize();
             app.hide_window(Window::MAIN);
         }
 
@@ -4840,9 +4970,7 @@ impl App for ClipRelayApp {
                         if app.is_window_visible(Window::MAIN)
                             && !app.is_window_minimized(Window::MAIN)
                         {
-                            self.set_hotkey_recording(false);
-                            self.flush_pending_excluded_apps_if_dirty();
-                            self.core.archive_cache.clear();
+                            self.prepare_window_hide_or_minimize();
                             app.hide_window(Window::MAIN);
                         } else {
                             app.focus_window(Window::MAIN);
@@ -4856,9 +4984,7 @@ impl App for ClipRelayApp {
                             if app.is_window_visible(Window::MAIN)
                                 && !app.is_window_minimized(Window::MAIN)
                             {
-                                self.set_hotkey_recording(false);
-                                self.flush_pending_excluded_apps_if_dirty();
-                                self.core.archive_cache.clear();
+                                self.prepare_window_hide_or_minimize();
                                 app.hide_window(Window::MAIN);
                             } else {
                                 app.focus_window(Window::MAIN);
@@ -4897,6 +5023,7 @@ impl App for ClipRelayApp {
             self.sync_tray_menu();
         }
 
+        self.check_pending_delete_expiry();
         self.drain_events();
     }
 
@@ -4924,13 +5051,12 @@ impl App for ClipRelayApp {
         }
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
+            self.prepare_window_hide_or_minimize();
             ui.hide_window();
             return;
         }
         self.register_waker(ui.waker());
+        self.check_pending_delete_expiry();
         self.drain_events();
 
         if self.open_settings_requested {
@@ -7623,9 +7749,9 @@ mod tests {
     }
 
     #[test]
-    fn pending_delete_persists_without_auto_expiry_and_supports_cmd_z_undo() {
+    fn pending_delete_has_bounded_expiry_hover_pause_extension_tray_flush_and_cmd_z_undo() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let db_path = tmp.path().join("cpui_persistent_delete_undo.db");
+        let db_path = tmp.path().join("cpui_bounded_delete_undo.db");
         let mut db = RelayDb::open_path(&db_path).expect("open db");
         let mut ra = ArchiveReassembler::default();
         let settings = db.load_settings();
@@ -7642,31 +7768,26 @@ mod tests {
             relay_core::ingest::TextIngestOutcome::Stored(it) => it,
             _ => panic!("expected stored"),
         };
+        let item3 = match ingest_text(&mut db, &mut ra, "third item to delete".to_string(), &settings)
+            .expect("ingest item3")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
 
         let core = SharedCore::new(db_path.clone(), db, false);
-        let mut app = ClipRelayApp::new(core, settings);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
         let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
         let mut ctx = Context::new(zinc_light());
         ctx.frame(&mut target, &mut app);
 
-        // 1. Schedule delete and simulate > 5 seconds elapsed: pending_delete must NOT auto-expire
+        // 1. Schedule delete: Cmd/Ctrl+Z is ignored in focused search input and open modal dialog
         app.schedule_delete(item1.id.clone());
         assert_eq!(
             app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
             Some(item1.id.as_str())
         );
-        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(60)) {
-            app.pending_delete = Some((item1.id.clone(), old_ts));
-        }
-        ctx.frame(&mut target, &mut app);
-        ctx.frame(&mut target, &mut app);
-        assert_eq!(
-            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
-            Some(item1.id.as_str()),
-            "pending_delete must persist without auto-flushing after 5 seconds"
-        );
 
-        // 2. Cmd/Ctrl+Z while search input is focused must NOT undo pending_delete
         ctx.input.push_shortcut(Shortcut::command('f'));
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
@@ -7678,12 +7799,10 @@ mod tests {
             "Cmd/Ctrl+Z in focused search input must not hijack text undo"
         );
 
-        // Blur search input
         ctx.input.push_key(Key::Escape);
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
 
-        // 3. Cmd/Ctrl+Z while a modal dialog is open must NOT undo pending_delete
         app.open_settings_requested = true;
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
@@ -7695,34 +7814,114 @@ mod tests {
             "Cmd/Ctrl+Z while settings modal is open must not undo pending_delete"
         );
 
-        // Close settings modal
         ctx.input.push_key(Key::Escape);
         ctx.frame(&mut target, &mut app);
         ctx.frame(&mut target, &mut app);
 
-        // 4. Cmd/Ctrl+Z when unfocused and no modal is open undoes pending_delete
+        // 2. Cmd/Ctrl+Z when unfocused and no modal is open undoes pending_delete
         ctx.input.push_shortcut(Shortcut::command('z'));
         ctx.frame(&mut target, &mut app);
         assert!(
             app.pending_delete.is_none(),
             "Cmd/Ctrl+Z when unfocused must undo pending_delete"
         );
-        assert_eq!(app.count_for_filter(FilterKind::All), 2);
+        assert_eq!(app.count_for_filter(FilterKind::All), 3);
 
-        // 5. Deleting a second item flushes the first pending delete, and shutdown flushes the second
+        // 3. Hover pause prevents expiry past initial 10s window, extend adds bounded time,
+        //    and unhovering after window expiry commits SQLite DELETE
         app.schedule_delete(item1.id.clone());
-        app.schedule_delete(item2.id.clone());
+        app.pending_delete_hovered = true;
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(15)) {
+            app.pending_delete = Some((item1.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
         assert_eq!(
             app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
-            Some(item2.id.as_str())
+            Some(item1.id.as_str()),
+            "Hovering the pending-delete bar must pause auto-expiry below hard cap"
         );
-        app.flush_pending_delete_sync();
-        assert!(app.pending_delete.is_none());
 
-        // Static guard: no fixed 5-second pending delete countdown remains
-        let src = include_str!("main.rs");
-        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
-        assert!(!prod_src.contains("PENDING_DELETE_UNDO_WINDOW"));
-        assert!(!prod_src.contains("check_pending_delete_expiry"));
+        // Hard cap (120s) still flushes even if hovered so deletion cannot hang indefinitely
+        if let Some(old_ts) = Instant::now().checked_sub(PENDING_DELETE_HARD_CAP + Duration::from_secs(1)) {
+            app.pending_delete = Some((item1.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
+        assert!(
+            app.pending_delete.is_none(),
+            "Hard cap must flush pending_delete even while hovered"
+        );
+
+        // Wait for async SQLite delete of item1 to complete
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            let exists = core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item1.id)?.is_some()))
+                .unwrap_or(true);
+            if !exists {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item1.id)?.is_some()))
+                .unwrap(),
+            "Expired pending_delete must be committed to SQLite"
+        );
+
+        // 4. Extend increases window up to bounded max, and normal expiry without hover flushes
+        app.schedule_delete(item2.id.clone());
+        app.extend_pending_delete();
+        assert_eq!(app.pending_delete_extensions, 1);
+        assert_eq!(
+            app.pending_delete_window,
+            PENDING_DELETE_UNDO_WINDOW + PENDING_DELETE_EXTEND_STEP
+        );
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(12)) {
+            app.pending_delete = Some((item2.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item2.id.as_str()),
+            "Extended window (20s) must keep pending_delete active at 12s"
+        );
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(25)) {
+            app.pending_delete = Some((item2.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
+        assert!(
+            app.pending_delete.is_none(),
+            "Pending delete must flush once extended window expires"
+        );
+
+        // 5. Hiding to tray immediately flushes pending_delete to SQLite so companion/extension stay consistent
+        app.schedule_delete(item3.id.clone());
+        assert!(app.pending_delete.is_some());
+        app.pending_hide_to_tray = true;
+        let hide_out = ctx.frame(&mut target, &mut app);
+        assert!(hide_out.hide_window);
+        assert!(
+            app.pending_delete.is_none(),
+            "Hiding to tray must immediately flush pending_delete"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            let exists = core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item3.id)?.is_some()))
+                .unwrap_or(true);
+            if !exists {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item3.id)?.is_some()))
+                .unwrap(),
+            "Hiding to tray must commit SQLite DELETE for pending_delete item"
+        );
     }
 }

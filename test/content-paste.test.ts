@@ -232,7 +232,8 @@ class FakeDocument {
   public readonly documentElement: FakeElement
   public readonly body: FakeElement
   public activeElement: FakeElement | null = null
-  private readonly listeners = new Map<string, Array<(evt: any) => void>>()
+  private readonly listeners = new Map<string, Array<{ fn: (evt: any) => void; capture: boolean }>>()
+  public captureKeydownRegistered = false
 
   constructor() {
     this.documentElement = new FakeElement('html', this)
@@ -240,21 +241,23 @@ class FakeDocument {
     this.documentElement.appendChild(this.body)
   }
 
-  public addEventListener(type: string, fn: (evt: any) => void): void {
+  public addEventListener(type: string, fn: (evt: any) => void, options?: boolean | { capture?: boolean }): void {
+    const capture = typeof options === 'boolean' ? options : Boolean(options?.capture)
+    if (type === 'keydown' && capture) this.captureKeydownRegistered = true
     const list = this.listeners.get(type) ?? []
-    list.push(fn)
+    list.push({ fn, capture })
     this.listeners.set(type, list)
   }
 
   public removeEventListener(type: string, fn: (evt: any) => void): void {
     const list = this.listeners.get(type) ?? []
-    const idx = list.indexOf(fn)
+    const idx = list.findIndex((entry) => entry.fn === fn)
     if (idx >= 0) list.splice(idx, 1)
   }
 
   public dispatchEvent(evt: any): boolean {
     const list = [...(this.listeners.get(evt.type) ?? [])]
-    for (const fn of list) fn(evt)
+    for (const entry of list) entry.fn(evt)
     return !evt.defaultPrevented
   }
 
@@ -851,20 +854,55 @@ describe('Content script onPaste trusted event guard', () => {
     }
   })
 
-  it('keeps paste-intercept undo toast persistent by default, supports Alt+Shift+U recovery and Escape dismissal, and ignores keys when inactive', async () => {
+  it('uses timed auto-dismiss by default for paste-intercept toasts without hijacking host Escape', async () => {
+    harness = setupContentHarness({
+      settings: { autoInterceptBlockClip: true, restoreMode: 'zip' }
+    })
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
+
+    assert.equal(
+      harness.doc.captureKeydownRegistered,
+      false,
+      'Content script must not register a capture-phase document keydown listener'
+    )
+
+    harness.scheduledDelays.length = 0
+    harness.dispatchPaste(makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, true))
+    await waitFor(() => harness!.deliveredFiles.length === 1)
+    await flushMicrotasks()
+
+    const host = harness.doc.getElementById(OVERLAY_HOST_ID)
+    assert.ok(host?.shadowRootRef, 'Default timed paste-undo toast should mount')
+    assert.equal(
+      harness.scheduledDelays.includes(10_000),
+      true,
+      'Default persistentActionToasts=false should schedule the 10s auto-dismiss timer'
+    )
+    const toast = host.shadowRootRef.children.find((c) => c.className === 'bc-toast')
+    assert.ok(
+      toast?.children.find((c) => c.className === 'bc-close'),
+      'Timed actionable toast must still have close button'
+    )
+
+    // Host page Escape must NOT be intercepted globally while toast is visible
+    const escKey = harness.dispatchKeyDown({ key: 'Escape' })
+    assert.equal(escKey.defaultPrevented, false)
+    assert.equal(escKey.propagationStopped, false)
+    assert.ok(harness.doc.getElementById(OVERLAY_HOST_ID), 'Host Escape must not silently swallow/dismiss toast')
+  })
+
+  it('supports opt-in persistentActionToasts=true, Alt+Shift+U recovery, and detached-editor fallback feedback', async () => {
     harness = setupContentHarness({
       settings: { autoInterceptLongText: true, longTextThreshold: 100, persistentActionToasts: true }
     })
     await waitFor(() => harness!.getSettingsReadCount() > 0)
     await flushMicrotasks()
 
-    // 1. When no paste-undo toast is visible, shortcuts must be ignored completely
+    // 1. When no paste-undo toast is visible, Alt+Shift+U must be ignored completely
     const idleUndo = harness.dispatchKeyDown({ key: 'U', code: 'KeyU', altKey: true, shiftKey: true })
     assert.equal(idleUndo.defaultPrevented, false)
     assert.equal(idleUndo.propagationStopped, false)
-    const idleEsc = harness.dispatchKeyDown({ key: 'Escape' })
-    assert.equal(idleEsc.defaultPrevented, false)
-    assert.equal(idleEsc.propagationStopped, false)
 
     // 2. Trusted long-text paste mounts a persistent "改贴原文" toast without scheduling a dismiss timer
     const longText = 'Persistent paste recovery test payload. '.repeat(6)
@@ -886,54 +924,35 @@ describe('Content script onPaste trusted event guard', () => {
     // No 10s dismiss timer should be scheduled in persistent mode
     assert.equal(harness.scheduledDelays.includes(10_000), false)
 
-    // 3. Alt+Shift+U triggers "改贴原文", restores original text into editor, and dismisses toast
+    // 3. Alt+Shift+U triggers "改贴原文", restores original text into connected editor, and dismisses toast
     const undoKey = harness.dispatchKeyDown({ key: 'U', code: 'KeyU', altKey: true, shiftKey: true })
     assert.equal(undoKey.defaultPrevented, true)
     assert.equal(undoKey.propagationStopped, true)
     assert.equal(harness.editor.value, longText)
     assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null)
 
-    // 4. Subsequent Escape / Alt+Shift+U are ignored once toast is gone
-    const afterUndoEsc = harness.dispatchKeyDown({ key: 'Escape' })
-    assert.equal(afterUndoEsc.defaultPrevented, false)
+    // 4. Subsequent Alt+Shift+U is ignored once toast is gone
+    const afterUndoKey = harness.dispatchKeyDown({ key: 'U', code: 'KeyU', altKey: true, shiftKey: true })
+    assert.equal(afterUndoKey.defaultPrevented, false)
 
-    // 5. Escape dismisses an active paste-undo toast without inserting text
+    // 5. If SPA navigation detaches the original editor before undo, triggerUndo shows fallback toast without mutating detached editor
     harness.editor.value = ''
     harness.dispatchPaste(makePasteEvent(longText, harness.editor, true))
     await waitFor(() => harness!.deliveredFiles.length === 2)
     await flushMicrotasks()
     assert.ok(harness.doc.getElementById(OVERLAY_HOST_ID))
 
-    const escKey = harness.dispatchKeyDown({ key: 'Escape' })
-    assert.equal(escKey.defaultPrevented, true)
-    assert.equal(escKey.propagationStopped, true)
-    assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null)
-    assert.equal(harness.editor.value, '')
-  })
+    // Simulate SPA conversation switch detaching the original editor node
+    harness.editor.remove()
+    assert.equal(harness.editor.isConnected, false)
 
-  it('honors persistentActionToasts=false by scheduling a timed auto-dismiss for paste-intercept toasts', async () => {
-    harness = setupContentHarness({
-      settings: { autoInterceptBlockClip: true, restoreMode: 'zip', persistentActionToasts: false }
-    })
-    await waitFor(() => harness!.getSettingsReadCount() > 0)
-    await flushMicrotasks()
-
-    harness.scheduledDelays.length = 0
-    harness.dispatchPaste(makePasteEvent(SAMPLE_BLOCKCLIP, harness.editor, true))
-    await waitFor(() => harness!.deliveredFiles.length === 1)
-    await flushMicrotasks()
-
-    const host = harness.doc.getElementById(OVERLAY_HOST_ID)
-    assert.ok(host?.shadowRootRef, 'Timed paste-undo toast should mount')
-    assert.equal(
-      harness.scheduledDelays.includes(10_000),
-      true,
-      'Timed mode should schedule the 10s extended auto-dismiss timer'
-    )
-    const toast = host.shadowRootRef.children.find((c) => c.className === 'bc-toast')
-    assert.ok(
-      toast?.children.find((c) => c.className === 'bc-close'),
-      'Timed actionable toast must still have close button'
-    )
+    const detachedUndo = harness.dispatchKeyDown({ key: 'U', code: 'KeyU', altKey: true, shiftKey: true })
+    assert.equal(detachedUndo.defaultPrevented, true)
+    assert.equal(harness.editor.value, '', 'Detached editor must not be mutated')
+    const fallbackHost = harness.doc.getElementById(OVERLAY_HOST_ID)
+    const fallbackToast = fallbackHost?.shadowRootRef?.children.find((c) => c.className === 'bc-toast')
+    assert.ok(fallbackToast, 'Fallback toast must be shown when original editor is detached')
+    const fallbackText = fallbackToast.children.find((c) => c.className === 'bc-toast-text')?.textContent ?? ''
+    assert.match(fallbackText, /原输入框已失效/)
   })
 })

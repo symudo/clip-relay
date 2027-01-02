@@ -33,7 +33,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autoInterceptLongText: true,
   longTextThreshold: 4000,
   autoInterceptBlockClip: false,
-  persistentActionToasts: true,
+  persistentActionToasts: false,
   smartFileName: true,
   defaultTextExt: '.txt',
   excludeSensitiveByDefault: true,

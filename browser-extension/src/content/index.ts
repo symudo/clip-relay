@@ -373,7 +373,7 @@ export function initContentScript(): void {
   let cachedSettings = {
     autoInterceptLongText: true,
     autoInterceptBlockClip: false,
-    persistentActionToasts: true,
+    persistentActionToasts: false,
     longTextThreshold: 4000,
     restoreMode: 'zip' as RestoreMode
   }
@@ -381,6 +381,10 @@ export function initContentScript(): void {
   function showPasteUndoToast(message: string, editor: HTMLElement, originalText: string, persistent: boolean): void {
     const triggerUndo = () => {
       activePasteUndoAction = null
+      if (!editor.isConnected) {
+        overlay.showToast('原输入框已失效或页面已切换，无法改贴原文', 'info', 3500)
+        return
+      }
       insertPlainTextIntoEditor(editor, originalText)
     }
     const durationMs = persistent ? 0 : TIMED_ACTION_TOAST_DURATION_MS
@@ -510,16 +514,10 @@ export function initContentScript(): void {
 
   const onKeyDown = (e: KeyboardEvent) => {
     if (!isExtensionContextAlive()) {
-      document.removeEventListener('keydown', onKeyDown, true)
+      document.removeEventListener('keydown', onKeyDown)
       return
     }
     if (!activePasteUndoAction) return
-    if (e.key === 'Escape' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-      e.preventDefault()
-      e.stopPropagation()
-      overlay.hideToast()
-      return
-    }
     if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === 'u' || e.key === 'U' || e.code === 'KeyU')) {
       e.preventDefault()
       e.stopPropagation()
@@ -529,7 +527,7 @@ export function initContentScript(): void {
       undo()
     }
   }
-  document.addEventListener?.('keydown', onKeyDown, true)
+  document.addEventListener?.('keydown', onKeyDown)
 
   // Handle commands from Background / Side Panel
   const useFirefoxPromise = typeof (globalThis as any).browser !== 'undefined'
