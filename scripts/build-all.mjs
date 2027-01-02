@@ -112,6 +112,7 @@ async function buildTests() {
     path.join(rootDir, 'test', 'content-paste.test.ts'),
     path.join(rootDir, 'test', 'sidepanel-a11y.test.ts'),
     path.join(rootDir, 'test', 'background-sender-auth.test.ts'),
+    path.join(rootDir, 'test', 'xml-and-templates.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'formatter.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'clipStackStore.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'ignoreUtils.test.ts'),

@@ -15,5 +15,7 @@
   "command.removeFromStack": "从暂存栈移除",
   "command.clearStack": "清空整个暂存栈",
   "submenu.clipStack": "ClipRelay 暂存栈",
-  "config.maxContentSizeMB.description": "单次复制或归档的最大体积上限（MB，0 表示不限制，默认 50）。"
+  "config.maxContentSizeMB.description": "单次复制或归档的最大体积上限（MB，0 表示不限制，默认 50）。",
+  "config.outputFormat.description": "复制代码到剪贴板时的输出格式（markdown 或 xml，默认 markdown）。",
+  "config.promptTemplate.description": "可选提示词模板预设 ID（none、code_review、bug_fix、refactor、explain）或自定义模板文本（支持 {{instructions}}、{{directory_tree}}、{{files}}、{{file_count}}）。"
 }

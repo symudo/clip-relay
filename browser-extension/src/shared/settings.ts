@@ -1,7 +1,8 @@
 import { SUPPORTED_TEXT_EXTS } from '../../../protocol/ts/fileNaming'
+import { isBuiltinTemplateId, type PromptTemplate, sanitizeCustomTemplates } from '../../../protocol/ts/promptTemplates'
 import { storageGet, storageSet } from './browserApi'
 
-export type RestoreMode = 'zip' | 'hybrid_md'
+export type RestoreMode = 'zip' | 'hybrid_md' | 'hybrid_xml'
 export type UploadMode = 'auto' | 'paste' | 'input' | 'drop'
 export type ThemeMode = 'system' | 'light' | 'dark'
 export type DeliveryStrategy = 'paste' | 'input' | 'drop'
@@ -21,6 +22,8 @@ export interface ExtensionSettings {
   defaultTextExt: string
   excludeSensitiveByDefault: boolean
   skipBinaryPlaceholders: boolean
+  activePromptTemplateId: string
+  customPromptTemplates: PromptTemplate[]
   lastStrategyBySite: Record<string, DeliveryStrategy>
 }
 
@@ -36,12 +39,15 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   defaultTextExt: '.txt',
   excludeSensitiveByDefault: true,
   skipBinaryPlaceholders: true,
+  activePromptTemplateId: 'none',
+  customPromptTemplates: [],
   lastStrategyBySite: {}
 }
 
 export function sanitizeSettings(raw: unknown): ExtensionSettings {
   const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
-  const restoreMode: RestoreMode = src.restoreMode === 'hybrid_md' ? 'hybrid_md' : 'zip'
+  const restoreMode: RestoreMode =
+    src.restoreMode === 'hybrid_md' || src.restoreMode === 'hybrid_xml' ? src.restoreMode : 'zip'
   const uploadMode: UploadMode =
     src.uploadMode === 'paste' || src.uploadMode === 'input' || src.uploadMode === 'drop' ? src.uploadMode : 'auto'
   const themeMode: ThemeMode = src.themeMode === 'light' || src.themeMode === 'dark' ? src.themeMode : 'system'
@@ -57,6 +63,13 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
     typeof src.defaultTextExt === 'string' && (SUPPORTED_TEXT_EXTS as readonly string[]).includes(src.defaultTextExt)
       ? src.defaultTextExt
       : '.txt'
+
+  const customPromptTemplates = sanitizeCustomTemplates(src.customPromptTemplates)
+  const rawTemplateId = typeof src.activePromptTemplateId === 'string' ? src.activePromptTemplateId.trim() : ''
+  const activePromptTemplateId =
+    isBuiltinTemplateId(rawTemplateId) || customPromptTemplates.some((t) => t.id === rawTemplateId)
+      ? rawTemplateId
+      : DEFAULT_SETTINGS.activePromptTemplateId
 
   const lastStrategyBySite: Record<string, DeliveryStrategy> = {}
   if (src.lastStrategyBySite && typeof src.lastStrategyBySite === 'object') {
@@ -91,6 +104,8 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
       typeof src.skipBinaryPlaceholders === 'boolean'
         ? src.skipBinaryPlaceholders
         : DEFAULT_SETTINGS.skipBinaryPlaceholders,
+    activePromptTemplateId,
+    customPromptTemplates,
     lastStrategyBySite
   }
 }

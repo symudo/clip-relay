@@ -14,7 +14,9 @@ import com.intellij.openapi.components.Storage
 class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> {
 
     data class StateData(
-        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB
+        var maxContentSizeMB: Int = DEFAULT_MAX_CONTENT_SIZE_MB,
+        var outputFormat: String = DEFAULT_OUTPUT_FORMAT,
+        var promptTemplate: String = ""
     )
 
     private var state = StateData()
@@ -23,7 +25,9 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
 
     override fun loadState(state: StateData) {
         this.state = StateData(
-            maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0)
+            maxContentSizeMB = state.maxContentSizeMB.coerceAtLeast(0),
+            outputFormat = normalizeOutputFormat(state.outputFormat),
+            promptTemplate = state.promptTemplate
         )
     }
 
@@ -33,8 +37,31 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
             state.maxContentSizeMB = value.coerceAtLeast(0)
         }
 
+    var outputFormat: String
+        get() = normalizeOutputFormat(state.outputFormat)
+        set(value) {
+            state.outputFormat = normalizeOutputFormat(value)
+        }
+
+    var promptTemplate: String
+        get() = state.promptTemplate
+        set(value) {
+            state.promptTemplate = value
+        }
+
     companion object {
         const val DEFAULT_MAX_CONTENT_SIZE_MB = 50
+        const val OUTPUT_FORMAT_MARKDOWN = "markdown"
+        const val OUTPUT_FORMAT_XML = "xml"
+        const val DEFAULT_OUTPUT_FORMAT = OUTPUT_FORMAT_MARKDOWN
+
+        fun normalizeOutputFormat(raw: String?): String {
+            return if (raw.equals(OUTPUT_FORMAT_XML, ignoreCase = true)) {
+                OUTPUT_FORMAT_XML
+            } else {
+                OUTPUT_FORMAT_MARKDOWN
+            }
+        }
 
         fun getInstance(): BlockClipSettings? {
             return ApplicationManager.getApplication()?.getService(BlockClipSettings::class.java)
@@ -46,6 +73,14 @@ class BlockClipSettings : PersistentStateComponent<BlockClipSettings.StateData> 
 
         fun getCurrentMaxLength(): Long {
             return MarkdownFormatter.resolveMaxContentLength(getCurrentMaxSizeMB())
+        }
+
+        fun getCurrentOutputFormat(): String {
+            return getInstance()?.outputFormat ?: DEFAULT_OUTPUT_FORMAT
+        }
+
+        fun getCurrentPromptTemplate(): String {
+            return getInstance()?.promptTemplate ?: ""
         }
     }
 }

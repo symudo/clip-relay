@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 import {
   DEFAULT_MAX_CONTENT_SIZE_MB,
   estimateTokens,
+  formatBinaryFileBlock,
   formatBytes,
   formatFileBlock,
   formatLineRange,
@@ -14,7 +15,9 @@ import {
   isSensitiveFile,
   normalizePathKey,
   resolveMaxContentLength,
-  sanitizeForClipboard
+  resolveOutputFormat,
+  sanitizeForClipboard,
+  wrapFormattedOutput
 } from '../formatter'
 
 describe('Formatter & Helpers', () => {
@@ -117,5 +120,48 @@ describe('Formatter & Helpers', () => {
     assert.strictEqual(resolveMaxContentLength(0), Number.MAX_SAFE_INTEGER)
     assert.strictEqual(resolveMaxContentLength(-5), Number.MAX_SAFE_INTEGER)
     assert.strictEqual(resolveMaxContentLength(Number.NaN), DEFAULT_MAX_CONTENT_SIZE_MB * 1024 * 1024)
+  })
+
+  it('formats XML file blocks with attribute escaping and CDATA ]]> splitting', () => {
+    assert.strictEqual(resolveOutputFormat(undefined), 'markdown')
+    assert.strictEqual(resolveOutputFormat('xml'), 'xml')
+    assert.strictEqual(resolveOutputFormat('invalid'), 'markdown')
+
+    const xmlBlock = formatFileBlock('src/a&b.ts', 'typescript', 'const s = "]]>";', 'lines 1-5', {
+      outputFormat: 'xml'
+    })
+    assert.ok(xmlBlock.startsWith('<file path="src/a&amp;b.ts" lines="lines 1-5">\n<![CDATA[\n'))
+    assert.ok(xmlBlock.includes(']]]]><![CDATA[>'))
+    assert.ok(xmlBlock.endsWith('\n]]>\n</file>'))
+
+    const binBlock = formatBinaryFileBlock('assets/img.png', 'xml')
+    assert.strictEqual(
+      binBlock,
+      '<file path="assets/img.png" binary="true">Binary file placeholder: assets/img.png</file>'
+    )
+  })
+
+  it('wraps XML and Markdown output with built-in presets and custom prompt templates', () => {
+    const xmlBlock = formatFileBlock('src/app.ts', 'typescript', 'export const x = 1', undefined, {
+      outputFormat: 'xml'
+    })
+    const withPreset = wrapFormattedOutput([xmlBlock], ['src/app.ts'], {
+      outputFormat: 'xml',
+      promptTemplate: 'code_review'
+    })
+    assert.ok(withPreset.includes('<instruction>'))
+    assert.ok(withPreset.includes('<files>'))
+    assert.ok(withPreset.includes('<file path="src/app.ts">'))
+
+    const withCustom = wrapFormattedOutput([xmlBlock], ['src/app.ts'], {
+      outputFormat: 'xml',
+      promptTemplate: 'Review {{file_count}} file(s):\n{{directory_tree}}'
+    })
+    assert.ok(withCustom.includes('<instruction>\nReview 1 file(s):'))
+    assert.ok(withCustom.includes('app.ts'))
+
+    const mdBlock = formatFileBlock('src/app.ts', 'typescript', 'export const x = 1')
+    const mdDefault = wrapFormattedOutput([mdBlock], ['src/app.ts'], { outputFormat: 'markdown', promptTemplate: '' })
+    assert.strictEqual(mdDefault, mdBlock)
   })
 })

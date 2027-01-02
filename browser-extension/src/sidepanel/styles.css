@@ -1009,6 +1009,10 @@ button:focus-visible {
   grid-template-columns: 1fr 1fr;
 }
 
+.seg.full.seg-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .seg-item {
   display: inline-flex;
   align-items: center;
@@ -1028,6 +1032,12 @@ button:focus-visible {
     background-color 0.15s ease,
     color 0.15s ease,
     box-shadow 0.15s ease;
+}
+
+.seg.full.seg-3 .seg-item {
+  padding: 5px 6px;
+  font-size: 12px;
+  gap: 4px;
 }
 
 .seg-item.active,

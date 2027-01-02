@@ -15,5 +15,7 @@
   "command.removeFromStack": "Remove from Clip Stack",
   "command.clearStack": "Clear Entire Clip Stack",
   "submenu.clipStack": "ClipRelay Stack",
-  "config.maxContentSizeMB.description": "Maximum content/archive size in MB (0 = unlimited, default: 50)."
+  "config.maxContentSizeMB.description": "Maximum content/archive size in MB (0 = unlimited, default: 50).",
+  "config.outputFormat.description": "Output format when copying code to the clipboard (markdown or xml, default: markdown).",
+  "config.promptTemplate.description": "Optional prompt template preset ID (none, code_review, bug_fix, refactor, explain) or custom template text supporting {{instructions}}, {{directory_tree}}, {{files}}, and {{file_count}}."
 }

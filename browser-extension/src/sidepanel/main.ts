@@ -12,9 +12,16 @@ import {
   parseBlockClipText
 } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
-import { buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
+import { buildDirectoryTreeText, buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
+import {
+  getAllPromptTemplates,
+  type PromptTemplate,
+  resolvePromptTemplate,
+  resolveTemplateInstruction
+} from '../../../protocol/ts/promptTemplates'
 import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { estimateEntryTokens, estimateTokens, formatTokens } from '../../../protocol/ts/tokenEstimator'
+import { buildSingleXmlText } from '../../../protocol/ts/xmlPacker'
 import {
   type ExtractedZipFile,
   inferLanguageFromPath,
@@ -864,12 +871,72 @@ function syncAttachmentLimitUi(): void {
   })
 }
 
+function getActivePromptTemplate(): PromptTemplate | null {
+  return resolvePromptTemplate(settings.activePromptTemplateId, settings.customPromptTemplates)
+}
+
+function getTemplateDisplayName(tpl: PromptTemplate): string {
+  switch (tpl.id) {
+    case 'none':
+      return '提示词模板：无'
+    case 'code_review':
+      return '模板：Code Review（代码审查）'
+    case 'bug_fix':
+      return '模板：Bug Fix（缺陷排查）'
+    case 'refactor':
+      return '模板：Refactor（重构优化）'
+    case 'explain':
+      return '模板：Explain（代码讲解）'
+    default:
+      return `自定义：${tpl.name}`
+  }
+}
+
+function syncPromptTemplateUi(): void {
+  const select = document.getElementById('prompt-template-select') as HTMLSelectElement | null
+  if (!select) return
+  const allTemplates = getAllPromptTemplates(settings.customPromptTemplates)
+  select.innerHTML = ''
+  for (const tpl of allTemplates) {
+    const opt = document.createElement('option')
+    opt.value = tpl.id
+    opt.textContent = getTemplateDisplayName(tpl)
+    select.appendChild(opt)
+  }
+  select.value = settings.activePromptTemplateId
+
+  const activeCustom = settings.customPromptTemplates.find((t) => t.id === settings.activePromptTemplateId)
+  const deleteBtn = document.getElementById('btn-delete-custom-template')
+  if (deleteBtn) {
+    deleteBtn.classList.toggle('hidden', !activeCustom)
+  }
+}
+
+function populateCustomTemplateEditor(tpl: PromptTemplate | null): void {
+  const nameInput = document.getElementById('custom-template-name') as HTMLInputElement | null
+  const bodyInput = document.getElementById('custom-template-body') as HTMLTextAreaElement | null
+  const deleteBtn = document.getElementById('btn-delete-custom-template')
+  if (!nameInput || !bodyInput) return
+  if (tpl && !tpl.builtin) {
+    nameInput.value = tpl.name
+    bodyInput.value = tpl.template || tpl.instructions
+    nameInput.dataset.editingId = tpl.id
+    deleteBtn?.classList.remove('hidden')
+  } else {
+    nameInput.value = ''
+    bodyInput.value = ''
+    delete nameInput.dataset.editingId
+    deleteBtn?.classList.add('hidden')
+  }
+}
+
 function syncModeUi(animateTheme = false, themeOrigin: HTMLElement | null = null): void {
   document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg-item').forEach((btn) => {
     const active = btn.dataset.mode === settings.restoreMode
     btn.classList.toggle('active', active)
     btn.setAttribute('aria-pressed', active ? 'true' : 'false')
   })
+  syncPromptTemplateUi()
   syncAttachmentLimitUi()
   if (animateTheme) {
     applyThemeWithTransition(settings.themeMode, themeOrigin)
@@ -1204,7 +1271,7 @@ async function handleWorkbenchExport(downloadOnly: boolean): Promise<void> {
       customName,
       canReuseRawZip ? lastArchiveSource?.bytes : undefined,
       canReuseRawZip ? lastArchiveSource?.name : undefined,
-      { maxAttachmentBytes: getMaxAttachmentBytes() }
+      { maxAttachmentBytes: getMaxAttachmentBytes(), promptTemplate: getActivePromptTemplate() }
     )
 
     if (downloadOnly) {
@@ -1291,7 +1358,8 @@ async function handleClipboardQuickInject(): Promise<void> {
           undefined,
           undefined,
           {
-            maxAttachmentBytes: getMaxAttachmentBytes()
+            maxAttachmentBytes: getMaxAttachmentBytes(),
+            promptTemplate: getActivePromptTemplate()
           }
         )
         await injectAttachmentsIntoActiveTab(restored.attachments, restored.summary, 'BlockClip')
@@ -1409,6 +1477,37 @@ async function handleCopyMergedMarkdown(): Promise<void> {
   } catch {
     setManualPasteExpanded(true, true)
     setPasteInputValue(md)
+    updatePlainTextControls()
+    setStatus('自动写剪贴板受限，已放入下方文本框供手动复制或直接注入')
+  }
+}
+
+async function handleCopyXml(): Promise<void> {
+  const chosen = getChosenItems()
+  if (chosen.length === 0) {
+    setStatus('请先读入并至少勾选 1 个文件')
+    return
+  }
+  const fullTree = buildDirectoryTreeText(chosen.map((c) => c.relativePath))
+  const instruction = resolveTemplateInstruction(getActivePromptTemplate(), {
+    directory_tree: fullTree,
+    file_count: chosen.length
+  })
+  const xml = buildSingleXmlText(
+    chosen.map((c) => ({
+      relativePath: c.relativePath,
+      language: c.language,
+      content: c.textContent ?? '',
+      isBinary: c.isBinary
+    })),
+    { instruction }
+  )
+  try {
+    await navigator.clipboard.writeText(xml)
+    setStatus(`✅ 已复制结构化 XML (${chosen.length} 文件 · ${formatBytes(utf8ByteLength(xml))})`)
+  } catch {
+    setManualPasteExpanded(true, true)
+    setPasteInputValue(xml)
     updatePlainTextControls()
     setStatus('自动写剪贴板受限，已放入下方文本框供手动复制或直接注入')
   }
@@ -1986,7 +2085,12 @@ async function persistSettings(
   settings = { ...settings, ...patch }
   syncModeUi(Boolean(uiOpts.animateTheme), uiOpts.themeOrigin ?? null)
   if (isDemoMode) {
-    const modeLabel = settings.restoreMode === 'zip' ? '完整目录树 .zip' : '代码 .md + 媒体独立附件'
+    const modeLabel =
+      settings.restoreMode === 'zip'
+        ? '完整目录树 .zip'
+        : settings.restoreMode === 'hybrid_xml'
+          ? '代码 .xml + 媒体独立附件'
+          : '代码 .md + 媒体独立附件'
     setStatus(`设置已保存（默认还原模式：${modeLabel}）`)
     return
   }
@@ -2249,9 +2353,84 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLButtonElement>('#mode-segmented .seg-item').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const mode: RestoreMode = btn.dataset.mode === 'hybrid_md' ? 'hybrid_md' : 'zip'
+      const rawMode = btn.dataset.mode
+      const mode: RestoreMode = rawMode === 'hybrid_md' || rawMode === 'hybrid_xml' ? rawMode : 'zip'
       void persistSettings({ restoreMode: mode })
     })
+  })
+
+  const templateSelect = document.getElementById('prompt-template-select') as HTMLSelectElement | null
+  const templateEditor = document.getElementById('custom-template-editor')
+  const toggleTemplateBtn = document.getElementById('btn-toggle-template-editor')
+  templateSelect?.addEventListener('change', () => {
+    const nextId = templateSelect.value || 'none'
+    const selectedCustom = settings.customPromptTemplates.find((t) => t.id === nextId) ?? null
+    if (templateEditor && !templateEditor.classList.contains('hidden')) {
+      populateCustomTemplateEditor(selectedCustom)
+    }
+    void persistSettings({ activePromptTemplateId: nextId })
+  })
+
+  toggleTemplateBtn?.addEventListener('click', () => {
+    if (!templateEditor) return
+    const nextExpanded = templateEditor.classList.contains('hidden')
+    templateEditor.classList.toggle('hidden', !nextExpanded)
+    toggleTemplateBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false')
+    if (nextExpanded) {
+      const activeCustom = settings.customPromptTemplates.find((t) => t.id === settings.activePromptTemplateId) ?? null
+      populateCustomTemplateEditor(activeCustom)
+    }
+  })
+
+  document.getElementById('btn-new-custom-template')?.addEventListener('click', () => {
+    populateCustomTemplateEditor(null)
+    document.getElementById('custom-template-name')?.focus()
+  })
+
+  document.getElementById('btn-save-custom-template')?.addEventListener('click', () => {
+    const nameInput = document.getElementById('custom-template-name') as HTMLInputElement | null
+    const bodyInput = document.getElementById('custom-template-body') as HTMLTextAreaElement | null
+    if (!nameInput || !bodyInput) return
+    const name = nameInput.value.trim()
+    const body = bodyInput.value.trim()
+    if (!name || !body) {
+      setStatus('请填写自定义模板名称与内容')
+      return
+    }
+    const editingId = nameInput.dataset.editingId?.trim()
+    const id = editingId || `custom_${Date.now()}`
+    const nextList = settings.customPromptTemplates.filter((t) => t.id !== id)
+    nextList.push({
+      id,
+      name,
+      instructions: body,
+      template: body,
+      builtin: false
+    })
+    void persistSettings({
+      customPromptTemplates: nextList,
+      activePromptTemplateId: id
+    })
+    if (templateEditor && toggleTemplateBtn) {
+      templateEditor.classList.add('hidden')
+      toggleTemplateBtn.setAttribute('aria-expanded', 'false')
+    }
+    setStatus(`✅ 已保存并启用自定义模板「${name}」`)
+  })
+
+  document.getElementById('btn-delete-custom-template')?.addEventListener('click', () => {
+    const nameInput = document.getElementById('custom-template-name') as HTMLInputElement | null
+    const editingId = nameInput?.dataset.editingId?.trim() || settings.activePromptTemplateId
+    const existing = settings.customPromptTemplates.find((t) => t.id === editingId)
+    if (!existing) return
+    const nextList = settings.customPromptTemplates.filter((t) => t.id !== editingId)
+    const nextActive = settings.activePromptTemplateId === editingId ? 'none' : settings.activePromptTemplateId
+    populateCustomTemplateEditor(null)
+    void persistSettings({
+      customPromptTemplates: nextList,
+      activePromptTemplateId: nextActive
+    })
+    setStatus(`已删除自定义模板「${existing.name}」`)
   })
 
   if (!isDemoMode) {
@@ -2376,6 +2555,7 @@ function bindEvents(): void {
 
   $('btn-inject-pack').addEventListener('click', () => void handleWorkbenchExport(false))
   $('btn-copy-md').addEventListener('click', () => void handleCopyMergedMarkdown())
+  $('btn-copy-xml').addEventListener('click', () => void handleCopyXml())
   $('btn-download-pack').addEventListener('click', () => void handleWorkbenchExport(true))
 
   // Tab 2: Settings

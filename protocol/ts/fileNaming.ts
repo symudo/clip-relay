@@ -54,6 +54,7 @@ export function getMimeType(fileName: string): string {
   const lower = fileName.toLowerCase()
   if (lower.endsWith('.zip')) return 'application/zip'
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'text/markdown'
+  if (lower.endsWith('.xml')) return 'application/xml'
   if (lower.endsWith('.json')) return 'application/json'
   if (lower.endsWith('.csv')) return 'text/csv'
   if (lower.endsWith('.py')) return 'text/x-python'
@@ -123,7 +124,7 @@ export function makeTextFileName(
 
 export function inferArchiveFileName(
   paths: string[],
-  ext: '.zip' | '.md',
+  ext: '.zip' | '.md' | '.xml',
   customName = '',
   workspaceName = '',
   now = new Date()
@@ -131,7 +132,7 @@ export function inferArchiveFileName(
   const { timeStem } = nextTimeStamps(now)
   const cleanCustom = sanitizeBaseName(customName)
   if (cleanCustom) {
-    const stripped = cleanCustom.replace(/\.(zip|md)$/i, '') || cleanCustom
+    const stripped = cleanCustom.replace(/\.(zip|md|xml)$/i, '') || cleanCustom
     return { fileName: `${stripped}${ext}`, timeStem }
   }
 

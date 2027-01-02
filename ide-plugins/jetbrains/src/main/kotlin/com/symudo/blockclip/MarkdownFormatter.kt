@@ -397,17 +397,206 @@ object MarkdownFormatter {
         }
     }
 
+    private val xmlIllegalControlRegex = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]")
+    private val templatePlaceholderRegex = Regex("\\{\\{\\s*(instructions|directory_tree|files|file_count)\\s*\\}\\}")
+    private val filesPlaceholderRegex = Regex("\\{\\{\\s*files\\s*\\}\\}")
+
+    private val builtinPromptInstructions: Map<String, String> = mapOf(
+        "code_review" to "Review the provided code for bugs, security vulnerabilities, edge cases, performance issues, and maintainability improvements. Prioritize concrete findings with file paths and actionable fixes.",
+        "bug_fix" to "Analyze the provided code to identify the root cause of the issue, explain why it occurs, and propose a minimal, safe fix with regression test coverage.",
+        "refactor" to "Refactor the provided code to improve clarity, modularity, and maintainability while strictly preserving existing external behavior and public contracts.",
+        "explain" to "Explain the architecture, key data flows, and important design decisions in the provided code clearly and concisely."
+    )
+
+    fun stripIllegalXmlChars(value: String): String {
+        if (value.isEmpty()) return ""
+        return xmlIllegalControlRegex.replace(value, "")
+    }
+
+    fun escapeXmlAttr(value: String): String {
+        return stripIllegalXmlChars(value)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "&quot;")
+            .replace("'", "&apos;")
+    }
+
+    fun escapeXmlText(value: String): String {
+        return stripIllegalXmlChars(value)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+    }
+
+    fun wrapXmlCdata(value: String): String {
+        val clean = stripIllegalXmlChars(value).replace("\r\n", "\n").replace("\r", "\n")
+        val safe = clean.replace("]]>", "]]]]><![CDATA[>")
+        return "<![CDATA[\n$safe\n]]>"
+    }
+
+    fun renderPromptTemplate(
+        template: String,
+        instructions: String = "",
+        directoryTree: String = "",
+        files: String = "",
+        fileCount: Int = 0
+    ): String {
+        if (template.isEmpty()) return ""
+        return templatePlaceholderRegex.replace(template) { match ->
+            when (match.groupValues[1]) {
+                "instructions" -> instructions
+                "directory_tree" -> directoryTree
+                "files" -> files
+                "file_count" -> fileCount.toString()
+                else -> ""
+            }
+        }
+    }
+
+    fun buildDirectoryTreeText(paths: List<String>): String {
+        val cleanPaths = paths.map { it.replace('\\', '/').trim('/') }.filter { it.isNotEmpty() }.distinct().sorted()
+        if (cleanPaths.isEmpty()) return "."
+        val sb = StringBuilder(".\n")
+        cleanPaths.forEachIndexed { idx, p ->
+            val connector = if (idx == cleanPaths.lastIndex) "└── " else "├── "
+            sb.append(connector).append(p)
+            if (idx < cleanPaths.lastIndex) sb.append('\n')
+        }
+        return sb.toString()
+    }
+
+    fun formatXmlFileBlock(
+        relativePath: String,
+        content: String,
+        lineRange: String? = null,
+        isBinary: Boolean = false
+    ): String {
+        val attrs = mutableListOf("path=\"${escapeXmlAttr(relativePath)}\"")
+        if (!lineRange.isNullOrBlank()) {
+            attrs.add("lines=\"${escapeXmlAttr(lineRange.trim())}\"")
+        }
+        if (isBinary) {
+            attrs.add("binary=\"true\"")
+            return "<file ${attrs.joinToString(" ")}>Binary file placeholder: ${escapeXmlText(relativePath)}</file>"
+        }
+        return "<file ${attrs.joinToString(" ")}>\n${wrapXmlCdata(content)}\n</file>"
+    }
+
+    fun formatBinaryFileBlock(
+        relativePath: String,
+        outputFormat: String = BlockClipSettings.getCurrentOutputFormat()
+    ): String {
+        return if (BlockClipSettings.normalizeOutputFormat(outputFormat) == BlockClipSettings.OUTPUT_FORMAT_XML) {
+            formatXmlFileBlock(relativePath, "", null, isBinary = true)
+        } else {
+            "File: $relativePath\n"
+        }
+    }
+
+    fun formatFileBlock(
+        relativePath: String,
+        language: String,
+        content: String,
+        lineRange: String? = null,
+        outputFormat: String = BlockClipSettings.getCurrentOutputFormat()
+    ): String {
+        val cleanText = sanitizeForClipboard(content)
+        if (BlockClipSettings.normalizeOutputFormat(outputFormat) == BlockClipSettings.OUTPUT_FORMAT_XML) {
+            return formatXmlFileBlock(relativePath, cleanText, lineRange, isBinary = false)
+        }
+        val fence = getCodeFence(cleanText)
+        val header = if (!lineRange.isNullOrBlank()) {
+            "File: $relativePath ($lineRange)"
+        } else {
+            "File: $relativePath"
+        }
+        return "$header\n\n$fence$language\n$cleanText\n$fence\n"
+    }
+
+    fun wrapFormattedOutput(
+        blocks: List<String>,
+        paths: List<String>,
+        outputFormat: String = BlockClipSettings.getCurrentOutputFormat(),
+        promptTemplate: String = BlockClipSettings.getCurrentPromptTemplate()
+    ): String {
+        if (blocks.isEmpty()) return ""
+        val format = BlockClipSettings.normalizeOutputFormat(outputFormat)
+        val trimmedTemplate = promptTemplate.trim()
+
+        if (format == BlockClipSettings.OUTPUT_FORMAT_XML) {
+            val filesBody = "<files>\n${blocks.joinToString("\n")}\n</files>"
+            if (trimmedTemplate.isEmpty() || trimmedTemplate == "none") {
+                return "$filesBody\n"
+            }
+            val builtinInstruction = builtinPromptInstructions[trimmedTemplate]
+            if (builtinInstruction != null) {
+                return "<instruction>\n${escapeXmlText(builtinInstruction)}\n</instruction>\n$filesBody\n"
+            }
+            val tree = buildDirectoryTreeText(paths)
+            if (filesPlaceholderRegex.containsMatchIn(trimmedTemplate)) {
+                val rendered = renderPromptTemplate(
+                    trimmedTemplate,
+                    instructions = "",
+                    directoryTree = tree,
+                    files = filesBody,
+                    fileCount = paths.size
+                ).trim()
+                return "$rendered\n"
+            }
+            val instructionText = renderPromptTemplate(
+                trimmedTemplate,
+                instructions = "",
+                directoryTree = tree,
+                files = "",
+                fileCount = paths.size
+            ).trim()
+            if (instructionText.isEmpty()) {
+                return "$filesBody\n"
+            }
+            return "<instruction>\n${escapeXmlText(instructionText)}\n</instruction>\n$filesBody\n"
+        }
+
+        val joined = blocks.joinToString(BLOCK_SEPARATOR)
+        if (trimmedTemplate.isEmpty() || trimmedTemplate == "none") {
+            return joined
+        }
+        val builtinInstruction = builtinPromptInstructions[trimmedTemplate]
+        if (builtinInstruction != null) {
+            return "$builtinInstruction\n\n$joined"
+        }
+        val tree = buildDirectoryTreeText(paths)
+        if (filesPlaceholderRegex.containsMatchIn(trimmedTemplate)) {
+            return renderPromptTemplate(
+                trimmedTemplate,
+                instructions = "",
+                directoryTree = tree,
+                files = joined,
+                fileCount = paths.size
+            ).trim()
+        }
+        val header = renderPromptTemplate(
+            trimmedTemplate,
+            instructions = "",
+            directoryTree = tree,
+            files = "",
+            fileCount = paths.size
+        ).trim()
+        return if (header.isNotEmpty()) "$header\n\n$joined" else joined
+    }
+
     fun formatSelection(
         file: VirtualFile,
         project: Project?,
         selectedText: String,
-        lineRange: String
+        lineRange: String,
+        outputFormat: String = BlockClipSettings.getCurrentOutputFormat(),
+        promptTemplate: String = BlockClipSettings.getCurrentPromptTemplate()
     ): String {
-        val cleanText = sanitizeForClipboard(selectedText)
         val relativePath = getRelativePath(file, project)
         val language = getLanguage(file)
-        val fence = getCodeFence(cleanText)
-        return "File: $relativePath ($lineRange)\n\n$fence$language\n$cleanText\n$fence\n"
+        val block = formatFileBlock(relativePath, language, selectedText, lineRange, outputFormat)
+        return sanitizeForClipboard(wrapFormattedOutput(listOf(block), listOf(relativePath), outputFormat, promptTemplate))
     }
 
     data class ProcessResult(
@@ -422,9 +611,14 @@ object MarkdownFormatter {
         files: List<VirtualFile>,
         project: Project?,
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        outputFormat: String = BlockClipSettings.getCurrentOutputFormat(),
+        promptTemplate: String = BlockClipSettings.getCurrentPromptTemplate()
     ): ProcessResult {
+        val normalizedFormat = BlockClipSettings.normalizeOutputFormat(outputFormat)
+        val separator = if (normalizedFormat == BlockClipSettings.OUTPUT_FORMAT_XML) "\n" else BLOCK_SEPARATOR
         val formattedContents = mutableListOf<String>()
+        val processedPaths = mutableListOf<String>()
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
@@ -442,7 +636,7 @@ object MarkdownFormatter {
                 indicator.text2 = "(${index + 1}/$total) ${file.name}"
             }
 
-            val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
+            val separatorLen = if (formattedContents.isEmpty()) 0L else separator.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
             if (remaining <= 0L) {
                 stoppedEarly = true
@@ -450,7 +644,7 @@ object MarkdownFormatter {
             }
             val relativePath = getRelativePath(file, project)
             val block = if (isBinaryFile(file)) {
-                "File: $relativePath\n"
+                formatBinaryFileBlock(relativePath, normalizedFormat)
             } else {
                 when (val read = readFileContentSafely(file, remaining)) {
                     is FileReadResult.Missing -> {
@@ -462,12 +656,11 @@ object MarkdownFormatter {
                         break
                     }
                     is FileReadResult.Binary -> {
-                        "File: $relativePath\n"
+                        formatBinaryFileBlock(relativePath, normalizedFormat)
                     }
                     is FileReadResult.Ok -> {
                         val language = getLanguage(file)
-                        val fence = getCodeFence(read.content)
-                        "File: $relativePath\n\n$fence$language\n${read.content}\n$fence\n"
+                        formatFileBlock(relativePath, language, read.content, null, normalizedFormat)
                     }
                 }
             }
@@ -480,47 +673,52 @@ object MarkdownFormatter {
                 firstProcessedFileName = file.name
             }
             formattedContents.add(block)
+            processedPaths.add(relativePath)
             currentLength += separatorLen + block.length.toLong()
         }
 
-        val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
+        val finalContent = sanitizeForClipboard(
+            wrapFormattedOutput(formattedContents, processedPaths, normalizedFormat, promptTemplate)
+        )
         return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
     }
 
-    fun formatClipItem(item: ClipItem, project: Project?): String {
+    fun formatClipItem(
+        item: ClipItem,
+        project: Project?,
+        outputFormat: String = BlockClipSettings.getCurrentOutputFormat()
+    ): String {
+        val normalizedFormat = BlockClipSettings.normalizeOutputFormat(outputFormat)
         val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
         if (!item.isSnippet && isBinaryFile(item.file)) {
-            return "File: $relativePath\n"
+            return formatBinaryFileBlock(relativePath, normalizedFormat)
         }
 
         val fileContent = if (item.isSnippet) {
             item.snippetContent ?: ""
         } else {
             when (val read = readFileContentSafely(item.file, BlockClipSettings.getCurrentMaxLength())) {
-                is FileReadResult.Binary -> return "File: $relativePath\n"
+                is FileReadResult.Binary -> return formatBinaryFileBlock(relativePath, normalizedFormat)
                 is FileReadResult.Ok -> read.content
                 else -> ""
             }
         }
 
-        val cleanContent = sanitizeForClipboard(fileContent)
-        val language = item.language
-        val fence = getCodeFence(cleanContent)
-        val header = if (item.lineRange != null) {
-            "File: $relativePath (${item.lineRange})"
-        } else {
-            "File: $relativePath"
-        }
-        return "$header\n\n$fence$language\n$cleanContent\n$fence\n"
+        return formatFileBlock(relativePath, item.language, fileContent, item.lineRange, normalizedFormat)
     }
 
     fun processClipItems(
         items: List<ClipItem>,
         project: Project?,
         maxLength: Long = BlockClipSettings.getCurrentMaxLength(),
-        indicator: ProgressIndicator? = null
+        indicator: ProgressIndicator? = null,
+        outputFormat: String = BlockClipSettings.getCurrentOutputFormat(),
+        promptTemplate: String = BlockClipSettings.getCurrentPromptTemplate()
     ): ProcessResult {
+        val normalizedFormat = BlockClipSettings.normalizeOutputFormat(outputFormat)
+        val separator = if (normalizedFormat == BlockClipSettings.OUTPUT_FORMAT_XML) "\n" else BLOCK_SEPARATOR
         val formattedContents = mutableListOf<String>()
+        val processedPaths = mutableListOf<String>()
         var currentLength = 0L
         var stoppedEarly = false
         var skippedMissing = 0
@@ -538,7 +736,7 @@ object MarkdownFormatter {
                 indicator.text2 = "(${index + 1}/$total) ${item.file.name}"
             }
 
-            val separatorLen = if (formattedContents.isEmpty()) 0L else BLOCK_SEPARATOR.length.toLong()
+            val separatorLen = if (formattedContents.isEmpty()) 0L else separator.length.toLong()
             val remaining = if (maxLength == Long.MAX_VALUE) Long.MAX_VALUE else maxLength - currentLength - separatorLen
             if (remaining <= 0L) {
                 stoppedEarly = true
@@ -546,12 +744,10 @@ object MarkdownFormatter {
             }
             val relativePath = item.relativePath.ifEmpty { getRelativePath(item.file, project) }
             val block = if (!item.isSnippet && isBinaryFile(item.file)) {
-                "File: $relativePath\n"
+                formatBinaryFileBlock(relativePath, normalizedFormat)
             } else if (item.isSnippet) {
                 val content = item.snippetContent ?: ""
-                val fence = getCodeFence(content)
-                val header = if (item.lineRange != null) "File: $relativePath (${item.lineRange})" else "File: $relativePath"
-                "$header\n\n$fence${item.language}\n$content\n$fence\n"
+                formatFileBlock(relativePath, item.language, content, item.lineRange, normalizedFormat)
             } else {
                 when (val read = readFileContentSafely(item.file, remaining)) {
                     is FileReadResult.Missing -> {
@@ -563,11 +759,10 @@ object MarkdownFormatter {
                         break
                     }
                     is FileReadResult.Binary -> {
-                        "File: $relativePath\n"
+                        formatBinaryFileBlock(relativePath, normalizedFormat)
                     }
                     is FileReadResult.Ok -> {
-                        val fence = getCodeFence(read.content)
-                        "File: $relativePath\n\n$fence${item.language}\n${read.content}\n$fence\n"
+                        formatFileBlock(relativePath, item.language, read.content, null, normalizedFormat)
                     }
                 }
             }
@@ -580,10 +775,13 @@ object MarkdownFormatter {
                 firstProcessedFileName = item.file.name
             }
             formattedContents.add(block)
+            processedPaths.add(relativePath)
             currentLength += separatorLen + block.length.toLong()
         }
 
-        val finalContent = sanitizeForClipboard(formattedContents.joinToString(BLOCK_SEPARATOR))
+        val finalContent = sanitizeForClipboard(
+            wrapFormattedOutput(formattedContents, processedPaths, normalizedFormat, promptTemplate)
+        )
         return ProcessResult(finalContent, formattedContents.size, stoppedEarly, skippedMissing, firstProcessedFileName)
     }
 }

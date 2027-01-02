@@ -238,6 +238,20 @@
           "default": 50,
           "minimum": 0,
           "description": "%config.maxContentSizeMB.description%"
+        },
+        "clipRelay.outputFormat": {
+          "type": "string",
+          "enum": [
+            "markdown",
+            "xml"
+          ],
+          "default": "markdown",
+          "description": "%config.outputFormat.description%"
+        },
+        "clipRelay.promptTemplate": {
+          "type": "string",
+          "default": "",
+          "description": "%config.promptTemplate.description%"
         }
       }
     }

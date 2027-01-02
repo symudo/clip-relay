@@ -12,6 +12,8 @@ import { ClipStackManager } from './clipStack'
 import {
   BLOCK_SEPARATOR,
   DEFAULT_MAX_CONTENT_SIZE_MB,
+  type FormatOptions,
+  formatBinaryFileBlock,
   formatFileBlock,
   formatLineRange,
   formatStats,
@@ -20,7 +22,9 @@ import {
   isSensitiveFile,
   normalizePathKey,
   resolveMaxContentLength,
-  sanitizeForClipboard
+  resolveOutputFormat,
+  sanitizeForClipboard,
+  wrapFormattedOutput
 } from './formatter'
 import { getRelativeSubpath, isIgnoredByScopes, type ScopedIgnore } from './ignoreUtils'
 import {
@@ -74,6 +78,16 @@ function getMaxContentConfig(): { sizeMB: number; maxLength: number } {
     : vscode.workspace.getConfiguration('blockClip').get<number>('maxContentSizeMB', DEFAULT_MAX_CONTENT_SIZE_MB)
   const sizeMB = typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_MAX_CONTENT_SIZE_MB
   return { sizeMB, maxLength: resolveMaxContentLength(sizeMB) }
+}
+
+function getOutputFormatConfig(): FormatOptions {
+  const cfg = vscode.workspace.getConfiguration('clipRelay')
+  const outputFormat = resolveOutputFormat(cfg.get<string>('outputFormat', 'markdown'))
+  const promptTemplate = cfg.get<string>('promptTemplate', '')
+  return {
+    outputFormat,
+    promptTemplate: typeof promptTemplate === 'string' ? promptTemplate : ''
+  }
 }
 
 function getErrorMessage(error: unknown): string {
@@ -314,13 +328,15 @@ async function collectFolderFileUris(
 
 async function getFormattedFileString(
   fileUri: vscode.Uri,
-  remainingBudget: number
-): Promise<{ status: 'ok'; block: string } | { status: 'missing' } | { status: 'too_large' }> {
+  remainingBudget: number,
+  formatOptions?: FormatOptions
+): Promise<{ status: 'ok'; block: string; relativePath: string } | { status: 'missing' } | { status: 'too_large' }> {
   const relativePath = getRelativePath(fileUri)
+  const outputFormat = resolveOutputFormat(formatOptions?.outputFormat)
 
   if (fileUri.scheme !== 'untitled' && isBinaryFile(fileUri.fsPath)) {
-    const block = `File: ${relativePath}\n`
-    return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
+    const block = formatBinaryFileBlock(relativePath, outputFormat)
+    return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block, relativePath }
   }
 
   const readResult = await readTextFileWithBudget(fileUri, remainingBudget)
@@ -331,16 +347,16 @@ async function getFormattedFileString(
     return { status: 'too_large' }
   }
   if (readResult.status === 'binary') {
-    const block = `File: ${relativePath}\n`
-    return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block }
+    const block = formatBinaryFileBlock(relativePath, outputFormat)
+    return block.length > remainingBudget ? { status: 'too_large' } : { status: 'ok', block, relativePath }
   }
 
   const language = getLanguage(fileUri.fsPath, readResult.languageId)
-  const block = formatFileBlock(relativePath, language, readResult.content)
+  const block = formatFileBlock(relativePath, language, readResult.content, undefined, formatOptions)
   if (block.length > remainingBudget) {
     return { status: 'too_large' }
   }
-  return { status: 'ok', block }
+  return { status: 'ok', block, relativePath }
 }
 
 function createScanProgressCallback(progress: ProgressReporter): (totalFound: number) => void {
@@ -379,9 +395,13 @@ async function processUris(
   uris: vscode.Uri[],
   maxLength: number,
   progress?: ProgressReporter,
-  token?: vscode.CancellationToken
+  token?: vscode.CancellationToken,
+  formatOptions: FormatOptions = getOutputFormatConfig()
 ): Promise<ProcessUrisResult> {
+  const outputFormat = resolveOutputFormat(formatOptions.outputFormat)
+  const separator = outputFormat === 'xml' ? '\n' : BLOCK_SEPARATOR
   const allFormattedContents: string[] = []
+  const processedPaths: string[] = []
   let currentLength = 0
   let stoppedEarly = false
   let skippedMissingCount = 0
@@ -404,14 +424,14 @@ async function processUris(
     const displayName = uri.scheme === 'untitled' ? getRelativePath(uri) : path.basename(uri.fsPath)
     reportItem?.(i + 1, total, displayName)
 
-    const separatorLength = allFormattedContents.length > 0 ? BLOCK_SEPARATOR.length : 0
+    const separatorLength = allFormattedContents.length > 0 ? separator.length : 0
     const remaining = maxLength - currentLength - separatorLength
     if (remaining <= 0) {
       stoppedEarly = true
       break
     }
 
-    const result = await getFormattedFileString(uri, remaining)
+    const result = await getFormattedFileString(uri, remaining, formatOptions)
 
     if (token?.isCancellationRequested) {
       return {
@@ -436,10 +456,14 @@ async function processUris(
       firstProcessedPath = uri.scheme === 'untitled' ? getRelativePath(uri) : uri.fsPath
     }
     allFormattedContents.push(result.block)
+    processedPaths.push(result.relativePath)
     currentLength += separatorLength + result.block.length
   }
 
-  const finalContent = sanitizeForClipboard(allFormattedContents.join(BLOCK_SEPARATOR))
+  const finalContent =
+    allFormattedContents.length === 0
+      ? ''
+      : sanitizeForClipboard(wrapFormattedOutput(allFormattedContents, processedPaths, formatOptions))
   return {
     content: finalContent,
     processedCount: allFormattedContents.length,
@@ -623,7 +647,9 @@ export function activate(context: vscode.ExtensionContext) {
       const lineRange = formatLineRange(selection.start.line, selection.end.line, selection.end.character)
       const relPath = getRelativePath(doc.uri)
       const lang = getLanguage(doc.uri.fsPath, doc.languageId)
-      const formatted = sanitizeForClipboard(formatFileBlock(relPath, lang, snippetText, lineRange))
+      const formatOptions = getOutputFormatConfig()
+      const block = formatFileBlock(relPath, lang, snippetText, lineRange, formatOptions)
+      const formatted = sanitizeForClipboard(wrapFormattedOutput([block], [relPath], formatOptions))
 
       if (formatted.length > maxLength) {
         vscode.window.showWarningMessage(vscode.l10n.t('Selected content exceeds the {0}MB size limit.', sizeMB))
@@ -965,11 +991,12 @@ export function activate(context: vscode.ExtensionContext) {
               const reportItem = createItemProgressCallback(progress)
               return stackManager.formatAll(maxLength, {
                 isCancelled: () => token.isCancellationRequested,
-                onProgress: (current, total, item) => reportItem(current, total, path.basename(item.relativePath))
+                onProgress: (current, total, item) => reportItem(current, total, path.basename(item.relativePath)),
+                formatOptions: getOutputFormatConfig()
               })
             }
           )
-        : await stackManager.formatAll(maxLength)
+        : await stackManager.formatAll(maxLength, { formatOptions: getOutputFormatConfig() })
 
       if (cancelled) {
         return

@@ -1,4 +1,16 @@
 import * as path from 'node:path'
+import { buildDirectoryTreeText } from '../../../protocol/ts/markdownPacker'
+import { renderPromptTemplate, resolvePromptTemplate } from '../../../protocol/ts/promptTemplates'
+import { escapeXmlText, formatXmlFileElement } from '../../../protocol/ts/xmlPacker'
+
+export type OutputFormat = 'markdown' | 'xml'
+
+export interface FormatOptions {
+  outputFormat?: OutputFormat
+  promptTemplate?: string
+}
+
+export const DEFAULT_OUTPUT_FORMAT: OutputFormat = 'markdown'
 
 export const DEFAULT_MAX_CONTENT_SIZE_MB = 50
 export const MAX_CONTENT_LENGTH = DEFAULT_MAX_CONTENT_SIZE_MB * 1024 * 1024
@@ -301,8 +313,100 @@ export function formatStats(text: string): string {
   return `${formatBytes(byteSize)}, ${formatTokenCount(tokens)}`
 }
 
-export function formatFileBlock(relativePath: string, language: string, content: string, lineRange?: string): string {
+export function resolveOutputFormat(raw: unknown): OutputFormat {
+  return raw === 'xml' ? 'xml' : 'markdown'
+}
+
+export function formatXmlFileBlock(
+  relativePath: string,
+  language: string,
+  content: string,
+  lineRange?: string,
+  isBinary = false
+): string {
+  return formatXmlFileElement({
+    relativePath,
+    language,
+    content,
+    lineRange,
+    isBinary
+  })
+}
+
+export function formatBinaryFileBlock(relativePath: string, outputFormat: OutputFormat = 'markdown'): string {
+  if (outputFormat === 'xml') {
+    return formatXmlFileBlock(relativePath, 'plaintext', '', undefined, true)
+  }
+  return `File: ${relativePath}\n`
+}
+
+export function formatFileBlock(
+  relativePath: string,
+  language: string,
+  content: string,
+  lineRange?: string,
+  options?: FormatOptions
+): string {
+  if (options?.outputFormat === 'xml') {
+    return formatXmlFileBlock(relativePath, language, content, lineRange, false)
+  }
   const header = lineRange ? `File: ${relativePath} (${lineRange})` : `File: ${relativePath}`
   const fence = getCodeFence(content)
   return `${header}\n\n${fence}${language}\n${content}\n${fence}\n`
+}
+
+function resolveIdePromptInstruction(rawTemplate: string | undefined, paths: string[], filesBody: string): string {
+  const trimmed = (rawTemplate ?? '').trim()
+  if (!trimmed || trimmed === 'none') return ''
+  const builtin = resolvePromptTemplate(trimmed)
+  if (builtin) {
+    return builtin.instructions.trim()
+  }
+  const tree = buildDirectoryTreeText(paths)
+  return renderPromptTemplate(trimmed, {
+    instructions: '',
+    directory_tree: tree,
+    files: filesBody,
+    file_count: paths.length
+  }).trim()
+}
+
+export function wrapFormattedOutput(blocks: string[], paths: string[], options?: FormatOptions): string {
+  const format = resolveOutputFormat(options?.outputFormat)
+  const rawTemplate = (options?.promptTemplate ?? '').trim()
+
+  if (format === 'xml') {
+    const filesBody = `<files>\n${blocks.join('\n')}\n</files>`
+    if (!rawTemplate || rawTemplate === 'none') {
+      return `${filesBody}\n`
+    }
+    const builtin = resolvePromptTemplate(rawTemplate)
+    if (builtin) {
+      return `<instruction>\n${escapeXmlText(builtin.instructions)}\n</instruction>\n${filesBody}\n`
+    }
+    // Custom template: if it explicitly embeds {{files}}, render full template; otherwise emit <instruction> header
+    if (/\{\{\s*files\s*\}\}/.test(rawTemplate)) {
+      const rendered = resolveIdePromptInstruction(rawTemplate, paths, filesBody)
+      return `${rendered}\n`
+    }
+    const instructionText = resolveIdePromptInstruction(rawTemplate, paths, '')
+    if (!instructionText) {
+      return `${filesBody}\n`
+    }
+    return `<instruction>\n${escapeXmlText(instructionText)}\n</instruction>\n${filesBody}\n`
+  }
+
+  const joined = blocks.join(BLOCK_SEPARATOR)
+  if (!rawTemplate || rawTemplate === 'none') {
+    return joined
+  }
+  const builtin = resolvePromptTemplate(rawTemplate)
+  if (builtin) {
+    return `${builtin.instructions}\n\n${joined}`
+  }
+  if (/\{\{\s*files\s*\}\}/.test(rawTemplate)) {
+    return resolveIdePromptInstruction(rawTemplate, paths, joined)
+  }
+  const header = resolveIdePromptInstruction(rawTemplate, paths, '')
+  return header ? `${header}\n\n${joined}` : joined
 }

@@ -1,6 +1,7 @@
 import { base64ToBytes, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
 import { estimateBlockClipForChat, mergeParsedFiles, parseBlockClipText } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
+import { resolvePromptTemplate } from '../../../protocol/ts/promptTemplates'
 import { scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
@@ -318,8 +319,10 @@ export function initContentScript(): void {
       textContent: m.content
     }))
     const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+    const promptTemplate = resolvePromptTemplate(settings.activePromptTemplateId, settings.customPromptTemplates)
     const restored = await buildRestoreAttachments(extracted, resolvedMode, '', undefined, undefined, {
-      maxAttachmentBytes
+      maxAttachmentBytes,
+      promptTemplate
     })
     const files = restored.attachments.map((att) => {
       const buf = att.bytes.buffer.slice(
@@ -438,20 +441,21 @@ export function initContentScript(): void {
         void loadFreshSettings().then(async (fresh) => {
           const ok = await packBlockClipTextAndDeliver(text, fresh.restoreMode)
           if (!ok) return
-          overlay.showToast(
-            `已自动转为${fresh.restoreMode === 'hybrid_md' ? '单文件 MD' : '完整 ZIP'}附件`,
-            'success',
-            3600,
-            {
-              label: '改贴原文',
-              onClick: () => insertPlainTextIntoEditor(editor, text)
-            }
-          )
+          const modeLabel =
+            fresh.restoreMode === 'hybrid_xml'
+              ? '单文件 XML'
+              : fresh.restoreMode === 'hybrid_md'
+                ? '单文件 MD'
+                : '完整 ZIP'
+          overlay.showToast(`已自动转为${modeLabel}附件`, 'success', 3600, {
+            label: '改贴原文',
+            onClick: () => insertPlainTextIntoEditor(editor, text)
+          })
         })
       } else {
         const zipBtn = {
           label: '📦 打包 ZIP',
-          primary: cachedSettings.restoreMode !== 'hybrid_md',
+          primary: cachedSettings.restoreMode === 'zip',
           onClick: () => void packBlockClipTextAndDeliver(text, 'zip', editor)
         }
         const mdBtn = {
@@ -459,9 +463,20 @@ export function initContentScript(): void {
           primary: cachedSettings.restoreMode === 'hybrid_md',
           onClick: () => void packBlockClipTextAndDeliver(text, 'hybrid_md', editor)
         }
+        const xmlBtn = {
+          label: '🧩 单文件 XML',
+          primary: cachedSettings.restoreMode === 'hybrid_xml',
+          onClick: () => void packBlockClipTextAndDeliver(text, 'hybrid_xml', editor)
+        }
+        const pillButtons =
+          cachedSettings.restoreMode === 'hybrid_xml'
+            ? [xmlBtn, zipBtn, mdBtn]
+            : cachedSettings.restoreMode === 'hybrid_md'
+              ? [mdBtn, zipBtn, xmlBtn]
+              : [zipBtn, mdBtn, xmlBtn]
         overlay.showActionPill(
           `检测到 BlockClip 代码 (${bcProbe.estimatedFiles} 个文件 · ${formatBytes(utf8ByteLength(text))})`,
-          cachedSettings.restoreMode === 'hybrid_md' ? [mdBtn, zipBtn] : [zipBtn, mdBtn]
+          pillButtons
         )
       }
       return

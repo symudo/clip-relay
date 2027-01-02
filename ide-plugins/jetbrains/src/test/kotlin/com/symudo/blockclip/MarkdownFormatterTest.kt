@@ -150,4 +150,70 @@ class MarkdownFormatterTest {
             )
         }
     }
+
+    @Test
+    fun testXmlEscapingAndCdataSplitting() {
+        assertEquals("a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;", MarkdownFormatter.escapeXmlAttr("a&b<c>\"d\"'e'"))
+        assertEquals("1 &lt; 2 &amp; 3 &gt; 0", MarkdownFormatter.escapeXmlText("1 < 2 & 3 > 0"))
+        assertEquals("ok\tend", MarkdownFormatter.escapeXmlText("ok\t\u0000\u0007end"))
+
+        val cdata = MarkdownFormatter.wrapXmlCdata("const s = \"]]>\";\r\nconst y = 1;")
+        assertTrue(cdata.startsWith("<![CDATA[\n"))
+        assertTrue(cdata.contains("]]]]><![CDATA[>"))
+        assertTrue(cdata.endsWith("\n]]>"))
+    }
+
+    @Test
+    fun testXmlFileBlockAndPromptTemplates() {
+        val xmlBlock = MarkdownFormatter.formatFileBlock(
+            relativePath = "src/a&b.kt",
+            language = "kotlin",
+            content = "val end = \"]]>\"",
+            lineRange = "lines 1-3",
+            outputFormat = BlockClipSettings.OUTPUT_FORMAT_XML
+        )
+        assertTrue(xmlBlock.startsWith("<file path=\"src/a&amp;b.kt\" lines=\"lines 1-3\">\n<![CDATA[\n"))
+        assertTrue(xmlBlock.contains("]]]]><![CDATA[>"))
+        assertTrue(xmlBlock.endsWith("\n]]>\n</file>"))
+
+        val binBlock = MarkdownFormatter.formatBinaryFileBlock("assets/logo.png", BlockClipSettings.OUTPUT_FORMAT_XML)
+        assertEquals(
+            "<file path=\"assets/logo.png\" binary=\"true\">Binary file placeholder: assets/logo.png</file>",
+            binBlock
+        )
+
+        val wrappedPreset = MarkdownFormatter.wrapFormattedOutput(
+            blocks = listOf(xmlBlock),
+            paths = listOf("src/a&b.kt"),
+            outputFormat = BlockClipSettings.OUTPUT_FORMAT_XML,
+            promptTemplate = "code_review"
+        )
+        assertTrue(wrappedPreset.contains("<instruction>"))
+        assertTrue(wrappedPreset.contains("<files>"))
+        assertTrue(wrappedPreset.contains("<file path=\"src/a&amp;b.kt\""))
+
+        val rendered = MarkdownFormatter.renderPromptTemplate(
+            template = "Files ({{file_count}}): {{instructions}} | {{directory_tree}} | {{files}}",
+            instructions = "Check {{files}}",
+            directoryTree = ".\n└── Main.kt",
+            files = "val s = \"{{instructions}}\"",
+            fileCount = 1
+        )
+        assertEquals("Files (1): Check {{files}} | .\n└── Main.kt | val s = \"{{instructions}}\"", rendered)
+    }
+
+    @Test
+    fun testBlockClipSettingsDefaultsAndNormalization() {
+        val settings = BlockClipSettings()
+        assertEquals(BlockClipSettings.OUTPUT_FORMAT_MARKDOWN, settings.outputFormat)
+        assertEquals("", settings.promptTemplate)
+
+        settings.loadState(BlockClipSettings.StateData(maxContentSizeMB = -5, outputFormat = "XML", promptTemplate = "bug_fix"))
+        assertEquals(0, settings.maxContentSizeMB)
+        assertEquals(BlockClipSettings.OUTPUT_FORMAT_XML, settings.outputFormat)
+        assertEquals("bug_fix", settings.promptTemplate)
+
+        settings.outputFormat = "unknown"
+        assertEquals(BlockClipSettings.OUTPUT_FORMAT_MARKDOWN, settings.outputFormat)
+    }
 }

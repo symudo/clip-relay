@@ -1,5 +1,6 @@
 import { bytesToBase64 } from '../../../protocol/ts/archiveEnvelope'
 import { makeTextFileName } from '../../../protocol/ts/fileNaming'
+import { resolvePromptTemplate } from '../../../protocol/ts/promptTemplates'
 import { scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import {
   type RestoredAttachment,
@@ -192,14 +193,17 @@ async function restoreNativePayloadAndInject(
 
   const mode: RestoreMode =
     options.restoreMode ??
-    (header.restoreMode === 'zip' || header.restoreMode === 'hybrid_md' ? header.restoreMode : settings.restoreMode)
+    (header.restoreMode === 'zip' || header.restoreMode === 'hybrid_md' || header.restoreMode === 'hybrid_xml'
+      ? header.restoreMode
+      : settings.restoreMode)
+  const promptTemplate = resolvePromptTemplate(settings.activePromptTemplateId, settings.customPromptTemplates)
   const restored = await restoreZipBytesToAttachments(
     bytes,
     header.archiveName || 'relay.zip',
     mode,
     settings.excludeSensitiveByDefault,
     '',
-    { maxAttachmentBytes, preScanned: true }
+    { maxAttachmentBytes, preScanned: true, promptTemplate }
   )
   const totalBytes = restored.attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
   const delivered = await deliverAttachmentsToTab(target.id, restored.attachments, restored.summary, target.url)
@@ -495,13 +499,17 @@ export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike
             const mode = result.summary.restoreMode ?? settings.restoreMode
             const customName = result.summary.customName ?? ''
             const maxAttachmentBytes = settings.maxAttachmentSizeMb > 0 ? settings.maxAttachmentSizeMb * 1024 * 1024 : 0
+            const promptTemplate = resolvePromptTemplate(
+              settings.activePromptTemplateId,
+              settings.customPromptTemplates
+            )
             const restored = await restoreZipBytesToAttachments(
               result.zipBytes,
               result.summary.name,
               mode,
               settings.excludeSensitiveByDefault,
               customName,
-              { maxAttachmentBytes }
+              { maxAttachmentBytes, promptTemplate }
             )
             const totalBytes = restored.attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
             const target = privileged

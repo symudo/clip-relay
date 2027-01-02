@@ -307,7 +307,7 @@
                 <span class="group-label">还原与注入模式（全局记忆）</span>
               </div>
               <div class="card card-padded stack-col">
-                <div class="seg full" id="mode-segmented">
+                <div class="seg full seg-3" id="mode-segmented">
                   <button class="seg-item active" data-mode="zip" type="button" aria-pressed="true">
                     <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
                       <path
@@ -316,15 +316,66 @@
                       <path d="m3.3 7 8.7 5 8.7-5" />
                       <path d="M12 22V12" />
                     </svg>
-                    <span>完整目录树 .zip</span>
+                    <span>目录树 .zip</span>
                   </button>
                   <button class="seg-item" data-mode="hybrid_md" type="button" aria-pressed="false">
                     <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
                       <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
                       <path d="M14 2v4a2 2 0 0 0 2 2h4" />
                     </svg>
-                    <span>代码 .md + 媒体</span>
+                    <span>MD + 媒体</span>
                   </button>
+                  <button class="seg-item" data-mode="hybrid_xml" type="button" aria-pressed="false">
+                    <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
+                      <polyline points="16 18 22 12 16 6" />
+                      <polyline points="8 6 2 12 8 18" />
+                    </svg>
+                    <span>XML + 媒体</span>
+                  </button>
+                </div>
+
+                <div class="row gap-xs center">
+                  <label class="sr-only" for="prompt-template-select">提示词模板</label>
+                  <select id="prompt-template-select" class="select flex-1" aria-label="提示词模板"></select>
+                  <button
+                    id="btn-toggle-template-editor"
+                    class="btn btn-secondary btn-sm"
+                    type="button"
+                    aria-expanded="false"
+                    aria-controls="custom-template-editor"
+                    title="新建或编辑自定义提示词模板"
+                  >
+                    自定义模板
+                  </button>
+                </div>
+
+                <div id="custom-template-editor" class="sub-banner stack-col hidden">
+                  <div class="row between center gap-xs">
+                    <span class="muted">自定义提示词模板（支持 {{instructions}} {{directory_tree}} {{files}} {{file_count}}）</span>
+                    <button id="btn-new-custom-template" class="link" type="button">新建</button>
+                  </div>
+                  <label class="sr-only" for="custom-template-name">模板名称</label>
+                  <input
+                    id="custom-template-name"
+                    class="input"
+                    type="text"
+                    placeholder="模板名称（例如：安全审计）"
+                  />
+                  <label class="sr-only" for="custom-template-body">模板内容</label>
+                  <textarea
+                    id="custom-template-body"
+                    class="textarea compact-textarea"
+                    rows="3"
+                    placeholder="输入提示词指令或模板，例如：请审查以下 {{file_count}} 个文件并给出修复建议。"
+                  ></textarea>
+                  <div class="row gap-xs">
+                    <button id="btn-save-custom-template" class="btn btn-primary btn-sm flex-1" type="button">
+                      保存并启用
+                    </button>
+                    <button id="btn-delete-custom-template" class="btn btn-danger btn-sm hidden" type="button">
+                      删除
+                    </button>
+                  </div>
                 </div>
 
                 <label class="sr-only" for="pack-custom-name">自定义文件名（留空自动命名）</label>
@@ -356,6 +407,18 @@
                       <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
                     </svg>
                     <span>MD</span>
+                  </button>
+                  <button
+                    id="btn-copy-xml"
+                    class="btn btn-secondary"
+                    type="button"
+                    title="复制结构化 XML（含当前提示词模板）到剪贴板"
+                  >
+                    <svg class="ic" aria-hidden="true" viewBox="0 0 24 24">
+                      <polyline points="16 18 22 12 16 6" />
+                      <polyline points="8 6 2 12 8 18" />
+                    </svg>
+                    <span>XML</span>
                   </button>
                   <button
                     id="btn-download-pack"
