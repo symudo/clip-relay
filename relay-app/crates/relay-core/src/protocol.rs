@@ -1717,7 +1717,7 @@ fn split_path_and_line_range(raw: &str) -> (&str, Option<String>) {
         && rest.chars().any(|c| c.is_ascii_digit())
         && rest
             .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',' | ' ' | ':'))
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',') || c.is_ascii_whitespace())
     {
         (trimmed[..open_idx].trim(), Some(inside.to_string()))
     } else {
@@ -1942,6 +1942,7 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
     let mut body_lines: Vec<String> = Vec::new();
     let mut prose_chars = 0usize;
     let mut code_chars = 0usize;
+    let mut closed_fenced_blocks = 0usize;
 
     for (i, &line) in lines.iter().enumerate() {
         if in_fence {
@@ -1949,6 +1950,7 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
                 if let Some(file) = current_file.take() {
                     let content = body_lines.join("\n");
                     code_chars += content.trim().chars().count();
+                    closed_fenced_blocks += 1;
                     push_parsed_block_file(&mut by_path, &mut idx_map, file, content);
                 }
                 body_lines.clear();
@@ -1968,18 +1970,18 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
             continue;
         }
 
-        // Check `File: <path>` header (case-insensitive)
+        // Check `File: <path>` header (case-insensitive, requiring non-empty normalized path)
         if line.len() >= 5 && line.is_char_boundary(5) && line[..5].eq_ignore_ascii_case("file:") {
-            if let Some(mut prev) = current_file.take() {
-                if !prev.has_code_block {
-                    prev.is_binary = true;
-                }
-                push_parsed_block_file(&mut by_path, &mut idx_map, prev, String::new());
-            }
             let rest = &line[5..];
             let (path_part, line_range) = split_path_and_line_range(rest);
             let norm = normalize_rel_path(path_part);
             if !norm.is_empty() {
+                if let Some(mut prev) = current_file.take() {
+                    if !prev.has_code_block {
+                        prev.is_binary = true;
+                    }
+                    push_parsed_block_file(&mut by_path, &mut idx_map, prev, String::new());
+                }
                 current_file = Some(PendingBlockFile {
                     relative_path: norm,
                     line_range,
@@ -1988,10 +1990,8 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
                     has_code_block: false,
                 });
                 body_lines.clear();
-            } else {
-                current_file = None;
+                continue;
             }
-            continue;
         }
 
         if current_file.is_some() {
@@ -2066,9 +2066,11 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
         }
     }
 
-    // Heuristic guard: avoid misclassifying normal Markdown notes / AI replies as BlockClip bundles
+    // Heuristic guard: avoid misclassifying normal Markdown notes / AI replies / plain logs as BlockClip bundles
     let total_non_ws = prose_chars + code_chars;
     if by_path.is_empty()
+        || closed_fenced_blocks == 0
+        || by_path.iter().all(|entry| entry.is_binary)
         || (by_path.len() == 1 && total_non_ws > 0 && prose_chars * 2 > total_non_ws)
         || (prose_chars > 1200 && total_non_ws > 0 && prose_chars * 100 > total_non_ws * 45)
     {

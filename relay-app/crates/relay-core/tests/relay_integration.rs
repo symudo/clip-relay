@@ -3858,4 +3858,98 @@ fn verifies_cross_repo_blockclip_golden_vectors() {
     }
 }
 
+#[test]
+fn guards_against_unfenced_bare_file_lines_empty_file_headers_and_colon_line_ranges() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut db = RelayDb::open_path(&tmp.path().join("bare_file_guard.db")).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // 1. Single-line bare `File:` without any code fence must NOT be swallowed as a BlockClip ZIP
+    let single_line = "File: report.pdf";
+    assert!(
+        parse_blockclip_text(single_line).is_empty(),
+        "single-line bare File: must not parse as BlockClip"
+    );
+    let stored_single = match ingest_text(&mut db, &mut ra, single_line.to_string(), &settings)
+        .expect("ingest single line")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored plain text item"),
+    };
+    assert_eq!(stored_single.kind, relay_core::storage::ItemKind::Text);
+    assert_eq!(
+        db.get_item_bytes(&stored_single.id).expect("read single bytes"),
+        single_line.as_bytes()
+    );
+
+    // 2. Multi-line troubleshooting log (~300 chars) + multiple bare `File:` lines must stay plain text
+    let prose_prefix = "排查记录：今天在排查构建失败问题时，发现本地缓存和增量编译结果不一致，怀疑是路径大小写或符号链接导致文件指纹漂移。以下两个文件在日志中被频繁提及，先记录下来方便后续比对与复现。".repeat(3);
+    assert!(prose_prefix.chars().count() >= 250 && prose_prefix.chars().count() <= 1200);
+    let plain_log = format!("{prose_prefix}\nFile: src/a.ts\nFile: src/b.ts\n");
+    assert!(
+        parse_blockclip_text(&plain_log).is_empty(),
+        "plain troubleshooting log with multiple bare File: lines must not parse as BlockClip"
+    );
+    let stored_log = match ingest_text(&mut db, &mut ra, plain_log.clone(), &settings)
+        .expect("ingest plain log")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored plain text item"),
+    };
+    assert_eq!(stored_log.kind, relay_core::storage::ItemKind::Text);
+    assert_eq!(
+        db.get_item_bytes(&stored_log.id).expect("read log bytes"),
+        plain_log.as_bytes()
+    );
+
+    // 3. Explicit binary placeholders or unclosed fence without any real closed code fence must return empty
+    let only_binary_placeholders =
+        "File: assets/logo.png\n[binary file omitted]\n---\nFile: docs/manual.pdf\n";
+    assert!(parse_blockclip_text(only_binary_placeholders).is_empty());
+
+    let unclosed_fence = "File: src/unclosed.ts\n```ts\nexport const x = 1\n";
+    assert!(parse_blockclip_text(unclosed_fence).is_empty());
+
+    // 4. Empty-path `File:   ` must NOT flush the previous pending file as a binary placeholder
+    let empty_header_between =
+        "File: src/pending.ts\nFile:   \nFile: src/real.ts\n```ts\nexport const ok = true\n```\n";
+    let parsed_after_empty = parse_blockclip_text(empty_header_between);
+    assert_eq!(parsed_after_empty.len(), 1);
+    assert_eq!(parsed_after_empty[0].relative_path, "src/real.ts");
+    assert_eq!(
+        String::from_utf8(parsed_after_empty[0].bytes.clone()).unwrap(),
+        "export const ok = true"
+    );
+
+    // 5. `split_path_and_line_range` charset parity: reject `:` and non-digit ranges, keep valid `[\d\s,-]+`
+    let colon_range = "File: src/sample.ts (lines 10:20)\n```ts\nexport const a = 1\n```\n";
+    let parsed_colon = parse_blockclip_text(colon_range);
+    assert_eq!(parsed_colon.len(), 1);
+    assert_eq!(parsed_colon[0].relative_path, "src/sample.ts (lines 10_20)");
+    assert_eq!(
+        String::from_utf8(parsed_colon[0].bytes.clone()).unwrap(),
+        "export const a = 1"
+    );
+
+    let non_digit_range = "File: src/sample.ts (lines ---)\n```ts\nexport const b = 2\n```\n";
+    let parsed_non_digit = parse_blockclip_text(non_digit_range);
+    assert_eq!(parsed_non_digit.len(), 1);
+    assert_eq!(parsed_non_digit[0].relative_path, "src/sample.ts (lines ---)");
+    assert_eq!(
+        String::from_utf8(parsed_non_digit[0].bytes.clone()).unwrap(),
+        "export const b = 2"
+    );
+
+    let valid_range = "File: src/sample.ts (lines 1, 3-5)\n```ts\nexport const c = 3\n```\n";
+    let parsed_valid = parse_blockclip_text(valid_range);
+    assert_eq!(parsed_valid.len(), 1);
+    assert_eq!(parsed_valid[0].relative_path, "src/sample.ts");
+    assert_eq!(
+        String::from_utf8(parsed_valid[0].bytes.clone()).unwrap(),
+        "// ==================== Snippet (lines 1, 3-5) ====================\nexport const c = 3"
+    );
+}
+
+
 
