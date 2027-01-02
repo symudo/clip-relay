@@ -1,4 +1,4 @@
-use super::framing::MAX_OUTBOUND_FRAME_BYTES;
+use super::framing::{HostResponse, MAX_OUTBOUND_FRAME_BYTES};
 use super::worker_pool::execute_export_request;
 use crate::config::ReaderConfig;
 use crate::pipe::HostToGuiMessage;
@@ -32,6 +32,8 @@ pub(super) struct HostRequest {
     #[serde(default)]
     pub(super) limit: Option<usize>,
     #[serde(default)]
+    pub(super) include_stats: Option<bool>,
+    #[serde(default)]
     pub(super) item_id: Option<String>,
     #[serde(default)]
     pub(super) item_ids: Option<Vec<String>>,
@@ -51,28 +53,28 @@ pub(super) struct HostRequest {
     pub(super) summary: Option<String>,
 }
 
-fn error_response(req_id: Option<String>, err: impl Into<String>) -> Value {
-    json!({
+fn error_response(req_id: Option<String>, err: impl Into<String>) -> HostResponse {
+    HostResponse::Json(json!({
         "id": req_id,
         "type": "response",
         "ok": false,
         "error": err.into(),
-    })
+    }))
 }
 
-fn handle_ping(req_id: Option<String>, cfg: &ReaderConfig) -> Value {
+fn handle_ping(req_id: Option<String>, cfg: &ReaderConfig) -> HostResponse {
     let db_path = match cfg.validated_db_path() {
         Ok(p) => p,
         Err(err) => return error_response(req_id, err),
     };
-    json!({
+    HostResponse::Json(json!({
         "id": req_id,
         "type": "response",
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "dbPath": db_path.to_string_lossy(),
         "dbExists": db_path.exists(),
-    })
+    }))
 }
 
 fn query_paginated_items(
@@ -82,41 +84,69 @@ fn query_paginated_items(
     kind_filter: &str,
     offset: Option<usize>,
     limit: Option<usize>,
-) -> Value {
+    include_stats: bool,
+) -> HostResponse {
     let db_path = match cfg.validated_db_path() {
         Ok(p) => p,
         Err(err) => return error_response(req_id, err),
     };
+    let offset = offset.unwrap_or(0);
+    let limit = limit.map(|n| n.max(1));
     match RelayDb::with_read_only_retry(&db_path, |db| {
-        let items = db.search_item_summaries(query, Some(kind_filter))?;
-        let stats = db.stats()?;
-        Ok((items, stats))
+        let page = db.search_item_summaries_paginated(query, Some(kind_filter), offset, limit)?;
+        let stats = if include_stats {
+            Some(db.stats()?)
+        } else {
+            None
+        };
+        Ok((page, stats))
     }) {
-        Ok((items, stats)) => build_paginated_items_response(
-            req_id,
-            &db_path,
-            items,
-            &stats,
-            offset,
-            limit,
-            LIST_PAGE_BUDGET_BYTES,
-        ),
+        Ok((page, stats)) => HostResponse::RawBytes(build_paginated_items_response_bytes(
+            PaginatedResponseParams {
+                req_id: req_id.as_deref(),
+                db_path: &db_path,
+                items: page.items,
+                total_matched: page.total_matched,
+                stats: stats.as_ref(),
+                offset,
+                limit,
+                byte_budget: LIST_PAGE_BUDGET_BYTES,
+            },
+        )),
         Err(err) => error_response(req_id, err),
     }
 }
 
-fn handle_list_items(req: HostRequest, cfg: &ReaderConfig) -> Value {
+fn handle_list_items(req: HostRequest, cfg: &ReaderConfig) -> HostResponse {
     let kind_filter = req.kind.as_deref().unwrap_or("all");
-    query_paginated_items(req.id, cfg, "", kind_filter, req.offset, req.limit)
+    let include_stats = req.include_stats.unwrap_or(true);
+    query_paginated_items(
+        req.id,
+        cfg,
+        "",
+        kind_filter,
+        req.offset,
+        req.limit,
+        include_stats,
+    )
 }
 
-fn handle_search_items(req: HostRequest, cfg: &ReaderConfig) -> Value {
+fn handle_search_items(req: HostRequest, cfg: &ReaderConfig) -> HostResponse {
     let query = req.query.as_deref().unwrap_or("");
     let kind_filter = req.kind.as_deref().unwrap_or("all");
-    query_paginated_items(req.id, cfg, query, kind_filter, req.offset, req.limit)
+    let include_stats = req.include_stats.unwrap_or(true);
+    query_paginated_items(
+        req.id,
+        cfg,
+        query,
+        kind_filter,
+        req.offset,
+        req.limit,
+        include_stats,
+    )
 }
 
-fn handle_get_item_detail(req: HostRequest, cfg: &ReaderConfig) -> Value {
+fn handle_get_item_detail(req: HostRequest, cfg: &ReaderConfig) -> HostResponse {
     let req_id = req.id;
     let db_path = match cfg.validated_db_path() {
         Ok(p) => p,
@@ -151,7 +181,9 @@ fn handle_get_item_detail(req: HostRequest, cfg: &ReaderConfig) -> Value {
                 }
             });
             match serde_json::to_vec(&resp) {
-                Ok(bytes) if bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES => resp,
+                Ok(bytes) if bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES => {
+                    HostResponse::RawBytes(bytes)
+                }
                 Ok(_) => {
                     if let Some(item_obj) = resp.get_mut("item").and_then(Value::as_object_mut) {
                         item_obj.insert("thumbBase64".to_string(), Value::Null);
@@ -160,7 +192,7 @@ fn handle_get_item_detail(req: HostRequest, cfg: &ReaderConfig) -> Value {
                         Ok(trimmed_bytes)
                             if trimmed_bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES =>
                         {
-                            resp
+                            HostResponse::RawBytes(trimmed_bytes)
                         }
                         Ok(trimmed_bytes) => error_response(
                             req_id,
@@ -181,7 +213,7 @@ fn handle_get_item_detail(req: HostRequest, cfg: &ReaderConfig) -> Value {
     }
 }
 
-fn handle_push_ack<FPushAck>(req: HostRequest, send_push_ack: &mut FPushAck) -> Value
+fn handle_push_ack<FPushAck>(req: HostRequest, send_push_ack: &mut FPushAck) -> HostResponse
 where
     FPushAck: FnMut(HostToGuiMessage),
 {
@@ -190,19 +222,37 @@ where
         ok: req.ok.unwrap_or(false),
         summary: req.summary.unwrap_or_default(),
     });
-    json!({
+    HostResponse::Json(json!({
         "id": req.id,
         "type": "response",
         "ok": true,
-    })
+    }))
 }
 
+#[cfg(test)]
 pub(super) fn handle_request_with_config<W, FPushAck>(
     req: HostRequest,
     cfg: &ReaderConfig,
     writer: &Mutex<W>,
-    mut send_push_ack: FPushAck,
+    send_push_ack: FPushAck,
 ) -> Value
+where
+    W: Write,
+    FPushAck: FnMut(HostToGuiMessage),
+{
+    match handle_request_encoded(req, cfg, writer, send_push_ack) {
+        HostResponse::Json(val) => val,
+        HostResponse::RawBytes(bytes) => serde_json::from_slice(&bytes)
+            .expect("single-pass paginated response must be valid JSON"),
+    }
+}
+
+pub(super) fn handle_request_encoded<W, FPushAck>(
+    req: HostRequest,
+    cfg: &ReaderConfig,
+    writer: &Mutex<W>,
+    mut send_push_ack: FPushAck,
+) -> HostResponse
 where
     W: Write,
     FPushAck: FnMut(HostToGuiMessage),
@@ -212,7 +262,7 @@ where
         "listItems" => handle_list_items(req, cfg),
         "searchItems" => handle_search_items(req, cfg),
         "getItemDetail" => handle_get_item_detail(req, cfg),
-        "exportItems" => execute_export_request(req, cfg, writer, None),
+        "exportItems" => HostResponse::Json(execute_export_request(req, cfg, writer, None)),
         "pushAck" => handle_push_ack(req, &mut send_push_ack),
         other => error_response(req.id, format!("未知 Native Messaging 方法: {other}")),
     }
@@ -251,6 +301,108 @@ fn fit_oversized_summary(mut item: RelayItemSummary, max_item_bytes: usize) -> R
     item
 }
 
+struct PaginatedResponseParams<'a> {
+    req_id: Option<&'a str>,
+    db_path: &'a Path,
+    items: Vec<RelayItemSummary>,
+    total_matched: usize,
+    stats: Option<&'a StorageStats>,
+    offset: usize,
+    limit: Option<usize>,
+    byte_budget: usize,
+}
+
+fn build_paginated_items_response_bytes(params: PaginatedResponseParams<'_>) -> Vec<u8> {
+    let PaginatedResponseParams {
+        req_id,
+        db_path,
+        items,
+        total_matched,
+        stats,
+        offset,
+        limit,
+        byte_budget,
+    } = params;
+    let start = offset.min(total_matched);
+    let max_count = limit.map(|n| n.max(1)).unwrap_or(usize::MAX);
+    let db_path_str = db_path.to_string_lossy();
+
+    let mut prefix = Vec::with_capacity(160 + db_path_str.len());
+    prefix.extend_from_slice(b"{\"id\":");
+    let _ = serde_json::to_writer(&mut prefix, &req_id);
+    prefix.extend_from_slice(b",\"type\":\"response\",\"ok\":true,\"dbPath\":");
+    let _ = serde_json::to_writer(&mut prefix, &db_path_str);
+    prefix.extend_from_slice(b",\"items\":[");
+
+    let stats_bytes = stats.and_then(|s| serde_json::to_vec(s).ok());
+    let mut max_suffix = Vec::with_capacity(128 + stats_bytes.as_ref().map_or(0, Vec::len));
+    max_suffix.push(b']');
+    if let Some(ref sb) = stats_bytes {
+        max_suffix.extend_from_slice(b",\"stats\":");
+        max_suffix.extend_from_slice(sb);
+    }
+    let _ = write!(
+        max_suffix,
+        ",\"totalMatched\":{total_matched},\"hasMore\":false,\"nextOffset\":{total_matched}}}"
+    );
+
+    let max_frame = byte_budget.min(MAX_OUTBOUND_FRAME_BYTES - 1);
+    let effective_budget = max_frame.saturating_sub(prefix.len().saturating_add(max_suffix.len()));
+
+    let mut frame = Vec::with_capacity(
+        prefix.len() + max_suffix.len() + items.len().min(max_count).min(64).saturating_mul(256),
+    );
+    frame.extend_from_slice(&prefix);
+
+    let mut item_buf = Vec::with_capacity(512);
+    let mut count = 0usize;
+    let mut used_bytes = 0usize;
+
+    for item in items {
+        if count >= max_count {
+            break;
+        }
+        item_buf.clear();
+        if serde_json::to_writer(&mut item_buf, &item).is_err() {
+            continue;
+        }
+        let comma = usize::from(count > 0);
+        let added = item_buf.len().saturating_add(comma);
+        if used_bytes.saturating_add(added) > effective_budget {
+            if count == 0 {
+                let fitted = fit_oversized_summary(item, effective_budget);
+                item_buf.clear();
+                if serde_json::to_writer(&mut item_buf, &fitted).is_ok() {
+                    frame.extend_from_slice(&item_buf);
+                    count = 1;
+                }
+            }
+            break;
+        }
+        if count > 0 {
+            frame.push(b',');
+        }
+        frame.extend_from_slice(&item_buf);
+        used_bytes = used_bytes.saturating_add(added);
+        count += 1;
+    }
+
+    let next_offset = start.saturating_add(count).min(total_matched);
+    let has_more = next_offset < total_matched;
+
+    frame.push(b']');
+    if let Some(ref sb) = stats_bytes {
+        frame.extend_from_slice(b",\"stats\":");
+        frame.extend_from_slice(sb);
+    }
+    let _ = write!(
+        frame,
+        ",\"totalMatched\":{total_matched},\"hasMore\":{has_more},\"nextOffset\":{next_offset}}}"
+    );
+    frame
+}
+
+#[cfg(test)]
 pub(super) fn build_paginated_items_response(
     req_id: Option<String>,
     db_path: &Path,
@@ -262,66 +414,16 @@ pub(super) fn build_paginated_items_response(
 ) -> Value {
     let total_matched = items.len();
     let start = offset.unwrap_or(0).min(total_matched);
-    let max_count = limit.map(|n| n.max(1)).unwrap_or(usize::MAX);
-    let db_path_str = db_path.to_string_lossy();
-
-    let envelope_skeleton = json!({
-        "id": req_id,
-        "type": "response",
-        "ok": true,
-        "dbPath": db_path_str,
-        "items": [],
-        "stats": stats,
-        "totalMatched": total_matched,
-        "hasMore": true,
-        "nextOffset": total_matched,
+    let sliced: Vec<RelayItemSummary> = items.into_iter().skip(start).collect();
+    let bytes = build_paginated_items_response_bytes(PaginatedResponseParams {
+        req_id: req_id.as_deref(),
+        db_path,
+        items: sliced,
+        total_matched,
+        stats: Some(stats),
+        offset: start,
+        limit,
+        byte_budget,
     });
-    let base_bytes = serde_json::to_vec(&envelope_skeleton)
-        .map(|b| b.len())
-        .unwrap_or(1024)
-        + 16;
-    let effective_budget = byte_budget
-        .min(MAX_OUTBOUND_FRAME_BYTES - 1)
-        .saturating_sub(base_bytes);
-
-    let mut page_items: Vec<RelayItemSummary> = Vec::new();
-    let mut used_bytes: usize = 0;
-
-    for item in items.into_iter().skip(start) {
-        if page_items.len() >= max_count {
-            break;
-        }
-        let item_len = serde_json::to_vec(&item)
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX);
-        let added = if page_items.is_empty() {
-            item_len
-        } else {
-            item_len.saturating_add(1)
-        };
-        if used_bytes.saturating_add(added) > effective_budget {
-            if page_items.is_empty() {
-                let fitted = fit_oversized_summary(item, effective_budget);
-                page_items.push(fitted);
-            }
-            break;
-        }
-        used_bytes = used_bytes.saturating_add(added);
-        page_items.push(item);
-    }
-
-    let next_offset = start + page_items.len();
-    let has_more = next_offset < total_matched;
-
-    json!({
-        "id": req_id,
-        "type": "response",
-        "ok": true,
-        "dbPath": db_path_str,
-        "items": page_items,
-        "stats": stats,
-        "totalMatched": total_matched,
-        "hasMore": has_more,
-        "nextOffset": next_offset,
-    })
+    serde_json::from_slice(&bytes).expect("paginated response must be valid JSON")
 }

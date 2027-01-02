@@ -525,6 +525,7 @@ fn benchmark_200_item_stats_search_and_native_host() {
             kind: Some("archive".to_string()),
             offset: None,
             limit: None,
+            include_stats: None,
             item_id: None,
             item_ids: None,
             unchecked_overrides: None,
@@ -548,6 +549,7 @@ fn benchmark_200_item_stats_search_and_native_host() {
             kind: Some("archive".to_string()),
             offset: None,
             limit: None,
+            include_stats: None,
             item_id: None,
             item_ids: None,
             unchecked_overrides: None,
@@ -586,4 +588,101 @@ fn benchmark_200_item_stats_search_and_native_host() {
         percentile_ms(&mut host_ms, 0.50),
         percentile_ms(&mut host_ms, 0.95)
     );
+}
+
+#[test]
+#[ignore = "heavy 3,500-transaction SQLite benchmark; run explicitly with -- --ignored --nocapture"]
+fn benchmark_sql_pagination_vs_full_scan_at_500_1000_2000_items() {
+    use relay_core::storage::NewItemInput;
+    use std::time::Instant;
+
+    for total_items in [500usize, 1000, 2000] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join(format!("bench_{total_items}.db"));
+        {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            for i in 0..total_items {
+                db.insert_item(NewItemInput {
+                    kind: ItemKind::Text,
+                    title: format!("Bench Clip #{i:04} — SQLite pagination benchmark"),
+                    mime: "text/plain".to_string(),
+                    raw_bytes: format!("payload-{i:04}").into_bytes(),
+                    file_count: 1,
+                    media_count: 0,
+                    preview_text: format!("Preview text for clip #{i:04} with realistic metadata."),
+                    thumb_png: None,
+                    manifest: vec![],
+                    unchecked_paths: vec![],
+                    estimated_tokens: 42,
+                })
+                .expect("insert");
+            }
+            db.prepare_clean_close();
+        }
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        // Warmup
+        let warm_req: HostRequest = serde_json::from_value(json!({
+            "id": "warm",
+            "method": "listItems",
+            "kind": "all",
+            "offset": 0,
+            "limit": 50,
+            "includeStats": true,
+        }))
+        .unwrap();
+        let _ = handle_request_encoded(warm_req, &cfg, &sink, |_| {});
+
+        // Baseline: full-scan search_item_summaries + stats + Value double serialization
+        let t_full = Instant::now();
+        let full_res = RelayDb::with_read_only_retry(&db_path, |db| {
+            let items = db.search_item_summaries("", Some("all"))?;
+            let stats = db.stats()?;
+            Ok((items, stats))
+        })
+        .expect("full scan");
+        let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(full_res.0.len(), total_items);
+
+        // Paginated page 0 (offset 0, limit 50, includeStats: true)
+        let t_p0 = Instant::now();
+        let p0_req: HostRequest = serde_json::from_value(json!({
+            "id": "p0",
+            "method": "listItems",
+            "kind": "all",
+            "offset": 0,
+            "limit": 50,
+            "includeStats": true,
+        }))
+        .unwrap();
+        let p0_resp = handle_request_with_config(p0_req, &cfg, &sink, |_| {});
+        let p0_ms = t_p0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(p0_resp["items"].as_array().unwrap().len(), 50);
+        assert_eq!(p0_resp["totalMatched"], total_items);
+
+        // Paginated page 1 (offset 50, limit 50, includeStats: false)
+        let t_p1 = Instant::now();
+        let p1_req: HostRequest = serde_json::from_value(json!({
+            "id": "p1",
+            "method": "listItems",
+            "kind": "all",
+            "offset": 50,
+            "limit": 50,
+            "includeStats": false,
+        }))
+        .unwrap();
+        let p1_resp = handle_request_with_config(p1_req, &cfg, &sink, |_| {});
+        let p1_ms = t_p1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(p1_resp["items"].as_array().unwrap().len(), 50);
+        assert!(p1_resp.get("stats").is_none());
+
+        eprintln!(
+            "[BENCH pagination n={total_items}] full_scan={full_ms:.2}ms page0(50+stats)={p0_ms:.2}ms page1(50,no_stats)={p1_ms:.2}ms"
+        );
+    }
 }

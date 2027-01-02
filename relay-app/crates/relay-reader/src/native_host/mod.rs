@@ -15,8 +15,11 @@ pub use framing::{
 
 use crate::config::ReaderConfig;
 use crate::pipe::{GuiToHostMessage, HostToGuiMessage, PipeClientHandle};
-use framing::{send_locked, send_push_error_with_fallback, send_response_with_fallback};
-use rpc::{handle_request_with_config, HostRequest};
+use framing::{
+    send_host_response_with_fallback, send_locked, send_push_error_with_fallback,
+    send_response_with_fallback,
+};
+use rpc::{handle_request_encoded, HostRequest};
 use serde_json::json;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -239,8 +242,8 @@ where
             continue;
         }
 
-        let resp = handle_request_with_config(req, &cfg, writer.as_ref(), &mut send_push_ack);
-        if send_response_with_fallback(writer.as_ref(), req_id.as_deref(), &resp).is_err() {
+        let resp = handle_request_encoded(req, &cfg, writer.as_ref(), &mut send_push_ack);
+        if send_host_response_with_fallback(writer.as_ref(), req_id.as_deref(), &resp).is_err() {
             break;
         }
     }

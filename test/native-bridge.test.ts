@@ -6,6 +6,7 @@ import {
   NATIVE_HOST_NAME,
   NATIVE_LIST_PAGE_LIMIT,
   NATIVE_MAX_LIST_PAGES,
+  NATIVE_SIDEPANEL_PAGE_LIMIT,
   NativeChunkAssembler,
   type NativeExportHeader,
   type NativePortLike,
@@ -893,6 +894,70 @@ describe('Native Messaging reader bridge', () => {
     })
     const status = await p2
     assert.equal(status.connected, true)
+  })
+
+  it('fetches a single 50-item page via listOrSearchItemsPage with includeStats defaulting by offset', async () => {
+    const mock = createMockPort()
+    const stats = {
+      total_items: 2000,
+      pinned_items: 4,
+      total_raw_bytes: 5_000_000,
+      total_stored_bytes: 1_200_000
+    }
+    const origPost = mock.port.postMessage
+    mock.port.postMessage = (msg: any) => {
+      origPost(msg)
+      queueMicrotask(() => {
+        if (msg.offset === 0) {
+          mock.emitMessage({
+            id: msg.id,
+            type: 'response',
+            ok: true,
+            dbPath: 'C:\\relay.db',
+            items: [makeSummary('p0-1'), makeSummary('p0-2')],
+            stats,
+            totalMatched: 2000,
+            hasMore: true,
+            nextOffset: 2
+          })
+        } else {
+          mock.emitMessage({
+            id: msg.id,
+            type: 'response',
+            ok: true,
+            dbPath: 'C:\\relay.db',
+            items: [makeSummary('p1-1')],
+            totalMatched: 2000,
+            hasMore: false,
+            nextOffset: 3
+          })
+        }
+      })
+    }
+
+    const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+    const page0 = await bridge.listOrSearchItemsPage({ kind: 'all', query: '' })
+    assert.equal(mock.posted.length, 1)
+    assert.equal(mock.posted[0].method, 'listItems')
+    assert.equal(mock.posted[0].offset, 0)
+    assert.equal(mock.posted[0].limit, NATIVE_SIDEPANEL_PAGE_LIMIT)
+    assert.equal(mock.posted[0].includeStats, true)
+    assert.equal(page0.totalMatched, 2000)
+    assert.equal(page0.hasMore, true)
+    assert.equal(page0.nextOffset, 2)
+    assert.deepEqual(page0.stats, stats)
+
+    const page1 = await bridge.listOrSearchItemsPage({ kind: 'text', query: '  alpha  ', offset: 2, limit: 50 })
+    assert.equal(mock.posted.length, 2)
+    assert.equal(mock.posted[1].method, 'searchItems')
+    assert.equal(mock.posted[1].query, 'alpha')
+    assert.equal(mock.posted[1].offset, 2)
+    assert.equal(mock.posted[1].limit, 50)
+    assert.equal(mock.posted[1].includeStats, false)
+    assert.equal(page1.stats, undefined)
+    assert.equal(page1.hasMore, false)
+    assert.equal(page1.nextOffset, 3)
   })
 })
 

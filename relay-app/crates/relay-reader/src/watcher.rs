@@ -51,19 +51,22 @@ pub fn fingerprint_db(db_path: &Path) -> DbFingerprint {
 pub struct DbSnapshot {
     pub items: Vec<RelayItemSummary>,
     pub stats: StorageStats,
+    pub excluded_apps: Vec<String>,
     pub fingerprint: DbFingerprint,
 }
 
 pub fn read_db_snapshot(db_path: &Path) -> Result<DbSnapshot, String> {
     let fp = fingerprint_db(db_path);
-    let (items, stats) = RelayDb::with_read_only_retry(db_path, |db| {
+    let (items, stats, excluded_apps) = RelayDb::with_read_only_retry(db_path, |db| {
         let items = db.list_item_summaries()?;
         let stats = db.stats()?;
-        Ok((items, stats))
+        let excluded_apps = db.load_settings().excluded_apps;
+        Ok((items, stats, excluded_apps))
     })?;
     Ok(DbSnapshot {
         items,
         stats,
+        excluded_apps,
         fingerprint: fp,
     })
 }

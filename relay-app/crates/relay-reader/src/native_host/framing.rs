@@ -90,6 +90,11 @@ pub(super) fn send_locked<W: Write, T: Serialize + ?Sized>(
     send_payload_locked(writer, &bytes)
 }
 
+pub(super) enum HostResponse {
+    Json(Value),
+    RawBytes(Vec<u8>),
+}
+
 pub(super) fn send_response_with_fallback<W: Write>(
     writer: &Mutex<W>,
     req_id: Option<&str>,
@@ -107,6 +112,29 @@ pub(super) fn send_response_with_fallback<W: Write>(
             send_locked(writer, &fallback)
         }
         Err(err) => Err(err),
+    }
+}
+
+pub(super) fn send_host_response_with_fallback<W: Write>(
+    writer: &Mutex<W>,
+    req_id: Option<&str>,
+    resp: &HostResponse,
+) -> io::Result<()> {
+    match resp {
+        HostResponse::Json(val) => send_response_with_fallback(writer, req_id, val),
+        HostResponse::RawBytes(bytes) => match send_payload_locked(writer, bytes) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                let fallback = json!({
+                    "id": req_id,
+                    "type": "response",
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+                send_locked(writer, &fallback)
+            }
+            Err(err) => Err(err),
+        },
     }
 }
 
