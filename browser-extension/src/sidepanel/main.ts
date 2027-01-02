@@ -1701,7 +1701,13 @@ function syncLocalLibraryLoadMoreFooter(listEl: HTMLElement, snapshot: LocalLibr
   }
 
   const remaining = Math.max(0, snapshot.totalMatched - snapshot.items.length)
-  const label = snapshot.loadingMore ? '加载更多中…' : remaining > 0 ? `加载更多（剩余 ${remaining} 条）` : '加载更多'
+  const label = snapshot.loadingMore
+    ? '加载更多中…'
+    : snapshot.loadMoreError
+      ? '加载失败，点击重试'
+      : remaining > 0
+        ? `加载更多（剩余 ${remaining} 条）`
+        : '加载更多'
 
   if (existingFooter) {
     const btn = existingFooter.querySelector<HTMLButtonElement>('#btn-lib-load-more')
@@ -1738,6 +1744,7 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     libRenderedSeq = -1
     libRenderedIds = []
     listEl.innerHTML = ''
+    listEl.scrollTop = 0
     renderLocalLibraryLoadingPlaceholder(listEl)
     return
   }
@@ -1745,6 +1752,7 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     libRenderedSeq = -1
     libRenderedIds = []
     listEl.innerHTML = ''
+    listEl.scrollTop = 0
     const emptyState = resolveLocalLibraryEmptyState(snapshot)
     const empty = document.createElement('div')
     empty.className = 'empty-state'
@@ -1803,6 +1811,8 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     return
   }
 
+  const preserveScroll = snapshot.trigger === 'db_changed'
+  const prevScrollTop = preserveScroll ? listEl.scrollTop : 0
   listEl.innerHTML = ''
   const frag = document.createDocumentFragment()
   for (const item of snapshot.items) {
@@ -1812,6 +1822,16 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
   libRenderedSeq = snapshot.requestSeq
   libRenderedIds = snapshot.items.map((item) => item.id)
   syncLocalLibraryLoadMoreFooter(listEl, snapshot)
+  if (preserveScroll) {
+    listEl.scrollTop = prevScrollTop
+  } else if (
+    snapshot.trigger === 'filter' ||
+    snapshot.trigger === 'search' ||
+    snapshot.trigger === 'reset' ||
+    snapshot.trigger === 'manual'
+  ) {
+    listEl.scrollTop = 0
+  }
 }
 
 function syncLocalLibraryAnnouncements(snapshot: LocalLibraryStateSnapshot): void {
@@ -2385,7 +2405,7 @@ function bindEvents(): void {
   libListEl.addEventListener('scroll', () => {
     if (isDemoMode) return
     const snap = libController.getSnapshot()
-    if (!snap.hasMore || snap.loading || snap.loadingMore) return
+    if (!snap.connected || !snap.hasMore || snap.loading || snap.loadingMore || snap.loadMoreError) return
     if (libListEl.scrollTop + libListEl.clientHeight >= libListEl.scrollHeight - 80) {
       void libController.loadMore()
     }

@@ -1059,6 +1059,51 @@ impl RelayDb {
         self.search_item_summaries("", None)
     }
 
+    fn fetch_summaries_by_ordered_ids(
+        &self,
+        ordered_ids: &[String],
+        kind_clause: Option<&str>,
+    ) -> Result<Vec<RelayItemSummary>, String> {
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cols = self.summary_select_columns();
+        const SQLITE_IN_CHUNK: usize = 500;
+        let mut by_id = HashMap::with_capacity(ordered_ids.len());
+        for chunk in ordered_ids.chunks(SQLITE_IN_CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = match kind_clause {
+                Some(cond) => format!(
+                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) AND {cond} ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+                ),
+                None => format!(
+                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+                ),
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("Prepare fetch_summaries_by_ordered_ids(IN) failed: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_summary_row)
+                .map_err(|e| format!("Query fetch_summaries_by_ordered_ids(IN) failed: {e}"))?;
+            for r in rows {
+                let summary = r.map_err(|e| format!("Read item summary row failed: {e}"))?;
+                by_id.insert(summary.id.clone(), summary);
+            }
+        }
+        let mut out = Vec::with_capacity(by_id.len());
+        for id in ordered_ids {
+            if let Some(summary) = by_id.remove(id) {
+                out.push(summary);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn search_item_summaries(
         &self,
         query: &str,
@@ -1070,9 +1115,11 @@ impl RelayDb {
         if query.trim().is_empty() {
             let sql = match kind_clause {
                 Some(cond) => format!(
-                    "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC"
+                    "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC, rowid DESC"
                 ),
-                None => format!("SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC"),
+                None => format!(
+                    "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+                ),
             };
             let mut stmt = self
                 .conn
@@ -1088,46 +1135,8 @@ impl RelayDb {
             return Ok(out);
         }
 
-        let matched_ids = self.search_item_ids(query)?;
-        if matched_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        const SQLITE_IN_CHUNK: usize = 500;
-        let mut out = Vec::with_capacity(matched_ids.len());
-        for chunk in matched_ids.chunks(SQLITE_IN_CHUNK) {
-            let placeholders = (1..=chunk.len())
-                .map(|idx| format!("?{idx}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = match kind_clause {
-                Some(cond) => format!(
-                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) AND {cond} ORDER BY pinned DESC, updated_at DESC"
-                ),
-                None => format!(
-                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) ORDER BY pinned DESC, updated_at DESC"
-                ),
-            };
-            let mut stmt = self
-                .conn
-                .prepare(&sql)
-                .map_err(|e| format!("Prepare search_item_summaries(IN) failed: {e}"))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_summary_row)
-                .map_err(|e| format!("Query search_item_summaries(IN) failed: {e}"))?;
-            for r in rows {
-                out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
-            }
-        }
-
-        if matched_ids.len() > SQLITE_IN_CHUNK {
-            out.sort_by(|a, b| {
-                b.pinned
-                    .cmp(&a.pinned)
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-            });
-        }
-        Ok(out)
+        let matched_ids = self.search_item_ids_with_kind(query, kind_filter)?;
+        self.fetch_summaries_by_ordered_ids(&matched_ids, kind_clause)
     }
 
     pub fn search_item_summaries_paginated(
@@ -1168,10 +1177,10 @@ impl RelayDb {
                 let limit_sql = i64::try_from(lim).unwrap_or(i64::MAX);
                 let sql = match kind_clause {
                     Some(cond) => format!(
-                        "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC LIMIT ?1 OFFSET ?2"
+                        "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?1 OFFSET ?2"
                     ),
                     None => format!(
-                        "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC LIMIT ?1 OFFSET ?2"
+                        "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT ?1 OFFSET ?2"
                     ),
                 };
                 let mut stmt = self
@@ -1187,10 +1196,10 @@ impl RelayDb {
             } else {
                 let sql = match kind_clause {
                     Some(cond) => format!(
-                        "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC LIMIT -1 OFFSET ?1"
+                        "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT -1 OFFSET ?1"
                     ),
                     None => format!(
-                        "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC LIMIT -1 OFFSET ?1"
+                        "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC, rowid DESC LIMIT -1 OFFSET ?1"
                     ),
                 };
                 let mut stmt = self
@@ -1225,41 +1234,7 @@ impl RelayDb {
             None => total_matched,
         };
         let page_ids = &matched_ids[offset..end];
-
-        const SQLITE_IN_CHUNK: usize = 500;
-        let mut out = Vec::with_capacity(page_ids.len());
-        for chunk in page_ids.chunks(SQLITE_IN_CHUNK) {
-            let placeholders = (1..=chunk.len())
-                .map(|idx| format!("?{idx}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = match kind_clause {
-                Some(cond) => format!(
-                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) AND {cond} ORDER BY pinned DESC, updated_at DESC"
-                ),
-                None => format!(
-                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) ORDER BY pinned DESC, updated_at DESC"
-                ),
-            };
-            let mut stmt = self
-                .conn
-                .prepare(&sql)
-                .map_err(|e| format!("Prepare search_item_summaries_paginated(IN) failed: {e}"))?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_summary_row)
-                .map_err(|e| format!("Query search_item_summaries_paginated(IN) failed: {e}"))?;
-            for r in rows {
-                out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
-            }
-        }
-
-        if page_ids.len() > SQLITE_IN_CHUNK {
-            out.sort_by(|a, b| {
-                b.pinned
-                    .cmp(&a.pinned)
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-            });
-        }
+        let out = self.fetch_summaries_by_ordered_ids(page_ids, kind_clause)?;
 
         Ok(PaginatedItemSummaries {
             items: out,
@@ -1281,9 +1256,12 @@ impl RelayDb {
         if q.is_empty() {
             let sql = match kind_clause {
                 Some(cond) => format!(
-                    "SELECT id FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC"
+                    "SELECT id FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC, rowid DESC"
                 ),
-                None => "SELECT id FROM items ORDER BY pinned DESC, updated_at DESC".to_string(),
+                None => {
+                    "SELECT id FROM items ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+                        .to_string()
+                }
             };
             let mut stmt = self
                 .conn
@@ -1339,7 +1317,7 @@ impl RelayDb {
                             OR INSTR(LOWER(i.preview_text), ?1) > 0
                             OR i.id IN (SELECT item_id FROM fts_hits)
                             OR i.id IN (SELECT item_id FROM manifest_hits))
-                         ORDER BY i.pinned DESC, i.updated_at DESC"
+                         ORDER BY i.pinned DESC, i.updated_at DESC, i.rowid DESC"
                     )
                 } else {
                     format!(
@@ -1359,7 +1337,7 @@ impl RelayDb {
                             OR INSTR(LOWER(i.preview_text), ?1) > 0
                             OR i.id IN (SELECT item_id FROM fts_hits)
                             OR INSTR(LOWER(i.manifest_json), ?1) > 0)
-                         ORDER BY i.pinned DESC, i.updated_at DESC"
+                         ORDER BY i.pinned DESC, i.updated_at DESC, i.rowid DESC"
                     )
                 };
                 let mut stmt = self
@@ -1402,7 +1380,7 @@ impl RelayDb {
                         OR INSTR(LOWER(i.preview_text), ?1) > 0
                         OR i.id IN (SELECT item_id FROM fts_hits)
                         OR INSTR(LOWER(i.manifest_json), ?1) > 0)
-                     ORDER BY i.pinned DESC, i.updated_at DESC"
+                     ORDER BY i.pinned DESC, i.updated_at DESC, i.rowid DESC"
                 );
                 let mut stmt = self
                     .conn
@@ -1435,11 +1413,11 @@ impl RelayDb {
                 "SELECT id, kind, title, preview_text, blob_sha256, manifest_json
                  FROM items
                  WHERE {cond}
-                 ORDER BY pinned DESC, updated_at DESC"
+                 ORDER BY pinned DESC, updated_at DESC, rowid DESC"
             ),
             None => "SELECT id, kind, title, preview_text, blob_sha256, manifest_json
                  FROM items
-                 ORDER BY pinned DESC, updated_at DESC"
+                 ORDER BY pinned DESC, updated_at DESC, rowid DESC"
                 .to_string(),
         };
         let mut stmt = self
@@ -1559,7 +1537,9 @@ impl RelayDb {
 
     pub fn list_items(&self) -> Result<Vec<RelayItemMeta>, String> {
         let cols = self.meta_select_columns();
-        let sql = format!("SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC");
+        let sql = format!(
+            "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+        );
         let mut stmt = self
             .conn
             .prepare(&sql)

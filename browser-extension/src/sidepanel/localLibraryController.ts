@@ -2,6 +2,7 @@ import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import type { BgNativeListResponse, NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
 
 export const LOCAL_LIBRARY_PAGE_SIZE = 50
+export const LOCAL_LIBRARY_MAX_REFRESH_WINDOW = 250
 
 export type LocalLibraryRefreshTrigger = 'tab' | 'manual' | 'filter' | 'search' | 'db_changed' | 'reset'
 
@@ -38,6 +39,7 @@ export interface LocalLibraryStateSnapshot {
   filter: LocalLibraryFilter
   lastStatus: NativeBridgeStatus | null
   errorMessage: string | null
+  loadMoreError: string | null
   technicalDetails: string[] | null
   requestSeq: number
   trigger: LocalLibraryRefreshTrigger | null
@@ -136,11 +138,14 @@ export function formatLocalLibraryCountLabel(snapshot: LocalLibraryStateSnapshot
   if (snapshot.errorMessage) {
     return '本地库读取失败'
   }
+  if (!snapshot.hasMore) {
+    return `本地库记录 · ${snapshot.items.length} 条`
+  }
   const total = Math.max(snapshot.totalMatched, snapshot.items.length)
-  if (snapshot.hasMore && total > snapshot.items.length) {
+  if (total > snapshot.items.length) {
     return `本地库记录 · 已加载 ${snapshot.items.length} / ${total} 条`
   }
-  return `本地库记录 · ${total} 条`
+  return `本地库记录 · ${snapshot.items.length} 条`
 }
 
 export function formatLocalLibraryAnnouncement(snapshot: LocalLibraryStateSnapshot): LocalLibraryAnnouncement | null {
@@ -181,6 +186,7 @@ export class LocalLibraryQueryController {
     filter: { query: '', kind: 'all' },
     lastStatus: null,
     errorMessage: null,
+    loadMoreError: null,
     technicalDetails: null,
     requestSeq: 0,
     trigger: null
@@ -234,12 +240,18 @@ export class LocalLibraryQueryController {
     const filter = normalizeLocalLibraryFilter(options.filter)
     const silent = options.silent ?? options.trigger !== 'manual'
     const shouldCheckStatus = options.trigger === 'manual' || !this.state.connected
+    const sameFilter = filter.query === this.state.filter.query && filter.kind === this.state.filter.kind
+    const refreshLimit =
+      options.trigger === 'db_changed' && sameFilter && this.state.items.length > LOCAL_LIBRARY_PAGE_SIZE
+        ? Math.min(this.state.items.length, LOCAL_LIBRARY_MAX_REFRESH_WINDOW)
+        : LOCAL_LIBRARY_PAGE_SIZE
 
     this.commit({
       loading: true,
       loadingMore: false,
       filter,
       errorMessage: null,
+      loadMoreError: null,
       technicalDetails: null,
       requestSeq: seq,
       trigger: options.trigger
@@ -281,7 +293,7 @@ export class LocalLibraryQueryController {
       const listRes = await this.transport.listItems({
         ...filter,
         offset: 0,
-        limit: LOCAL_LIBRARY_PAGE_SIZE,
+        limit: refreshLimit,
         includeStats: true
       })
       if (!this.isLatest(seq)) return false
@@ -364,7 +376,8 @@ export class LocalLibraryQueryController {
     const offset = this.state.nextOffset
 
     this.commit({
-      loadingMore: true
+      loadingMore: true,
+      loadMoreError: null
     })
 
     try {
@@ -377,7 +390,7 @@ export class LocalLibraryQueryController {
       if (!this.isLatest(seq)) return false
 
       if (!listRes?.ok) {
-        this.commit({ loadingMore: false })
+        await this.handleLoadMoreFailure(seq, listRes?.error)
         return false
       }
 
@@ -404,6 +417,7 @@ export class LocalLibraryQueryController {
 
       this.commit({
         loadingMore: false,
+        loadMoreError: null,
         items: merged,
         totalMatched,
         hasMore,
@@ -411,11 +425,84 @@ export class LocalLibraryQueryController {
         stats: listRes.stats ?? this.state.stats
       })
       return true
-    } catch {
+    } catch (err) {
       if (!this.isLatest(seq)) return false
-      this.commit({ loadingMore: false })
+      const rawDetail = err instanceof Error ? err.message : String(err)
+      await this.handleLoadMoreFailure(seq, rawDetail)
       return false
     }
+  }
+
+  private async handleLoadMoreFailure(seq: number, rawError: string | undefined): Promise<void> {
+    let fallbackStatus: NativeBridgeStatus | undefined
+    try {
+      const statusRes = await this.transport.getStatus()
+      if (!this.isLatest(seq)) return
+      fallbackStatus = statusRes?.status
+    } catch (statusErr) {
+      if (!this.isLatest(seq)) return
+      const statusDetail = statusErr instanceof Error ? statusErr.message : String(statusErr)
+      const disconnectedStatus: NativeBridgeStatus = {
+        connected: false,
+        diagnosticDetail: statusDetail || rawError
+      }
+      this.callbacks.onStatusUpdate?.(disconnectedStatus)
+      this.commit({
+        loading: false,
+        loadingMore: false,
+        hasLoadedOnce: true,
+        connected: false,
+        items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
+        stats: null,
+        lastStatus: disconnectedStatus,
+        errorMessage: null,
+        loadMoreError: null,
+        technicalDetails: ['连接状态：通信异常', `诊断详情：${disconnectedStatus.diagnosticDetail || '未知错误'}`]
+      })
+      return
+    }
+
+    if (fallbackStatus) {
+      this.callbacks.onStatusUpdate?.(fallbackStatus)
+    }
+
+    if (!fallbackStatus?.connected) {
+      const disconnectedStatus: NativeBridgeStatus = fallbackStatus ?? {
+        connected: false,
+        diagnosticDetail: rawError
+      }
+      if (!fallbackStatus) {
+        this.callbacks.onStatusUpdate?.(disconnectedStatus)
+      }
+      this.commit({
+        loading: false,
+        loadingMore: false,
+        hasLoadedOnce: true,
+        connected: false,
+        items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
+        stats: null,
+        lastStatus: disconnectedStatus,
+        errorMessage: null,
+        loadMoreError: null,
+        technicalDetails: null
+      })
+      return
+    }
+
+    const detail = rawError || '未知错误'
+    this.commit({
+      loadingMore: false,
+      lastStatus: fallbackStatus,
+      loadMoreError: detail,
+      technicalDetails: rawError ? ['连接状态：分页读取异常', `诊断详情：${rawError}`] : this.state.technicalDetails
+    })
+    this.callbacks.onUserMessage?.('❌ 加载更多记录失败，请点击「重试加载」或刷新重试')
   }
 
   private async handleListFailure(seq: number, rawError: string | undefined, silent: boolean): Promise<void> {

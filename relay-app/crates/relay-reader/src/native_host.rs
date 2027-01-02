@@ -4396,6 +4396,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "heavy 3,500-transaction SQLite benchmark; run explicitly with -- --ignored --nocapture"]
     fn benchmark_sql_pagination_vs_full_scan_at_500_1000_2000_items() {
         use relay_core::storage::NewItemInput;
         use std::time::Instant;

@@ -3785,4 +3785,112 @@ fn search_item_summaries_paginated_applies_sql_limit_offset_and_kind_filters() {
     assert_eq!(combined, expected);
 }
 
+#[test]
+fn search_item_summaries_paginated_is_deterministic_across_pages_for_same_millisecond_items() {
+    use relay_core::storage::NewItemInput;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("same_ms_paginated.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+
+    // Insert 520 items (> SQLITE_IN_CHUNK=500) so we also cover multi-chunk IN reassembly.
+    let mut inserted_ids = Vec::with_capacity(520);
+    for i in 0..520usize {
+        let kind = if i % 2 == 0 {
+            ItemKind::Text
+        } else {
+            ItemKind::Code
+        };
+        let inserted = db
+            .insert_item(NewItemInput {
+                kind,
+                title: format!("tie_needle_{i:04}"),
+                mime: "text/plain".to_string(),
+                raw_bytes: format!("same-ms payload tie_needle_{i:04}").into_bytes(),
+                file_count: 1,
+                media_count: 0,
+                preview_text: format!("preview tie_needle_{i:04}"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+                estimated_tokens: 8,
+            })
+            .unwrap();
+        if i == 10 || i == 250 || i == 510 {
+            db.set_pinned(&inserted.id, true).unwrap();
+        }
+        inserted_ids.push(inserted.id);
+    }
+
+    // Force every row to share the exact same millisecond updated_at timestamp.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute("UPDATE items SET updated_at = 1700000000000", [])
+            .unwrap();
+    }
+
+    // Expected deterministic order: pinned items (rowid DESC: 510, 250, 10), then unpinned (rowid DESC).
+    let expected_order: Vec<String> = [510usize, 250, 10]
+        .into_iter()
+        .map(|idx| inserted_ids[idx].clone())
+        .chain(
+            (0..520usize)
+                .rev()
+                .filter(|&idx| idx != 10 && idx != 250 && idx != 510)
+                .map(|idx| inserted_ids[idx].clone()),
+        )
+        .collect();
+
+    // 1. Empty query paginated in 37-item pages: zero duplicates, zero missing, exact order.
+    let mut empty_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(37) {
+        let page = db
+            .search_item_summaries_paginated("", Some("all"), offset, Some(37))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            empty_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(empty_paged_ids.len(), 520);
+    assert_eq!(
+        empty_paged_ids.iter().collect::<HashSet<_>>().len(),
+        520,
+        "empty-query pagination must not duplicate or drop same-ms items"
+    );
+    assert_eq!(empty_paged_ids, expected_order);
+
+    // 2. Non-empty FTS search paginated in 53-item pages: exact order, zero duplicates/drops.
+    let mut search_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(53) {
+        let page = db
+            .search_item_summaries_paginated("tie_needle", Some("all"), offset, Some(53))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            search_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(search_paged_ids, expected_order);
+
+    // 3. Single multi-chunk (>500) page lookup preserves exact page_ids / rowid DESC order.
+    let all_in_one_page = db
+        .search_item_summaries_paginated("tie_needle", Some("all"), 0, Some(600))
+        .unwrap();
+    assert_eq!(all_in_one_page.total_matched, 520);
+    let multi_chunk_ids: Vec<String> = all_in_one_page.items.into_iter().map(|i| i.id).collect();
+    assert_eq!(multi_chunk_ids, expected_order);
+
+    // 4. Full search_item_summaries matches paginated order identically.
+    let full_search_ids: Vec<String> = db
+        .search_item_summaries("tie_needle", Some("all"))
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(full_search_ids, expected_order);
+}
+
 
