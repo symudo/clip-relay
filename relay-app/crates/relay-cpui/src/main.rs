@@ -192,7 +192,6 @@ struct ClipRelayApp {
     pending_direct_paste_dismiss: bool,
     paste_target_window: Option<CapturedPasteTarget>,
     paste_target_saw_focus: bool,
-    window_focused_last_frame: bool,
     pending_direct_paste_target: Option<TargetWindow>,
     hotkey_manager: Option<GlobalHotkeyManager>,
     hotkey_init_attempted: bool,
@@ -383,7 +382,6 @@ impl ClipRelayApp {
             pending_direct_paste_dismiss: false,
             paste_target_window: None,
             paste_target_saw_focus: false,
-            window_focused_last_frame: true,
             pending_direct_paste_target: None,
             hotkey_manager: None,
             hotkey_init_attempted: false,
@@ -804,16 +802,16 @@ impl ClipRelayApp {
             if self.paste_target_window.is_some() {
                 self.paste_target_saw_focus = true;
             }
-        } else if self.paste_target_saw_focus || self.window_focused_last_frame {
+        } else if self.paste_target_saw_focus {
             self.clear_paste_target();
         }
-        self.window_focused_last_frame = window_focused;
     }
 
     fn prepare_hide_main_window(&mut self) {
         self.set_hotkey_recording(false);
         self.flush_pending_excluded_apps_if_dirty();
         self.core.archive_cache.clear();
+        self.pending_direct_paste_dismiss = false;
         self.clear_paste_target();
     }
 
@@ -915,6 +913,7 @@ impl ClipRelayApp {
     fn close_or_hide_main_window_with(&mut self, hide_to_tray: bool, ui: &mut Ui<'_>) {
         if hide_to_tray {
             self.pending_direct_paste_target = None;
+            self.pending_direct_paste_dismiss = false;
             self.hide_main_window_ui(ui);
         } else {
             ui.request_close();
@@ -8183,17 +8182,36 @@ mod tests {
         );
         assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
 
-        // 5. Focus lost invalidates paste_target_window so returning later never pastes into stale window
+        // 5. Hidden-summon focus transition: first frame before Focused(true) preserves target,
+        //    second frame with Focused(true) latches focus, subsequent blur invalidates target.
+        ctx.set_window_focused(true);
+        ctx.frame(&mut target, &mut app);
+        app.prepare_hide_main_window();
         app.set_paste_target(Some(fake_hwnd));
+        ctx.set_window_focused(false);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.paste_target_window.is_some(),
+            "first frame after hidden hotkey summon with window_focused=false must preserve paste_target_window"
+        );
+        assert!(
+            !app.paste_target_saw_focus,
+            "paste_target_saw_focus must remain false until Focused(true) arrives"
+        );
         ctx.set_window_focused(true);
         ctx.frame(&mut target, &mut app);
         assert!(app.paste_target_window.is_some());
+        assert!(
+            app.paste_target_saw_focus,
+            "second frame with window_focused=true must latch paste_target_saw_focus"
+        );
         ctx.set_window_focused(false);
         ctx.frame(&mut target, &mut app);
         assert!(
             app.paste_target_window.is_none(),
-            "losing window focus must immediately invalidate paste_target_window"
+            "losing window focus after gaining focus must immediately invalidate paste_target_window"
         );
+        assert!(!app.paste_target_saw_focus);
         ctx.set_window_focused(true);
         ctx.frame(&mut target, &mut app);
 

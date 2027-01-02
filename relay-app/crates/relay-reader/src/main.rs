@@ -210,6 +210,7 @@ enum ReaderEvent {
         db_path: PathBuf,
         items: Vec<RelayItemSummary>,
         stats: StorageStats,
+        excluded_apps: Vec<String>,
         fingerprint: DbFingerprint,
         broadcast_to_browser: bool,
         silent: bool,
@@ -496,7 +497,6 @@ struct ClipRelayReaderApp {
     pending_direct_paste_dismiss: bool,
     paste_target_window: Option<CapturedPasteTarget>,
     paste_target_saw_focus: bool,
-    window_focused_last_frame: bool,
     pending_direct_paste_target: Option<TargetWindow>,
     excluded_apps: Vec<String>,
     single_instance: Option<SingleInstance>,
@@ -577,11 +577,12 @@ impl ClipRelayReaderApp {
         let auto_refresh_flag = Arc::new(AtomicBool::new(config.auto_refresh));
         let (tx, rx) = mpsc::channel();
 
-        let (items, stats, last_fingerprint, db_error, last_refresh_at) =
+        let (items, stats, excluded_apps, last_fingerprint, db_error, last_refresh_at) =
             match read_db_snapshot(&db_path) {
                 Ok(snap) => (
                     snap.items,
                     snap.stats,
+                    snap.excluded_apps,
                     snap.fingerprint,
                     None,
                     Some(Local::now().format("%H:%M:%S").to_string()),
@@ -589,6 +590,7 @@ impl ClipRelayReaderApp {
                 Err(err) => (
                     Vec::new(),
                     StorageStats::default(),
+                    default_excluded_apps(),
                     fingerprint_db(&db_path),
                     Some(err),
                     None,
@@ -677,9 +679,8 @@ impl ClipRelayReaderApp {
             pending_direct_paste_dismiss: false,
             paste_target_window: None,
             paste_target_saw_focus: false,
-            window_focused_last_frame: true,
             pending_direct_paste_target: None,
-            excluded_apps: default_excluded_apps(),
+            excluded_apps,
             single_instance: None,
             tray: None,
             tray_init_attempted: false,
@@ -794,6 +795,7 @@ impl ClipRelayReaderApp {
                             db_path: path,
                             items: snap.items,
                             stats: snap.stats,
+                            excluded_apps: snap.excluded_apps,
                             fingerprint: snap.fingerprint,
                             broadcast_to_browser: true,
                             silent: true,
@@ -941,15 +943,15 @@ impl ClipRelayReaderApp {
             if self.paste_target_window.is_some() {
                 self.paste_target_saw_focus = true;
             }
-        } else if self.paste_target_saw_focus || self.window_focused_last_frame {
+        } else if self.paste_target_saw_focus {
             self.clear_paste_target();
         }
-        self.window_focused_last_frame = window_focused;
     }
 
     fn prepare_hide_main_window(&mut self) {
         self.set_hotkey_recording(false);
         self.archive_cache.clear();
+        self.pending_direct_paste_dismiss = false;
         self.clear_paste_target();
     }
 
@@ -1041,6 +1043,7 @@ impl ClipRelayReaderApp {
     fn close_or_hide_main_window_with(&mut self, hide_to_tray: bool, ui: &mut Ui<'_>) {
         if hide_to_tray {
             self.pending_direct_paste_target = None;
+            self.pending_direct_paste_dismiss = false;
             self.hide_main_window_ui(ui);
         } else {
             ui.request_close();
@@ -1240,6 +1243,7 @@ impl ClipRelayReaderApp {
         self.selected_id = None;
         self.search_match_ids = None;
         self.search_debounce.reset();
+        self.excluded_apps = default_excluded_apps();
         self.trigger_refresh(false);
     }
 
@@ -1256,6 +1260,7 @@ impl ClipRelayReaderApp {
                     db_path: path,
                     items: snap.items,
                     stats: snap.stats,
+                    excluded_apps: snap.excluded_apps,
                     fingerprint: snap.fingerprint,
                     broadcast_to_browser: !silent,
                     silent,
@@ -1939,6 +1944,7 @@ impl ClipRelayReaderApp {
                     db_path,
                     items,
                     stats,
+                    excluded_apps,
                     fingerprint,
                     broadcast_to_browser,
                     silent,
@@ -1951,6 +1957,7 @@ impl ClipRelayReaderApp {
                     }
                     self.items = items;
                     self.stats = stats;
+                    self.excluded_apps = excluded_apps;
                     self.last_fingerprint = fingerprint;
                     self.db_error = None;
                     self.db_revision = self.db_revision.wrapping_add(1);
@@ -8043,6 +8050,7 @@ mod tests {
                 db_path: db_path.clone(),
                 items: kept_items,
                 stats: app.stats.clone(),
+                excluded_apps: app.excluded_apps.clone(),
                 fingerprint: app.last_fingerprint.clone(),
                 broadcast_to_browser: false,
                 silent: true,
@@ -8977,17 +8985,36 @@ mod tests {
             "Ctrl+C must not be hijacked while search input is focused"
         );
 
-        // 6. Focus lost invalidates paste_target_window
+        // 6. Hidden-summon focus transition: first frame before Focused(true) preserves target,
+        //    second frame with Focused(true) latches focus, subsequent blur invalidates target.
+        ctx.set_window_focused(true);
+        ctx.frame(&mut target, &mut app);
+        app.prepare_hide_main_window();
         app.set_paste_target(Some(fake_hwnd));
+        ctx.set_window_focused(false);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.paste_target_window.is_some(),
+            "first frame after hidden hotkey summon with window_focused=false must preserve reader paste_target_window"
+        );
+        assert!(
+            !app.paste_target_saw_focus,
+            "reader paste_target_saw_focus must remain false until Focused(true) arrives"
+        );
         ctx.set_window_focused(true);
         ctx.frame(&mut target, &mut app);
         assert!(app.paste_target_window.is_some());
+        assert!(
+            app.paste_target_saw_focus,
+            "second frame with window_focused=true must latch reader paste_target_saw_focus"
+        );
         ctx.set_window_focused(false);
         ctx.frame(&mut target, &mut app);
         assert!(
             app.paste_target_window.is_none(),
-            "losing window focus must immediately invalidate reader paste_target_window"
+            "losing window focus after gaining focus must immediately invalidate reader paste_target_window"
         );
+        assert!(!app.paste_target_saw_focus);
         ctx.set_window_focused(true);
         ctx.frame(&mut target, &mut app);
 
@@ -9016,10 +9043,53 @@ mod tests {
             app.busy_count, busy_before_search,
             "Enter while search debounce is pending must not direct-paste stale results"
         );
-        // Settled search allows Enter to proceed
+        // Settled search allows Enter to proceed and direct-paste the matched item
         app.search_match_ids = Some([item2.id.clone()].into_iter().collect());
+        app.set_paste_target(Some(fake_hwnd));
+        let sink_before_settled = sink.lock().unwrap().len();
+        ctx.input.push_key(Key::Enter);
+        ctx.frame(&mut target, &mut app);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_settled_hide = false;
+        while Instant::now() < deadline {
+            let f_out = ctx.frame(&mut target, &mut app);
+            if f_out.hide_window {
+                saw_settled_hide = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            saw_settled_hide,
+            "Enter after search results settle must proceed with export and direct-paste hide"
+        );
+        assert_eq!(sink.lock().unwrap().len(), sink_before_settled + 1);
+        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 4);
         app.search_query.clear();
         app.search_match_ids = None;
+
+        // 8b. SnapshotLoaded syncs custom excluded_apps to UI thread and hide clears pending_direct_paste_dismiss
+        let custom_excluded = vec!["my-vault.exe".to_string(), "keepassxc.exe".to_string()];
+        let _ = app.tx.send(ReaderEvent::SnapshotLoaded {
+            db_path: app.db_path.clone(),
+            items: app.items.clone(),
+            stats: app.stats.clone(),
+            excluded_apps: custom_excluded.clone(),
+            fingerprint: app.last_fingerprint.clone(),
+            broadcast_to_browser: false,
+            silent: true,
+        });
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.excluded_apps, custom_excluded,
+            "SnapshotLoaded must sync custom excluded_apps to the UI thread"
+        );
+        app.pending_direct_paste_dismiss = true;
+        app.prepare_hide_main_window();
+        assert!(
+            !app.pending_direct_paste_dismiss,
+            "hiding main window must clear pending_direct_paste_dismiss"
+        );
 
         // 9. Disabling direct_paste_on_enter stops direct paste on Enter
         app.config.direct_paste_on_enter = false;
@@ -9030,7 +9100,7 @@ mod tests {
         });
         let disabled_out = ctx.frame(&mut target, &mut app);
         assert!(!disabled_out.hide_window);
-        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+        assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 4);
 
         // 10. Preferences view renders cleanly with direct_paste_on_enter toggle
         app.nav = NavSection::Preferences;
