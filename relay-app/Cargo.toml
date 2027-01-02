@@ -12,6 +12,9 @@ version = "1.3.0"
 edition = "2021"
 license = "MIT"
 
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
 # Tuned following DEEIX-AI/Winc's official CPUI benchmark profile:
 # root profile stays at opt-level = 2 so fat LTO keeps rendering & codec hot paths fast,
 # while cold dependencies are shrunk with opt-level = "z".
