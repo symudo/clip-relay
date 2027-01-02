@@ -29,6 +29,61 @@ class ManageStackAction : AnAction(), DumbAware {
     }
 
     companion object {
+        internal const val ACTION_SEND_TO_RELAY = "sendToRelay"
+        internal const val ACTION_COPY_AS_ARCHIVE = "copyAsArchive"
+        internal const val ACTION_COPY = "copy"
+        internal const val ACTION_CLEAR = "clear"
+
+        internal data class PopupEntry(val title: String, val item: ClipItem?, val actionId: String? = null)
+
+        internal fun buildPopupEntries(
+            items: List<ClipItem>,
+            messageProvider: (String) -> String = { key -> BlockClipBundle.message(key) }
+        ): List<PopupEntry> {
+            val entries = mutableListOf<PopupEntry>()
+            entries.add(PopupEntry(messageProvider("action.SendStackToRelay.text"), null, ACTION_SEND_TO_RELAY))
+            entries.add(PopupEntry(messageProvider("action.CopyStackAsArchive.text"), null, ACTION_COPY_AS_ARCHIVE))
+            entries.add(PopupEntry(messageProvider("action.CopyStack.text"), null, ACTION_COPY))
+            entries.add(PopupEntry(messageProvider("action.ClearStack.text"), null, ACTION_CLEAR))
+
+            val wholeFileLabel = messageProvider("label.whole.file")
+            items.forEachIndexed { index, item ->
+                val tag = if (item.isSnippet) "(${item.lineRange})" else "($wholeFileLabel)"
+                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
+            }
+            return entries
+        }
+
+        internal fun dispatchTopAction(
+            project: Project,
+            actionId: String?,
+            onSendToRelay: (Project) -> Unit = { SendStackToRelayAction.executeSendStackToRelay(it) },
+            onCopyAsArchive: (Project) -> Unit = { CopyStackAsArchiveAction.executeCopyStackAsArchive(it) },
+            onCopy: (Project) -> Unit = { CopyStackAction.executeCopyStack(it) },
+            onClear: (Project) -> Unit = { ClearStackAction.executeClearStack(it) }
+        ): Boolean {
+            if (project.isDisposed) return false
+            return when (actionId) {
+                ACTION_SEND_TO_RELAY -> {
+                    onSendToRelay(project)
+                    true
+                }
+                ACTION_COPY_AS_ARCHIVE -> {
+                    onCopyAsArchive(project)
+                    true
+                }
+                ACTION_COPY -> {
+                    onCopy(project)
+                    true
+                }
+                ACTION_CLEAR -> {
+                    onClear(project)
+                    true
+                }
+                else -> false
+            }
+        }
+
         fun showManagePopup(project: Project) {
             val stackService = ClipStackService.getInstance(project)
             val items = stackService.getItems()
@@ -38,16 +93,7 @@ class ManageStackAction : AnAction(), DumbAware {
                 return
             }
 
-            data class PopupEntry(val title: String, val item: ClipItem?, val actionId: String? = null)
-
-            val entries = mutableListOf<PopupEntry>()
-            entries.add(PopupEntry(BlockClipBundle.message("action.CopyStack.text"), null, "copy"))
-            entries.add(PopupEntry(BlockClipBundle.message("action.ClearStack.text"), null, "clear"))
-
-            items.forEachIndexed { index, item ->
-                val tag = if (item.isSnippet) "(${item.lineRange})" else "(${BlockClipBundle.message("label.whole.file")})"
-                entries.add(PopupEntry("${index + 1}. ${item.relativePath} $tag - ${item.previewText}", item))
-            }
+            val entries = buildPopupEntries(items)
 
             val step = object : BaseListPopupStep<PopupEntry>(
                 BlockClipBundle.message("title.manage.stack", items.size),
@@ -63,11 +109,7 @@ class ManageStackAction : AnAction(), DumbAware {
 
                     if (selectedValue.item == null) {
                         return doFinalStep {
-                            if (project.isDisposed) return@doFinalStep
-                            when (selectedValue.actionId) {
-                                "copy" -> CopyStackAction.executeCopyStack(project)
-                                "clear" -> ClearStackAction.executeClearStack(project)
-                            }
+                            dispatchTopAction(project, selectedValue.actionId)
                         }
                     }
 

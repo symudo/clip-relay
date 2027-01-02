@@ -986,34 +986,41 @@ export function activate(context: vscode.ExtensionContext) {
 
       await vscode.env.clipboard.writeText(finalContent)
       const contentStats = formatStats(finalContent)
-      const clearBtn = vscode.l10n.t('Clear Stack')
-
-      const promptPromise = stoppedEarly
-        ? vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
-              processedCount,
-              contentStats
-            ),
-            clearBtn
-          )
-        : vscode.window.showInformationMessage(
-            vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats),
-            clearBtn
-          )
-
-      promptPromise.then((choice) => {
-        if (choice === clearBtn) {
-          stackManager.clear()
-          vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
-        }
-      })
+      if (stoppedEarly) {
+        showStackExportSuccessWithClear(
+          vscode.l10n.t(
+            'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
+            processedCount,
+            contentStats
+          ),
+          'warning'
+        )
+      } else {
+        showStackExportSuccessWithClear(
+          vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats)
+        )
+      }
     } catch (error) {
       console.error(error)
       const message = getErrorMessage(error)
       vscode.window.showErrorMessage(vscode.l10n.t('Failed to copy file content: {0}', message))
     }
   })
+
+  const showStackExportSuccessWithClear = (message: string, level: 'info' | 'warning' = 'info'): void => {
+    const clearBtn = vscode.l10n.t('Clear Stack')
+    const promptPromise =
+      level === 'warning'
+        ? vscode.window.showWarningMessage(message, clearBtn)
+        : vscode.window.showInformationMessage(message, clearBtn)
+
+    void promptPromise.then((choice) => {
+      if (choice === clearBtn) {
+        stackManager.clear()
+        vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
+      }
+    })
+  }
 
   // 7. 清空暂存栈
   const clearStackCommand = vscode.commands.registerCommand('copy-code-with-path.clearStack', () => {
@@ -1035,13 +1042,24 @@ export function activate(context: vscode.ExtensionContext) {
 
     interface StackQuickPickItem extends vscode.QuickPickItem {
       clipId?: string
-      action?: 'copy' | 'clear'
+      action?: 'sendToRelay' | 'copyAsArchive' | 'copy' | 'clear'
     }
 
+    const stackCountDesc = vscode.l10n.t('{0} item(s) in stack', items.length)
     const qpItems: StackQuickPickItem[] = [
       {
+        label: `$(send) ${vscode.l10n.t('Send Clip Stack Directly to ClipRelay')}`,
+        description: stackCountDesc,
+        action: 'sendToRelay'
+      },
+      {
+        label: `$(file-zip) ${vscode.l10n.t('Copy Clip Stack as Full Archive (with Images/Binaries)')}`,
+        description: stackCountDesc,
+        action: 'copyAsArchive'
+      },
+      {
         label: `$(copy) ${vscode.l10n.t('Copy All Stack Content to Clipboard')}`,
-        description: vscode.l10n.t('{0} item(s) in stack', items.length),
+        description: stackCountDesc,
         action: 'copy'
       },
       {
@@ -1094,7 +1112,11 @@ export function activate(context: vscode.ExtensionContext) {
       qp.hide()
       if (!selected) return
 
-      if (selected.action === 'copy') {
+      if (selected.action === 'sendToRelay') {
+        vscode.commands.executeCommand('copy-code-with-path.sendStackToRelay')
+      } else if (selected.action === 'copyAsArchive') {
+        vscode.commands.executeCommand('copy-code-with-path.copyStackAsArchive')
+      } else if (selected.action === 'copy') {
         vscode.commands.executeCommand('copy-code-with-path.copyStack')
       } else if (selected.action === 'clear') {
         vscode.commands.executeCommand('copy-code-with-path.clearStack')
@@ -1208,7 +1230,7 @@ export function activate(context: vscode.ExtensionContext) {
             if (!res || token.isCancellationRequested) return
             await vscode.env.clipboard.writeText(res.envelopeText)
             const formattedSize = formatBytes(res.zipBytesLength)
-            vscode.window.showInformationMessage(
+            showStackExportSuccessWithClear(
               res.mediaCount > 0
                 ? vscode.l10n.t(
                     'Copied clip stack full archive {0} ({1} files, including {2} media/binary · ZIP {3}).',
@@ -1434,7 +1456,7 @@ export function activate(context: vscode.ExtensionContext) {
             const sizeLabel = typeof r.totalBytes === 'number' ? formatBytes(r.totalBytes) : ''
             const launchNote = pushRes.autoLaunched ? vscode.l10n.t(' (auto-started in tray)') : ''
             const sizeSuffix = sizeLabel ? ` · ${sizeLabel}` : ''
-            vscode.window.showInformationMessage(
+            showStackExportSuccessWithClear(
               vscode.l10n.t(
                 'Sent clip stack directly to ClipRelay{0}: {1} ({2} item(s){3})',
                 launchNote,
