@@ -3,6 +3,8 @@ import { OVERLAY_HOST_ID } from './delivery'
 export interface PillAction {
   label: string
   primary?: boolean
+  title?: string
+  ariaKeyShortcuts?: string
   onClick: () => void
 }
 
@@ -343,7 +345,14 @@ export class LazyOverlay {
 
     const actions = !action ? [] : Array.isArray(action) ? action : [action]
     for (const act of actions) {
-      const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
+      const attrs: Record<string, string> = {
+        class: 'bc-btn',
+        type: 'button',
+        'data-primary': act.primary ? '1' : '0'
+      }
+      if (act.title) attrs.title = act.title
+      if (act.ariaKeyShortcuts) attrs['aria-keyshortcuts'] = act.ariaKeyShortcuts
+      const btn = el('button', attrs, act.label)
       btn.addEventListener('click', () => {
         this.hideToast(false)
         act.onClick()
@@ -352,8 +361,9 @@ export class LazyOverlay {
       this.toastActionBtns.push(btn)
     }
 
-    if (durationMs <= 0 || kind === 'error') {
-      const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭', 'aria-label': '关闭' }, '✕')
+    if (durationMs <= 0 || kind === 'error' || actions.length > 0) {
+      const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭', 'aria-label': '关闭' })
+      closeBtn.appendChild(el('span', { 'aria-hidden': 'true' }, '✕'))
       closeBtn.addEventListener('click', () => this.hideToast())
       this.toastEl.appendChild(closeBtn)
       this.toastCloseBtn = closeBtn

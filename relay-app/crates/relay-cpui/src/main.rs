@@ -67,7 +67,6 @@ use worker::{
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 const TRAY_APP_ID: &str = "io.cliprelay.main";
 const SINGLE_INSTANCE_ID: &str = "io.cliprelay.main.instance";
-const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
 
 /// 6 项快捷筛选分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1713,17 +1712,8 @@ impl ClipRelayApp {
             self.request_default_preview_for_selected();
         }
 
-        self.status_text = format!("已删除「{title}」（5 秒内可撤销）");
+        self.status_text = format!("已删除「{title}」（可按 Ctrl+Z 或点击撤销恢复）");
         self.status_is_error = false;
-
-        if let Some(waker) = self.waker.clone() {
-            std::thread::spawn(move || {
-                for _ in 0..6 {
-                    std::thread::sleep(Duration::from_secs(1));
-                    waker.wake();
-                }
-            });
-        }
     }
 
     fn undo_pending_delete(&mut self) {
@@ -1775,14 +1765,6 @@ impl ClipRelayApp {
             }
             Ok(())
         });
-    }
-
-    fn check_pending_delete_expiry(&mut self) {
-        if let Some((_, started)) = &self.pending_delete {
-            if started.elapsed() >= PENDING_DELETE_UNDO_WINDOW {
-                self.flush_pending_delete();
-            }
-        }
     }
 
     /// 顶部栏（无边框自定义标题栏：品牌 + 并排快进快出双主按钮 + 右侧高频工具键 + 自绘窗口三键）
@@ -4634,15 +4616,11 @@ impl ClipRelayApp {
         }
     }
 
-    /// 5 秒内可撤销单条删除的内联提示条
+    /// 可随时撤销单条删除的常驻内联提示条（手动撤销/立即删除/下一次删除/关闭应用时提交）
     fn render_pending_delete_bar(&mut self, ui: &mut Ui<'_>) {
-        let Some((pending_id, started)) = &self.pending_delete else {
+        let Some((pending_id, _)) = &self.pending_delete else {
             return;
         };
-        let remaining = PENDING_DELETE_UNDO_WINDOW
-            .saturating_sub(started.elapsed())
-            .as_secs()
-            .max(1);
         let title = self
             .items
             .iter()
@@ -4668,7 +4646,7 @@ impl ClipRelayApp {
                     ui.icon(IconName::Trash)
                         .size(14)
                         .text_color(sem.amber_fg);
-                    ui.text(format!("已删除「{title}」· {remaining} 秒后永久移除"))
+                    ui.text(format!("已删除「{title}」· 可随时撤销 (Ctrl+Z)"))
                         .text_sm()
                         .font_medium()
                         .text_color(t.foreground)
@@ -4919,7 +4897,6 @@ impl App for ClipRelayApp {
             self.sync_tray_menu();
         }
 
-        self.check_pending_delete_expiry();
         self.drain_events();
     }
 
@@ -4954,7 +4931,6 @@ impl App for ClipRelayApp {
             return;
         }
         self.register_waker(ui.waker());
-        self.check_pending_delete_expiry();
         self.drain_events();
 
         if self.open_settings_requested {
@@ -5087,6 +5063,11 @@ impl App for ClipRelayApp {
         if !dialog_open && !self.hotkey_recording && !hotkey_recording_this_frame {
             if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
+            } else if !any_input_focused
+                && self.pending_delete.is_some()
+                && ui.shortcut_pressed(Shortcut::command('z'))
+            {
+                self.undo_pending_delete();
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {
@@ -7639,5 +7620,109 @@ mod tests {
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(!prod_src.contains("t.accent_foreground.alpha(0.16)"));
         assert!(!prod_src.contains("t.border.alpha(0.35)"));
+    }
+
+    #[test]
+    fn pending_delete_persists_without_auto_expiry_and_supports_cmd_z_undo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_persistent_delete_undo.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+
+        let item1 = match ingest_text(&mut db, &mut ra, "first item to delete".to_string(), &settings)
+            .expect("ingest item1")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let item2 = match ingest_text(&mut db, &mut ra, "second item to delete".to_string(), &settings)
+            .expect("ingest item2")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+
+        // 1. Schedule delete and simulate > 5 seconds elapsed: pending_delete must NOT auto-expire
+        app.schedule_delete(item1.id.clone());
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str())
+        );
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(60)) {
+            app.pending_delete = Some((item1.id.clone(), old_ts));
+        }
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str()),
+            "pending_delete must persist without auto-flushing after 5 seconds"
+        );
+
+        // 2. Cmd/Ctrl+Z while search input is focused must NOT undo pending_delete
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str()),
+            "Cmd/Ctrl+Z in focused search input must not hijack text undo"
+        );
+
+        // Blur search input
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // 3. Cmd/Ctrl+Z while a modal dialog is open must NOT undo pending_delete
+        app.open_settings_requested = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str()),
+            "Cmd/Ctrl+Z while settings modal is open must not undo pending_delete"
+        );
+
+        // Close settings modal
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // 4. Cmd/Ctrl+Z when unfocused and no modal is open undoes pending_delete
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.pending_delete.is_none(),
+            "Cmd/Ctrl+Z when unfocused must undo pending_delete"
+        );
+        assert_eq!(app.count_for_filter(FilterKind::All), 2);
+
+        // 5. Deleting a second item flushes the first pending delete, and shutdown flushes the second
+        app.schedule_delete(item1.id.clone());
+        app.schedule_delete(item2.id.clone());
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item2.id.as_str())
+        );
+        app.flush_pending_delete_sync();
+        assert!(app.pending_delete.is_none());
+
+        // Static guard: no fixed 5-second pending delete countdown remains
+        let src = include_str!("main.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(!prod_src.contains("PENDING_DELETE_UNDO_WINDOW"));
+        assert!(!prod_src.contains("check_pending_delete_expiry"));
     }
 }

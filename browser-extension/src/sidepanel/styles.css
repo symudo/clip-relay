@@ -535,8 +535,10 @@ html[data-theme="dark"] .circle-btn .icon-moon {
 }
 
 .group-label {
+  margin: 0;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.4;
   color: var(--muted);
 }
 

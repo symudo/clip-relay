@@ -340,4 +340,70 @@ describe('LazyOverlay WCAG 2.2 Accessibility', () => {
     const hoverRatio = contrastRatio(primaryFg, hoverBg)
     assert.ok(hoverRatio >= 4.5, `Primary button hover contrast ${hoverRatio.toFixed(2)}:1 must be >= 4.5:1`)
   })
+
+  it('always renders a close button on actionable toasts and supports persistent and timed hover/focus pause', async () => {
+    const overlay = new LazyOverlay()
+    let triggered = false
+    let dismissed = false
+
+    // 1. Persistent actionable toast (durationMs = 0) stays mounted and exposes close button + shortcut metadata
+    overlay.showToast(
+      '已将 4,000 字长文本转为附件',
+      'success',
+      0,
+      {
+        label: '改贴原文',
+        title: '改贴原文 (Alt+Shift+U)',
+        ariaKeyShortcuts: 'Alt+Shift+U',
+        onClick: () => {
+          triggered = true
+        }
+      },
+      () => {
+        dismissed = true
+      }
+    )
+
+    await sleep(80)
+    const persistentToast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(persistentToast, 'Persistent actionable toast must remain visible')
+    const actionBtn = persistentToast.findByClass('bc-btn')
+    assert.ok(actionBtn, 'Action button should render')
+    assert.equal(actionBtn.getAttribute('aria-keyshortcuts'), 'Alt+Shift+U')
+    assert.equal(actionBtn.getAttribute('title'), '改贴原文 (Alt+Shift+U)')
+
+    const closeBtn = persistentToast.findByClass('bc-close')
+    assert.ok(closeBtn, 'Persistent actionable toast must render close button')
+    assert.equal(closeBtn.getAttribute('aria-label'), '关闭')
+    assert.equal(closeBtn.children[0]?.getAttribute('aria-hidden'), 'true')
+
+    closeBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(dom.getShadow(), null, 'Close button should dismiss persistent toast')
+    assert.equal(dismissed, true)
+    assert.equal(triggered, false)
+
+    // 2. Timed actionable toast still renders close button and pauses on hover/focus
+    overlay.showToast('限时操作提示', 'success', 70, {
+      label: '改贴原文',
+      onClick: () => {
+        triggered = true
+      }
+    })
+    const timedToast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(timedToast)
+    assert.ok(timedToast.findByClass('bc-close'), 'Timed actionable toast must also render close button')
+
+    timedToast.dispatchEvent(new FakeEvent('mouseenter'))
+    await sleep(110)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Timed actionable toast must stay paused while hovered')
+
+    timedToast.dispatchEvent(new FakeEvent('focusin'))
+    timedToast.dispatchEvent(new FakeEvent('mouseleave'))
+    await sleep(110)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Timed actionable toast must stay paused while focused')
+
+    timedToast.dispatchEvent(new FakeEvent('focusout', { relatedTarget: null }))
+    await sleep(120)
+    assert.equal(dom.getShadow(), null, 'Timed actionable toast should dismiss after hover and focus leave')
+  })
 })

@@ -17,6 +17,7 @@ export interface ExtensionSettings {
   autoInterceptLongText: boolean
   longTextThreshold: number
   autoInterceptBlockClip: boolean
+  persistentActionToasts: boolean
   smartFileName: boolean
   defaultTextExt: string
   excludeSensitiveByDefault: boolean
@@ -32,6 +33,7 @@ export const DEFAULT_SETTINGS: ExtensionSettings = {
   autoInterceptLongText: true,
   longTextThreshold: 4000,
   autoInterceptBlockClip: false,
+  persistentActionToasts: true,
   smartFileName: true,
   defaultTextExt: '.txt',
   excludeSensitiveByDefault: true,
@@ -81,6 +83,10 @@ export function sanitizeSettings(raw: unknown): ExtensionSettings {
       typeof src.autoInterceptBlockClip === 'boolean'
         ? src.autoInterceptBlockClip
         : DEFAULT_SETTINGS.autoInterceptBlockClip,
+    persistentActionToasts:
+      typeof src.persistentActionToasts === 'boolean'
+        ? src.persistentActionToasts
+        : DEFAULT_SETTINGS.persistentActionToasts,
     smartFileName: typeof src.smartFileName === 'boolean' ? src.smartFileName : DEFAULT_SETTINGS.smartFileName,
     defaultTextExt,
     excludeSensitiveByDefault:

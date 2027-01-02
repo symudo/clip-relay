@@ -172,7 +172,7 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
     }
   })
 
-  it('preserves single-action success toast behavior with auto-dismiss and no close button', () => {
+  it('renders single-action success toast with auto-dismiss and an accessible close button', () => {
     const dom = installFakeDom()
     const origSetTimeout = globalThis.setTimeout
     const scheduledTimers: Array<{ delay: number; fn: () => void }> = []
@@ -197,8 +197,10 @@ describe('LazyOverlay.showToast persistent & multi-action behavior', () => {
       const shadow = dom.getShadow()!
       const toast = shadow.children.find((c) => c.getAttribute('class') === 'bc-toast')!
       const buttons = toast.children.filter((c) => c.tagName === 'button')
-      assert.equal(buttons.length, 1, 'non-error timed toast should not render .bc-close')
+      assert.equal(buttons.length, 2, 'actionable toast should render its action button and .bc-close')
       assert.equal(buttons[0].textContent, '改贴原文')
+      assert.equal(buttons[1].getAttribute('class'), 'bc-close')
+      assert.equal(buttons[1].getAttribute('aria-label'), '关闭')
 
       buttons[0].click()
       assert.equal(clicked, true)

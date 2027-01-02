@@ -1955,6 +1955,7 @@ function applySettingsToControls(animateTheme = false, themeOrigin: HTMLElement 
     thresholdInput.value = String(settings.longTextThreshold)
   }
   setSwitchChecked('set-auto-bc', settings.autoInterceptBlockClip)
+  setSwitchChecked('set-persistent-action-toasts', settings.persistentActionToasts)
   setSwitchChecked('set-smart-name', settings.smartFileName)
   setSwitchChecked('set-exclude-sensitive', settings.excludeSensitiveByDefault)
   setSwitchChecked('set-skip-binary', settings.skipBinaryPlaceholders)
@@ -2407,6 +2408,11 @@ function bindEvents(): void {
     const el = e.target as HTMLInputElement
     el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
     void persistSettings({ autoInterceptBlockClip: el.checked })
+  })
+  $('set-persistent-action-toasts').addEventListener('change', (e) => {
+    const el = e.target as HTMLInputElement
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
+    void persistSettings({ persistentActionToasts: el.checked })
   })
   $('set-smart-name').addEventListener('change', (e) => {
     const el = e.target as HTMLInputElement
