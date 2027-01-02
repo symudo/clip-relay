@@ -6146,9 +6146,52 @@ mod tests {
             .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
             .unwrap_or(false));
 
+        // Edit and backspace back to the prior query within the debounce window:
+        // Scheduled clears search_match_ids, so backspacing must re-schedule and re-dispatch.
+        app.search_query = "invoice_calc.rsx".to_string();
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+        assert!(app.search_match_ids.is_none());
+        assert_eq!(app.search_debounce.pending_query(), Some("invoice_calc.rsx"));
+
+        app.search_query = "invoice_calc.rs".to_string();
+        let backspace_at = t0 + Duration::from_millis(360);
+        assert!(!app.sync_search_query_at(backspace_at));
+        assert!(app.search_match_ids.is_none());
+        assert_eq!(app.search_debounce.pending_query(), Some("invoice_calc.rs"));
+        assert_eq!(
+            app.search_debounce.pending_deadline(),
+            Some(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW)
+        );
+        assert_eq!(app.search_debounce.seq(), 1);
+
+        // Before the re-scheduled deadline elapses, no dispatch occurs
+        assert!(!app.sync_search_query_at(backspace_at + Duration::from_millis(100)));
+        assert_eq!(app.search_debounce.seq(), 1);
+
+        // Once the re-scheduled deadline elapses, search dispatches again and restores matches
+        assert!(app.sync_search_query_at(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW));
+        assert_eq!(app.search_debounce.seq(), 2);
+        assert_eq!(app.search_debounce.last_dispatched(), "invoice_calc.rs");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app
+            .search_match_ids
+            .as_ref()
+            .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
+            .unwrap_or(false));
+
         // Clearing search resets results immediately without waiting for debounce
         app.search_query.clear();
-        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+        assert!(!app.sync_search_query_at(
+            backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW + Duration::from_millis(10)
+        ));
         assert!(app.search_match_ids.is_none());
         assert!(app.search_debounce.last_dispatched().is_empty());
         assert!(app.search_debounce.pending_query().is_none());
