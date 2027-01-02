@@ -1,21 +1,79 @@
-<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <title>ClipRelay — Option D: Amber Conduit (VS Code)</title>
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>ClipRelay — Option D: Obsidian Glass</title>
   <defs>
-    <linearGradient id="d_bg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#292524"/>
-      <stop offset="100%" stop-color="#171412"/>
+    <linearGradient id="d_tile_bg" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#272C37"/>
+      <stop offset="55%" stop-color="#1A1E27"/>
+      <stop offset="100%" stop-color="#12151C"/>
     </linearGradient>
-    <linearGradient id="d_amber" x1="44" y1="48" x2="88" y2="80" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FBBF24"/>
-      <stop offset="100%" stop-color="#D97706"/>
+    <linearGradient id="d_tile_rim" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="50%" stop-color="#94A3B8" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#0F172A" stop-opacity="0.60"/>
     </linearGradient>
+    <linearGradient id="d_spectrum" x1="92" y1="44" x2="210" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="30%" stop-color="#2DD4BF"/>
+      <stop offset="55%" stop-color="#34D399"/>
+      <stop offset="78%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#FB7185"/>
+    </linearGradient>
+    <linearGradient id="d_glass_fill" x1="104" y1="84" x2="104" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#333A48" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#222733" stop-opacity="0.80"/>
+      <stop offset="100%" stop-color="#1A1E28" stop-opacity="0.90"/>
+    </linearGradient>
+    <linearGradient id="d_glass_rim" x1="104" y1="84" x2="104" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="40%" stop-color="#94A3B8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <filter id="d_back_glow" x="64" y="24" width="174" height="184" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
+    <filter id="d_front_shadow" x="18" y="72" width="176" height="164" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="9" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+    <clipPath id="d_front_clip">
+      <rect x="34" y="84" width="140" height="128" rx="34"/>
+    </clipPath>
+    <filter id="d_frost_blur" x="20" y="30" width="210" height="190" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="6"/>
+    </filter>
   </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#d_bg)"/>
-  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" stroke="#FAFAF9" stroke-opacity="0.13" stroke-width="1.5"/>
-  <!-- Left architectural C-bracket (Clip / Source) -->
-  <path d="M52 34H38C31.373 34 26 39.373 26 46V82C26 88.627 31.373 94 38 94H52" stroke="#FAFAF9" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Right architectural receiving bracket (Target / AI) -->
-  <path d="M76 34H90C96.627 34 102 39.373 102 46V82C102 88.627 96.627 94 90 94H76" stroke="#A8A29E" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Warm amber relay arrow in center negative space -->
-  <path d="M44 64H82M69 50L83 64L69 78" stroke="url(#d_amber)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Smoked Obsidian Squircle -->
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#d_tile_bg)"/>
+  <rect x="11.5" y="11.5" width="233" height="233" rx="54.5" stroke="url(#d_tile_rim)" stroke-width="3"/>
+  <path d="M56 15.5H200" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-opacity="0.28"/>
+
+  <!-- Back Spectrum Card (tilted) -->
+  <g transform="rotate(12 150 112)" filter="url(#d_back_glow)">
+    <rect x="88" y="46" width="122" height="132" rx="32" fill="#1F2430" stroke="url(#d_spectrum)" stroke-width="11"/>
+    <rect x="108" y="69" width="52" height="15" rx="7.5" fill="#38BDF8"/>
+    <rect x="168" y="69" width="24" height="15" rx="7.5" fill="#34D399"/>
+  </g>
+
+  <!-- Frosted Dark Glass Bleed-through -->
+  <g clip-path="url(#d_front_clip)">
+    <g transform="rotate(12 150 112)" filter="url(#d_frost_blur)" opacity="0.52">
+      <rect x="88" y="46" width="122" height="132" rx="32" fill="none" stroke="url(#d_spectrum)" stroke-width="12"/>
+      <rect x="108" y="69" width="52" height="15" rx="7.5" fill="#38BDF8"/>
+    </g>
+  </g>
+
+  <!-- Front Smoked Frosted Glass Card -->
+  <g filter="url(#d_front_shadow)">
+    <rect x="34" y="84" width="140" height="128" rx="34" fill="url(#d_glass_fill)"/>
+    <rect x="35.5" y="85.5" width="137" height="125" rx="32.5" stroke="url(#d_glass_rim)" stroke-width="3"/>
+    <path d="M62 96H146" stroke="#FFFFFF" stroke-width="4" stroke-linecap="round" stroke-opacity="0.32"/>
+  </g>
+
+  <!-- Front Card Luminous Syntax Pills -->
+  <rect x="56" y="116" width="96" height="18" rx="9" fill="#F8FAFC"/>
+  <rect x="56" y="144" width="50" height="17" rx="8.5" fill="#38BDF8"/>
+  <rect x="114" y="144" width="38" height="17" rx="8.5" fill="#34D399"/>
+  <rect x="56" y="171" width="34" height="17" rx="8.5" fill="#FBBF24"/>
+  <rect x="98" y="171" width="30" height="17" rx="8.5" fill="#FB7185"/>
+  <path d="M108 179.5H118M114.5 175.8L118.4 179.5L114.5 183.2" stroke="#18181B" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

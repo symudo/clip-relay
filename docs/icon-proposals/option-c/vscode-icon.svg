@@ -1,24 +1,77 @@
-<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <title>ClipRelay — Option C: Indigo Prism (VS Code)</title>
+<svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>ClipRelay — Option C: Aurora Deck</title>
   <defs>
-    <linearGradient id="c_bg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#3730A3"/>
-      <stop offset="100%" stop-color="#1E1B4B"/>
+    <linearGradient id="c_tile_bg" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#F6F9FC"/>
+      <stop offset="100%" stop-color="#EBF1F8"/>
     </linearGradient>
-    <linearGradient id="c_clip" x1="38" y1="22" x2="70" y2="35" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#C7D2FE"/>
-      <stop offset="100%" stop-color="#818CF8"/>
+    <linearGradient id="c_tile_rim" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E2E8F0"/>
+      <stop offset="50%" stop-color="#CBD5E1"/>
+      <stop offset="100%" stop-color="#B6C3D4"/>
     </linearGradient>
+    <linearGradient id="c_aurora" x1="90" y1="42" x2="212" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="35%" stop-color="#2563EB"/>
+      <stop offset="70%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <linearGradient id="c_glass_fill" x1="104" y1="84" x2="104" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="50%" stop-color="#F8FAFC" stop-opacity="0.76"/>
+      <stop offset="100%" stop-color="#EDF2F9" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="c_glass_rim" x1="104" y1="84" x2="104" y2="214" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B8C2D1" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#CBD5E1" stop-opacity="0.82"/>
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.76"/>
+    </linearGradient>
+    <filter id="c_back_glow" x="64" y="24" width="174" height="184" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="2" dy="6" stdDeviation="6" flood-color="#3B82F6" flood-opacity="0.16"/>
+    </filter>
+    <filter id="c_front_shadow" x="18" y="72" width="176" height="164" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="9" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.14"/>
+    </filter>
+    <clipPath id="c_front_clip">
+      <rect x="34" y="84" width="140" height="128" rx="34"/>
+    </clipPath>
+    <filter id="c_frost_blur" x="20" y="30" width="210" height="190" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="5.5"/>
+    </filter>
   </defs>
-  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#c_bg)"/>
-  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" stroke="#C7D2FE" stroke-opacity="0.20" stroke-width="1.5"/>
-  <!-- Soft translucent clipboard inner plane -->
-  <rect x="25" y="32" width="52" height="68" rx="13" fill="#FFFFFF" fill-opacity="0.07"/>
-  <!-- Crisp open-right clipboard outline -->
-  <path d="M77 45V43C77 36.925 72.075 32 66 32H36C29.925 32 25 36.925 25 43V89C25 95.075 29.925 100 36 100H66C72.075 100 77 95.075 77 89V87" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  <!-- Top clipboard clip pill -->
-  <rect x="38" y="23" width="26" height="13" rx="6.5" fill="url(#c_clip)"/>
-  <!-- Double-chevron fast relay stream emerging from clipboard -->
-  <path d="M62 52L77 66L62 80" stroke="#A5B4FC" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M83 52L98 66L83 80" stroke="#FFFFFF" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Squircle Tile -->
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#c_tile_bg)"/>
+  <rect x="11.5" y="11.5" width="233" height="233" rx="54.5" stroke="url(#c_tile_rim)" stroke-width="3"/>
+  <path d="M56 15.5H200" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-opacity="0.9"/>
+
+  <!-- Back Aurora Card (tilted) -->
+  <g transform="rotate(12 150 112)" filter="url(#c_back_glow)">
+    <rect x="88" y="46" width="122" height="132" rx="32" fill="#F8FAFC" stroke="url(#c_aurora)" stroke-width="11"/>
+    <rect x="108" y="69" width="52" height="15" rx="7.5" fill="#0EA5E9"/>
+    <rect x="168" y="69" width="24" height="15" rx="7.5" fill="#7C3AED"/>
+  </g>
+
+  <!-- Frosted Glass Bleed-through -->
+  <g clip-path="url(#c_front_clip)">
+    <g transform="rotate(12 150 112)" filter="url(#c_frost_blur)" opacity="0.48">
+      <rect x="88" y="46" width="122" height="132" rx="32" fill="none" stroke="url(#c_aurora)" stroke-width="12"/>
+      <rect x="108" y="69" width="52" height="15" rx="7.5" fill="#0EA5E9"/>
+    </g>
+  </g>
+
+  <!-- Front Frosted Glass Card -->
+  <g filter="url(#c_front_shadow)">
+    <rect x="34" y="84" width="140" height="128" rx="34" fill="url(#c_glass_fill)"/>
+    <rect x="35.5" y="85.5" width="137" height="125" rx="32.5" stroke="url(#c_glass_rim)" stroke-width="3"/>
+    <path d="M62 96H146" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round" stroke-opacity="0.92"/>
+  </g>
+
+  <!-- Front Card Aurora Pills -->
+  <rect x="56" y="116" width="96" height="18" rx="9" fill="#0F172A"/>
+  <rect x="56" y="144" width="52" height="17" rx="8.5" fill="#2563EB"/>
+  <rect x="116" y="144" width="36" height="17" rx="8.5" fill="#0EA5E9"/>
+  <rect x="56" y="171" width="36" height="17" rx="8.5" fill="#7C3AED"/>
+  <rect x="100" y="171" width="28" height="17" rx="8.5" fill="#10B981"/>
 </svg>

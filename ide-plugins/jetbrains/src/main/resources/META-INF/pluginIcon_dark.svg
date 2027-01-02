@@ -1,20 +1,36 @@
 <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
   <title>ClipRelay</title>
   <defs>
-    <linearGradient id="a_bg_d" x1="5" y1="2" x2="35" y2="38" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#27364B"/>
-      <stop offset="100%" stop-color="#162133"/>
+    <linearGradient id="a_bg_d" x1="20" y1="2" x2="20" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAFAFC"/>
+      <stop offset="100%" stop-color="#E6E9F0"/>
     </linearGradient>
-    <linearGradient id="a_acc_d" x1="9" y1="29" x2="27" y2="33" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#7DD3FC"/>
-      <stop offset="100%" stop-color="#38BDF8"/>
+    <linearGradient id="a_spec_d" x1="14" y1="7" x2="33" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="30%" stop-color="#0D9488"/>
+      <stop offset="55%" stop-color="#16A34A"/>
+      <stop offset="78%" stop-color="#EA8C00"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="a_gl_d" x1="16" y1="13" x2="16" y2="33" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="55%" stop-color="#F8FAFC" stop-opacity="0.80"/>
+      <stop offset="100%" stop-color="#ECEFF5" stop-opacity="0.90"/>
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="36" height="36" rx="9" fill="url(#a_bg_d)"/>
-  <rect x="2.6" y="2.6" width="34.8" height="34.8" rx="8.4" stroke="#7DD3FC" stroke-opacity="0.34" stroke-width="1.2"/>
-  <path d="M19.5 10.75H11.75C10.093 10.75 8.75 12.093 8.75 13.75V23.25C8.75 24.907 10.093 26.25 11.75 26.25H19.5" stroke="#CBD5E1" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="11.5" y="7.75" width="6.5" height="3.2" rx="1.6" fill="#7DD3FC"/>
-  <path d="M15 18.5H30.5M25.5 13.5L30.8 18.5L25.5 23.5" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="9" y="29.5" width="16" height="3.2" rx="1.6" fill="url(#a_acc_d)"/>
-  <circle cx="29" cy="31.1" r="1.8" fill="#7DD3FC"/>
+  <rect x="2" y="2" width="36" height="36" rx="8.8" fill="url(#a_bg_d)"/>
+  <rect x="2.5" y="2.5" width="35" height="35" rx="8.3" stroke="#FFFFFF" stroke-opacity="0.55" stroke-width="1"/>
+  <g transform="rotate(12 23.5 17.5)">
+    <rect x="14" y="7.5" width="19" height="20.5" rx="5" fill="#F4F6FA" stroke="url(#a_spec_d)" stroke-width="1.9"/>
+    <rect x="17" y="11" width="8.2" height="2.4" rx="1.2" fill="#2563EB"/>
+    <rect x="26.5" y="11" width="3.8" height="2.4" rx="1.2" fill="#059669"/>
+  </g>
+  <rect x="5.8" y="14.2" width="21.6" height="19.8" rx="5.2" fill="#0F172A" fill-opacity="0.10"/>
+  <rect x="5.5" y="13.2" width="21.6" height="19.8" rx="5.2" fill="url(#a_gl_d)" stroke="#BFC7D5" stroke-width="0.9"/>
+  <path d="M10 15.2H22.6" stroke="#FFFFFF" stroke-width="0.9" stroke-linecap="round"/>
+  <rect x="8.8" y="18.1" width="15" height="2.8" rx="1.4" fill="#18181B"/>
+  <rect x="8.8" y="22.5" width="7.8" height="2.7" rx="1.35" fill="#2563EB"/>
+  <rect x="17.8" y="22.5" width="6" height="2.7" rx="1.35" fill="#059669"/>
+  <rect x="8.8" y="26.8" width="5.4" height="2.7" rx="1.35" fill="#D97706"/>
+  <rect x="15.4" y="26.8" width="4.8" height="2.7" rx="1.35" fill="#E11D48"/>
 </svg>
