@@ -248,7 +248,7 @@ pub fn has_windows_privacy_format() -> bool {
 }
 
 #[cfg(windows)]
-fn executable_name_for_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
+pub(crate) fn executable_name_for_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{
