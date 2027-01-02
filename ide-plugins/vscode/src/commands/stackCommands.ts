@@ -7,7 +7,8 @@ import {
   getErrorMessage,
   getMaxContentConfig,
   getRelativePath,
-  resolveTargetUris
+  resolveTargetUris,
+  showStackExportSuccessWithClear
 } from '../extensionUtils'
 import { collectTargetFileUris } from '../fileScanner'
 import { formatLineRange, formatStats, getLanguage, normalizePathKey } from '../formatter'
@@ -216,28 +217,22 @@ export function registerStackCommands(stackManager: ClipStackManager): vscode.Di
 
       await vscode.env.clipboard.writeText(finalContent)
       const contentStats = formatStats(finalContent)
-      const clearBtn = vscode.l10n.t('Clear Stack')
-
-      const promptPromise = stoppedEarly
-        ? vscode.window.showWarningMessage(
-            vscode.l10n.t(
-              'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
-              processedCount,
-              contentStats
-            ),
-            clearBtn
-          )
-        : vscode.window.showInformationMessage(
-            vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats),
-            clearBtn
-          )
-
-      promptPromise.then((choice) => {
-        if (choice === clearBtn) {
-          stackManager.clear()
-          vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
-        }
-      })
+      if (stoppedEarly) {
+        showStackExportSuccessWithClear(
+          stackManager,
+          vscode.l10n.t(
+            'Copied {0} item(s) from clip stack [{1}]. Some were skipped due to size limits.',
+            processedCount,
+            contentStats
+          ),
+          'warning'
+        )
+      } else {
+        showStackExportSuccessWithClear(
+          stackManager,
+          vscode.l10n.t('Copied all {0} item(s) from clip stack [{1}]!', processedCount, contentStats)
+        )
+      }
     } catch (error) {
       console.error(error)
       const message = getErrorMessage(error)
@@ -265,13 +260,24 @@ export function registerStackCommands(stackManager: ClipStackManager): vscode.Di
 
     interface StackQuickPickItem extends vscode.QuickPickItem {
       clipId?: string
-      action?: 'copy' | 'clear'
+      action?: 'sendToRelay' | 'copyAsArchive' | 'copy' | 'clear'
     }
 
+    const stackCountDesc = vscode.l10n.t('{0} item(s) in stack', items.length)
     const qpItems: StackQuickPickItem[] = [
       {
+        label: `$(send) ${vscode.l10n.t('Send Clip Stack Directly to ClipRelay')}`,
+        description: stackCountDesc,
+        action: 'sendToRelay'
+      },
+      {
+        label: `$(file-zip) ${vscode.l10n.t('Copy Clip Stack as Full Archive (with Images/Binaries)')}`,
+        description: stackCountDesc,
+        action: 'copyAsArchive'
+      },
+      {
         label: `$(copy) ${vscode.l10n.t('Copy All Stack Content to Clipboard')}`,
-        description: vscode.l10n.t('{0} item(s) in stack', items.length),
+        description: stackCountDesc,
         action: 'copy'
       },
       {
@@ -324,7 +330,11 @@ export function registerStackCommands(stackManager: ClipStackManager): vscode.Di
       qp.hide()
       if (!selected) return
 
-      if (selected.action === 'copy') {
+      if (selected.action === 'sendToRelay') {
+        vscode.commands.executeCommand('copy-code-with-path.sendStackToRelay')
+      } else if (selected.action === 'copyAsArchive') {
+        vscode.commands.executeCommand('copy-code-with-path.copyStackAsArchive')
+      } else if (selected.action === 'copy') {
         vscode.commands.executeCommand('copy-code-with-path.copyStack')
       } else if (selected.action === 'clear') {
         vscode.commands.executeCommand('copy-code-with-path.clearStack')

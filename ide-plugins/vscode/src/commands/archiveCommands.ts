@@ -2,7 +2,13 @@ import * as vscode from 'vscode'
 import { formatBytes } from '../../../../protocol/ts/fileNaming'
 import { exportStackItemsAsArchiveEnvelope, exportUrisAsArchiveEnvelope } from '../archiveExporter'
 import type { ClipStackManager } from '../clipStack'
-import { classifyTargetUris, getErrorMessage, getMaxContentConfig, resolveTargetUris } from '../extensionUtils'
+import {
+  classifyTargetUris,
+  getErrorMessage,
+  getMaxContentConfig,
+  resolveTargetUris,
+  showStackExportSuccessWithClear
+} from '../extensionUtils'
 import { collectTargetFileUris } from '../fileScanner'
 
 export function registerArchiveCommands(stackManager: ClipStackManager): vscode.Disposable[] {
@@ -91,7 +97,8 @@ export function registerArchiveCommands(stackManager: ClipStackManager): vscode.
             if (!res || token.isCancellationRequested) return
             await vscode.env.clipboard.writeText(res.envelopeText)
             const formattedSize = formatBytes(res.zipBytesLength)
-            vscode.window.showInformationMessage(
+            showStackExportSuccessWithClear(
+              stackManager,
               res.mediaCount > 0
                 ? vscode.l10n.t(
                     'Copied clip stack full archive {0} ({1} files, including {2} media/binary · ZIP {3}).',

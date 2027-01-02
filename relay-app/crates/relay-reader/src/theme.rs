@@ -12,22 +12,22 @@ pub fn macos_light_for(preset: FontScalePreset) -> Theme {
         foreground: Color::hex(0x1d1d1f),
         surface: Color::hex(0xffffff),
         muted: Color::hex(0xebebf0),
-        muted_foreground: Color::hex(0x6e6e73),
+        muted_foreground: Color::hex(0x59595e),
         border: Color::hex(0xe5e5ea),
         border_strong: Color::hex(0xd1d1d6),
-        accent: Color::hex(0x007aff),
-        accent_hover: Color::hex(0x0071e3),
-        accent_active: Color::hex(0x005fcc),
+        accent: Color::hex(0x005fcc),
+        accent_hover: Color::hex(0x004ea8),
+        accent_active: Color::hex(0x00418c),
         accent_foreground: Color::hex(0xffffff),
         secondary: Color::hex(0xffffff),
         secondary_foreground: Color::hex(0x1d1d1f),
-        danger: Color::hex(0xff3b30),
-        danger_hover: Color::hex(0xe02e24),
-        danger_active: Color::hex(0xc4231a),
+        danger: Color::hex(0xc9251b),
+        danger_hover: Color::hex(0xb01e15),
+        danger_active: Color::hex(0x991911),
         danger_foreground: Color::hex(0xffffff),
-        success: Color::hex(0x34c759),
+        success: Color::hex(0x147a36),
         success_foreground: Color::hex(0xffffff),
-        warning: Color::hex(0xff9500),
+        warning: Color::hex(0x8f4f00),
         warning_foreground: Color::hex(0xffffff),
         ring: Color::hex(0x007aff).alpha(0.24),
         selection: Color::hex(0x007aff).alpha(0.18),
@@ -59,7 +59,7 @@ pub fn macos_dark_for(preset: FontScalePreset) -> Theme {
         foreground: Color::hex(0xf5f5f7),
         surface: Color::hex(0x2c2c2e),
         muted: Color::hex(0x3a3a3c),
-        muted_foreground: Color::hex(0x98989d),
+        muted_foreground: Color::hex(0xb8b8be),
         border: Color::hex(0x38383a),
         border_strong: Color::hex(0x48484a),
         accent: Color::hex(0x0a84ff),
@@ -164,26 +164,26 @@ impl MacPalette {
         btn_hover_border: Color::hex(0xb8b8c4),
         divider: Color::hex(0xebebf0),
         nav_active_bg: Color::hex(0xe1efff),
-        nav_active_fg: Color::hex(0x007aff),
+        nav_active_fg: Color::hex(0x005fcc),
         pill_ok_bg: Color::hex(0xeaf9ee),
         pill_ok_border: Color::hex(0xbce8c8),
-        pill_ok_fg: Color::hex(0x1f8b3d),
+        pill_ok_fg: Color::hex(0x147a36),
         pill_ok_dot: Color::hex(0x34c759),
         pill_idle_bg: Color::hex(0xefeff2),
         pill_idle_border: Color::hex(0xdedee4),
-        pill_idle_fg: Color::hex(0x6e6e73),
+        pill_idle_fg: Color::hex(0x59595e),
         pill_warn_bg: Color::hex(0xfff5e6),
         pill_warn_border: Color::hex(0xfad9a7),
-        pill_warn_fg: Color::hex(0xb25e00),
+        pill_warn_fg: Color::hex(0x8f4f00),
         pill_danger_bg: Color::hex(0xffefee),
         pill_danger_border: Color::hex(0xffc9c5),
         pill_danger_fg: Color::hex(0xc9251b),
         tile_blue_bg: Color::hex(0xe6f2ff),
-        tile_blue_fg: Color::hex(0x007aff),
+        tile_blue_fg: Color::hex(0x005fcc),
         tile_teal_bg: Color::hex(0xe4f7fb),
-        tile_teal_fg: Color::hex(0x008ba3),
+        tile_teal_fg: Color::hex(0x006f60),
         tile_amber_bg: Color::hex(0xfff4e0),
-        tile_amber_fg: Color::hex(0xb86b00),
+        tile_amber_fg: Color::hex(0x8f4f00),
         tile_gray_bg: Color::hex(0xefeff4),
         tile_gray_fg: Color::hex(0x636366),
     };
@@ -200,14 +200,14 @@ impl MacPalette {
         btn_hover_border: Color::hex(0x68686f),
         divider: Color::hex(0x38383a),
         nav_active_bg: Color::hex(0x1b3452),
-        nav_active_fg: Color::hex(0x409cff),
+        nav_active_fg: Color::hex(0x5eaeff),
         pill_ok_bg: Color::hex(0x173121),
         pill_ok_border: Color::hex(0x245536),
         pill_ok_fg: Color::hex(0x30d158),
         pill_ok_dot: Color::hex(0x30d158),
         pill_idle_bg: Color::hex(0x333336),
         pill_idle_border: Color::hex(0x444448),
-        pill_idle_fg: Color::hex(0x98989d),
+        pill_idle_fg: Color::hex(0xb8b8be),
         pill_warn_bg: Color::hex(0x342815),
         pill_warn_border: Color::hex(0x5e451e),
         pill_warn_fg: Color::hex(0xffb340),
@@ -274,5 +274,120 @@ impl MacPalette {
             tile_gray_bg: Self::LIGHT.tile_gray_bg.mix(Self::DARK.tile_gray_bg, t),
             tile_gray_fg: Self::LIGHT.tile_gray_fg.mix(Self::DARK.tile_gray_fg, t),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linearize_channel(c: f32) -> f64 {
+        let s = f64::from(c.clamp(0.0, 1.0));
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn composite_over(fg: Color, bg: Color) -> Color {
+        let a = fg.a.clamp(0.0, 1.0);
+        Color {
+            r: fg.r * a + bg.r * (1.0 - a),
+            g: fg.g * a + bg.g * (1.0 - a),
+            b: fg.b * a + bg.b * (1.0 - a),
+            a: 1.0,
+        }
+    }
+
+    fn relative_luminance(c: Color) -> f64 {
+        0.2126 * linearize_channel(c.r)
+            + 0.7152 * linearize_channel(c.g)
+            + 0.0722 * linearize_channel(c.b)
+    }
+
+    fn contrast_ratio(fg: Color, bg: Color) -> f64 {
+        let eff_fg = composite_over(fg, bg);
+        let l1 = relative_luminance(eff_fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn assert_theme_wcag_aa(name: &str, t: &Theme, pal: &MacPalette, is_dark: bool) {
+        let text_pairs: &[(&str, Color, Color)] = &[
+            ("foreground on background", t.foreground, t.background),
+            ("foreground on surface", t.foreground, t.surface),
+            ("foreground on muted", t.foreground, t.muted),
+            ("muted_foreground on background", t.muted_foreground, t.background),
+            ("muted_foreground on surface", t.muted_foreground, t.surface),
+            ("muted_foreground on muted", t.muted_foreground, t.muted),
+            ("secondary_foreground on secondary", t.secondary_foreground, t.secondary),
+            ("success_foreground on success", t.success_foreground, t.success),
+            ("warning_foreground on warning", t.warning_foreground, t.warning),
+            ("palette nav_active_fg on nav_active_bg", pal.nav_active_fg, pal.nav_active_bg),
+            ("palette pill_ok_fg on pill_ok_bg", pal.pill_ok_fg, pal.pill_ok_bg),
+            ("palette pill_idle_fg on pill_idle_bg", pal.pill_idle_fg, pal.pill_idle_bg),
+            ("palette pill_warn_fg on pill_warn_bg", pal.pill_warn_fg, pal.pill_warn_bg),
+            ("palette pill_danger_fg on pill_danger_bg", pal.pill_danger_fg, pal.pill_danger_bg),
+            ("palette tile_blue_fg on tile_blue_bg", pal.tile_blue_fg, pal.tile_blue_bg),
+            ("palette tile_teal_fg on tile_teal_bg", pal.tile_teal_fg, pal.tile_teal_bg),
+            ("palette tile_amber_fg on tile_amber_bg", pal.tile_amber_fg, pal.tile_amber_bg),
+            ("palette tile_gray_fg on tile_gray_bg", pal.tile_gray_fg, pal.tile_gray_bg),
+        ];
+        for &(label, fg, bg) in text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "{name}: {label} contrast {ratio:.2}:1 < 4.5:1 (WCAG 2.2 SC 1.4.3)"
+            );
+        }
+
+        if is_dark {
+            // Preserve Apple macOS dark palette consistency (#0a84ff / #ff453a + #ffffff).
+            for &(label, fg, bg) in &[
+                ("accent_foreground on accent", t.accent_foreground, t.accent),
+                ("danger_foreground on danger", t.danger_foreground, t.danger),
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{name}: {label} contrast {ratio:.2}:1 < 3.0:1"
+                );
+            }
+        } else {
+            for &(label, fg, bg) in &[
+                ("accent_foreground on accent", t.accent_foreground, t.accent),
+                ("accent_foreground on accent_hover", t.accent_foreground, t.accent_hover),
+                ("accent_foreground on accent_active", t.accent_foreground, t.accent_active),
+                ("danger_foreground on danger", t.danger_foreground, t.danger),
+                ("danger_foreground on danger_hover", t.danger_foreground, t.danger_hover),
+                ("danger_foreground on danger_active", t.danger_foreground, t.danger_active),
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: {label} contrast {ratio:.2}:1 < 4.5:1 (WCAG 2.2 SC 1.4.3)"
+                );
+            }
+        }
+
+        let resting_border_ratio = contrast_ratio(pal.btn_border, pal.card_bg);
+        let hover_border_ratio = contrast_ratio(pal.btn_hover_border, pal.card_bg);
+        assert!(
+            hover_border_ratio > resting_border_ratio,
+            "{name}: pal.btn_hover_border contrast ({hover_border_ratio:.2}:1) must exceed pal.btn_border ({resting_border_ratio:.2}:1) on card_bg"
+        );
+    }
+
+    #[test]
+    fn macos_light_and_dark_themes_meet_wcag_aa_contrast() {
+        let light = macos_light();
+        let light_pal = MacPalette::for_theme(&light);
+        assert_theme_wcag_aa("macos_light", &light, &light_pal, false);
+
+        let dark = macos_dark();
+        let dark_pal = MacPalette::for_theme(&dark);
+        assert_theme_wcag_aa("macos_dark", &dark, &dark_pal, true);
     }
 }

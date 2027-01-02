@@ -39,7 +39,9 @@ use relay_core::protocol::{
     format_bytes, format_tokens, is_image_path, sanitize_suggested_filename, ActiveArchiveCache,
     ArchiveEntryMeta, IndexedZipArchive,
 };
-use relay_core::storage::{default_db_path, ItemKind, RelayDb, RelayItemSummary, StorageStats};
+use relay_core::storage::{
+    default_db_path, item_matches_query_fallback, ItemKind, RelayDb, RelayItemSummary, StorageStats,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -423,6 +425,29 @@ fn prepare_native_copy_payload(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ArchiveTreeStats {
+    total_files: usize,
+    checked_total: usize,
+    secret_match_total: usize,
+}
+
+fn compute_archive_tree_stats(
+    manifest: &[ArchiveEntryMeta],
+    unchecked_paths: &[String],
+) -> ArchiveTreeStats {
+    let total_files = manifest.len();
+    let checked_total = total_files.saturating_sub(unchecked_paths.len());
+    let secret_match_total = manifest
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(m.secret_match_count));
+    ArchiveTreeStats {
+        total_files,
+        checked_total,
+        secret_match_total,
+    }
+}
+
 struct ClipRelayReaderApp {
     config: ReaderConfig,
     db_path: PathBuf,
@@ -451,6 +476,9 @@ struct ClipRelayReaderApp {
     nav: NavSection,
     mini_mode: bool,
     mini_filter: MiniFilter,
+    selected_tag: Option<String>,
+    cached_tag_counts: Vec<(String, usize)>,
+    cached_tag_counts_rev: u64,
     theme_choice: ThemeChoice,
     font_scale: FontScalePreset,
     pending_appearance: Option<Appearance>,
@@ -482,7 +510,7 @@ struct ClipRelayReaderApp {
     search_query: String,
     search_debounce: SearchDebounceController,
     search_match_ids: Option<HashSet<String>>,
-    detail_cache: HashMap<String, ItemDetail>,
+    detail_cache: HashMap<String, Arc<ItemDetail>>,
     detail_seq: u64,
     detail_loading_id: Option<String>,
     // Session-only temporary unchecked overrides, export-time redaction flags & plain-text false-positive overrides (NEVER persisted to relay.db)
@@ -495,6 +523,9 @@ struct ClipRelayReaderApp {
     tree_cache_sig: (String, String, u64),
     tree_version: u64,
     cached_tree_rows: Vec<FlatTreeRow>,
+    cached_tree_stats: ArchiveTreeStats,
+    #[cfg(test)]
+    tree_cache_rebuilds: usize,
     preview_seq: u64,
     active_preview: Option<PreviewLoaded>,
     image_actual_size: bool,
@@ -515,6 +546,7 @@ struct ClipRelayReaderApp {
     pending_toasts: Vec<PendingToast>,
     pending_save_item_id: Option<String>,
     focus_search_requested: bool,
+    input_focused_last_frame: bool,
     #[cfg(test)]
     test_clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
     // Declared last so Drop releases runtime handles (pipe/tray/single_instance/hotkey/watcher)
@@ -618,6 +650,9 @@ impl ClipRelayReaderApp {
             nav: NavSection::Overview,
             mini_mode,
             mini_filter: MiniFilter::All,
+            selected_tag: None,
+            cached_tag_counts: Vec::new(),
+            cached_tag_counts_rev: 0,
             theme_choice,
             font_scale,
             pending_appearance: None,
@@ -659,6 +694,9 @@ impl ClipRelayReaderApp {
             tree_cache_sig: (String::new(), String::new(), 0),
             tree_version: 1,
             cached_tree_rows: Vec::new(),
+            cached_tree_stats: ArchiveTreeStats::default(),
+            #[cfg(test)]
+            tree_cache_rebuilds: 0,
             preview_seq: 0,
             active_preview: None,
             image_actual_size: false,
@@ -675,6 +713,7 @@ impl ClipRelayReaderApp {
             pending_toasts: Vec::new(),
             pending_save_item_id: None,
             focus_search_requested: false,
+            input_focused_last_frame: false,
             #[cfg(test)]
             test_clipboard_sink: None,
         }
@@ -1048,6 +1087,9 @@ impl ClipRelayReaderApp {
         };
         self.save_config();
         self.detail_cache.clear();
+        self.cached_tree_rows.clear();
+        self.cached_tree_stats = ArchiveTreeStats::default();
+        self.tree_cache_sig = (String::new(), String::new(), 0);
         self.archive_cache.clear();
         self.temp_unchecked_overrides.clear();
         self.redacted_items.clear();
@@ -1056,6 +1098,7 @@ impl ClipRelayReaderApp {
         self.checked_ids.clear();
         self.active_preview = None;
         self.selected_id = None;
+        self.selected_tag = None;
         self.search_match_ids = None;
         self.search_debounce.reset();
         self.trigger_refresh(false);
@@ -1098,6 +1141,28 @@ impl ClipRelayReaderApp {
             .get(item_id)
             .map(|d| d.default_unchecked.clone())
             .unwrap_or_default()
+    }
+
+    fn ensure_tree_cache_for(&mut self, item_id: &str, detail: &ItemDetail) {
+        if self.tree_cache_sig.0 == item_id
+            && self.tree_cache_sig.1 == self.tree_filter
+            && self.tree_cache_sig.2 == self.tree_version
+        {
+            return;
+        }
+        let cur_unchecked = self.effective_unchecked_for(item_id);
+        self.cached_tree_rows = build_flat_tree_rows(
+            &detail.manifest,
+            &cur_unchecked,
+            &self.collapsed_dirs,
+            &self.tree_filter,
+        );
+        self.cached_tree_stats = compute_archive_tree_stats(&detail.manifest, &cur_unchecked);
+        self.tree_cache_sig = (item_id.to_string(), self.tree_filter.clone(), self.tree_version);
+        #[cfg(test)]
+        {
+            self.tree_cache_rebuilds += 1;
+        }
     }
 
     fn select_item(&mut self, item_id: String) {
@@ -1718,6 +1783,16 @@ impl ClipRelayReaderApp {
                     self.redaction_auto_rechecked
                         .retain(|id, _| valid_ids.contains(id.as_str()));
 
+                    if let Some(ref active_tag) = self.selected_tag {
+                        if !self
+                            .items
+                            .iter()
+                            .any(|it| it.tags.iter().any(|t| t == active_tag))
+                        {
+                            self.selected_tag = None;
+                        }
+                    }
+
                     if self
                         .selected_id
                         .as_deref()
@@ -1778,7 +1853,7 @@ impl ClipRelayReaderApp {
                         .find(|m| !m.is_sensitive && !m.is_binary)
                         .or_else(|| detail.manifest.first())
                         .map(|m| m.path.clone());
-                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.detail_cache.insert(item_id.clone(), Arc::new(detail));
                     self.tree_version = self.tree_version.wrapping_add(1);
 
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
@@ -1889,8 +1964,31 @@ impl ClipRelayReaderApp {
         }
     }
 
+    fn ensure_tag_counts_cache(&mut self) {
+        if self.cached_tag_counts_rev == self.db_revision {
+            return;
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for it in &self.items {
+            for tag in &it.tags {
+                *counts.entry(tag.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.cached_tag_counts = out;
+        self.cached_tag_counts_rev = self.db_revision;
+    }
+
+    #[cfg(test)]
+    fn tag_counts(&mut self) -> &[(String, usize)] {
+        self.ensure_tag_counts_cache();
+        &self.cached_tag_counts
+    }
+
     fn filtered_items(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim();
+        let active_tag = self.selected_tag.as_deref();
         self.items
             .iter()
             .enumerate()
@@ -1898,14 +1996,18 @@ impl ClipRelayReaderApp {
                 if !self.nav.matches_item(it) {
                     return false;
                 }
+                if let Some(tag) = active_tag {
+                    if !it.tags.iter().any(|t| t == tag) {
+                        return false;
+                    }
+                }
                 if q.is_empty() {
                     return true;
                 }
                 if let Some(ids) = &self.search_match_ids {
                     return ids.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q)
-                    || it.preview_text.to_lowercase().contains(&q)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, q)
             })
             .map(|(i, _)| i)
             .collect()
@@ -2095,19 +2197,23 @@ impl ClipRelayReaderApp {
     }
 
     fn filtered_mini_items(&self) -> Vec<RelayItemSummary> {
-        let q_lower = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim();
+        let active_tag = self.selected_tag.as_deref();
         self.items
             .iter()
             .filter(|it| self.mini_filter.matches(it))
+            .filter(|it| match active_tag {
+                Some(tag) => it.tags.iter().any(|t| t == tag),
+                None => true,
+            })
             .filter(|it| {
-                if q_lower.is_empty() {
+                if q.is_empty() {
                     return true;
                 }
                 if let Some(ref ids) = self.search_match_ids {
                     return ids.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q_lower)
-                    || it.preview_text.to_lowercase().contains(&q_lower)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, q)
             })
             .cloned()
             .collect()
@@ -2352,6 +2458,67 @@ impl ClipRelayReaderApp {
                         }
                     }
                 });
+
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
+                    let mut next_tag_action: Option<Option<String>> = None;
+                    ui.row()
+                        .flex_wrap()
+                        .w_fill()
+                        .gap(4)
+                        .items_center()
+                        .children(|ui| {
+                            for (tag, cnt) in &self.cached_tag_counts {
+                                let active =
+                                    self.selected_tag.as_deref() == Some(tag.as_str());
+                                let (_, tag_r) = ui
+                                    .row()
+                                    .px(7)
+                                    .py(2)
+                                    .gap(3)
+                                    .items_center()
+                                    .rounded_sm()
+                                    .bg(if active { t.accent } else { pal.tile_gray_bg })
+                                    .border(1, if active { t.accent } else { pal.card_border })
+                                    .hover(|s| {
+                                        if active {
+                                            s.bg(t.accent_hover).border(1, t.accent_hover)
+                                        } else {
+                                            s.bg(pal.btn_hover_bg)
+                                                .border(1, pal.btn_hover_border)
+                                        }
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.text(format!("#{tag}"))
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(if active {
+                                                t.accent_foreground
+                                            } else {
+                                                pal.tile_gray_fg
+                                            });
+                                        ui.text(format!("{cnt}"))
+                                            .text_sm()
+                                            .text_color(if active {
+                                                t.accent_foreground
+                                            } else {
+                                                t.muted_foreground
+                                            })
+                                            .tabular_nums(true);
+                                    });
+                                if tag_r.clicked() {
+                                    next_tag_action = if active {
+                                        Some(None)
+                                    } else {
+                                        Some(Some(tag.clone()))
+                                    };
+                                }
+                            }
+                        });
+                    if let Some(next_tag) = next_tag_action {
+                        self.selected_tag = next_tag;
+                    }
+                }
             });
         ui.separator();
 
@@ -2909,6 +3076,7 @@ impl ClipRelayReaderApp {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let mut next_nav: Option<NavSection> = None;
+        let mut next_tag_toggle: Option<Option<String>> = None;
 
         ui.column()
             .w(212)
@@ -2952,6 +3120,34 @@ impl ClipRelayReaderApp {
                         }
                     }
                 });
+
+                // Group 1.5: Read-only Tag Filters
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.row().px(8).pb(2).children(|ui| {
+                            ui.text("标签筛选").text_sm().font_semibold().muted();
+                        });
+                        for (tag, cnt) in &self.cached_tag_counts {
+                            let is_active =
+                                self.selected_tag.as_deref() == Some(tag.as_str());
+                            if nav_row(
+                                ui,
+                                &format!("#{tag}"),
+                                IconName::Tag,
+                                Some(*cnt),
+                                is_active,
+                                &pal,
+                            ) {
+                                next_tag_toggle = if is_active {
+                                    Some(None)
+                                } else {
+                                    Some(Some(tag.clone()))
+                                };
+                            }
+                        }
+                    });
+                }
 
                 // Group 2: System & Bridge
                 ui.column().w_fill().gap(4).children(|ui| {
@@ -3015,6 +3211,22 @@ impl ClipRelayReaderApp {
                         ui.text(refresh_txt).text_sm().muted();
                     });
             });
+
+        if let Some(next_tag) = next_tag_toggle {
+            self.selected_tag = next_tag;
+            if self.selected_tag.is_some() && !self.nav.is_item_view() {
+                self.nav = NavSection::AllItems;
+            }
+            if self.nav.is_item_view() {
+                let filtered = self.filtered_items();
+                if let Some(&first_idx) = filtered.first() {
+                    let id = self.items[first_idx].id.clone();
+                    if self.selected_id.as_deref() != Some(id.as_str()) {
+                        self.select_item(id);
+                    }
+                }
+            }
+        }
 
         if let Some(sec) = next_nav {
             self.nav = sec;
@@ -3988,6 +4200,7 @@ impl ClipRelayReaderApp {
         let mut toggle_override_to: Option<bool> = None;
         let mut toggle_collapse_dir: Option<String> = None;
         let mut toggle_wrap = false;
+        let mut toggle_tag_filter: Option<String> = None;
 
         ui.column()
             .fill()
@@ -3996,40 +4209,87 @@ impl ClipRelayReaderApp {
             .border(1, pal.card_border)
             .children(|ui| {
                 // Header
-                ui.row()
-                    .w_fill()
-                    .px(16)
-                    .py(12)
-                    .gap(10)
-                    .items_center()
-                    .children(|ui| {
-                        let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
-                        tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.text(&item.title)
-                                .text_size(t.font_size_heading)
-                                .font_semibold()
-                                .truncate();
-                            ui.text(format!(
-                                "{} · {} · {} 文件 / {} 媒体 · 更新于 {}",
-                                kind_label(item.kind),
-                                format_bytes(item.raw_size),
-                                item.file_count,
-                                item.media_count,
-                                format_short_time(item.updated_at)
-                            ))
-                            .text_sm()
-                            .muted();
+                ui.column().w_fill().px(16).py(12).gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(10)
+                        .items_center()
+                        .children(|ui| {
+                            let (tbg, tfg) = kind_tile_colors(item.kind, &pal);
+                            tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text(&item.title)
+                                    .text_size(t.font_size_heading)
+                                    .font_semibold()
+                                    .truncate();
+                                ui.text(format!(
+                                    "{} · {} · {} 文件 / {} 媒体 · 更新于 {}",
+                                    kind_label(item.kind),
+                                    format_bytes(item.raw_size),
+                                    item.file_count,
+                                    item.media_count,
+                                    format_short_time(item.updated_at)
+                                ))
+                                .text_sm()
+                                .muted();
+                            });
+                            if matches!(item.kind, ItemKind::Text | ItemKind::Image)
+                                && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
+                            {
+                                do_copy_native = true;
+                            }
+                            if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
+                                do_save_dialog = true;
+                            }
                         });
-                        if matches!(item.kind, ItemKind::Text | ItemKind::Image)
-                            && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
-                        {
-                            do_copy_native = true;
-                        }
-                        if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
-                            do_save_dialog = true;
-                        }
-                    });
+
+                    if !item.tags.is_empty() {
+                        ui.row()
+                            .flex_wrap()
+                            .w_fill()
+                            .gap(6)
+                            .items_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Tag)
+                                    .size(12)
+                                    .text_color(t.muted_foreground);
+                                for tag in &item.tags {
+                                    let is_active =
+                                        self.selected_tag.as_deref() == Some(tag.as_str());
+                                    let (_, badge_resp) = ui
+                                        .row()
+                                        .px(7)
+                                        .py(2)
+                                        .rounded_sm()
+                                        .bg(if is_active { t.accent } else { pal.tile_gray_bg })
+                                        .border(1, if is_active { t.accent } else { pal.card_border })
+                                        .hover(|s| {
+                                            if is_active {
+                                                s.bg(t.accent_hover).border(1, t.accent_hover)
+                                            } else {
+                                                s.bg(pal.btn_hover_bg)
+                                                    .border(1, pal.btn_hover_border)
+                                            }
+                                        })
+                                        .children_with_response(|ui| {
+                                            ui.text(format!("#{tag}"))
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(if is_active {
+                                                    t.accent_foreground
+                                                } else {
+                                                    pal.tile_gray_fg
+                                                });
+                                        });
+                                    ui.tooltip_with(&badge_resp, format!("点击按标签 #{tag} 筛选"))
+                                        .align(Align::Start);
+                                    if badge_resp.clicked() {
+                                        toggle_tag_filter = Some(tag.clone());
+                                    }
+                                }
+                            });
+                    }
+                });
                 ui.separator();
 
                 // Plain-text secret warning, one-click export-time redaction & session-only allow-original toggle
@@ -4154,29 +4414,14 @@ impl ClipRelayReaderApp {
 
                 // Archive/Code temporary read-only tree filter
                 if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
-                    if let Some(detail) = self.detail_cache.get(&item.id).cloned() {
+                    if let Some(detail) = self.detail_cache.get(&item.id).map(Arc::clone) {
                         let is_redacted = self.redacted_items.contains(&item.id);
-                        let secret_match_total: usize = detail
-                            .manifest
-                            .iter()
-                            .map(|m| m.secret_match_count)
-                            .sum();
-                        let cur_unchecked = self.effective_unchecked_for(&item.id);
-                        let sig = (item.id.clone(), self.tree_filter.clone(), self.tree_version);
-                        if self.tree_cache_sig != sig {
-                            self.cached_tree_rows = build_flat_tree_rows(
-                                &detail.manifest,
-                                &cur_unchecked,
-                                &self.collapsed_dirs,
-                                &self.tree_filter,
-                            );
-                            self.tree_cache_sig = sig;
-                        }
-
-                        let checked_total = detail
-                            .manifest
-                            .len()
-                            .saturating_sub(cur_unchecked.len());
+                        self.ensure_tree_cache_for(&item.id, &detail);
+                        let ArchiveTreeStats {
+                            total_files,
+                            checked_total,
+                            secret_match_total,
+                        } = self.cached_tree_stats;
                         ui.column().w_fill().h(200).children(|ui| {
                             ui.row()
                                 .w_fill()
@@ -4197,7 +4442,7 @@ impl ClipRelayReaderApp {
                                     if tf_resp.focused() {
                                         *any_input_focused = true;
                                     }
-                                    ui.text(format!("{checked_total}/{}", detail.manifest.len()))
+                                    ui.text(format!("{checked_total}/{total_files}"))
                                         .text_sm()
                                         .muted()
                                         .tabular_nums(true);
@@ -4218,8 +4463,10 @@ impl ClipRelayReaderApp {
                                         toggle_redact_to = Some(true);
                                     }
                                     if ui.button("排除敏感").ghost().small().clicked() {
-                                        let mut set: HashSet<String> =
-                                            cur_unchecked.iter().cloned().collect();
+                                        let mut set: HashSet<String> = self
+                                            .effective_unchecked_for(&item.id)
+                                            .into_iter()
+                                            .collect();
                                         for m in &detail.manifest {
                                             if m.is_sensitive {
                                                 set.insert(m.path.clone());
@@ -4273,6 +4520,8 @@ impl ClipRelayReaderApp {
                                                         .size(12)
                                                         .text_color(t.muted_foreground);
                                                         if ui.checkbox(&mut chk, "").changed() {
+                                                            let cur_unchecked = self
+                                                                .effective_unchecked_for(&item.id);
                                                             next_unchecked =
                                                                 Some(toggle_dir_unchecked(
                                                                     &detail.manifest,
@@ -4343,11 +4592,10 @@ impl ClipRelayReaderApp {
                                                     })
                                                     .children_with_response(|ui| {
                                                         if ui.checkbox(&mut chk, "").changed() {
-                                                            let mut set: HashSet<String> =
-                                                                cur_unchecked
-                                                                    .iter()
-                                                                    .cloned()
-                                                                    .collect();
+                                                            let mut set: HashSet<String> = self
+                                                                .effective_unchecked_for(&item.id)
+                                                                .into_iter()
+                                                                .collect();
                                                             if chk {
                                                                 set.remove(full_path);
                                                             } else {
@@ -4547,6 +4795,22 @@ impl ClipRelayReaderApp {
         if toggle_wrap {
             self.preview_word_wrap = !self.preview_word_wrap;
             self.save_config();
+        }
+        if let Some(tag) = toggle_tag_filter {
+            if self.selected_tag.as_deref() == Some(tag.as_str()) {
+                self.selected_tag = None;
+            } else {
+                self.selected_tag = Some(tag);
+            }
+            if self.nav.is_item_view() {
+                let filtered = self.filtered_items();
+                if let Some(&first_idx) = filtered.first() {
+                    let id = self.items[first_idx].id.clone();
+                    if self.selected_id.as_deref() != Some(id.as_str()) {
+                        self.select_item(id);
+                    }
+                }
+            }
         }
         if let Some(dir) = toggle_collapse_dir {
             if !self.collapsed_dirs.remove(&dir) {
@@ -5706,12 +5970,14 @@ impl App for ClipRelayReaderApp {
             {
                 self.trigger_keyboard_enter();
             } else if !any_input_focused
+                && !self.input_focused_last_frame
                 && ui.take_key(Key::Escape)
                 && !self.checked_ids.is_empty()
             {
                 self.checked_ids.clear();
             }
         }
+        self.input_focused_last_frame = any_input_focused;
     }
 }
 
@@ -6296,9 +6562,58 @@ mod tests {
             .map(|ids| ids.contains(&archive.id) && ids.len() == 1)
             .unwrap_or(false));
 
+        // Edit and backspace back to the prior query within the debounce window:
+        // Scheduled clears search_match_ids, so backspacing must re-schedule and re-dispatch.
+        app.search_query = "reader_target_mod.rsx".to_string();
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(300)));
+        assert!(app.search_match_ids.is_none());
+        assert_eq!(
+            app.search_debounce.pending_query(),
+            Some("reader_target_mod.rsx")
+        );
+
+        app.search_query = "reader_target_mod.rs".to_string();
+        let backspace_at = t0 + Duration::from_millis(350);
+        assert!(!app.sync_search_query_at(backspace_at));
+        assert!(app.search_match_ids.is_none());
+        assert_eq!(
+            app.search_debounce.pending_query(),
+            Some("reader_target_mod.rs")
+        );
+        assert_eq!(
+            app.search_debounce.pending_deadline(),
+            Some(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW)
+        );
+        assert_eq!(app.search_debounce.seq(), 1);
+
+        // Before the re-scheduled deadline elapses, no dispatch occurs
+        assert!(!app.sync_search_query_at(backspace_at + Duration::from_millis(100)));
+        assert_eq!(app.search_debounce.seq(), 1);
+
+        // Once the re-scheduled deadline elapses, search dispatches again and restores matches
+        assert!(app.sync_search_query_at(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW));
+        assert_eq!(app.search_debounce.seq(), 2);
+        assert_eq!(app.search_debounce.last_dispatched(), "reader_target_mod.rs");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app
+            .search_match_ids
+            .as_ref()
+            .map(|ids| ids.contains(&archive.id) && ids.len() == 1)
+            .unwrap_or(false));
+
         // Clearing query immediately resets search results without debounce
         app.search_query.clear();
-        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(300)));
+        assert!(!app.sync_search_query_at(
+            backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW + Duration::from_millis(10)
+        ));
         assert!(app.search_match_ids.is_none());
         assert!(app.search_debounce.last_dispatched().is_empty());
         assert!(app.search_debounce.pending_query().is_none());
@@ -6435,10 +6750,10 @@ mod tests {
         app.bg_started = true;
         app.detail_cache.insert(
             item.id.clone(),
-            ItemDetail {
+            Arc::new(ItemDetail {
                 manifest: item.manifest.clone(),
                 default_unchecked: item.unchecked_paths.clone(),
-            },
+            }),
         );
 
         // 1. Enable redaction -> src/config.ts is auto-rechecked in session view.
@@ -6834,10 +7149,10 @@ mod tests {
         .expect("meta exists");
         app.detail_cache.insert(
             secret_item.id.clone(),
-            ItemDetail {
+            Arc::new(ItemDetail {
                 manifest: loaded_meta.manifest,
                 default_unchecked: loaded_meta.unchecked_paths,
-            },
+            }),
         );
         assert!(
             app.effective_unchecked_for(&secret_item.id).is_empty(),
@@ -7772,10 +8087,10 @@ mod tests {
         app.checked_ids.insert(clean_item.id.clone());
         app.detail_cache.insert(
             secret_item.id.clone(),
-            ItemDetail {
+            Arc::new(ItemDetail {
                 manifest: secret_item.manifest.clone(),
                 default_unchecked: secret_item.unchecked_paths.clone(),
-            },
+            }),
         );
         let preview_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
         let preview_len = preview_text.len();
@@ -8356,6 +8671,88 @@ mod tests {
     }
 
     #[test]
+    fn escape_in_focused_search_input_blurs_without_clearing_checked_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_escape_focus_guard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let item = match ingest_text(&mut db, &mut ra, "escape guard item".to_string(), &settings)
+            .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.nav = NavSection::AllItems;
+        app.checked_ids.insert(item.id.clone());
+
+        let mut target = Offscreen::new(1080.0, 720.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+
+        // Full mode: first Escape blurs focused search input without clearing checked_ids
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.input_focused_last_frame,
+            "search input should be focused after Ctrl+F in full mode"
+        );
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.checked_ids.contains(&item.id),
+            "Escape inside focused search input must not clear checked_ids on blur frame (full mode)"
+        );
+        assert!(
+            !app.input_focused_last_frame,
+            "search input should be blurred after Escape in full mode"
+        );
+        // Second Escape clears checked_ids once focus has left the input
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.checked_ids.is_empty(),
+            "Escape after search input blurs must clear checked_ids (full mode)"
+        );
+
+        // Mini mode: same blur-then-clear behavior
+        app.mini_mode = true;
+        app.checked_ids.insert(item.id.clone());
+        let mut mini_target = Offscreen::new(420.0, 560.0, 1.0).expect("mini offscreen");
+        let mut mini_ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+        mini_ctx.frame(&mut mini_target, &mut app);
+        mini_ctx.input.push_shortcut(Shortcut::command('f'));
+        mini_ctx.frame(&mut mini_target, &mut app);
+        mini_ctx.frame(&mut mini_target, &mut app);
+        assert!(
+            app.input_focused_last_frame,
+            "search input should be focused after Ctrl+F in mini mode"
+        );
+        mini_ctx.input.push_key(Key::Escape);
+        mini_ctx.frame(&mut mini_target, &mut app);
+        assert!(
+            app.checked_ids.contains(&item.id),
+            "Escape inside focused search input must not clear checked_ids on blur frame (mini mode)"
+        );
+        assert!(
+            !app.input_focused_last_frame,
+            "search input should be blurred after Escape in mini mode"
+        );
+        mini_ctx.input.push_key(Key::Escape);
+        mini_ctx.frame(&mut mini_target, &mut app);
+        assert!(
+            app.checked_ids.is_empty(),
+            "Escape after search input blurs must clear checked_ids (mini mode)"
+        );
+    }
+
+    #[test]
     fn reader_production_hovers_never_use_translucent_muted_alpha() {
         let src = include_str!("main.rs");
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
@@ -8363,5 +8760,208 @@ mod tests {
             !prod_src.contains("s.bg(t.muted.alpha("),
             "relay-reader hover backgrounds must use opaque MacPalette tokens instead of translucent t.muted.alpha()"
         );
+    }
+
+    #[test]
+    fn read_only_tags_filtering_watcher_reload_and_legacy_db_compat() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_tags_test.db");
+
+        // 1. Seed DB with tagged items
+        let (id1, id2) = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let mut ra = ArchiveReassembler::default();
+            let settings = RelaySettings::default();
+            let item1 = match ingest_text(&mut db, &mut ra, "Deploy script v1".to_string(), &settings)
+                .expect("ingest 1")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored"),
+            };
+            std::thread::sleep(Duration::from_millis(5));
+            let item2 = match ingest_text(&mut db, &mut ra, "Prompt template alpha".to_string(), &settings)
+                .expect("ingest 2")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored"),
+            };
+            db.set_item_tags(&item1.id, &["devops".into(), "shared".into()])
+                .expect("tags 1");
+            db.set_item_tags(&item2.id, &["prompt".into(), "shared".into()])
+                .expect("tags 2");
+            db.prepare_clean_close();
+            (item1.id, item2.id)
+        };
+
+        // 2. Open read-only in ClipRelayReaderApp
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path.clone()));
+        app.bg_started = true;
+        app.nav = NavSection::AllItems;
+
+        let counts = app.tag_counts().to_vec();
+        assert_eq!(
+            app.cached_tag_counts_rev, app.db_revision,
+            "tag_counts must cache by db_revision"
+        );
+        assert!(counts.iter().any(|(t, c)| t == "shared" && *c == 2));
+        assert!(counts.iter().any(|(t, c)| t == "devops" && *c == 1));
+        assert!(counts.iter().any(|(t, c)| t == "prompt" && *c == 1));
+
+        // 3. Filter by tag in both full mode and mini mode
+        app.selected_tag = Some("devops".to_string());
+        assert_eq!(app.filtered_items().len(), 1);
+        assert_eq!(app.items[app.filtered_items()[0]].id, id1);
+        assert_eq!(app.filtered_mini_items().len(), 1);
+        assert_eq!(app.filtered_mini_items()[0].id, id1);
+
+        // Render full mode and mini mode offscreen in light & dark themes
+        let mut full_target = Offscreen::new(1120.0, 700.0, 1.0).expect("offscreen full");
+        let mut ctx_light = Context::new(macos_light_for(FontScalePreset::Standard));
+        let mut ctx_dark = Context::new(macos_dark_for(FontScalePreset::Standard));
+        ctx_light.frame(&mut full_target, &mut app);
+        ctx_dark.frame(&mut full_target, &mut app);
+
+        app.mini_mode = true;
+        let mut mini_target = Offscreen::new(420.0, 620.0, 1.0).expect("offscreen mini");
+        ctx_light.frame(&mut mini_target, &mut app);
+        ctx_dark.frame(&mut mini_target, &mut app);
+        app.mini_mode = false;
+
+        // 4. Verify #tag search works via strictly read-only connection
+        let ro_db = RelayDb::open_read_only(&db_path).expect("open read only");
+        let tag_hits = ro_db.search_item_ids("#prompt").expect("tag search");
+        assert_eq!(tag_hits, vec![id2.clone()]);
+        drop(ro_db);
+
+        // 5. Mutate tags & text from main writer and reload snapshot in reader
+        {
+            let mut db = RelayDb::open_path(&db_path).expect("reopen writer");
+            db.set_item_tags(&id2, &["prompt".into(), "release".into()])
+                .expect("update tags");
+            db.update_text_item_content(&id2, "Prompt template beta updated", true)
+                .expect("update text");
+            db.prepare_clean_close();
+        }
+        let snap = read_db_snapshot(&db_path).expect("read updated snapshot");
+        let _ = app.tx.send(ReaderEvent::SnapshotLoaded {
+            db_path: db_path.clone(),
+            items: snap.items,
+            stats: snap.stats,
+            fingerprint: snap.fingerprint,
+            broadcast_to_browser: false,
+            silent: true,
+        });
+        app.drain_events();
+        let reloaded = app.items.iter().find(|it| it.id == id2).expect("reloaded id2");
+        assert_eq!(reloaded.tags, vec!["prompt".to_string(), "release".to_string()]);
+        assert!(reloaded.preview_text.contains("beta updated"));
+
+        // Verify cached tag_counts refreshes on db_revision bump
+        let updated_counts = app.tag_counts().to_vec();
+        assert_eq!(app.cached_tag_counts_rev, app.db_revision);
+        assert!(updated_counts.iter().any(|(t, c)| t == "release" && *c == 1));
+    }
+
+    #[test]
+    fn reader_archive_tree_stats_matches_reference_and_caches_across_hits() {
+        let make_entry = |path: &str, is_sensitive: bool, secret_match_count: usize| {
+            ArchiveEntryMeta {
+                path: path.to_string(),
+                size: 64,
+                estimated_tokens: 20,
+                mime: "text/plain".to_string(),
+                language: "rs".to_string(),
+                is_binary: false,
+                is_media: false,
+                is_sensitive,
+                secret_match_count,
+                secret_rules: if secret_match_count > 0 {
+                    vec!["GITHUB_PAT".to_string()]
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+
+        // 1. Empty manifest and saturating_sub parity
+        assert_eq!(
+            compute_archive_tree_stats(&[], &["extra.rs".to_string()]),
+            ArchiveTreeStats {
+                total_files: 0,
+                checked_total: 0,
+                secret_match_total: 0,
+            }
+        );
+
+        let manifest = vec![
+            make_entry("src/lib.rs", false, 0),
+            make_entry("src/secret.env", true, 4),
+            make_entry("docs/guide.md", false, 1),
+        ];
+        let default_unchecked = vec!["src/secret.env".to_string()];
+
+        assert_eq!(
+            compute_archive_tree_stats(&manifest, &default_unchecked),
+            ArchiveTreeStats {
+                total_files: 3,
+                checked_total: 2,
+                secret_match_total: 5,
+            }
+        );
+
+        // 2. Cache hit / miss / invalidation in ClipRelayReaderApp
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("relay.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        let item_id = "reader-archive-stats-test".to_string();
+        let detail = Arc::new(ItemDetail {
+            manifest,
+            default_unchecked,
+        });
+        app.detail_cache.insert(item_id.clone(), Arc::clone(&detail));
+
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 1);
+        assert_eq!(
+            app.cached_tree_stats,
+            ArchiveTreeStats {
+                total_files: 3,
+                checked_total: 2,
+                secret_match_total: 5,
+            }
+        );
+
+        // Repeated steady-state cache hit must not rebuild
+        app.ensure_tree_cache_for(&item_id, &detail);
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(
+            app.tree_cache_rebuilds, 1,
+            "steady-state cache hit in relay-reader must not rebuild tree rows or stats"
+        );
+
+        // Applying a temporary unchecked override invalidates tree_version and updates stats
+        app.apply_temp_unchecked_override(&item_id, Vec::new());
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 2);
+        assert_eq!(
+            app.cached_tree_stats,
+            ArchiveTreeStats {
+                total_files: 3,
+                checked_total: 3,
+                secret_match_total: 5,
+            }
+        );
+
+        // Changing tree_filter invalidates cache once
+        app.tree_filter = "secret".to_string();
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 3);
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 3);
     }
 }

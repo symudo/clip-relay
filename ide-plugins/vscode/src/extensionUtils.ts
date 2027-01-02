@@ -1,5 +1,6 @@
 import * as path from 'node:path'
 import * as vscode from 'vscode'
+import type { ClipStackManager } from './clipStack'
 import { DEFAULT_MAX_CONTENT_SIZE_MB, resolveMaxContentLength } from './formatter'
 import type { ResolvedTarget } from './targetCollector'
 
@@ -108,5 +109,24 @@ export async function classifyTargetUris(targetUris: vscode.Uri[]): Promise<Reso
       return { item, kind: 'file' as const }
     }
     return { item, kind: 'unknown' as const }
+  })
+}
+
+export function showStackExportSuccessWithClear(
+  stackManager: ClipStackManager,
+  message: string,
+  level: 'info' | 'warning' = 'info'
+): void {
+  const clearBtn = vscode.l10n.t('Clear Stack')
+  const promptPromise =
+    level === 'warning'
+      ? vscode.window.showWarningMessage(message, clearBtn)
+      : vscode.window.showInformationMessage(message, clearBtn)
+
+  void promptPromise.then((choice) => {
+    if (choice === clearBtn) {
+      stackManager.clear()
+      vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
+    }
   })
 }

@@ -3,7 +3,13 @@ import * as vscode from 'vscode'
 import { formatBytes } from '../../../../protocol/ts/fileNaming'
 import { readUriBytesDirtyFirst } from '../archiveExporter'
 import type { ClipStackManager } from '../clipStack'
-import { classifyTargetUris, getErrorMessage, getMaxContentConfig, getRelativePath } from '../extensionUtils'
+import {
+  classifyTargetUris,
+  getErrorMessage,
+  getMaxContentConfig,
+  getRelativePath,
+  showStackExportSuccessWithClear
+} from '../extensionUtils'
 import { collectTargetFileUris } from '../fileScanner'
 import { formatFileBlock, formatLineRange, getLanguage, sanitizeForClipboard } from '../formatter'
 import {
@@ -216,7 +222,8 @@ export function registerRelayCommands(stackManager: ClipStackManager): vscode.Di
             const sizeLabel = typeof r.totalBytes === 'number' ? formatBytes(r.totalBytes) : ''
             const launchNote = pushRes.autoLaunched ? vscode.l10n.t(' (auto-started in tray)') : ''
             const sizeSuffix = sizeLabel ? ` · ${sizeLabel}` : ''
-            vscode.window.showInformationMessage(
+            showStackExportSuccessWithClear(
+              stackManager,
               vscode.l10n.t(
                 'Sent clip stack directly to ClipRelay{0}: {1} ({2} item(s){3})',
                 launchNote,
