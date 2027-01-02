@@ -10,15 +10,360 @@ use relay_core::ingest::ingest_text;
 use relay_core::ingest_pipe::{EndpointPublishState, IngestPipeState};
 use relay_core::protocol::ArchiveReassembler;
 
-const ALL_PRODUCTION_UI_SOURCES: &[(&str, &str)] = &[
-    ("main.rs", include_str!("main.rs")),
-    ("ui/mod.rs", include_str!("ui/mod.rs")),
-    ("ui/title_bar.rs", include_str!("ui/title_bar.rs")),
-    ("ui/sidebar.rs", include_str!("ui/sidebar.rs")),
-    ("ui/inspector.rs", include_str!("ui/inspector.rs")),
-    ("ui/settings_dialog.rs", include_str!("ui/settings_dialog.rs")),
-    ("ui/overlays.rs", include_str!("ui/overlays.rs")),
-];
+fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+    // Line comment
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        let mut j = i + 2;
+        while j < len && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(if j < len { j + 1 } else { len });
+    }
+    // Nested block comment
+    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j + 1 < len && depth > 0 {
+            if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                depth += 1;
+                j += 2;
+            } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j.min(len));
+    }
+    // Raw string literal: r"...", r#"..."#, br"...", br#"..."#
+    let raw_r_pos = if bytes[i] == b'r' {
+        Some(i)
+    } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'r') {
+        Some(i + 1)
+    } else {
+        None
+    };
+    if let Some(r_pos) = raw_r_pos {
+        let preceded_by_ident = i > 0
+            && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if !preceded_by_ident {
+            let mut j = r_pos + 1;
+            let mut hashes = 0usize;
+            while j < len && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while matched < hashes && k < len && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            return Some(k);
+                        }
+                    }
+                    j += 1;
+                }
+                return Some(len);
+            }
+        }
+    }
+    // Normal string literal
+    if bytes[i] == b'"' {
+        let mut j = i + 1;
+        while j < len {
+            if bytes[j] == b'\\' {
+                j += 2;
+            } else if bytes[j] == b'"' {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(len);
+    }
+    // Char literal (avoid lifetimes like 'a or 'static)
+    if bytes[i] == b'\'' {
+        if bytes.get(i + 1) == Some(&b'\\') {
+            let mut j = i + 2;
+            while j < len && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+        } else if i + 2 < len && bytes[i + 2] == b'\'' && bytes[i + 1] != b'\n' {
+            return Some(i + 3);
+        }
+    }
+    None
+}
+
+fn find_matching_brace(bytes: &[u8], open_brace: usize) -> Option<usize> {
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut i = open_brace;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            depth += 1;
+        } else if bytes[i] == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
+            if let Some(next) = skip_non_code(bytes, i) {
+                i = next;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn match_cfg_test_attr(bytes: &[u8], i: usize) -> Option<usize> {
+    if bytes.get(i) != Some(&b'#') || bytes.get(i + 1) != Some(&b'[') {
+        return None;
+    }
+    let mut j = skip_ws_and_comments(bytes, i + 2);
+    if !bytes[j..].starts_with(b"cfg") {
+        return None;
+    }
+    j = skip_ws_and_comments(bytes, j + 3);
+    if bytes.get(j) != Some(&b'(') {
+        return None;
+    }
+    j = skip_ws_and_comments(bytes, j + 1);
+    if !bytes[j..].starts_with(b"test") {
+        return None;
+    }
+    let after_test = j + 4;
+    if bytes
+        .get(after_test)
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    j = skip_ws_and_comments(bytes, after_test);
+    if bytes.get(j) != Some(&b')') {
+        return None;
+    }
+    j = skip_ws_and_comments(bytes, j + 1);
+    if bytes.get(j) != Some(&b']') {
+        return None;
+    }
+    Some(j + 1)
+}
+
+fn skip_outer_attributes(bytes: &[u8], mut i: usize) -> usize {
+    loop {
+        i = skip_ws_and_comments(bytes, i);
+        if bytes.get(i) != Some(&b'#') || bytes.get(i + 1) != Some(&b'[') {
+            return i;
+        }
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j < bytes.len() && depth > 0 {
+            if let Some(next) = skip_non_code(bytes, j) {
+                j = next;
+                continue;
+            }
+            if bytes[j] == b'[' {
+                depth += 1;
+            } else if bytes[j] == b']' {
+                depth -= 1;
+            }
+            j += 1;
+        }
+        i = j;
+    }
+}
+
+fn starts_with_keyword(bytes: &[u8], i: usize, kw: &[u8]) -> bool {
+    bytes[i..].starts_with(kw)
+        && !bytes
+            .get(i + kw.len())
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn skip_visibility(bytes: &[u8], i: usize) -> usize {
+    if !starts_with_keyword(bytes, i, b"pub") {
+        return i;
+    }
+    let mut j = skip_ws_and_comments(bytes, i + 3);
+    if bytes.get(j) == Some(&b'(') {
+        let mut depth = 1usize;
+        j += 1;
+        while j < bytes.len() && depth > 0 {
+            if let Some(next) = skip_non_code(bytes, j) {
+                j = next;
+                continue;
+            }
+            if bytes[j] == b'(' {
+                depth += 1;
+            } else if bytes[j] == b')' {
+                depth -= 1;
+            }
+            j += 1;
+        }
+        j = skip_ws_and_comments(bytes, j);
+    }
+    j
+}
+
+fn strip_inline_cfg_test(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut chunk_start = 0usize;
+
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if let Some(after_attr) = match_cfg_test_attr(bytes, i) {
+            let mut j = skip_outer_attributes(bytes, after_attr);
+            j = skip_visibility(bytes, j);
+            for kw in [b"async".as_slice(), b"const", b"unsafe"] {
+                if starts_with_keyword(bytes, j, kw) {
+                    j = skip_ws_and_comments(bytes, j + kw.len());
+                }
+            }
+
+            let stripped_end = if bytes.get(j) == Some(&b'{') {
+                find_matching_brace(bytes, j).map(|end| end + 1)
+            } else if starts_with_keyword(bytes, j, b"mod")
+                || starts_with_keyword(bytes, j, b"fn")
+                || starts_with_keyword(bytes, j, b"if")
+            {
+                // Scan forward to opening `{` (stopping at `;` for declarations like `mod tests;`)
+                let mut k = j;
+                let mut found_end = None;
+                while k < bytes.len() {
+                    if let Some(next) = skip_non_code(bytes, k) {
+                        k = next;
+                        continue;
+                    }
+                    if bytes[k] == b';' {
+                        break;
+                    }
+                    if bytes[k] == b'{' {
+                        found_end = find_matching_brace(bytes, k).map(|end| end + 1);
+                        break;
+                    }
+                    k += 1;
+                }
+                found_end
+            } else {
+                None
+            };
+
+            if let Some(end) = stripped_end {
+                out.push_str(&src[chunk_start..i]);
+                i = end;
+                chunk_start = end;
+                continue;
+            }
+            i = after_attr;
+            continue;
+        }
+        i += 1;
+    }
+
+    out.push_str(&src[chunk_start..]);
+    out
+}
+
+fn collect_production_rust_sources() -> Vec<(String, String)> {
+    fn visit(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("read_dir {} failed: {err}", dir.display()))
+            .map(|entry| entry.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let path = entry.path();
+            let file_name = entry.file_name();
+            if path.is_dir() {
+                if file_name == "tests" {
+                    continue;
+                }
+                visit(root, &path, out);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                if file_name == "tests.rs" {
+                    continue;
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .expect("strip src prefix")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let raw = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|err| panic!("read {} failed: {err}", path.display()));
+                out.push((rel, strip_inline_cfg_test(&raw)));
+            }
+        }
+    }
+
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    visit(&src_root, &src_root, &mut sources);
+    assert!(
+        !sources.is_empty(),
+        "expected production Rust sources under {}",
+        src_root.display()
+    );
+    sources
+}
+
+fn extract_fn_source<'a>(src: &'a str, fn_prefix: &str) -> Option<&'a str> {
+    let start = src.find(fn_prefix)?;
+    let bytes = src.as_bytes();
+    let mut i = start + fn_prefix.len();
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            let end = find_matching_brace(bytes, i)?;
+            return Some(&src[start..=end]);
+        }
+        i += 1;
+    }
+    None
+}
 
 #[test]
 fn filters_all_six_categories_and_renders_centered_dialog_offscreen() {
@@ -925,7 +1270,7 @@ fn main_window_multipart_bar_and_all_icon_only_buttons_render_safely_without_pop
         ctx.frame(&mut target, &mut app);
     }
 
-    for (name, src) in ALL_PRODUCTION_UI_SOURCES {
+    for (name, src) in collect_production_rust_sources() {
         assert!(
             !src.contains(".popups_outside(true)"),
             "relay-cpui ({name}) must keep popups_outside disabled so tooltips stay anchored inside window"
@@ -1547,13 +1892,8 @@ fn offscreen_renders_ide_ingest_banner_and_settings_pipe_diagnostics_in_light_an
     // Static guard: IDE banner & diagnostics card secondary buttons must use explicit opaque
     // hover helpers instead of default `.ghost().small()` / `.outline().small()`.
     let settings_src = include_str!("ui/settings_dialog.rs");
-    let ide_card_start = settings_src
-        .find("// IDE Direct Ingest pipe diagnostics card")
-        .expect("IDE diagnostics card present");
-    let ide_card_end = settings_src[ide_card_start..]
-        .find("// Appearance setting row")
-        .expect("Appearance setting row present");
-    let ide_card_src = &settings_src[ide_card_start..ide_card_start + ide_card_end];
+    let ide_card_src = extract_fn_source(settings_src, "fn render_settings_ide_pipe_section(")
+        .expect("render_settings_ide_pipe_section present");
     assert!(
         !ide_card_src.contains(".outline().small()"),
         "IDE diagnostics card inside .bg(t.muted) must not use default .outline().small()"
@@ -2176,7 +2516,7 @@ fn detail_load_failure_clears_loading_id_and_escape_respects_focused_input() {
     );
 
     // 3. No translucent hover backgrounds remain in production UI code
-    for (name, src) in ALL_PRODUCTION_UI_SOURCES {
+    for (name, src) in collect_production_rust_sources() {
         assert!(
             !src.contains("t.accent_foreground.alpha(0.16)"),
             "{name} must not use translucent accent_foreground hover background"
@@ -2186,4 +2526,65 @@ fn detail_load_failure_clears_loading_id_and_escape_respects_focused_input() {
             "{name} must not use translucent border hover background"
         );
     }
+}
+
+#[test]
+fn static_guard_scanner_covers_all_production_modules_and_strips_cfg_test() {
+    let sources = collect_production_rust_sources();
+    let names: HashSet<&str> = sources.iter().map(|(name, _)| name.as_str()).collect();
+    for expected in [
+        "main.rs",
+        "actions.rs",
+        "events.rs",
+        "filter.rs",
+        "platform.rs",
+        "ui/mod.rs",
+        "ui/title_bar.rs",
+        "ui/sidebar.rs",
+        "ui/inspector.rs",
+        "ui/settings_dialog.rs",
+        "ui/overlays.rs",
+    ] {
+        assert!(
+            names.contains(expected),
+            "production source scanner must include {expected}"
+        );
+    }
+    assert!(
+        !names.contains("tests.rs"),
+        "production source scanner must skip tests.rs"
+    );
+
+    // Ensure main.rs production body after earlier #[cfg(test)] fields/imports is preserved
+    let main_src = sources
+        .iter()
+        .find(|(name, _)| name == "main.rs")
+        .map(|(_, src)| src.as_str())
+        .expect("main.rs present");
+    assert!(
+        main_src.contains("fn main()"),
+        "stripping inline #[cfg(test)] must preserve production code in main.rs"
+    );
+
+    // Ensure inline #[cfg(test)] mod tests { ... } blocks are stripped while production code remains
+    let sample = r#"
+#[cfg(test)]
+mod tests;
+
+fn prod_before() { let _ = "keep_before"; }
+
+#[cfg(test)]
+mod tests {
+    fn test_only() {
+        let _ = ".popups_outside(true)";
+        let _ = "brace } inside string";
+    }
+}
+
+fn prod_after() { let _ = "keep_after"; }
+"#;
+    let stripped = strip_inline_cfg_test(sample);
+    assert!(stripped.contains("keep_before"));
+    assert!(stripped.contains("keep_after"));
+    assert!(!stripped.contains(".popups_outside(true)"));
 }
