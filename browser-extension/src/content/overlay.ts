@@ -3,6 +3,8 @@ import { OVERLAY_HOST_ID } from './delivery'
 export interface PillAction {
   label: string
   primary?: boolean
+  title?: string
+  ariaKeyShortcuts?: string
   onClick: () => void
   canClick?: () => boolean
 }
@@ -206,6 +208,8 @@ export class LazyOverlay {
   private readonly toastTimer = new DismissTimer(() => this.hideToast())
   private readonly pillTimer = new DismissTimer(() => this.hideActionPill())
   private toastOnDismiss: (() => void) | null = null
+  private toastSticky = false
+  private pillSticky = false
   private documentEscapeBound = false
 
   private readonly onDocumentKeyDown = (e: Event): void => {
@@ -213,15 +217,15 @@ export class LazyOverlay {
     if (keyEvent.key !== 'Escape') return
     if (keyEvent.defaultPrevented || keyEvent.isComposing || keyEvent.keyCode === 229) return
     if (keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.shiftKey) return
-    if (this.toastEl) {
+    if (this.toastEl && this.toastSticky) {
       this.hideToast()
-    } else if (this.pillEl) {
+    } else if (this.pillEl && this.pillSticky) {
       this.hideActionPill()
     }
   }
 
   private syncDocumentEscapeListener(): void {
-    const shouldBind = Boolean(this.toastEl || this.pillEl)
+    const shouldBind = Boolean((this.toastEl && this.toastSticky) || (this.pillEl && this.pillSticky))
     if (shouldBind && !this.documentEscapeBound) {
       document.addEventListener?.('keydown', this.onDocumentKeyDown)
       this.documentEscapeBound = true
@@ -368,7 +372,14 @@ export class LazyOverlay {
 
     const actions = !action ? [] : Array.isArray(action) ? action : [action]
     for (const act of actions) {
-      const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
+      const attrs: Record<string, string> = {
+        class: 'bc-btn',
+        type: 'button',
+        'data-primary': act.primary ? '1' : '0'
+      }
+      if (act.title) attrs.title = act.title
+      if (act.ariaKeyShortcuts) attrs['aria-keyshortcuts'] = act.ariaKeyShortcuts
+      const btn = el('button', attrs, act.label)
       btn.addEventListener('click', () => {
         if (act.canClick && !act.canClick()) return
         this.hideToast(false)
@@ -378,20 +389,23 @@ export class LazyOverlay {
       this.toastActionBtns.push(btn)
     }
 
-    if (durationMs <= 0 || kind === 'error') {
-      const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭', 'aria-label': '关闭' }, '✕')
+    if (durationMs <= 0 || kind === 'error' || actions.length > 0) {
+      const closeBtn = el('button', { class: 'bc-close', type: 'button', title: '关闭', 'aria-label': '关闭' })
+      closeBtn.appendChild(el('span', { 'aria-hidden': 'true' }, '✕'))
       closeBtn.addEventListener('click', () => this.hideToast())
       this.toastEl.appendChild(closeBtn)
       this.toastCloseBtn = closeBtn
     }
 
     this.toastOnDismiss = onDismiss ?? null
+    this.toastSticky = !(Number.isFinite(durationMs) && durationMs > 0)
     this.toastTimer.configure(durationMs)
     this.syncDocumentEscapeListener()
   }
 
   public hideToast(invokeOnDismiss = true): void {
     this.toastTimer.reset()
+    this.toastSticky = false
     if (this.toastEl) {
       this.toastEl.remove()
       this.toastEl = null
@@ -436,12 +450,14 @@ export class LazyOverlay {
     shadow.appendChild(pill)
     this.pillEl = pill
 
+    this.pillSticky = !(Number.isFinite(durationMs) && durationMs > 0)
     this.pillTimer.configure(durationMs)
     this.syncDocumentEscapeListener()
   }
 
   public hideActionPill(): void {
     this.pillTimer.reset()
+    this.pillSticky = false
     if (this.pillEl) {
       this.pillEl.remove()
       this.pillEl = null
