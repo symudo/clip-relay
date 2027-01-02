@@ -1438,6 +1438,7 @@ pub fn spawn_load_full_text_for_edit(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_save_inline_edit(
     core: Arc<SharedCore>,
     seq: u64,

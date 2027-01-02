@@ -1895,7 +1895,7 @@ impl RelayDb {
         let Some((kind_str, old_title, old_manifest_json, old_unchecked_json)) = existing else {
             return Err(format!("Item not found: {item_id}"));
         };
-        let kind = ItemKind::from_str(&kind_str);
+        let kind = ItemKind::from_db_str(&kind_str);
 
         if let Some(new_text) = new_text {
             if kind != ItemKind::Text {
@@ -2142,7 +2142,7 @@ impl RelayDb {
         let Some((kind_str, current_title)) = existing else {
             return Err(format!("Item not found: {item_id}"));
         };
-        if ItemKind::from_str(&kind_str) != ItemKind::Text {
+        if ItemKind::from_db_str(&kind_str) != ItemKind::Text {
             return Err("仅纯文本条目支持正文内联编辑".to_string());
         }
 

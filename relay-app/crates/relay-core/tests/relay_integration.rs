@@ -4083,7 +4083,7 @@ fn verifies_cross_repo_blockclip_golden_vectors() {
 #[test]
 fn guards_against_unfenced_bare_file_lines_empty_file_headers_and_colon_line_ranges() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut db = RelayDb::open_path(&tmp.path().join("bare_file_guard.db")).expect("open db");
+    let mut db = RelayDb::open_path(tmp.path().join("bare_file_guard.db")).expect("open db");
     let mut ra = ArchiveReassembler::default();
     let settings = RelaySettings::default();
 
