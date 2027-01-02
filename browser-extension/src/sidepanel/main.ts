@@ -7,12 +7,7 @@ import {
 } from '../shared/messages'
 import { activateTab, setStatus, updateSiteStatusUi } from './dom'
 import { createLocalLibraryView } from './localLibraryView'
-import {
-  createPasteBoxController,
-  setManualPasteExpanded,
-  setPasteInputValue,
-  updatePlainTextControls
-} from './pasteBoxController'
+import { createPasteBoxController, type PasteBoxController } from './pasteBoxController'
 import { createSettingsController } from './settingsController'
 import { bindThemeEvents, hydrateCachedTheme } from './themeController'
 import { createTransferController } from './transferController'
@@ -94,6 +89,7 @@ export async function boot(): Promise<void> {
 
   const store = new WorkbenchStore()
   let workbenchView: WorkbenchView | null = null
+  let pasteBoxController: PasteBoxController | null = null
 
   const settingsController = createSettingsController({
     isDemoMode,
@@ -112,12 +108,12 @@ export async function boot(): Promise<void> {
     getSettings: () => settingsController.getSettings(),
     getMaxAttachmentBytes: () => settingsController.getMaxAttachmentBytes(),
     mergeIntoWorkbench: (incoming) => workbenchView!.mergeIntoWorkbench(incoming),
-    setManualPasteExpanded,
-    setPasteInputValue,
-    updatePlainTextControls
+    setManualPasteExpanded: (expanded, focusInput) => pasteBoxController?.setManualPasteExpanded(expanded, focusInput),
+    setPasteInputValue: (value) => pasteBoxController?.setPasteInputValue(value),
+    updatePlainTextControls: (options) => pasteBoxController?.updatePlainTextControls(options)
   })
 
-  const pasteBoxController = createPasteBoxController({
+  pasteBoxController = createPasteBoxController({
     isDemoMode,
     store,
     getSettings: () => settingsController.getSettings(),

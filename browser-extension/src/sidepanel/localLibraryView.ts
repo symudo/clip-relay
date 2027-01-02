@@ -21,6 +21,7 @@ import {
   type LocalLibraryStateSnapshot,
   resolveLocalLibraryEmptyState
 } from './localLibraryController'
+import { createPlainTextWorkbenchItem } from './plainTextController'
 import { readWorkbenchZipFromBgResponse } from './transferController'
 import type { WorkbenchItem, WorkbenchStore } from './workbenchStore'
 
@@ -460,12 +461,13 @@ async function handleLocalLibraryExport(
         return
       }
       const preferredTitle = (res.archiveName || item.title || '').trim()
-      const entry = store.createPlainTextWorkbenchItem(
+      const entry = createPlainTextWorkbenchItem({
+        id: store.nextId('raw'),
         rawText,
-        preferredTitle,
-        settings.defaultTextExt,
-        settings.smartFileName
-      )
+        customName: preferredTitle,
+        defaultExt: settings.defaultTextExt,
+        smartFileName: settings.smartFileName
+      })
       store.setLastArchiveSource(null)
       mergeIntoWorkbench([entry])
       activateTab('pack')

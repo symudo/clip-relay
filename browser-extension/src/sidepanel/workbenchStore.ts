@@ -1,8 +1,6 @@
 import { isSensitivePath, normalizePath } from '../../../protocol/ts/blockclipParser'
-import { makeTextFileName } from '../../../protocol/ts/fileNaming'
 import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { estimateTokens } from '../../../protocol/ts/tokenEstimator'
-import { inferLanguageFromPath, inferMimeFromPath } from '../../../protocol/ts/zipReader'
 import type { RestoreMode } from '../shared/settings'
 import type { WorkbenchArchiveSource } from '../shared/workbenchUndo'
 
@@ -180,32 +178,6 @@ export class WorkbenchStore {
       }
     }
     return { added, touched }
-  }
-
-  createPlainTextWorkbenchItem(
-    rawText: string,
-    customName: string,
-    ext: string,
-    smartFileName: boolean
-  ): WorkbenchItem {
-    const { fileName } = makeTextFileName(rawText, customName, ext, smartFileName)
-    const bytes = new TextEncoder().encode(rawText)
-    const scan = scanTextForSecrets(rawText)
-    return {
-      id: this.nextId('raw'),
-      relativePath: fileName,
-      bytes,
-      isBinary: false,
-      isMedia: false,
-      isSensitive: isSensitivePath(fileName) || scan.matchCount > 0,
-      mimeType: inferMimeFromPath(fileName),
-      language: inferLanguageFromPath(fileName),
-      textContent: rawText,
-      snippetCount: 1,
-      estimatedTokens: estimateTokens(rawText),
-      secretMatchCount: scan.matchCount,
-      secretRules: scan.rules
-    }
   }
 
   removeItem(id: string): number {

@@ -1,12 +1,12 @@
 import { probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
 import { estimateBlockClipForChat } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
-import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { splitPlainTextAttachment } from '../shared/archiveRestore'
 import type { RecoveryAttachment } from '../shared/recovery'
 import type { ExtensionSettings } from '../shared/settings'
 import { $, needsFocusHandoff, setStatus, triggerDownload } from './dom'
 import { focusFirstVisible, restoreFocusIfContained } from './focusHandoff'
+import { createPlainTextWorkbenchItem, PlainTextController } from './plainTextController'
 import type { WorkbenchItem, WorkbenchStore } from './workbenchStore'
 
 export interface PasteBoxControllerDeps {
@@ -35,11 +35,15 @@ export interface PasteBoxController {
   bindEvents: () => void
 }
 
-let plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null = null
-let plainTextBeforeRedaction: string | null = null
+interface PasteBoxControllerContext {
+  deps: PasteBoxControllerDeps
+  plainTextController: PlainTextController
+  plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null
+}
+
 const PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS = 200
 
-export function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
+function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
   const wrap = $('bc-paste-wrap')
   const toggleBtn = $('btn-toggle-manual-paste')
   wrap.classList.toggle('hidden', !expanded)
@@ -49,32 +53,24 @@ export function setManualPasteExpanded(expanded: boolean, focusInput = false): v
   }
 }
 
-export function setPasteInputValue(value: string): void {
-  plainTextBeforeRedaction = null
+function setPasteInputValue(ctx: PasteBoxControllerContext, value: string): void {
+  ctx.plainTextController.setValue(value)
   $<HTMLTextAreaElement>('bc-paste-input').value = value
 }
 
-export function renderPlainTextSecretBanner(text: string): void {
+function renderPlainTextSecretBanner(ctx: PasteBoxControllerContext, text: string): void {
   const secretBanner = document.getElementById('plain-text-secret-banner')
   if (!secretBanner) return
   const redactBtn = document.getElementById('btn-redact-plain-text')
   const undoBtn = document.getElementById('btn-undo-redact-plain-text')
   const secretText = document.getElementById('plain-text-secret-text')
-  const scan = scanTextForSecrets(text)
-  if (scan.matchCount > 0) {
+  const state = ctx.plainTextController.getSecretBannerState(text)
+  if (state.visible) {
     if (secretText) {
-      const rulesLabel = scan.rules.slice(0, 3).join(', ')
-      secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
+      secretText.textContent = state.message
     }
-    redactBtn?.classList.remove('hidden')
-    undoBtn?.classList.toggle('hidden', plainTextBeforeRedaction === null)
-    secretBanner.classList.remove('hidden')
-  } else if (plainTextBeforeRedaction !== null) {
-    if (secretText) {
-      secretText.textContent = '已对发送副本一键脱敏（本地原件不受影响）'
-    }
-    redactBtn?.classList.add('hidden')
-    undoBtn?.classList.remove('hidden')
+    redactBtn?.classList.toggle('hidden', !state.showRedactButton)
+    undoBtn?.classList.toggle('hidden', !state.showUndoButton)
     secretBanner.classList.remove('hidden')
   } else {
     restoreFocusIfContained(secretBanner, [document.getElementById('bc-paste-input')])
@@ -82,14 +78,14 @@ export function renderPlainTextSecretBanner(text: string): void {
   }
 }
 
-export function updatePlainTextControls(options: { immediateScan?: boolean } = {}): void {
+function updatePlainTextControls(ctx: PasteBoxControllerContext, options: { immediateScan?: boolean } = {}): void {
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
   const text = pasteInput.value
   const controls = $('plain-text-controls')
   const secretBanner = document.getElementById('plain-text-secret-banner')
-  if (plainTextSecretScanTimer !== null) {
-    clearTimeout(plainTextSecretScanTimer)
-    plainTextSecretScanTimer = null
+  if (ctx.plainTextSecretScanTimer !== null) {
+    clearTimeout(ctx.plainTextSecretScanTimer)
+    ctx.plainTextSecretScanTimer = null
   }
   if (!text.trim() || probeArchiveEnvelope(text).match || estimateBlockClipForChat(text, 1).match) {
     controls.classList.add('hidden')
@@ -102,22 +98,22 @@ export function updatePlainTextControls(options: { immediateScan?: boolean } = {
   controls.classList.remove('hidden')
   if (secretBanner) {
     if (options.immediateScan !== false) {
-      renderPlainTextSecretBanner(text)
+      renderPlainTextSecretBanner(ctx, text)
     } else {
-      plainTextSecretScanTimer = setTimeout(() => {
-        plainTextSecretScanTimer = null
+      ctx.plainTextSecretScanTimer = setTimeout(() => {
+        ctx.plainTextSecretScanTimer = null
         const current = $<HTMLTextAreaElement>('bc-paste-input').value
         if (!current.trim() || probeArchiveEnvelope(current).match || estimateBlockClipForChat(current, 1).match) {
           secretBanner.classList.add('hidden')
           return
         }
-        renderPlainTextSecretBanner(current)
+        renderPlainTextSecretBanner(ctx, current)
       }, PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS)
     }
   }
 }
 
-async function tryParsePasteBox(deps: PasteBoxControllerDeps): Promise<void> {
+async function tryParsePasteBox(ctx: PasteBoxControllerContext): Promise<void> {
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
   const raw = pasteInput.value
   if (!raw.trim()) {
@@ -126,19 +122,19 @@ async function tryParsePasteBox(deps: PasteBoxControllerDeps): Promise<void> {
   }
   try {
     if (probeArchiveEnvelope(raw).match) {
-      const outcome = await deps.importArchiveEnvelope(raw)
+      const outcome = await ctx.deps.importArchiveEnvelope(raw)
       if (outcome !== 'error') {
-        setPasteInputValue('')
+        setPasteInputValue(ctx, '')
         $('plain-text-controls').classList.add('hidden')
       }
       return
     }
-    const count = deps.importBlockClipText(raw)
+    const count = ctx.deps.importBlockClipText(raw)
     if (count > 0) {
-      setPasteInputValue('')
+      setPasteInputValue(ctx, '')
       $('plain-text-controls').classList.add('hidden')
     } else {
-      updatePlainTextControls()
+      updatePlainTextControls(ctx)
       setStatus('已识别为纯文本，可设置文件名与后缀后直接注入、导出或加入列表')
     }
   } catch (err) {
@@ -146,17 +142,17 @@ async function tryParsePasteBox(deps: PasteBoxControllerDeps): Promise<void> {
   }
 }
 
-async function handlePlainTextAction(deps: PasteBoxControllerDeps, downloadOnly: boolean): Promise<void> {
+async function handlePlainTextAction(ctx: PasteBoxControllerContext, downloadOnly: boolean): Promise<void> {
   const text = $<HTMLTextAreaElement>('bc-paste-input').value
   if (!text.trim()) {
     setStatus('请先粘贴文本内容')
     return
   }
-  const settings = deps.getSettings()
+  const settings = ctx.deps.getSettings()
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
   const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
   const { fileName } = makeTextFileName(text, customName, ext, settings.smartFileName)
-  const attachments = splitPlainTextAttachment(text, fileName, deps.getMaxAttachmentBytes())
+  const attachments = splitPlainTextAttachment(text, fileName, ctx.deps.getMaxAttachmentBytes())
   const totalBytes = attachments.reduce((sum, a) => sum + a.bytes.byteLength, 0)
 
   if (downloadOnly) {
@@ -170,7 +166,7 @@ async function handlePlainTextAction(deps: PasteBoxControllerDeps, downloadOnly:
     )
     return
   }
-  if (deps.isDemoMode) {
+  if (ctx.deps.isDemoMode) {
     setStatus(
       attachments.length > 1
         ? `演示模式：已按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${attachments.length} 个附件`
@@ -183,23 +179,29 @@ async function handlePlainTextAction(deps: PasteBoxControllerDeps, downloadOnly:
     attachments.length > 1
       ? `${fileName}（按 ≤${settings.maxAttachmentSizeMb} MB 拆分为 ${attachments.length} 份）`
       : fileName
-  await deps.injectAttachmentsIntoActiveTab(attachments, summary, 'Text')
+  await ctx.deps.injectAttachmentsIntoActiveTab(attachments, summary, 'Text')
 }
 
-function addPlainTextAsSingleWorkbenchFile(deps: PasteBoxControllerDeps, rawText: string): void {
+function addPlainTextAsSingleWorkbenchFile(ctx: PasteBoxControllerContext, rawText: string): void {
   if (!rawText.trim()) return
-  const settings = deps.getSettings()
+  const settings = ctx.deps.getSettings()
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
   const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
-  const entry = deps.store.createPlainTextWorkbenchItem(rawText, customName, ext, settings.smartFileName)
-  deps.store.setLastArchiveSource(null)
-  deps.mergeIntoWorkbench([entry])
-  setPasteInputValue('')
+  const entry = createPlainTextWorkbenchItem({
+    id: ctx.deps.store.nextId('raw'),
+    rawText,
+    customName,
+    defaultExt: ext,
+    smartFileName: settings.smartFileName
+  })
+  ctx.deps.store.setLastArchiveSource(null)
+  ctx.deps.mergeIntoWorkbench([entry])
+  setPasteInputValue(ctx, '')
   $('plain-text-controls').classList.add('hidden')
-  setStatus(`✅ 已作为单文件 ${entry.relativePath} 加入列表（当前共 ${deps.store.getItems().length} 个）`)
+  setStatus(`✅ 已作为单文件 ${entry.relativePath} 加入列表（当前共 ${ctx.deps.store.getItems().length} 个）`)
 }
 
-function bindPasteBoxEvents(deps: PasteBoxControllerDeps): void {
+function bindPasteBoxEvents(ctx: PasteBoxControllerContext): void {
   $('btn-toggle-manual-paste').addEventListener('click', () => {
     const isHidden = $('bc-paste-wrap').classList.contains('hidden')
     setManualPasteExpanded(isHidden, isHidden)
@@ -207,11 +209,11 @@ function bindPasteBoxEvents(deps: PasteBoxControllerDeps): void {
 
   const pasteInput = $<HTMLTextAreaElement>('bc-paste-input')
   pasteInput.addEventListener('paste', () => {
-    setTimeout(() => void tryParsePasteBox(deps), 30)
+    setTimeout(() => void tryParsePasteBox(ctx), 30)
   })
   pasteInput.addEventListener('input', () => {
-    plainTextBeforeRedaction = null
-    updatePlainTextControls({ immediateScan: false })
+    ctx.plainTextController.setValue(pasteInput.value)
+    updatePlainTextControls(ctx, { immediateScan: false })
   })
   $('btn-parse-bc').addEventListener('click', () => {
     if (!pasteInput.value.trim()) {
@@ -219,24 +221,20 @@ function bindPasteBoxEvents(deps: PasteBoxControllerDeps): void {
       setStatus('请先粘贴 ClipRelay 归档、代码片段或纯文本')
       return
     }
-    void tryParsePasteBox(deps)
+    void tryParsePasteBox(ctx)
   })
   $('btn-clear-paste').addEventListener('click', () => {
-    pasteInput.value = ''
-    plainTextBeforeRedaction = null
+    setPasteInputValue(ctx, '')
     $('plain-text-controls').classList.add('hidden')
   })
-  $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(deps, pasteInput.value))
+  $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(ctx, pasteInput.value))
   const redactPlainTextBtn = $('btn-redact-plain-text')
   redactPlainTextBtn.addEventListener('click', () => {
-    const res = redactSecretsInText(pasteInput.value)
-    if (res.matchCount === 0) return
+    const res = ctx.plainTextController.redact(pasteInput.value)
+    if (!res.changed) return
     const shouldRestoreFocus = document.activeElement === redactPlainTextBtn
-    if (plainTextBeforeRedaction === null) {
-      plainTextBeforeRedaction = pasteInput.value
-    }
-    pasteInput.value = res.redactedText
-    updatePlainTextControls()
+    pasteInput.value = res.value
+    updatePlainTextControls(ctx)
     setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，可随时撤销）`)
     if (shouldRestoreFocus && needsFocusHandoff(redactPlainTextBtn)) {
       focusFirstVisible([
@@ -248,32 +246,35 @@ function bindPasteBoxEvents(deps: PasteBoxControllerDeps): void {
   })
   const undoRedactPlainTextBtn = $('btn-undo-redact-plain-text')
   undoRedactPlainTextBtn.addEventListener('click', () => {
-    if (plainTextBeforeRedaction === null) return
+    const res = ctx.plainTextController.undo()
+    if (!res.restored) return
     const shouldRestoreFocus = document.activeElement === undoRedactPlainTextBtn
-    pasteInput.value = plainTextBeforeRedaction
-    plainTextBeforeRedaction = null
-    updatePlainTextControls()
+    pasteInput.value = res.value
+    updatePlainTextControls(ctx)
     setStatus('已撤销纯文本脱敏，恢复原始内容')
     if (shouldRestoreFocus && needsFocusHandoff(undoRedactPlainTextBtn)) {
       focusFirstVisible([document.getElementById('btn-redact-plain-text'), pasteInput])
     }
   })
-  $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(deps, false))
-  $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(deps, true))
+  $('btn-inject-text').addEventListener('click', () => void handlePlainTextAction(ctx, false))
+  $('btn-download-text').addEventListener('click', () => void handlePlainTextAction(ctx, true))
 }
 
 export function createPasteBoxController(deps: PasteBoxControllerDeps): PasteBoxController {
-  plainTextSecretScanTimer = null
-  plainTextBeforeRedaction = null
+  const ctx: PasteBoxControllerContext = {
+    deps,
+    plainTextController: new PlainTextController(),
+    plainTextSecretScanTimer: null
+  }
 
   return {
     setManualPasteExpanded,
-    setPasteInputValue,
-    renderPlainTextSecretBanner,
-    updatePlainTextControls,
-    tryParsePasteBox: () => tryParsePasteBox(deps),
-    handlePlainTextAction: (downloadOnly: boolean) => handlePlainTextAction(deps, downloadOnly),
-    addPlainTextAsSingleWorkbenchFile: (rawText: string) => addPlainTextAsSingleWorkbenchFile(deps, rawText),
-    bindEvents: () => bindPasteBoxEvents(deps)
+    setPasteInputValue: (value: string) => setPasteInputValue(ctx, value),
+    renderPlainTextSecretBanner: (text: string) => renderPlainTextSecretBanner(ctx, text),
+    updatePlainTextControls: (options?: { immediateScan?: boolean }) => updatePlainTextControls(ctx, options),
+    tryParsePasteBox: () => tryParsePasteBox(ctx),
+    handlePlainTextAction: (downloadOnly: boolean) => handlePlainTextAction(ctx, downloadOnly),
+    addPlainTextAsSingleWorkbenchFile: (rawText: string) => addPlainTextAsSingleWorkbenchFile(ctx, rawText),
+    bindEvents: () => bindPasteBoxEvents(ctx)
   }
 }

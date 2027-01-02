@@ -12,6 +12,7 @@ import {
   focusFirstVisible,
   restoreFocusIfContained
 } from '../browser-extension/src/sidepanel/focusHandoff'
+import { readSidepanelProductionSources } from './helpers/sidepanelSources'
 
 interface FakeItem {
   id: string
@@ -371,7 +372,11 @@ describe('Sidepanel workbench clear & undo bar structure', () => {
     assert.doesNotMatch(body, /plain-text-controls/)
     assert.match(body, /clearUndoState\.capture\(/)
     assert.match(body, /shouldMoveFocusToUndo/)
-    assert.doesNotMatch(workbenchViewTs, /5 秒内可撤销/)
+    const sidepanelSources = readSidepanelProductionSources()
+    assert.ok(sidepanelSources.length > 0, 'expected sidepanel production TypeScript sources')
+    for (const { fileName, source } of sidepanelSources) {
+      assert.doesNotMatch(source, /5 秒内可撤销/, `${fileName} must not contain stale 5 秒内可撤销 copy`)
+    }
     assert.match(workbenchViewTs, /undoBar\.addEventListener\('mouseenter'/)
     assert.match(workbenchViewTs, /undoBar\.addEventListener\('focusin'/)
     assert.match(workbenchViewTs, /\.tabs \.tab\.active/)

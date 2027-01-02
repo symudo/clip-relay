@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { boot } from '../browser-extension/src/sidepanel/main'
+import { createPlainTextWorkbenchItem } from '../browser-extension/src/sidepanel/plainTextController'
 import { DEMO_ITEMS, type WorkbenchItem, WorkbenchStore } from '../browser-extension/src/sidepanel/workbenchStore'
 
 function makeItem(overrides: Partial<WorkbenchItem> & { id: string; relativePath: string }): WorkbenchItem {
@@ -148,7 +149,13 @@ describe('WorkbenchStore', () => {
 
   it('supports createPlainTextWorkbenchItem, selection toggles, removeItem, and snapshot restore', () => {
     const store = new WorkbenchStore()
-    const plain = store.createPlainTextWorkbenchItem('console.log("hello")\n', 'snippet', 'ts', false)
+    const plain = createPlainTextWorkbenchItem({
+      id: store.nextId('raw'),
+      rawText: 'console.log("hello")\n',
+      customName: 'snippet',
+      defaultExt: 'ts',
+      smartFileName: false
+    })
     assert.equal(plain.relativePath, 'snippet.ts')
     assert.equal(plain.isBinary, false)
     assert.equal(plain.isSensitive, false)
