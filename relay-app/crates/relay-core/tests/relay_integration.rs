@@ -3951,5 +3951,441 @@ fn guards_against_unfenced_bare_file_lines_empty_file_headers_and_colon_line_ran
     );
 }
 
+#[test]
+fn combo_export_streams_raw_zip_with_unchecked_collisions_redaction_and_cancel() {
+    use relay_core::ingest::{
+        build_raw_export_from_loaded, build_raw_export_from_loaded_with_cancel,
+        redact_loaded_item_with_options, LoadedRelayItem,
+    };
+    use relay_core::protocol::ArchiveEntryMeta;
+    use relay_core::storage::RelayItemMeta;
+    use std::collections::HashMap;
+    use std::io::{Cursor, Read, Write};
+    use std::sync::atomic::AtomicBool;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+    let png = sample_png_bytes();
 
+    // Archive 1: contains src/main.rs (duplicated inside the same zip), src/skip_me.rs (unchecked),
+    // and assets/logo.png (media).
+    let mut cur1 = Cursor::new(Vec::<u8>::new());
+    {
+        let mut w = ZipWriter::new(&mut cur1);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("src/main.rs", opts).unwrap();
+        w.write_all(b"fn main() { println!(\"from archive 1\"); }\n")
+            .unwrap();
+        // Duplicate normalized path within Archive 1 must be skipped by per-archive `seen` set
+        w.start_file("./src/main.rs", opts).unwrap();
+        w.write_all(b"fn main() { println!(\"duplicate inside archive 1\"); }\n")
+            .unwrap();
+        w.start_file("src/skip_me.rs", opts).unwrap();
+        w.write_all(b"const EXCLUDED_FROM_A1: &str = \"skip\";\n")
+            .unwrap();
+        w.start_file("assets/logo.png", SimpleFileOptions::default().compression_method(CompressionMethod::Stored))
+            .unwrap();
+        w.write_all(&png).unwrap();
+        w.finish().unwrap();
+    }
+    let zip1 = cur1.into_inner();
+    let arch1 = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-a1".to_string(),
+            kind: ItemKind::Code,
+            title: "arch1.zip".to_string(),
+            mime: "application/zip".to_string(),
+            raw_size: zip1.len(),
+            file_count: 3,
+            media_count: 1,
+            estimated_tokens: 20,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 1,
+            updated_at: 1,
+            manifest: vec![
+                ArchiveEntryMeta {
+                    path: "src/main.rs".to_string(),
+                    size: 41,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "src/skip_me.rs".to_string(),
+                    size: 39,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "assets/logo.png".to_string(),
+                    size: png.len(),
+                    is_binary: true,
+                    is_media: true,
+                    is_sensitive: false,
+                    mime: "image/png".to_string(),
+                    language: "binary".to_string(),
+                    estimated_tokens: 0,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+            ],
+            unchecked_paths: vec!["src/skip_me.rs".to_string()],
+        },
+        raw_bytes: zip1,
+    };
+
+    // Archive 2: collides on src/main.rs and assets/logo.png, keeps src/skip_me.rs (must NOT get _2
+    // since Archive 1 skipped it), and contains a secret that will be pre-redacted before combo export.
+    let aws_key = ["AKIA", "7W6V5U4T3S2R1Q0P"].concat();
+    let secret_src = format!("pub const KEY: &str = \"{aws_key}\";\n");
+    let mut cur2 = Cursor::new(Vec::<u8>::new());
+    {
+        let mut w = ZipWriter::new(&mut cur2);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("src/main.rs", opts).unwrap();
+        w.write_all(b"fn main() { println!(\"from archive 2\"); }\n")
+            .unwrap();
+        w.start_file("src/skip_me.rs", opts).unwrap();
+        w.write_all(b"const KEPT_FROM_A2: &str = \"kept\";\n")
+            .unwrap();
+        w.start_file("src/creds.rs", opts).unwrap();
+        w.write_all(secret_src.as_bytes()).unwrap();
+        w.start_file("assets/logo.png", SimpleFileOptions::default().compression_method(CompressionMethod::Stored))
+            .unwrap();
+        w.write_all(&png).unwrap();
+        w.finish().unwrap();
+    }
+    let zip2 = cur2.into_inner();
+    let arch2_raw = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-a2".to_string(),
+            kind: ItemKind::Archive,
+            title: "arch2.zip".to_string(),
+            mime: "application/zip".to_string(),
+            raw_size: zip2.len(),
+            file_count: 4,
+            media_count: 1,
+            estimated_tokens: 40,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 2,
+            updated_at: 2,
+            manifest: vec![
+                ArchiveEntryMeta {
+                    path: "src/main.rs".to_string(),
+                    size: 41,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "src/skip_me.rs".to_string(),
+                    size: 35,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "src/creds.rs".to_string(),
+                    size: secret_src.len(),
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: true,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 1,
+                    secret_rules: vec!["AWS_ACCESS_KEY".to_string()],
+                },
+                ArchiveEntryMeta {
+                    path: "assets/logo.png".to_string(),
+                    size: png.len(),
+                    is_binary: true,
+                    is_media: true,
+                    is_sensitive: false,
+                    mime: "image/png".to_string(),
+                    language: "binary".to_string(),
+                    estimated_tokens: 0,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+            ],
+            unchecked_paths: vec!["src/creds.rs".to_string()],
+        },
+        raw_bytes: zip2,
+    };
+
+    let (arch2_redacted, redacted_count) =
+        redact_loaded_item_with_options(&arch2_raw, true, None).expect("pre-redact arch2");
+    assert_eq!(redacted_count, 1);
+
+    let img_item = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-img".to_string(),
+            kind: ItemKind::Image,
+            title: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            raw_size: png.len(),
+            file_count: 1,
+            media_count: 1,
+            estimated_tokens: 0,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 3,
+            updated_at: 3,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+        },
+        raw_bytes: png.clone(),
+    };
+
+    let text_item = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-txt".to_string(),
+            kind: ItemKind::Text,
+            title: "release note".to_string(),
+            mime: "text/plain".to_string(),
+            raw_size: 11,
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 3,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 4,
+            updated_at: 4,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+        },
+        raw_bytes: b"combo notes".to_vec(),
+    };
+
+    // 1. Cancellation flag must short-circuit immediately
+    let cancel_flag = AtomicBool::new(true);
+    let cancel_err = build_raw_export_from_loaded_with_cancel(
+        vec![
+            LoadedRelayItem {
+                meta: arch1.meta.clone(),
+                raw_bytes: arch1.raw_bytes.clone(),
+            },
+            LoadedRelayItem {
+                meta: arch2_redacted.meta.clone(),
+                raw_bytes: arch2_redacted.raw_bytes.clone(),
+            },
+        ],
+        64,
+        Some(&cancel_flag),
+    )
+    .unwrap_err();
+    assert_eq!(cancel_err, "export cancelled");
+
+    // 2. All-unchecked multi-archive combo returns the exact empty-selection error
+    let mut all_unchecked_a1 = arch1.meta.clone();
+    all_unchecked_a1.unchecked_paths = all_unchecked_a1
+        .manifest
+        .iter()
+        .map(|m| m.path.clone())
+        .collect();
+    let mut all_unchecked_a2 = arch2_redacted.meta.clone();
+    all_unchecked_a2.unchecked_paths = all_unchecked_a2
+        .manifest
+        .iter()
+        .map(|m| m.path.clone())
+        .collect();
+    let empty_err = build_raw_export_from_loaded(
+        vec![
+            LoadedRelayItem {
+                meta: all_unchecked_a1,
+                raw_bytes: arch1.raw_bytes.clone(),
+            },
+            LoadedRelayItem {
+                meta: all_unchecked_a2,
+                raw_bytes: arch2_redacted.raw_bytes.clone(),
+            },
+        ],
+        64,
+    )
+    .unwrap_err();
+    assert_eq!(empty_err, "当前没有勾选任何可导出的文件");
+
+    // 3. Full combo export: Arch1 (2 kept: main.rs, logo.png) + Arch2 (4 kept: main_2.rs, skip_me.rs,
+    // creds.rs redacted, logo_2.png) + Image (attachments/shot.png) + Text (notes/release_note.txt)
+    let payload = build_raw_export_from_loaded(
+        vec![arch1, arch2_redacted, img_item, text_item],
+        64,
+    )
+    .expect("combo export should succeed");
+    assert!(!payload.is_plain_text);
+    assert_eq!(payload.file_count, 8);
+    assert_eq!(payload.media_count, 3);
+
+    let mut out_zip = ZipArchive::new(Cursor::new(&payload.raw_bytes)).expect("valid combo zip");
+    assert_eq!(out_zip.len(), 8);
+    let mut entries: HashMap<String, Vec<u8>> = HashMap::new();
+    for i in 0..out_zip.len() {
+        let mut f = out_zip.by_index(i).unwrap();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).unwrap();
+        entries.insert(f.name().to_string(), data);
+    }
+
+    assert_eq!(
+        std::str::from_utf8(entries.get("src/main.rs").unwrap()).unwrap(),
+        "fn main() { println!(\"from archive 1\"); }\n"
+    );
+    assert_eq!(
+        std::str::from_utf8(entries.get("src/main_2.rs").unwrap()).unwrap(),
+        "fn main() { println!(\"from archive 2\"); }\n"
+    );
+    assert_eq!(
+        std::str::from_utf8(entries.get("src/skip_me.rs").unwrap()).unwrap(),
+        "const KEPT_FROM_A2: &str = \"kept\";\n"
+    );
+    let creds = std::str::from_utf8(entries.get("src/creds.rs").unwrap()).unwrap();
+    assert!(creds.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(!creds.contains(&aws_key));
+    assert_eq!(entries.get("assets/logo.png").unwrap(), &png);
+    assert_eq!(entries.get("assets/logo_2.png").unwrap(), &png);
+    assert_eq!(entries.get("attachments/shot.png").unwrap(), &png);
+    assert_eq!(
+        entries.get("notes/release_note.txt").unwrap().as_slice(),
+        b"combo notes"
+    );
+}
+
+#[test]
+fn combo_export_handles_compressible_archive_above_128mb_extract_cap() {
+    use relay_core::ingest::{build_raw_export_from_loaded, LoadedRelayItem};
+    use relay_core::protocol::ArchiveEntryMeta;
+    use relay_core::storage::RelayItemMeta;
+    use std::io::{Cursor, Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    // 135 MiB of zeros exceeds DEFAULT_MAX_EXTRACT_BYTES (128 MiB) but compresses to ~135 KiB.
+    let large_size: usize = 135 * 1024 * 1024;
+    let zero_chunk = vec![0u8; 1024 * 1024];
+    let mut cursor = Cursor::new(Vec::<u8>::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("assets/big_zeros.bin", opts).unwrap();
+        for _ in 0..(large_size / zero_chunk.len()) {
+            writer.write_all(&zero_chunk).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let large_zip = cursor.into_inner();
+    assert!(
+        large_zip.len() < 2 * 1024 * 1024,
+        "compressed fixture should stay compact, got {} bytes",
+        large_zip.len()
+    );
+
+    let large_arch = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-large-135mb".to_string(),
+            kind: ItemKind::Archive,
+            title: "large.zip".to_string(),
+            mime: "application/zip".to_string(),
+            raw_size: large_zip.len(),
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 0,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 1,
+            updated_at: 1,
+            manifest: vec![ArchiveEntryMeta {
+                path: "assets/big_zeros.bin".to_string(),
+                size: large_size,
+                is_binary: true,
+                is_media: false,
+                is_sensitive: false,
+                mime: "application/octet-stream".to_string(),
+                language: "binary".to_string(),
+                estimated_tokens: 0,
+                secret_match_count: 0,
+                secret_rules: Vec::new(),
+            }],
+            unchecked_paths: Vec::new(),
+        },
+        raw_bytes: large_zip,
+    };
+
+    let png = sample_png_bytes();
+    let img_item = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-large-img".to_string(),
+            kind: ItemKind::Image,
+            title: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            raw_size: png.len(),
+            file_count: 1,
+            media_count: 1,
+            estimated_tokens: 0,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 2,
+            updated_at: 2,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+        },
+        raw_bytes: png.clone(),
+    };
+
+    let payload = build_raw_export_from_loaded(vec![large_arch, img_item], 16)
+        .expect("raw-copy combo export must not trip 128 MiB extraction cap");
+    assert_eq!(payload.file_count, 2);
+    assert_eq!(payload.media_count, 1);
+
+    let mut archive = ZipArchive::new(Cursor::new(&payload.raw_bytes)).expect("valid combo zip");
+    assert_eq!(archive.len(), 2);
+    {
+        let big = archive
+            .by_name("assets/big_zeros.bin")
+            .expect("big_zeros.bin present");
+        assert_eq!(big.size(), large_size as u64);
+    }
+    {
+        let mut img_entry = archive
+            .by_name("attachments/shot.png")
+            .expect("shot.png present");
+        let mut got = Vec::new();
+        img_entry.read_to_end(&mut got).unwrap();
+        assert_eq!(got, png);
+    }
+}
