@@ -20,6 +20,7 @@ import {
 import { DEFAULT_SETTINGS } from '../browser-extension/src/shared/settings'
 import { base64ToBytes, bytesToBase64 } from '../protocol/ts/archiveEnvelope'
 import { buildZipArchive } from '../protocol/ts/zipBuilder'
+import { readSidepanelProductionSources } from './helpers/sidepanelSources'
 
 class FakeElement {
   public tagName: string
@@ -798,21 +799,40 @@ describe('Sidepanel recovery payload reconstruction for quick-inject & Local Lib
     assert.deepEqual(payload.attachments[0].bytes, zipBytes)
   })
 
-  it('resets plainTextBeforeRedaction via setPasteInputValue and preserves paste box when loading library plain text', () => {
-    const mainPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts')
-    const src = fs.readFileSync(mainPath, 'utf8')
+  it('resets plainTextController state via setPasteInputValue across all sidepanel sources and preserves paste box when loading library plain text', () => {
+    const sidepanelSources = readSidepanelProductionSources()
+    assert.ok(sidepanelSources.length > 0, 'expected sidepanel production TypeScript sources')
+
+    const pasteBoxFile = sidepanelSources.find((file) => file.fileName === 'pasteBoxController.ts')
+    const localLibraryFile = sidepanelSources.find((file) => file.fileName === 'localLibraryView.ts')
+    assert.ok(pasteBoxFile, 'expected pasteBoxController.ts in sidepanel sources')
+    assert.ok(localLibraryFile, 'expected localLibraryView.ts in sidepanel sources')
 
     // Every programmatic overwrite of #bc-paste-input must go through setPasteInputValue (which delegates to plainTextController.setValue)
     assert.match(
-      src,
-      /function setPasteInputValue\(value: string\): void \{\s*plainTextController\.setValue\(value\)\s*\$<HTMLTextAreaElement>\('bc-paste-input'\)\.value = value/
+      pasteBoxFile.source,
+      /function setPasteInputValue\([^)]*value: string\): void \{\s*ctx\.plainTextController\.setValue\(value\)\s*\$<HTMLTextAreaElement>\('bc-paste-input'\)\.value = value/
     )
-    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = ''"), false)
-    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = txt"), false)
-    assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = md"), false)
+    for (const { fileName, source } of sidepanelSources) {
+      assert.equal(
+        source.includes("$<HTMLTextAreaElement>('bc-paste-input').value = ''"),
+        false,
+        `${fileName} must not directly clear #bc-paste-input without setPasteInputValue`
+      )
+      assert.equal(
+        source.includes("$<HTMLTextAreaElement>('bc-paste-input').value = txt"),
+        false,
+        `${fileName} must not directly assign txt to #bc-paste-input without setPasteInputValue`
+      )
+      assert.equal(
+        source.includes("$<HTMLTextAreaElement>('bc-paste-input').value = md"),
+        false,
+        `${fileName} must not directly assign md to #bc-paste-input without setPasteInputValue`
+      )
+    }
 
     // Loading plain text from local library into workbench must not route through addPlainTextAsSingleWorkbenchFile
-    const libBranchMatch = src.match(/if \(res\.isPlainText\) \{[\s\S]{0,600}activateTab\('pack'\)/)
+    const libBranchMatch = localLibraryFile.source.match(/if \(res\.isPlainText\) \{[\s\S]{0,600}activateTab\('pack'\)/)
     assert.ok(libBranchMatch, 'expected local library res.isPlainText branch')
     assert.equal(libBranchMatch[0].includes('addPlainTextAsSingleWorkbenchFile'), false)
     assert.match(libBranchMatch[0], /createPlainTextWorkbenchItem\(/)
