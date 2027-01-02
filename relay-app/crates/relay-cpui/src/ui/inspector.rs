@@ -6,7 +6,7 @@ use crate::worker::{
     spawn_set_plain_text_override,
 };
 use crate::ClipRelayApp;
-use cpui::{Align, FileDialog, IconName, Ui};
+use cpui::{Align, FileDialog, IconName, Key, Ui};
 use relay_core::protocol::{
     format_bytes, format_tokens, is_image_path, sanitize_suggested_filename,
 };
@@ -237,74 +237,338 @@ impl ClipRelayApp {
                 String::new()
             };
 
+            let is_editing_this = self
+                .inline_edit
+                .as_ref()
+                .map(|e| e.item_id == item.id)
+                .unwrap_or(false);
+            let mut action_enter_edit = false;
+            let mut action_save_edit = false;
+            let mut action_cancel_edit = false;
+            let mut action_add_tag_text: Option<String> = None;
+            let mut action_remove_tag: Option<String> = None;
+            let mut action_filter_tag: Option<String> = None;
+
             ui.column().fill().px(20).pt(14).pb(12).gap(12).children(|ui| {
                 // Item header
-                ui.row()
-                    .w_fill()
-                    .gap(12)
-                    .items_center()
-                    .children(|ui| {
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.badge(kind_label(item.kind));
-                                ui.heading(&item.title).truncate().w_fill();
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(12)
+                        .items_center()
+                        .children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.badge(kind_label(item.kind));
+                                    if is_editing_this {
+                                        if let Some(edit) = self.inline_edit.as_mut() {
+                                            let title_resp = ui
+                                                .text_input(&mut edit.title)
+                                                .placeholder("输入条目名称…")
+                                                .small()
+                                                .w_fill()
+                                                .response();
+                                            if title_resp.focused() {
+                                                *any_input_focused = true;
+                                            }
+                                            if edit.focus_title_requested {
+                                                edit.focus_title_requested = false;
+                                                ui.focus(&title_resp);
+                                            }
+                                            if title_resp.submitted()
+                                                && (!edit.is_text_item
+                                                    || (!edit.body_loading && !edit.body_editable))
+                                            {
+                                                action_save_edit = true;
+                                            }
+                                        }
+                                    } else {
+                                        ui.heading(&item.title).truncate().w_fill();
+                                    }
+                                });
+                                ui.text(format!(
+                                    "{} · {} 文件{} · 更新于 {}",
+                                    format_bytes(item.raw_size),
+                                    item.file_count,
+                                    media_note,
+                                    format_short_time(item.updated_at)
+                                ))
+                                .text_sm()
+                                .muted()
+                                .tabular_nums(true);
                             });
-                            ui.text(format!(
-                                "{} · {} 文件{} · 更新于 {}",
-                                format_bytes(item.raw_size),
-                                item.file_count,
-                                media_note,
-                                format_short_time(item.updated_at)
-                            ))
-                            .text_sm()
-                            .muted()
-                            .tabular_nums(true);
+
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if is_editing_this {
+                                    let (body_loading, saving) = self
+                                        .inline_edit
+                                        .as_ref()
+                                        .map(|e| (e.is_text_item && e.body_loading, e.saving))
+                                        .unwrap_or((false, false));
+                                    let save_edit_btn = ui
+                                        .button(if saving { "保存中…" } else { "保存" })
+                                        .icon(IconName::Check)
+                                        .primary()
+                                        .disabled(body_loading || saving)
+                                        .response();
+                                    ui.tooltip_with(&save_edit_btn, "保存修改 (Ctrl+S)")
+                                        .align(Align::Center);
+                                    if save_edit_btn.clicked() {
+                                        action_save_edit = true;
+                                    }
+
+                                    let cancel_edit_btn = ui
+                                        .button("取消")
+                                        .icon(IconName::Close)
+                                        .outline()
+                                        .disabled(saving)
+                                        .response();
+                                    ui.tooltip_with(&cancel_edit_btn, "放弃未保存修改 (Esc)")
+                                        .align(Align::End);
+                                    if cancel_edit_btn.clicked() {
+                                        action_cancel_edit = true;
+                                    }
+                                } else {
+                                    let edit_btn = ui
+                                        .button("编辑")
+                                        .icon(IconName::Edit)
+                                        .outline()
+                                        .response();
+                                    ui.tooltip_with(
+                                        &edit_btn,
+                                        if item.kind == ItemKind::Text {
+                                            "编辑标题与纯文本正文 (F2)"
+                                        } else {
+                                            "重命名条目 (F2)"
+                                        },
+                                    )
+                                    .align(Align::Center);
+                                    if edit_btn.clicked() {
+                                        action_enter_edit = true;
+                                    }
+
+                                    if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+                                        let copy_native_btn = ui
+                                            .button("原生复制")
+                                            .icon(IconName::Copy)
+                                            .outline()
+                                            .response();
+                                        ui.tooltip_with(
+                                            &copy_native_btn,
+                                            "图片按原生位图、文本按纯文本复制给本地其他软件",
+                                        )
+                                        .align(Align::Center);
+                                        if copy_native_btn.clicked() {
+                                            self.busy_count += 1;
+                                            spawn_copy_native(
+                                                Arc::clone(&self.core),
+                                                item.id.clone(),
+                                                self.tx.clone(),
+                                                self.waker.clone(),
+                                            );
+                                        }
+                                    }
+                                    let save_btn = ui
+                                        .button("另存为")
+                                        .icon(IconName::Save)
+                                        .outline()
+                                        .response();
+                                    ui.tooltip_with(&save_btn, "另存原始文件或归档到磁盘")
+                                        .align(Align::End);
+                                    if save_btn.clicked() {
+                                        let suggested = sanitize_suggested_filename(
+                                            &item.title,
+                                            item.kind == ItemKind::Text,
+                                        );
+                                        self.pending_save_item_id = Some(item.id.clone());
+                                        ui.show_file_dialog(
+                                            "save-item",
+                                            FileDialog::save_file()
+                                                .title("另存为")
+                                                .file_name(&suggested),
+                                        );
+                                    }
+                                }
+                            });
                         });
 
-                        ui.row().gap(8).items_center().children(|ui| {
-                            if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
-                                let copy_native_btn = ui
-                                    .button("原生复制")
-                                    .icon(IconName::Copy)
+                    // Inspector tag chips & inline add/remove control
+                    ui.row()
+                        .flex_wrap()
+                        .w_fill()
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Tag)
+                                .size(13)
+                                .text_color(t.muted_foreground);
+
+                            for tag in &item.tags {
+                                let is_filtered =
+                                    self.selected_tag.as_deref() == Some(tag.as_str());
+                                let chip_bg = if is_filtered { t.accent } else { t.surface };
+                                let chip_border = if is_filtered { t.accent } else { t.border };
+                                let chip_fg = if is_filtered {
+                                    t.accent_foreground
+                                } else {
+                                    t.foreground
+                                };
+                                ui.row()
+                                    .pl(7)
+                                    .pr(3)
+                                    .py(2)
+                                    .gap(4)
+                                    .items_center()
+                                    .bg(chip_bg)
+                                    .border(1, chip_border)
+                                    .rounded_sm()
+                                    .children(|ui| {
+                                        let (_, lbl_resp) = ui
+                                            .row()
+                                            .px(2)
+                                            .py(1)
+                                            .rounded_sm()
+                                            .bg(chip_bg)
+                                            .hover(|s| {
+                                                if is_filtered {
+                                                    s.bg(t.accent_hover)
+                                                } else {
+                                                    s.bg(sem.btn_hover_bg)
+                                                }
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.text(format!("#{tag}"))
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(chip_fg);
+                                            });
+                                        if lbl_resp.clicked() {
+                                            action_filter_tag = Some(tag.clone());
+                                        }
+
+                                        let (_, rm_resp) = ui
+                                            .row()
+                                            .size(18, 18)
+                                            .center()
+                                            .rounded_sm()
+                                            .bg(chip_bg)
+                                            .hover(|s| {
+                                                if is_filtered {
+                                                    s.bg(t.accent_hover)
+                                                        .border(1, sem.btn_hover_border)
+                                                } else {
+                                                    s.bg(sem.btn_hover_bg)
+                                                        .border(1, sem.btn_hover_border)
+                                                }
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.icon(IconName::Close)
+                                                    .size(10)
+                                                    .text_color(chip_fg);
+                                            });
+                                        ui.tooltip_with(&rm_resp, format!("移除标签 #{tag}"))
+                                            .align(Align::Center);
+                                        if rm_resp.clicked() {
+                                            action_remove_tag = Some(tag.clone());
+                                        }
+                                    });
+                            }
+
+                            if self.tag_input_open {
+                                let tag_resp = ui
+                                    .text_input(&mut self.tag_input_value)
+                                    .placeholder("输入标签后回车…")
+                                    .small()
+                                    .w(150)
+                                    .response();
+                                if tag_resp.focused() {
+                                    *any_input_focused = true;
+                                }
+                                if self.tag_input_focus_requested {
+                                    self.tag_input_focus_requested = false;
+                                    ui.focus(&tag_resp);
+                                }
+                                if tag_resp.submitted() {
+                                    let val = self.tag_input_value.trim().to_string();
+                                    if !val.is_empty() {
+                                        action_add_tag_text = Some(val);
+                                    }
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                } else if tag_resp.focused() && ui.take_key(Key::Escape) {
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                }
+
+                                let confirm_tag_btn = ui
+                                    .button("添加")
+                                    .icon(IconName::Plus)
+                                    .icon_only()
                                     .outline()
+                                    .small()
+                                    .tooltip("确认添加标签")
+                                    .response();
+                                if confirm_tag_btn.clicked() {
+                                    let val = self.tag_input_value.trim().to_string();
+                                    if !val.is_empty() {
+                                        action_add_tag_text = Some(val);
+                                    }
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                }
+
+                                let cancel_tag_btn = ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .outline()
+                                    .small()
+                                    .tooltip("取消添加标签")
+                                    .response();
+                                if cancel_tag_btn.clicked() {
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                }
+                            } else {
+                                let add_tag_btn = ui
+                                    .button("添加标签")
+                                    .icon(IconName::Plus)
+                                    .outline()
+                                    .small()
                                     .response();
                                 ui.tooltip_with(
-                                    &copy_native_btn,
-                                    "图片按原生位图、文本按纯文本复制给本地其他软件",
+                                    &add_tag_btn,
+                                    "为当前条目添加自定义标签（支持空格或逗号分隔多个标签）",
                                 )
-                                .align(Align::Center);
-                                if copy_native_btn.clicked() {
-                                    self.busy_count += 1;
-                                    spawn_copy_native(
-                                        Arc::clone(&self.core),
-                                        item.id.clone(),
-                                        self.tx.clone(),
-                                        self.waker.clone(),
-                                    );
+                                .align(Align::Start);
+                                if add_tag_btn.clicked() {
+                                    self.tag_input_open = true;
+                                    self.tag_input_focus_requested = true;
                                 }
                             }
-                            let save_btn = ui
-                                .button("另存为")
-                                .icon(IconName::Save)
-                                .outline()
-                                .response();
-                            ui.tooltip_with(&save_btn, "另存原始文件或归档到磁盘")
-                                .align(Align::End);
-                            if save_btn.clicked() {
-                                let suggested = sanitize_suggested_filename(
-                                    &item.title,
-                                    item.kind == ItemKind::Text,
-                                );
-                                self.pending_save_item_id = Some(item.id.clone());
-                                ui.show_file_dialog(
-                                    "save-item",
-                                    FileDialog::save_file()
-                                        .title("另存为")
-                                        .file_name(&suggested),
-                                );
-                            }
                         });
-                    });
+                });
+
+                if action_enter_edit {
+                    self.start_inline_edit_for_selected();
+                } else if action_save_edit {
+                    self.save_inline_edit();
+                } else if action_cancel_edit {
+                    self.cancel_inline_edit();
+                }
+                if let Some(raw_tags) = action_add_tag_text {
+                    self.add_tags_to_item(&item.id, &raw_tags);
+                }
+                if let Some(rm_tag) = action_remove_tag {
+                    self.remove_tag_from_item(&item.id, &rm_tag);
+                }
+                if let Some(ftag) = action_filter_tag {
+                    if self.selected_tag.as_deref() == Some(ftag.as_str()) {
+                        self.selected_tag = None;
+                    } else {
+                        self.selected_tag = Some(ftag);
+                    }
+                }
 
                 ui.separator();
 
@@ -958,18 +1222,168 @@ impl ClipRelayApp {
         }
     }
 
-    /// 预览区独立圆角卡片（原生只读多行编辑框：支持跨任意多行自由选择、Ctrl+A/C、自动换行与横向滚动一键切换 / 图片缩放）
+    /// 预览区独立圆角卡片（原生只读多行编辑框：支持跨任意多行自由选择、Ctrl+A/C、自动换行与横向滚动一键切换 / 图片缩放；纯文本条目在 F2 编辑模式下切换为可编辑多行框）
     pub(crate) fn render_preview_card(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         let mut toggle_wrap = false;
 
+        let editing_text_item = self
+            .inline_edit
+            .as_ref()
+            .map(|e| e.is_text_item && self.selected_id.as_deref() == Some(e.item_id.as_str()))
+            .unwrap_or(false);
+
         ui.column()
             .fill()
             .bg(sem.card_bg)
-            .border(1, t.border)
+            .border(1, if editing_text_item { t.accent } else { t.border })
             .rounded_lg()
             .children(|ui| {
+                if editing_text_item {
+                    let word_wrap = self.preview_word_wrap;
+                    let (
+                        body_loading,
+                        body_editable,
+                        unavailable_reason,
+                        was_redacted_on_open,
+                        line_count,
+                    ) = self
+                        .inline_edit
+                        .as_ref()
+                        .map(|e| {
+                            (
+                                e.body_loading,
+                                e.body_editable,
+                                e.body_unavailable_reason.clone(),
+                                e.was_redacted_on_open,
+                                e.body.lines().count().max(1),
+                            )
+                        })
+                        .unwrap_or((true, false, None, false, 0));
+
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .py(7)
+                        .gap(8)
+                        .items_center()
+                        .bg(t.surface)
+                        .children(|ui| {
+                            ui.icon(IconName::Edit)
+                                .size(13)
+                                .text_color(t.accent);
+                            let header_label = if !body_loading && !body_editable {
+                                "标题内联编辑模式（正文只读） · Enter / Ctrl+S 保存 · Esc 取消"
+                            } else {
+                                "正文内联编辑模式 · Ctrl+S 保存 · Esc 取消"
+                            };
+                            ui.text(header_label)
+                                .text_sm()
+                                .font_medium()
+                                .truncate()
+                                .w_fill();
+                            if !body_loading && body_editable {
+                                ui.text(format!("{line_count} 行"))
+                                    .text_sm()
+                                    .muted()
+                                    .tabular_nums(true);
+                                let wrap_btn = if self.preview_word_wrap {
+                                    ui.button("自动换行").primary().small().response()
+                                } else {
+                                    ui.button("自动换行").outline().small().response()
+                                };
+                                ui.tooltip_with(&wrap_btn, "切换自动换行 / 横向滚动")
+                                    .align(Align::End);
+                                if wrap_btn.clicked() {
+                                    toggle_wrap = true;
+                                }
+                            }
+                        });
+                    ui.separator();
+
+                    if body_loading {
+                        ui.column().fill().center().p(16).children(|ui| {
+                            ui.text("正在从数据库加载完整未截断正文…")
+                                .text_sm()
+                                .muted();
+                        });
+                    } else if !body_editable {
+                        let reason = unavailable_reason.unwrap_or_else(|| {
+                            "当前条目正文不支持内联编辑，仅支持修改上方标题".to_string()
+                        });
+                        ui.column().fill().p(14).gap(10).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(10)
+                                .gap(8)
+                                .items_center()
+                                .bg(sem.amber_bg)
+                                .border(1, sem.amber_border)
+                                .rounded_sm()
+                                .children(|ui| {
+                                    ui.icon(IconName::Shield)
+                                        .size(14)
+                                        .text_color(sem.amber_fg);
+                                    ui.text(reason)
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(sem.amber_fg)
+                                        .w_fill();
+                                });
+                            ui.text("可在上方标题输入框中重命名此条目，按 Enter 或 Ctrl+S 保存，不会修改或损坏原始正文。")
+                                .text_sm()
+                                .muted();
+                        });
+                    } else {
+                        if was_redacted_on_open {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(8)
+                                .gap(8)
+                                .items_center()
+                                .bg(sem.amber_bg)
+                                .border(1, sem.amber_border)
+                                .children(|ui| {
+                                    ui.icon(IconName::Shield)
+                                        .size(14)
+                                        .text_color(sem.amber_fg);
+                                    ui.text("注意：当前条目原处于脱敏状态，编辑框已加载原始未脱敏明文；保存正文修改后将重新扫描敏感信息并重置脱敏状态。")
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(sem.amber_fg)
+                                        .w_fill();
+                                });
+                            ui.separator();
+                        }
+                        if let Some(edit_mut) = self.inline_edit.as_mut() {
+                            ui.column().fill().p(6).children(|ui| {
+                                let mut area = ui
+                                    .textarea(&mut edit_mut.body)
+                                    .mono()
+                                    .unframed()
+                                    .w_fill()
+                                    .h_fill();
+                                if !word_wrap {
+                                    area = area.no_wrap();
+                                }
+                                let resp = area.response();
+                                if resp.focused() {
+                                    *any_input_focused = true;
+                                }
+                            });
+                        }
+                    }
+                    if toggle_wrap {
+                        self.preview_word_wrap = !self.preview_word_wrap;
+                        self.settings.preview_word_wrap = self.preview_word_wrap;
+                        self.save_settings_async(false);
+                    }
+                    return;
+                }
+
                 let Some(p) = self.active_preview.as_ref() else {
                     ui.column().fill().center().p(16).children(|ui| {
                         ui.text("点击上方目录树中的任意文件即可实时预览代码或图片")

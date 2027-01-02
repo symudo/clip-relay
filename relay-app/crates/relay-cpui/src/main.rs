@@ -12,11 +12,12 @@ mod theme;
 mod ui;
 mod worker;
 
-use cpui::{App, AppControl, Appearance, Bitmap, Options, Style, Ui, Waker, Window};
+use actions::InlineEditState;
+use cpui::{App, AppControl, Appearance, Bitmap, Style, Ui, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray};
 use events::ArchiveTreeStats;
 use filter::FilterKind;
-use platform::resolve_initial_hotkey_state;
+use platform::{build_window_options, resolve_initial_hotkey_state};
 #[cfg(test)]
 use platform::unique_test_ingest_pipe_name;
 use relay_core::hotkey::{GlobalHotkeyManager, HotkeyStatus};
@@ -36,7 +37,7 @@ use relay_core::storage::{
 };
 use relay_ui_common::tree::FlatTreeRow;
 use relay_ui_common::{
-    app_locale, MultipartState, PendingToast, SearchDebounceController, ThemeChoice,
+    MultipartState, PendingToast, SearchDebounceController, ThemeChoice,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -44,7 +45,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use theme::{appearance_from_mode, zinc_dark_for, zinc_light_for, FontScalePreset};
+use theme::FontScalePreset;
 use worker::{
     spawn_auto_capture_thread, AppEvent, BackgroundIngestNotice, ItemDetail, PreviewLoaded,
     SharedCore,
@@ -90,6 +91,7 @@ struct ClipRelayApp {
     theme_choice: ThemeChoice,
     font_scale: FontScalePreset,
     filter_kind: FilterKind,
+    selected_tag: Option<String>,
 
     // UI interaction state
     selected_id: Option<String>,
@@ -103,13 +105,19 @@ struct ClipRelayApp {
     sidebar_width: f32,
     tree_pane_height: f32,
     latest_normal_size: Option<(f32, f32)>,
+    tag_input_open: bool,
+    tag_input_value: String,
+    tag_input_focus_requested: bool,
+    inline_edit: Option<InlineEditState>,
+    inline_edit_seq: u64,
 
     // Caches
     app_logo: Option<Bitmap>,
     items_version: u64,
-    filter_cache_sig: (FilterKind, String, u64, u64),
+    filter_cache_sig: (FilterKind, Option<String>, String, u64, u64),
     cached_filtered_indices: Vec<usize>,
     cached_filter_counts: [usize; 6],
+    cached_tag_counts: Vec<(String, usize)>,
     detail_cache: HashMap<String, Arc<ItemDetail>>,
     detail_seq: u64,
     detail_loading_id: Option<String>,
@@ -238,6 +246,7 @@ impl ClipRelayApp {
             theme_choice,
             font_scale,
             filter_kind,
+            selected_tag: None,
             selected_id,
             checked_ids: HashSet::new(),
             search_query: String::new(),
@@ -249,11 +258,17 @@ impl ClipRelayApp {
             sidebar_width,
             tree_pane_height,
             latest_normal_size: None,
+            tag_input_open: false,
+            tag_input_value: String::new(),
+            tag_input_focus_requested: false,
+            inline_edit: None,
+            inline_edit_seq: 0,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
             items_version: 0,
-            filter_cache_sig: (FilterKind::All, String::new(), u64::MAX, u64::MAX),
+            filter_cache_sig: (FilterKind::All, None, String::new(), u64::MAX, u64::MAX),
             cached_filtered_indices: Vec::new(),
             cached_filter_counts: [0; 6],
+            cached_tag_counts: Vec::new(),
             detail_cache: HashMap::new(),
             detail_seq: 0,
             detail_loading_id: None,
@@ -457,29 +472,7 @@ fn main() -> Result<(), cpui::Error> {
     let initial_settings = db.load_settings();
     let core = SharedCore::new(db_path, db, initial_settings.auto_capture);
 
-    let w = initial_settings.window_width.clamp(740.0, 2400.0);
-    let h = initial_settings.window_height.clamp(460.0, 1600.0);
-    let appearance = appearance_from_mode(
-        initial_settings.theme_mode.as_deref(),
-        initial_settings.dark_mode,
-    );
-    let font_scale = FontScalePreset::from_str(&initial_settings.font_scale_preset);
-
-    let mut opts = Options::new("ClipRelay — 全媒体高速中转站")
-        .size(w, h)
-        .min_size(740.0, 460.0)
-        .centered()
-        .decorations(false)
-        .always_on_top(initial_settings.always_on_top)
-        .pause_loading_when_unfocused(true)
-        .visible(!start_hidden)
-        .themes(zinc_light_for(font_scale), zinc_dark_for(font_scale))
-        .appearance(appearance)
-        .locale(app_locale());
-
-    if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
-        opts = opts.icon(icon_bmp);
-    }
+    let opts = build_window_options(&initial_settings, start_hidden);
 
     let mut app = ClipRelayApp::new(core, initial_settings);
     app.single_instance = single_instance;

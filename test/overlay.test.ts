@@ -7,13 +7,36 @@ class FakeEvent {
   public defaultPrevented = false
   public propagationStopped = false
   public key?: string
+  public isComposing = false
+  public keyCode = 0
+  public altKey = false
+  public ctrlKey = false
+  public metaKey = false
+  public shiftKey = false
   public relatedTarget: FakeNode | null = null
 
   constructor(
     public readonly type: string,
-    init: { key?: string; relatedTarget?: FakeNode | null } = {}
+    init: {
+      key?: string
+      isComposing?: boolean
+      keyCode?: number
+      altKey?: boolean
+      ctrlKey?: boolean
+      metaKey?: boolean
+      shiftKey?: boolean
+      defaultPrevented?: boolean
+      relatedTarget?: FakeNode | null
+    } = {}
   ) {
     this.key = init.key
+    this.isComposing = init.isComposing ?? false
+    this.keyCode = init.keyCode ?? 0
+    this.altKey = init.altKey ?? false
+    this.ctrlKey = init.ctrlKey ?? false
+    this.metaKey = init.metaKey ?? false
+    this.shiftKey = init.shiftKey ?? false
+    this.defaultPrevented = init.defaultPrevented ?? false
     this.relatedTarget = init.relatedTarget ?? null
   }
 
@@ -128,17 +151,39 @@ class FakeShadowRoot extends FakeNode {
   }
 }
 
-function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | null; restore: () => void } {
+function installFakeDom(): {
+  body: FakeNode
+  dispatchDocumentEvent: (e: FakeEvent) => boolean
+  getDocumentListenerCount: (type: string) => number
+  getShadow: () => FakeShadowRoot | null
+  restore: () => void
+} {
   const prevDocument = (globalThis as any).document
   const body = new FakeNode('body')
   const documentElement = new FakeNode('html')
   documentElement.appendChild(body)
+  const docListeners = new Map<string, Array<(e: FakeEvent) => void>>()
 
   const fakeDoc = {
     body,
     documentElement,
     createElement(tag: string) {
       return new FakeNode(tag)
+    },
+    addEventListener(type: string, listener: (e: FakeEvent) => void) {
+      const list = docListeners.get(type) ?? []
+      list.push(listener)
+      docListeners.set(type, list)
+    },
+    removeEventListener(type: string, listener: (e: FakeEvent) => void) {
+      const list = docListeners.get(type) ?? []
+      const idx = list.indexOf(listener)
+      if (idx >= 0) list.splice(idx, 1)
+    },
+    dispatchEvent(event: FakeEvent): boolean {
+      const list = [...(docListeners.get(event.type) ?? [])]
+      for (const fn of list) fn(event)
+      return !event.defaultPrevented
     },
     getElementById(id: string): FakeNode | null {
       const visit = (node: FakeNode): FakeNode | null => {
@@ -157,6 +202,8 @@ function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | n
 
   return {
     body,
+    dispatchDocumentEvent: (e: FakeEvent) => fakeDoc.dispatchEvent(e),
+    getDocumentListenerCount: (type: string) => (docListeners.get(type) ?? []).length,
     getShadow: () => fakeDoc.getElementById(OVERLAY_HOST_ID)?.shadowRootRef ?? null,
     restore: () => {
       ;(globalThis as any).document = prevDocument
@@ -339,5 +386,90 @@ describe('LazyOverlay WCAG 2.2 Accessibility', () => {
     assert.ok(hoverBg, 'Primary button hover should specify hex background')
     const hoverRatio = contrastRatio(primaryFg, hoverBg)
     assert.ok(hoverRatio >= 4.5, `Primary button hover contrast ${hoverRatio.toFixed(2)}:1 must be >= 4.5:1`)
+  })
+
+  it('dismisses sticky toast via document-level Escape without stealing focus or hijacking page input', () => {
+    const overlay = new LazyOverlay()
+    let dismissed = 0
+
+    overlay.showToast(
+      '粘性密钥拦截提示',
+      'error',
+      0,
+      [{ label: '脱敏并附加', primary: true, onClick: () => {} }],
+      () => {
+        dismissed += 1
+      }
+    )
+
+    assert.equal(dom.getDocumentListenerCount('keydown'), 1)
+
+    // Non-Escape key, IME composing Escape, modified Escape, and already-handled Escape must be ignored
+    const normalKey = new FakeEvent('keydown', { key: 'a' })
+    dom.dispatchDocumentEvent(normalKey)
+    assert.equal(normalKey.defaultPrevented, false)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', isComposing: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', ctrlKey: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', defaultPrevented: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+    assert.equal(dismissed, 0)
+
+    // Plain unmodified Escape at document level dismisses sticky toast and cleans up listener
+    const plainEsc = new FakeEvent('keydown', { key: 'Escape' })
+    dom.dispatchDocumentEvent(plainEsc)
+    assert.equal(plainEsc.defaultPrevented, false, 'document-level Escape should not hijack page default handling')
+    assert.equal(dismissed, 1)
+    assert.equal(dom.getShadow(), null)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
+  })
+
+  it('keeps toast open when action canClick guard returns false', () => {
+    const overlay = new LazyOverlay()
+    let allowed = false
+    let clicked = 0
+    let dismissed = 0
+
+    overlay.showToast(
+      '粘性提示',
+      'error',
+      0,
+      [
+        {
+          label: '脱敏并附加',
+          primary: true,
+          canClick: () => allowed,
+          onClick: () => {
+            clicked += 1
+          }
+        }
+      ],
+      () => {
+        dismissed += 1
+      }
+    )
+
+    const toast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(toast)
+    const primaryBtn = toast.findAllByTag('button')[0]
+
+    // Blocked while canClick() === false: toast remains mounted and onClick/onDismiss are not invoked
+    primaryBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(clicked, 0)
+    assert.equal(dismissed, 0)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    // Allowed once canClick() === true
+    allowed = true
+    primaryBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(clicked, 1)
+    assert.equal(dismissed, 0)
+    assert.equal(dom.getShadow(), null)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
   })
 })

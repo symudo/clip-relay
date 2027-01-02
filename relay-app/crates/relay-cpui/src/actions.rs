@@ -1,18 +1,34 @@
 use crate::filter::ListNavStep;
 use crate::worker::{
     persist_pinned_async, persist_unchecked_async, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
-    spawn_save_item, spawn_save_settings,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_full_text_for_edit,
+    spawn_load_item_detail, spawn_load_preview, spawn_save_inline_edit, spawn_save_item,
+    spawn_save_settings, spawn_set_item_tags,
 };
 use crate::ClipRelayApp;
 use cpui::{Key, Shortcut, Ui};
 use relay_core::clipboard::parse_excluded_apps_input;
-use relay_core::storage::{ItemKind, RelaySettings};
+use relay_core::storage::{normalize_tags, ItemKind, RelaySettings};
 use relay_ui_common::{PendingToast, ThemeChoice};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
+
+pub(crate) struct InlineEditState {
+    pub(crate) item_id: String,
+    pub(crate) is_text_item: bool,
+    pub(crate) title: String,
+    pub(crate) body: String,
+    pub(crate) original_body: String,
+    pub(crate) body_editable: bool,
+    pub(crate) body_unavailable_reason: Option<String>,
+    pub(crate) body_loading: bool,
+    pub(crate) body_load_seq: u64,
+    pub(crate) was_redacted_on_open: bool,
+    pub(crate) saving: bool,
+    pub(crate) focus_title_requested: bool,
+}
 
 impl ClipRelayApp {
     pub(crate) fn sync_archive_cache_for_selection(&self) {
@@ -27,6 +43,9 @@ impl ClipRelayApp {
         if self.selected_id.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.inline_edit = None;
+        self.tag_input_open = false;
+        self.tag_input_value.clear();
         self.selected_id = Some(id.clone());
         self.settings.selected_item_id = Some(id);
         self.collapsed_dirs.clear();
@@ -36,6 +55,142 @@ impl ClipRelayApp {
         self.sync_archive_cache_for_selection();
         self.save_settings_async(false);
         self.request_default_preview_for_selected();
+    }
+
+    pub(crate) fn start_inline_edit_for_selected(&mut self) {
+        let Some(item_id) = self.selected_id.clone() else {
+            return;
+        };
+        let Some(item) = self.items.iter().find(|it| it.id == item_id).cloned() else {
+            return;
+        };
+        let is_text_item = item.kind == ItemKind::Text;
+        let was_redacted_on_open = is_text_item && self.core.is_item_redacted(&item.id);
+        self.inline_edit_seq = self.inline_edit_seq.wrapping_add(1);
+        let seq = self.inline_edit_seq;
+        self.inline_edit = Some(InlineEditState {
+            item_id: item.id.clone(),
+            is_text_item,
+            title: item.title,
+            body: String::new(),
+            original_body: String::new(),
+            body_editable: false,
+            body_unavailable_reason: None,
+            body_loading: is_text_item,
+            body_load_seq: seq,
+            was_redacted_on_open,
+            saving: false,
+            focus_title_requested: true,
+        });
+        if is_text_item {
+            spawn_load_full_text_for_edit(
+                Arc::clone(&self.core),
+                seq,
+                item.id,
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+    }
+
+    pub(crate) fn cancel_inline_edit(&mut self) {
+        if self.inline_edit.as_ref().is_some_and(|e| e.saving) {
+            return;
+        }
+        self.inline_edit = None;
+    }
+
+    pub(crate) fn save_inline_edit(&mut self) {
+        let (seq, item_id, trimmed_title, new_text) = {
+            let Some(edit) = self.inline_edit.as_mut() else {
+                return;
+            };
+            if edit.saving {
+                return;
+            }
+            if edit.is_text_item && edit.body_loading {
+                self.status_text = "正在加载完整未截断正文，请稍候再保存".to_string();
+                self.status_is_error = false;
+                return;
+            }
+            let trimmed_title = edit.title.trim().to_string();
+            if trimmed_title.is_empty() {
+                self.status_text = "标题不能为空".to_string();
+                self.status_is_error = true;
+                self.pending_toasts.push(PendingToast {
+                    text: "标题不能为空".to_string(),
+                    is_error: true,
+                });
+                return;
+            }
+            let new_text =
+                if edit.is_text_item && edit.body_editable && edit.body != edit.original_body {
+                    Some(edit.body.clone())
+                } else {
+                    None
+                };
+            edit.saving = true;
+            (edit.body_load_seq, edit.item_id.clone(), trimmed_title, new_text)
+        };
+        self.busy_count += 1;
+        spawn_save_inline_edit(
+            Arc::clone(&self.core),
+            seq,
+            item_id,
+            trimmed_title,
+            new_text,
+            self.settings.exclude_sensitive_by_default,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn add_tags_to_item(&mut self, item_id: &str, raw_input: &str) {
+        let Some(item) = self.items.iter().find(|it| it.id == item_id) else {
+            return;
+        };
+        let mut next_tags = item.tags.clone();
+        for token in raw_input.split(|c: char| c.is_whitespace() || c == ',' || c == '，') {
+            let cleaned = token.trim().trim_start_matches('#').trim();
+            if !cleaned.is_empty() {
+                next_tags.push(cleaned.to_string());
+            }
+        }
+        let normalized = normalize_tags(&next_tags);
+        if normalized == item.tags {
+            return;
+        }
+        self.busy_count += 1;
+        spawn_set_item_tags(
+            Arc::clone(&self.core),
+            item_id.to_string(),
+            normalized,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    pub(crate) fn remove_tag_from_item(&mut self, item_id: &str, tag_to_remove: &str) {
+        let Some(item) = self.items.iter().find(|it| it.id == item_id) else {
+            return;
+        };
+        let next_tags: Vec<String> = item
+            .tags
+            .iter()
+            .filter(|t| t.as_str() != tag_to_remove)
+            .cloned()
+            .collect();
+        if next_tags.len() == item.tags.len() {
+            return;
+        }
+        self.busy_count += 1;
+        spawn_set_item_tags(
+            Arc::clone(&self.core),
+            item_id.to_string(),
+            next_tags,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
     }
 
     pub(crate) fn step_selection(&mut self, step: ListNavStep) {
@@ -480,8 +635,16 @@ impl ClipRelayApp {
         // Global shortcuts (never hijack active text/number inputs, open modals, or hotkey recording)
         let dialog_open = ui.is_dialog_open("settings") || ui.is_dialog_open("confirm-clear");
         if !dialog_open && !self.hotkey_recording && !hotkey_recording_this_frame {
-            if ui.shortcut_pressed(Shortcut::command('f')) {
+            if self.inline_edit.is_some() {
+                if ui.shortcut_pressed(Shortcut::command('s')) {
+                    self.save_inline_edit();
+                } else if ui.take_key(Key::Escape) {
+                    self.cancel_inline_edit();
+                }
+            } else if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
+            } else if !any_input_focused && ui.take_key(Key::F2) {
+                self.start_inline_edit_for_selected();
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {

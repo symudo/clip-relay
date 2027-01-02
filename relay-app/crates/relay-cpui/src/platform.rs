@@ -1,7 +1,8 @@
 use crate::filter::FilterKind;
+use crate::theme::{appearance_from_mode, zinc_dark_for, zinc_light_for, FontScalePreset};
 use crate::worker::{handle_ingest_pipe_request, AppEvent, SharedCore};
 use crate::{ClipRelayApp, APP_ICON_PNG, TRAY_APP_ID};
-use cpui::{AppControl, Bitmap, Ui, Waker, Window};
+use cpui::{AppControl, Bitmap, Options, Ui, Waker, Window};
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
 use relay_core::hotkey::{
     normalize_optional_hotkey, GlobalHotkeyManager, HotkeySpec, HotkeyStatus,
@@ -15,8 +16,8 @@ use relay_core::register::{
     expected_reader_exe, inspect_registration_status, load_saved_chrome_extension_ids,
     resolve_reader_exe,
 };
-use relay_core::storage::RelayItemSummary;
-use relay_ui_common::format_tray_toggle_label;
+use relay_core::storage::{RelayItemSummary, RelaySettings};
+use relay_ui_common::{app_locale, format_tray_toggle_label};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -596,4 +597,34 @@ pub(crate) fn restart_ingest_pipe_toast(status: &IngestPipeStatus) -> (String, b
         ),
         IngestPipeState::Stopped => ("IDE 命名管道已停止".to_string(), true),
     }
+}
+
+pub(crate) fn build_window_options(
+    initial_settings: &RelaySettings,
+    start_hidden: bool,
+) -> Options {
+    let w = initial_settings.window_width.clamp(740.0, 2400.0);
+    let h = initial_settings.window_height.clamp(460.0, 1600.0);
+    let appearance = appearance_from_mode(
+        initial_settings.theme_mode.as_deref(),
+        initial_settings.dark_mode,
+    );
+    let font_scale = FontScalePreset::from_str(&initial_settings.font_scale_preset);
+
+    let mut opts = Options::new("ClipRelay — 全媒体高速中转站")
+        .size(w, h)
+        .min_size(740.0, 460.0)
+        .centered()
+        .decorations(false)
+        .always_on_top(initial_settings.always_on_top)
+        .pause_loading_when_unfocused(true)
+        .visible(!start_hidden)
+        .themes(zinc_light_for(font_scale), zinc_dark_for(font_scale))
+        .appearance(appearance)
+        .locale(app_locale());
+
+    if let Ok(icon_bmp) = Bitmap::from_png(APP_ICON_PNG) {
+        opts = opts.icon(icon_bmp);
+    }
+    opts
 }

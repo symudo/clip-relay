@@ -4,10 +4,10 @@ use crate::worker::{spawn_search_items, AppEvent, SnapshotPayload};
 use crate::ClipRelayApp;
 use cpui::Waker;
 use relay_core::protocol::ArchiveEntryMeta;
-use relay_core::storage::{ItemKind, RelayItemSummary};
+use relay_core::storage::{item_matches_query_fallback, ItemKind, RelayItemSummary};
 use relay_ui_common::tree::build_flat_tree_rows;
 use relay_ui_common::{MultipartState, PendingToast, SearchSyncOutcome};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
@@ -174,6 +174,7 @@ impl ClipRelayApp {
         self.sync_search_query();
         let sig = (
             self.filter_kind,
+            self.selected_tag.clone(),
             self.search_query.clone(),
             self.items_version,
             self.search_version,
@@ -182,6 +183,7 @@ impl ClipRelayApp {
             return;
         }
         let mut counts = [0usize; 6];
+        let mut tag_map: HashMap<String, usize> = HashMap::new();
         for it in &self.items {
             if self.is_pending_delete(&it.id) {
                 continue;
@@ -196,10 +198,22 @@ impl ClipRelayApp {
             if it.pinned {
                 counts[5] += 1;
             }
+            for tag in &it.tags {
+                *tag_map.entry(tag.clone()).or_insert(0) += 1;
+            }
         }
         self.cached_filter_counts = counts;
+        let mut tag_counts: Vec<(String, usize)> = tag_map.into_iter().collect();
+        tag_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some(ref active_tag) = self.selected_tag {
+            if !tag_counts.iter().any(|(t, _)| t == active_tag) {
+                self.selected_tag = None;
+            }
+        }
+        self.cached_tag_counts = tag_counts;
 
-        let q = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim().to_string();
+        let active_tag = self.selected_tag.as_deref();
         self.cached_filtered_indices = self
             .items
             .iter()
@@ -211,18 +225,28 @@ impl ClipRelayApp {
                 if !self.filter_kind.matches(it) {
                     return false;
                 }
+                if let Some(tag) = active_tag {
+                    if !it.tags.iter().any(|t| t == tag) {
+                        return false;
+                    }
+                }
                 if q.is_empty() {
                     return true;
                 }
                 if let Some(matched) = &self.search_match_ids {
                     return matched.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q)
-                    || it.preview_text.to_lowercase().contains(&q)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, &q)
             })
             .map(|(i, _)| i)
             .collect();
-        self.filter_cache_sig = sig;
+        self.filter_cache_sig = (
+            self.filter_kind,
+            self.selected_tag.clone(),
+            self.search_query.clone(),
+            self.items_version,
+            self.search_version,
+        );
     }
 
     pub(crate) fn ensure_tree_cache(&mut self) {
@@ -271,6 +295,99 @@ impl ClipRelayApp {
                         self.busy_count = self.busy_count.saturating_sub(1);
                     }
                     self.apply_snapshot(payload);
+                    if !self.search_query.trim().is_empty() {
+                        self.dispatch_search_query();
+                    }
+                }
+                AppEvent::FullTextForEditLoaded { seq, item_id, text } => {
+                    if let Some(edit) = self.inline_edit.as_mut() {
+                        if edit.body_load_seq == seq && edit.item_id == item_id {
+                            edit.original_body = text.clone();
+                            edit.body = text;
+                            edit.body_editable = true;
+                            edit.body_unavailable_reason = None;
+                            edit.body_loading = false;
+                        }
+                    }
+                }
+                AppEvent::FullTextForEditUnavailable {
+                    seq,
+                    item_id,
+                    reason,
+                } => {
+                    if let Some(edit) = self.inline_edit.as_mut() {
+                        if edit.body_load_seq == seq && edit.item_id == item_id {
+                            edit.body_editable = false;
+                            edit.body_unavailable_reason = Some(reason.clone());
+                            edit.body_loading = false;
+                            self.status_text = reason;
+                            self.status_is_error = false;
+                        }
+                    }
+                }
+                AppEvent::FullTextForEditFailed {
+                    seq,
+                    item_id,
+                    error,
+                } => {
+                    let matches_active = self
+                        .inline_edit
+                        .as_ref()
+                        .map(|e| e.body_load_seq == seq && e.item_id == item_id)
+                        .unwrap_or(false);
+                    if matches_active {
+                        self.inline_edit = None;
+                        self.status_text = format!("加载完整正文失败: {error}");
+                        self.status_is_error = true;
+                        self.pending_toasts.push(PendingToast {
+                            text: self.status_text.clone(),
+                            is_error: true,
+                        });
+                    }
+                }
+                AppEvent::ItemEdited {
+                    seq,
+                    payload,
+                    item_id,
+                    detail,
+                    reload_preview,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if self
+                        .inline_edit
+                        .as_ref()
+                        .is_some_and(|e| e.item_id == item_id && e.body_load_seq == seq)
+                    {
+                        self.inline_edit = None;
+                    }
+                    self.detail_cache.insert(item_id.clone(), Arc::new(detail));
+                    self.tree_version = self.tree_version.wrapping_add(1);
+                    self.apply_snapshot(payload);
+                    if reload_preview && self.selected_id.as_deref() == Some(item_id.as_str()) {
+                        self.request_default_preview_for_selected();
+                    }
+                    if !self.search_query.trim().is_empty() {
+                        self.dispatch_search_query();
+                    }
+                }
+                AppEvent::ItemEditFailed {
+                    seq,
+                    item_id,
+                    error,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if let Some(edit) = self.inline_edit.as_mut() {
+                        if edit.item_id == item_id && edit.body_load_seq == seq {
+                            edit.saving = false;
+                        }
+                    }
+                    let msg = format!("保存修改失败: {error}");
+                    self.status_text = msg.clone();
+                    self.status_is_error = true;
+                    self.pending_toasts.push(PendingToast {
+                        text: msg,
+                        is_error: true,
+                    });
                 }
                 AppEvent::ItemDetail(loaded) => {
                     if self.items.iter().any(|it| it.id == loaded.item_id) {
@@ -574,6 +691,11 @@ impl ClipRelayApp {
                 if let Some(new_item) = self.items.iter().find(|i| i.id == sel) {
                     if !self.filter_kind.matches(new_item) {
                         self.filter_kind = FilterKind::All;
+                    }
+                    if let Some(ref active_tag) = self.selected_tag {
+                        if !new_item.tags.iter().any(|t| t == active_tag) {
+                            self.selected_tag = None;
+                        }
                     }
                     if !self.search_query.trim().is_empty() {
                         self.search_query.clear();

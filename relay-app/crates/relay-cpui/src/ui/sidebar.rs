@@ -110,6 +110,72 @@ impl ClipRelayApp {
                         self.save_settings_async(false);
                     }
 
+                    // Tag filter chips below the six-way FilterKind bar
+                    if !self.cached_tag_counts.is_empty() {
+                        let tag_counts = self.cached_tag_counts.clone();
+                        let active_tag = self.selected_tag.clone();
+                        let mut next_tag_action: Option<Option<String>> = None;
+                        ui.row()
+                            .flex_wrap()
+                            .w_fill()
+                            .gap(4)
+                            .items_center()
+                            .children(|ui| {
+                                for (tag, cnt) in &tag_counts {
+                                    let is_active = active_tag.as_deref() == Some(tag.as_str());
+                                    let bg = if is_active { t.accent } else { t.surface };
+                                    let border = if is_active { t.accent } else { t.border };
+                                    let fg = if is_active {
+                                        t.accent_foreground
+                                    } else {
+                                        t.foreground
+                                    };
+                                    let cnt_fg = if is_active {
+                                        t.accent_foreground
+                                    } else {
+                                        t.muted_foreground
+                                    };
+                                    let (_, chip_resp) = ui
+                                        .row()
+                                        .px(7)
+                                        .py(3)
+                                        .gap(4)
+                                        .items_center()
+                                        .bg(bg)
+                                        .border(1, border)
+                                        .rounded_sm()
+                                        .hover(|s| {
+                                            if is_active {
+                                                s.bg(t.accent_hover).border(1, t.accent_hover)
+                                            } else {
+                                                s.bg(sem.btn_hover_bg)
+                                                    .border(1, sem.btn_hover_border)
+                                            }
+                                        })
+                                        .children_with_response(|ui| {
+                                            ui.text(format!("#{tag}"))
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(fg);
+                                            ui.text(format!("{cnt}"))
+                                                .text_sm()
+                                                .text_color(cnt_fg)
+                                                .tabular_nums(true);
+                                        });
+                                    if chip_resp.clicked() {
+                                        if is_active {
+                                            next_tag_action = Some(None);
+                                        } else {
+                                            next_tag_action = Some(Some(tag.clone()));
+                                        }
+                                    }
+                                }
+                            });
+                        if let Some(next_tag) = next_tag_action {
+                            self.selected_tag = next_tag;
+                        }
+                    }
+
                     // High-contrast multi-select combo banner
                     if !self.checked_ids.is_empty() {
                         let count = self.checked_ids.len();
@@ -212,21 +278,34 @@ impl ClipRelayApp {
                             } else {
                                 String::new()
                             };
+                            let tag_suffix = if item.tags.is_empty() {
+                                String::new()
+                            } else {
+                                let shown: Vec<String> = item
+                                    .tags
+                                    .iter()
+                                    .take(2)
+                                    .map(|tag| format!("#{tag}"))
+                                    .collect();
+                                format!(" · {}", shown.join(" "))
+                            };
                             let sub_meta = if item.file_count > 1 {
                                 format!(
-                                    "{} 文件 · {}{} · {}",
+                                    "{} 文件 · {}{} · {}{}",
                                     item.file_count,
                                     format_bytes(item.raw_size),
                                     token_part,
-                                    format_short_time(item.updated_at)
+                                    format_short_time(item.updated_at),
+                                    tag_suffix
                                 )
                             } else {
                                 format!(
-                                    "{} · {}{} · {}",
+                                    "{} · {}{} · {}{}",
                                     kind_label(item.kind),
                                     format_bytes(item.raw_size),
                                     token_part,
-                                    format_short_time(item.updated_at)
+                                    format_short_time(item.updated_at),
+                                    tag_suffix
                                 )
                             };
 

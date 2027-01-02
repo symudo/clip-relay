@@ -1,6 +1,5 @@
 package com.symudo.blockclip
 
-import com.intellij.notification.NotificationAction
 import com.intellij.notification.NotificationType
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -82,15 +81,7 @@ class CopyStackAction : AnAction(), DumbAware {
                             project,
                             message,
                             type,
-                            NotificationAction.createSimpleExpiring(BlockClipBundle.message("action.ClearStack.short.text")) {
-                                if (project.isDisposed) return@createSimpleExpiring
-                                stackService.clear()
-                                BlockClipActionSupport.notify(
-                                    project,
-                                    BlockClipBundle.message("notification.stack.cleared"),
-                                    NotificationType.INFORMATION
-                                )
-                            }
+                            BlockClipActionSupport.createClearStackNotificationAction(project)
                         )
                     } catch (ex: Exception) {
                         if (ex is ProcessCanceledException) throw ex

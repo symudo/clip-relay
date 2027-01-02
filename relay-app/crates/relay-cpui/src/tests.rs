@@ -2,7 +2,7 @@ use super::*;
 use crate::events::{compute_archive_tree_stats, ArchiveTreeStats};
 use crate::filter::ListNavStep;
 use crate::platform::restart_ingest_pipe_toast;
-use crate::theme::{zinc_dark, zinc_light, SemanticPalette};
+use crate::theme::{zinc_dark, zinc_light, zinc_light_for, SemanticPalette};
 use crate::ui::hotkey_status_badge_style;
 use crate::worker::{handle_ingest_pipe_request, SnapshotPayload};
 use cpui::{Color, Context, Key, Offscreen, Shortcut};
@@ -10,6 +10,8 @@ use relay_core::hotkey::{HotkeyParseError, DEFAULT_RELAY_HOTKEY};
 use relay_core::ingest::ingest_text;
 use relay_core::ingest_pipe::{EndpointPublishState, IngestPipeState};
 use relay_core::protocol::{ArchiveEntryMeta, ArchiveReassembler};
+use relay_core::storage::ItemKind;
+use relay_ui_common::app_locale;
 
 fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
     let len = bytes.len();
@@ -2771,4 +2773,396 @@ fn archive_tree_stats_matches_multipass_reference_and_caches_across_hits() {
     app.ensure_tree_cache();
     assert_eq!(app.tree_cache_rebuilds, 5);
     assert_eq!(app.cached_tree_stats, expected);
+}
+
+#[test]
+fn tags_and_f2_inline_edit_workflow_and_input_focus_guards() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("cpui_tags_and_f2.db");
+    let mut db = RelayDb::open_path(&db_path).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = db.load_settings();
+
+    let item1 = match ingest_text(
+        &mut db,
+        &mut ra,
+        "SELECT * FROM deployments WHERE env = 'prod';".to_string(),
+        &settings,
+    )
+    .expect("ingest 1")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    std::thread::sleep(Duration::from_millis(5));
+    let item2 = match ingest_text(
+        &mut db,
+        &mut ra,
+        "Summarize release notes for sprint 42".to_string(),
+        &settings,
+    )
+    .expect("ingest 2")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    db.rename_item(&item1.id, "Prod SQL Query").expect("rename 1");
+    db.rename_item(&item2.id, "Release Notes Prompt").expect("rename 2");
+    db.set_item_tags(&item1.id, &["SQL".into(), "backend".into()])
+        .expect("tags 1");
+    db.set_item_tags(&item2.id, &["prompt".into(), "backend".into()])
+        .expect("tags 2");
+
+    let core = SharedCore::new(db_path, db, false);
+    let mut app = ClipRelayApp::new(core, settings);
+    app.test_export_log = Some(Vec::new());
+
+    // 1. Tag counts & sidebar tag filter
+    app.ensure_filtered_cache();
+    assert!(app.cached_tag_counts.iter().any(|(t, c)| t == "backend" && *c == 2));
+    assert!(app.cached_tag_counts.iter().any(|(t, c)| t == "sql" && *c == 1));
+    assert!(app.cached_tag_counts.iter().any(|(t, c)| t == "prompt" && *c == 1));
+
+    app.selected_tag = Some("sql".to_string());
+    app.ensure_filtered_cache();
+    assert_eq!(app.cached_filtered_indices.len(), 1);
+    assert_eq!(app.items[app.cached_filtered_indices[0]].id, item1.id);
+
+    app.selected_tag = None;
+    app.ensure_filtered_cache();
+    assert_eq!(app.cached_filtered_indices.len(), 2);
+
+    // 2. Select item2 and press F2 to enter inline edit mode
+    app.selected_id = Some(item2.id.clone());
+    let mut target = Offscreen::new(1120.0, 720.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(zinc_light());
+    ctx.frame(&mut target, &mut app);
+
+    ctx.input.push_key(Key::F2);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.inline_edit.is_some(), "F2 must open inline editor");
+    assert_eq!(app.inline_edit.as_ref().unwrap().item_id, item2.id);
+
+    // Wait for worker to load full untruncated text
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.inline_edit.as_ref().is_some_and(|e| !e.body_loading) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.inline_edit.as_ref().is_some_and(|e| !e.body_loading),
+        "full text must load for inline editing"
+    );
+
+    // Render inline edit mode in both light and dark themes
+    ctx.frame(&mut target, &mut app);
+    let mut ctx_dark = Context::new(zinc_dark());
+    ctx_dark.frame(&mut target, &mut app);
+
+    // 3. Global shortcuts (Delete, Space, Enter, F2) must stay disabled while inline_edit is active
+    for key in [Key::Delete, Key::Space, Key::Enter, Key::F2] {
+        ctx.input.push_key(key);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.inline_edit.is_some());
+        assert!(app.pending_delete.is_none());
+        assert!(app.checked_ids.is_empty());
+        assert!(app.test_export_log.as_ref().unwrap().is_empty());
+    }
+
+    // 4. Modify draft and press Escape -> discards unsaved changes
+    if let Some(edit) = app.inline_edit.as_mut() {
+        edit.title = "Discarded Title".to_string();
+        edit.body = "Discarded body".to_string();
+    }
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.inline_edit.is_none(), "Escape must cancel inline edit");
+    assert_eq!(
+        app.items.iter().find(|it| it.id == item2.id).unwrap().title,
+        "Release Notes Prompt"
+    );
+
+    // 5. Re-enter inline edit with F2, edit title + body, save with Ctrl+S
+    ctx.input.push_key(Key::F2);
+    ctx.frame(&mut target, &mut app);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.inline_edit.as_ref().is_some_and(|e| !e.body_loading) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(edit) = app.inline_edit.as_mut() {
+        edit.title = "Sprint 43 Release Prompt".to_string();
+        edit.body = "Summarize release notes for sprint 43 with unicorn_token".to_string();
+    }
+    ctx.input.push_shortcut(Shortcut::command('s'));
+    ctx.frame(&mut target, &mut app);
+    // `cpui::Context::frame` may run a settle pass inside the same frame after `Ctrl+S`
+    // triggers `save_inline_edit()`, allowing a fast background save's `AppEvent::ItemEdited`
+    // to be drained before `frame()` returns. Either the draft is still retained with
+    // `saving == true`, or `ItemEdited` has already committed and closed the draft.
+    assert!(
+        app.inline_edit.as_ref().is_some_and(|e| e.saving)
+            || (app.inline_edit.is_none()
+                && app
+                    .items
+                    .iter()
+                    .any(|it| it.id == item2.id && it.title == "Sprint 43 Release Prompt")),
+        "Ctrl+S must retain draft with saving=true until ItemEdited commits"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.inline_edit.is_none()
+            && app
+                .items
+                .iter()
+                .any(|it| it.id == item2.id && it.title == "Sprint 43 Release Prompt")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.inline_edit.is_none(),
+        "inline edit draft must close after ItemEdited succeeds"
+    );
+    let saved = app.items.iter().find(|it| it.id == item2.id).unwrap();
+    assert_eq!(saved.title, "Sprint 43 Release Prompt");
+    assert!(saved.preview_text.contains("unicorn_token"));
+
+    // Verify FTS search finds the updated content and #tag filter works
+    let fts_hits = app
+        .core
+        .with_db(|db| db.search_item_ids("#prompt unicorn_token"))
+        .expect("fts search");
+    assert_eq!(fts_hits, vec![item2.id.clone()]);
+
+    // 6. While tag input is open & focused, F2 and Delete must not fire
+    app.tag_input_open = true;
+    app.tag_input_focus_requested = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_key(Key::F2);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.inline_edit.is_none(),
+        "F2 must stay disabled while inline tag input has focus"
+    );
+    ctx.input.push_key(Key::Delete);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.pending_delete.is_none(),
+        "Delete must stay disabled while inline tag input has focus"
+    );
+}
+
+#[test]
+fn inline_edit_preserves_draft_on_failure_and_keeps_title_only_mode_for_unavailable_body() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("cpui_inline_edit_draft_guard.db");
+    let mut db = RelayDb::open_path(&db_path).expect("open db");
+    let settings = RelaySettings::default();
+    let item = db
+        .insert_item(relay_core::storage::NewItemInput {
+            kind: ItemKind::Text,
+            title: "Redacted Note".to_string(),
+            mime: "text/plain; charset=utf-8".to_string(),
+            raw_bytes: b"Original secret body".to_vec(),
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 4,
+            preview_text: "Original secret body".to_string(),
+            thumb_png: None,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+        })
+        .expect("insert");
+    let core = SharedCore::new(db_path, db, false);
+    core.set_item_redacted(&item.id, true);
+    let mut app = ClipRelayApp::new(core, settings);
+    app.selected_id = Some(item.id.clone());
+
+    // 1. Opening F2 on a redacted item sets was_redacted_on_open = true
+    app.start_inline_edit_for_selected();
+    let seq = app.inline_edit.as_ref().expect("inline_edit").body_load_seq;
+    assert!(app.inline_edit.as_ref().unwrap().was_redacted_on_open);
+
+    // Wait for body to load
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.inline_edit.as_ref().is_some_and(|e| !e.body_loading) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.inline_edit.as_ref().unwrap().body_editable);
+
+    // Render redacted-item warning banner in light & dark themes
+    let mut target = Offscreen::new(1120.0, 720.0, 1.0).expect("offscreen");
+    let mut ctx_light = Context::new(zinc_light());
+    let mut ctx_dark = Context::new(zinc_dark());
+    ctx_light.frame(&mut target, &mut app);
+    ctx_dark.frame(&mut target, &mut app);
+
+    // 2. Title-only edit (body == original_body) must NOT clear redaction state
+    if let Some(edit) = app.inline_edit.as_mut() {
+        edit.title = "Renamed Redacted Note".to_string();
+    }
+    app.save_inline_edit();
+    assert!(app.inline_edit.as_ref().is_some_and(|e| e.saving));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.inline_edit.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        app.core.is_item_redacted(&item.id),
+        "title-only save must preserve session redaction state"
+    );
+    assert_eq!(
+        app.items.iter().find(|it| it.id == item.id).unwrap().title,
+        "Renamed Redacted Note"
+    );
+
+    // 3. ItemEditFailed must preserve user draft and reset saving=false
+    app.start_inline_edit_for_selected();
+    let fail_seq = app.inline_edit.as_ref().unwrap().body_load_seq;
+    if let Some(edit) = app.inline_edit.as_mut() {
+        edit.body_loading = false;
+        edit.body_editable = true;
+        edit.title = "Unsaved Draft Title".to_string();
+        edit.body = "Unsaved Draft Body".to_string();
+        edit.saving = true;
+    }
+    app.busy_count += 1;
+    let _ = app.tx.send(AppEvent::ItemEditFailed {
+        seq: fail_seq,
+        item_id: item.id.clone(),
+        error: "simulated write error".to_string(),
+    });
+    app.drain_events();
+    let preserved = app
+        .inline_edit
+        .as_ref()
+        .expect("draft must be preserved on save failure");
+    assert!(!preserved.saving, "saving flag must reset on failure");
+    assert_eq!(preserved.title, "Unsaved Draft Title");
+    assert_eq!(preserved.body, "Unsaved Draft Body");
+
+    // 4. FullTextForEditUnavailable keeps inline editor open in title-only mode
+    let _ = app.tx.send(AppEvent::FullTextForEditUnavailable {
+        seq: fail_seq,
+        item_id: item.id.clone(),
+        reason: "正文超过上限，仅支持编辑标题".to_string(),
+    });
+    app.drain_events();
+    let title_only = app
+        .inline_edit
+        .as_ref()
+        .expect("inline edit must remain open in title-only mode");
+    assert!(!title_only.body_editable);
+    assert!(!title_only.body_loading);
+    assert!(title_only.body_unavailable_reason.is_some());
+    ctx_light.frame(&mut target, &mut app);
+    ctx_dark.frame(&mut target, &mut app);
+    let _ = seq;
+}
+
+#[test]
+fn apply_snapshot_resets_mismatched_selected_tag_for_newly_selected_item() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("cpui_apply_snapshot_tag_reset.db");
+    let mut db = RelayDb::open_path(&db_path).expect("open db");
+    let settings = RelaySettings::default();
+    let it1 = db
+        .insert_item(relay_core::storage::NewItemInput {
+            kind: ItemKind::Text,
+            title: "Tagged Clip".to_string(),
+            mime: "text/plain; charset=utf-8".to_string(),
+            raw_bytes: b"tagged".to_vec(),
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 1,
+            preview_text: "tagged".to_string(),
+            thumb_png: None,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+        })
+        .expect("insert 1");
+    db.set_item_tags(&it1.id, &["backend".into()])
+        .expect("tag 1");
+    let it2 = db
+        .insert_item(relay_core::storage::NewItemInput {
+            kind: ItemKind::Text,
+            title: "Fresh Paste".to_string(),
+            mime: "text/plain; charset=utf-8".to_string(),
+            raw_bytes: b"fresh".to_vec(),
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 1,
+            preview_text: "fresh".to_string(),
+            thumb_png: None,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+        })
+        .expect("insert 2");
+    let id1 = it1.id;
+    let id2 = it2.id;
+    let core = SharedCore::new(db_path, db, false);
+    let mut app = ClipRelayApp::new(core, settings);
+
+    app.selected_tag = Some("backend".to_string());
+    // Selecting id1 (which HAS #backend) preserves selected_tag
+    let (items1, stats1) = app
+        .core
+        .with_db(|db| Ok((db.list_item_summaries()?, db.stats()?)))
+        .expect("snap1");
+    app.apply_snapshot(SnapshotPayload {
+        items: items1,
+        stats: stats1,
+        select_id: Some(id1.clone()),
+        status: None,
+        is_error: false,
+        toast: false,
+        background_ingest: None,
+    });
+    assert_eq!(app.selected_tag.as_deref(), Some("backend"));
+
+    // Selecting newly pasted id2 (which does NOT have #backend) resets selected_tag so it's visible
+    let (items2, stats2) = app
+        .core
+        .with_db(|db| Ok((db.list_item_summaries()?, db.stats()?)))
+        .expect("snap2");
+    app.apply_snapshot(SnapshotPayload {
+        items: items2,
+        stats: stats2,
+        select_id: Some(id2.clone()),
+        status: None,
+        is_error: false,
+        toast: false,
+        background_ingest: None,
+    });
+    assert_eq!(
+        app.selected_tag, None,
+        "mismatched selected_tag must reset when newly pasted item is selected"
+    );
+    app.ensure_filtered_cache();
+    assert!(
+        app.cached_filtered_indices
+            .iter()
+            .any(|&idx| app.items[idx].id == id2),
+        "newly pasted item must be visible in filtered list"
+    );
 }
