@@ -14,7 +14,7 @@ use relay_core::ingest::{
 };
 use relay_core::protocol::{format_bytes, ActiveArchiveCache, IndexedZipArchive};
 use relay_core::secret_scanner::redact_secrets_in_text;
-use relay_core::storage::{ItemKind, RelayDb};
+use relay_core::storage::{default_excluded_apps, ItemKind, RelayDb};
 use relay_ui_common::{
     decode_bitmap_from_bytes, MultipartState, PendingToast, SearchSyncOutcome,
 };
@@ -244,6 +244,7 @@ impl ClipRelayReaderApp {
                             db_path: path,
                             items: snap.items,
                             stats: snap.stats,
+                            excluded_apps: snap.excluded_apps,
                             fingerprint: snap.fingerprint,
                             broadcast_to_browser: true,
                             silent: true,
@@ -298,6 +299,7 @@ impl ClipRelayReaderApp {
         self.selected_tag = None;
         self.search_match_ids = None;
         self.search_debounce.reset();
+        self.excluded_apps = default_excluded_apps();
         self.trigger_refresh(false);
     }
 
@@ -314,6 +316,7 @@ impl ClipRelayReaderApp {
                     db_path: path,
                     items: snap.items,
                     stats: snap.stats,
+                    excluded_apps: snap.excluded_apps,
                     fingerprint: snap.fingerprint,
                     broadcast_to_browser: !silent,
                     silent,
@@ -579,11 +582,19 @@ impl ClipRelayReaderApp {
     }
 
     pub(crate) fn trigger_copy_for_ai(&mut self) {
+        self.trigger_copy_for_ai_with_paste(false);
+    }
+
+    pub(crate) fn trigger_copy_for_ai_with_paste(&mut self, direct_paste: bool) {
         let ids = self.target_item_ids();
-        self.trigger_copy_for_ai_ids(ids);
+        self.trigger_copy_for_ai_ids_with_paste(ids, direct_paste);
     }
 
     pub(crate) fn trigger_copy_for_ai_ids(&mut self, ids: Vec<String>) {
+        self.trigger_copy_for_ai_ids_with_paste(ids, false);
+    }
+
+    pub(crate) fn trigger_copy_for_ai_ids_with_paste(&mut self, ids: Vec<String>, direct_paste: bool) {
         if ids.is_empty() {
             self.push_toast("请先选中或勾选至少 1 条记录", true);
             return;
@@ -669,6 +680,7 @@ impl ClipRelayReaderApp {
                             is_plain_text: payload.is_plain_text,
                             file_count: payload.file_count,
                             media_count: payload.media_count,
+                            direct_paste,
                         },
                     );
                 }
@@ -678,6 +690,10 @@ impl ClipRelayReaderApp {
     }
 
     pub(crate) fn trigger_copy_native(&mut self, item_id: String) {
+        self.trigger_copy_native_with_paste(item_id, false);
+    }
+
+    pub(crate) fn trigger_copy_native_with_paste(&mut self, item_id: String, direct_paste: bool) {
         let db_path = self.db_path.clone();
         let override_unchecked = self.temp_unchecked_overrides.get(&item_id).cloned();
         let is_redacted = self.redacted_items.contains(&item_id);
@@ -707,7 +723,14 @@ impl ClipRelayReaderApp {
                 Err(err) => Err(err),
             };
             match copy_res {
-                Ok(msg) => send_status(&tx, &waker, msg, false, true, true),
+                Ok(status) => send_ev(
+                    &tx,
+                    &waker,
+                    ReaderEvent::NativeCopyDone {
+                        status,
+                        direct_paste,
+                    },
+                ),
                 Err(err) => send_status(&tx, &waker, err, true, true, true),
             }
         });
@@ -792,6 +815,7 @@ impl ClipRelayReaderApp {
                     db_path,
                     items,
                     stats,
+                    excluded_apps,
                     fingerprint,
                     broadcast_to_browser,
                     silent,
@@ -799,6 +823,7 @@ impl ClipRelayReaderApp {
                     db_path,
                     items,
                     stats,
+                    excluded_apps,
                     fingerprint,
                     broadcast_to_browser,
                     silent,
@@ -846,13 +871,25 @@ impl ClipRelayReaderApp {
                     is_plain_text,
                     file_count,
                     media_count,
+                    direct_paste,
                 } => self.handle_export_copied(
                     archive_name,
                     parts,
                     is_plain_text,
                     file_count,
                     media_count,
+                    direct_paste,
                 ),
+                ReaderEvent::NativeCopyDone {
+                    status,
+                    direct_paste,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.push_toast(status, false);
+                    if direct_paste {
+                        self.schedule_direct_paste_after_copy();
+                    }
+                }
                 ReaderEvent::Status {
                     text,
                     is_error,
@@ -874,6 +911,7 @@ impl ClipRelayReaderApp {
         db_path: PathBuf,
         items: Vec<relay_core::storage::RelayItemSummary>,
         stats: relay_core::storage::StorageStats,
+        excluded_apps: Vec<String>,
         fingerprint: crate::watcher::DbFingerprint,
         broadcast_to_browser: bool,
         silent: bool,
@@ -886,6 +924,7 @@ impl ClipRelayReaderApp {
         }
         self.items = items;
         self.stats = stats;
+        self.excluded_apps = excluded_apps;
         self.last_fingerprint = fingerprint;
         self.db_error = None;
         self.db_revision = self.db_revision.wrapping_add(1);
@@ -998,6 +1037,7 @@ impl ClipRelayReaderApp {
         is_plain_text: bool,
         file_count: usize,
         media_count: usize,
+        direct_paste: bool,
     ) {
         self.busy_count = self.busy_count.saturating_sub(1);
         if parts.len() <= 1 {
@@ -1010,6 +1050,9 @@ impl ClipRelayReaderApp {
                 )
             };
             self.push_toast(msg, false);
+            if direct_paste {
+                self.schedule_direct_paste_after_copy();
+            }
         } else {
             let total = parts.len();
             let mut copied = HashSet::new();

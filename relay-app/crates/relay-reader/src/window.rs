@@ -1,13 +1,18 @@
 use crate::state::{ClipRelayReaderApp, ListNavStep, NavSection};
 use crate::theme::{macos_dark_for, macos_light_for, MacPalette};
 use crate::watcher::fingerprint_db;
-use crate::worker::wake_ui;
+use crate::worker::{send_status, wake_ui};
 use crate::{parse_launch_mode_from, ReaderLaunchMode, APP_ICON_PNG, READER_TRAY_APP_ID};
 use cpui::{App, AppControl, Bitmap, IconName, Key, Shortcut, Style, Ui, Waker, Window};
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
+use relay_core::direct_paste::{
+    capture_external_foreground_window, prepare_foreground_handoff, restore_focus_and_paste,
+    CapturedPasteTarget, TargetWindow, DEFAULT_PASTE_TARGET_TTL,
+};
 use relay_core::hotkey::{
     normalize_optional_hotkey, GlobalHotkeyManager, HotkeySpec, HotkeyStatus, DEFAULT_READER_HOTKEY,
 };
+use relay_core::storage::RelayDb;
 use relay_ui_common::{format_tray_toggle_label, ThemeChoice};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -98,9 +103,126 @@ impl ClipRelayReaderApp {
         !quit_requested && minimize_to_tray && has_tray
     }
 
-    pub(crate) fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn has_tray_for_hide(&self) -> bool {
+        #[cfg(test)]
+        if let Some(has_tray) = self.test_has_tray {
+            return has_tray;
+        }
+        self.tray.is_some()
+    }
+
+    pub(crate) fn clear_paste_target(&mut self) {
+        self.paste_target_window = None;
+        self.paste_target_saw_focus = false;
+    }
+
+    pub(crate) fn set_paste_target(&mut self, target: Option<TargetWindow>) {
+        self.paste_target_window = target.map(CapturedPasteTarget::new);
+        self.paste_target_saw_focus = false;
+    }
+
+    pub(crate) fn invalidate_paste_target_if_stale(&mut self, window_focused: bool) {
+        if self
+            .paste_target_window
+            .as_ref()
+            .is_some_and(|t| t.is_expired(Instant::now(), DEFAULT_PASTE_TARGET_TTL))
+        {
+            self.clear_paste_target();
+        }
+        if window_focused {
+            if self.paste_target_window.is_some() {
+                self.paste_target_saw_focus = true;
+            }
+        } else if self.paste_target_saw_focus {
+            self.clear_paste_target();
+        }
+    }
+
+    pub(crate) fn prepare_hide_main_window(&mut self) {
         self.set_hotkey_recording(false);
         self.archive_cache.clear();
+        self.pending_direct_paste_dismiss = false;
+        self.clear_paste_target();
+    }
+
+    pub(crate) fn dispatch_pending_direct_paste(&mut self) {
+        let Some(target) = self.pending_direct_paste_target.take() else {
+            return;
+        };
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_direct_paste_log {
+            log.push(target);
+            return;
+        }
+        let db_path = self.db_path.clone();
+        let fallback_excluded = self.excluded_apps.clone();
+        self.spawn_worker(move |tx, waker| {
+            let excluded_apps =
+                RelayDb::with_read_only_retry(&db_path, |db| Ok(db.load_settings().excluded_apps))
+                    .unwrap_or(fallback_excluded);
+            let outcome = restore_focus_and_paste(target, &excluded_apps);
+            if let Some(msg) = outcome.failure_status_message() {
+                send_status(&tx, &waker, msg, true, true, false);
+            }
+        });
+    }
+
+    pub(crate) fn hide_main_window_app(&mut self, app: &mut AppControl<'_>) {
+        self.prepare_hide_main_window();
+        app.hide_window(Window::MAIN);
+    }
+
+    pub(crate) fn hide_main_window_ui(&mut self, ui: &mut Ui<'_>) {
+        self.prepare_hide_main_window();
+        ui.hide_window();
+    }
+
+    pub(crate) fn dismiss_for_direct_paste_app(&mut self, app: &mut AppControl<'_>) {
+        if let Some(target) = self.pending_direct_paste_target {
+            // Hand off foreground activation privilege while ClipRelay Reader is still foreground.
+            prepare_foreground_handoff(target, &self.excluded_apps);
+        }
+        self.prepare_hide_main_window();
+        if self.has_tray_for_hide() {
+            app.hide_window(Window::MAIN);
+        } else {
+            app.minimize_window(Window::MAIN);
+        }
+        self.dispatch_pending_direct_paste();
+    }
+
+    pub(crate) fn dismiss_for_direct_paste_ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(target) = self.pending_direct_paste_target {
+            // Hand off foreground activation privilege while ClipRelay Reader is still foreground.
+            prepare_foreground_handoff(target, &self.excluded_apps);
+        }
+        self.prepare_hide_main_window();
+        if self.has_tray_for_hide() {
+            ui.hide_window();
+        } else {
+            ui.minimize_window();
+        }
+        self.dispatch_pending_direct_paste();
+    }
+
+    pub(crate) fn schedule_direct_paste_after_copy(&mut self) {
+        if !self.config.direct_paste_on_enter {
+            return;
+        }
+        let Some(captured) = self.paste_target_window.take() else {
+            return;
+        };
+        self.paste_target_saw_focus = false;
+        if captured.is_expired(Instant::now(), DEFAULT_PASTE_TARGET_TTL) {
+            return;
+        }
+        self.pending_direct_paste_target = Some(captured.window);
+        self.pending_direct_paste_dismiss = true;
+        wake_ui(&self.waker);
+    }
+
+    pub(crate) fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.prepare_hide_main_window();
         ui.minimize_window();
     }
 
@@ -110,9 +232,9 @@ impl ClipRelayReaderApp {
 
     pub(crate) fn close_or_hide_main_window_with(&mut self, hide_to_tray: bool, ui: &mut Ui<'_>) {
         if hide_to_tray {
-            self.set_hotkey_recording(false);
-            self.archive_cache.clear();
-            ui.hide_window();
+            self.pending_direct_paste_target = None;
+            self.pending_direct_paste_dismiss = false;
+            self.hide_main_window_ui(ui);
         } else {
             ui.request_close();
         }
@@ -120,10 +242,11 @@ impl ClipRelayReaderApp {
 
     pub(crate) fn toggle_main_window_visibility(&mut self, app: &mut AppControl<'_>) {
         if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
-            self.set_hotkey_recording(false);
-            self.archive_cache.clear();
-            app.hide_window(Window::MAIN);
+            self.pending_direct_paste_target = None;
+            self.pending_direct_paste_dismiss = false;
+            self.hide_main_window_app(app);
         } else {
+            self.clear_paste_target();
             app.focus_window(Window::MAIN);
         }
     }
@@ -305,6 +428,7 @@ impl App for ClipRelayReaderApp {
                 if let ReaderLaunchMode::Gui(Some(next_db)) = parse_launch_mode_from(&args) {
                     self.switch_db_path(next_db, true);
                 }
+                self.clear_paste_target();
                 app.focus_window_with_token(Window::MAIN, act.activation_token());
             }
         }
@@ -313,10 +437,21 @@ impl App for ClipRelayReaderApp {
 
         if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) && !self.hotkey_recording {
             if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
-                self.set_hotkey_recording(false);
-                self.archive_cache.clear();
-                app.hide_window(Window::MAIN);
+                self.pending_direct_paste_target = None;
+                self.pending_direct_paste_dismiss = false;
+                if self.has_tray_for_hide() {
+                    self.hide_main_window_app(app);
+                } else {
+                    self.prepare_hide_main_window();
+                    app.minimize_window(Window::MAIN);
+                }
             } else {
+                let target = self
+                    .hotkey_manager
+                    .as_ref()
+                    .and_then(|mgr| mgr.take_captured_foreground_window())
+                    .or_else(capture_external_foreground_window);
+                self.set_paste_target(target);
                 if !self.mini_mode && !self.nav.is_item_view() {
                     self.nav = NavSection::AllItems;
                 }
@@ -325,11 +460,14 @@ impl App for ClipRelayReaderApp {
             }
         }
 
+        if self.pending_direct_paste_dismiss {
+            self.pending_direct_paste_dismiss = false;
+            self.dismiss_for_direct_paste_app(app);
+        }
+
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.archive_cache.clear();
-            app.hide_window(Window::MAIN);
+            self.hide_main_window_app(app);
         }
 
         if let Some(tray) = &self.tray {
@@ -341,6 +479,7 @@ impl App for ClipRelayReaderApp {
                     }
                     TrayEvent::Menu(id) => match id.as_str() {
                         "show" => {
+                            self.clear_paste_target();
                             app.focus_window(Window::MAIN);
                         }
                         "toggle" => {
@@ -349,6 +488,7 @@ impl App for ClipRelayReaderApp {
                         "mini" => {
                             let next = !self.mini_mode;
                             self.set_mini_mode(next);
+                            self.clear_paste_target();
                             app.focus_window(Window::MAIN);
                         }
                         "pin" => {
@@ -373,6 +513,14 @@ impl App for ClipRelayReaderApp {
         }
 
         self.drain_events();
+        if self.pending_direct_paste_dismiss {
+            self.pending_direct_paste_dismiss = false;
+            self.dismiss_for_direct_paste_app(app);
+        }
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.hide_main_window_app(app);
+        }
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -392,16 +540,30 @@ impl App for ClipRelayReaderApp {
         if self.quit_requested.load(Ordering::SeqCst) {
             return;
         }
+        self.invalidate_paste_target_if_stale(ui.window_focused());
+        if self.pending_direct_paste_dismiss {
+            self.pending_direct_paste_dismiss = false;
+            self.dismiss_for_direct_paste_ui(ui);
+            return;
+        }
         if self.pending_hide_to_tray {
             self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.archive_cache.clear();
-            ui.hide_window();
+            self.hide_main_window_ui(ui);
             return;
         }
         self.register_waker(ui.waker());
         self.ensure_background_services();
         self.drain_events();
+        if self.pending_direct_paste_dismiss {
+            self.pending_direct_paste_dismiss = false;
+            self.dismiss_for_direct_paste_ui(ui);
+            return;
+        }
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.hide_main_window_ui(ui);
+            return;
+        }
         self.apply_pending_ui_state(ui);
         self.handle_dropped_and_dialog_files(ui);
 
@@ -572,6 +734,12 @@ impl ClipRelayReaderApp {
                     .input()
                     .shortcuts
                     .contains(&Shortcut::command(Key::Enter)));
+        let shift_enter_pressed = ui.shortcut_pressed(Shortcut::new(Key::Enter).shift())
+            || (search_input_focused
+                && ui
+                    .input()
+                    .shortcuts
+                    .contains(&Shortcut::new(Key::Enter).shift()));
         if ui.shortcut_pressed(Shortcut::command('m').shift()) {
             self.set_mini_mode(!self.mini_mode);
         } else if ui.shortcut_pressed(Shortcut::command('f')) {
@@ -583,6 +751,9 @@ impl ClipRelayReaderApp {
             || (!any_input_focused && ui.take_key(Key::F5))
         {
             self.trigger_refresh(false);
+        } else if in_item_list && !any_input_focused && ui.shortcut_pressed(Shortcut::command('c'))
+        {
+            self.trigger_keyboard_enter(false);
         } else if in_item_list
             && (!any_input_focused || search_input_focused)
             && ctrl_enter_pressed
@@ -607,9 +778,15 @@ impl ClipRelayReaderApp {
             self.toggle_selected_checked();
         } else if in_item_list
             && (!any_input_focused || search_input_focused)
+            && shift_enter_pressed
+        {
+            let _ = ui.take_key(Key::Enter);
+            self.trigger_keyboard_shift_enter(self.config.direct_paste_on_enter);
+        } else if in_item_list
+            && (!any_input_focused || search_input_focused)
             && ui.take_key(Key::Enter)
         {
-            self.trigger_keyboard_enter();
+            self.trigger_keyboard_enter(self.config.direct_paste_on_enter);
         } else if !any_input_focused
             && !self.input_focused_last_frame
             && ui.take_key(Key::Escape)

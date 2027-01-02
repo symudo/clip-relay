@@ -370,6 +370,18 @@ impl ClipRelayReaderApp {
                     ui.separator();
                     ui.row().w_fill().px(16).py(12).children(|ui| {
                         if ui
+                            .switch(
+                                &mut self.config.direct_paste_on_enter,
+                                "按 Enter / Shift+Enter 后自动隐藏窗口并直接粘贴到上一个应用",
+                            )
+                            .changed()
+                        {
+                            *save_needed = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.row().w_fill().px(16).py(12).children(|ui| {
+                        if ui
                             .switch(&mut self.preview_word_wrap, "代码与文本预览默认开启自动换行")
                             .changed()
                         {

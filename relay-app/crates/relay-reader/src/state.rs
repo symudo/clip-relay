@@ -8,6 +8,7 @@ use chrono::Local;
 use cpui::{Appearance, Bitmap, Waker};
 use cpui_desktop::{SingleInstance, Tray};
 use relay_core::clipboard::write_clipboard_text;
+use relay_core::direct_paste::{CapturedPasteTarget, TargetWindow};
 use relay_core::hotkey::{
     normalize_optional_hotkey, GlobalHotkeyManager, HotkeyStatus, DEFAULT_READER_HOTKEY,
 };
@@ -15,7 +16,7 @@ use relay_core::ingest::collect_redaction_auto_recheck_paths;
 use relay_core::ipc::QuitSignalGuard;
 use relay_core::protocol::{ActiveArchiveCache, ArchiveEntryMeta};
 use relay_core::storage::{
-    item_matches_query_fallback, ItemKind, RelayItemSummary, StorageStats,
+    default_excluded_apps, item_matches_query_fallback, ItemKind, RelayItemSummary, StorageStats,
 };
 use relay_ui_common::tree::{build_flat_tree_rows, FlatTreeRow};
 use relay_ui_common::{
@@ -148,6 +149,7 @@ pub(crate) enum ReaderEvent {
         db_path: PathBuf,
         items: Vec<RelayItemSummary>,
         stats: StorageStats,
+        excluded_apps: Vec<String>,
         fingerprint: DbFingerprint,
         broadcast_to_browser: bool,
         silent: bool,
@@ -178,6 +180,11 @@ pub(crate) enum ReaderEvent {
         is_plain_text: bool,
         file_count: usize,
         media_count: usize,
+        direct_paste: bool,
+    },
+    NativeCopyDone {
+        status: String,
+        direct_paste: bool,
     },
     Status {
         text: String,
@@ -250,6 +257,11 @@ pub(crate) struct ClipRelayReaderApp {
     pub(crate) pending_window_size: Option<(f32, f32)>,
     pub(crate) pending_unmaximize_for_mini: bool,
     pub(crate) pending_hide_to_tray: bool,
+    pub(crate) pending_direct_paste_dismiss: bool,
+    pub(crate) paste_target_window: Option<CapturedPasteTarget>,
+    pub(crate) paste_target_saw_focus: bool,
+    pub(crate) pending_direct_paste_target: Option<TargetWindow>,
+    pub(crate) excluded_apps: Vec<String>,
     pub(crate) single_instance: Option<SingleInstance>,
     pub(crate) tray: Option<Tray>,
     pub(crate) tray_init_attempted: bool,
@@ -312,6 +324,10 @@ pub(crate) struct ClipRelayReaderApp {
     pub(crate) input_focused_last_frame: bool,
     #[cfg(test)]
     pub(crate) test_clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
+    #[cfg(test)]
+    pub(crate) test_direct_paste_log: Option<Vec<TargetWindow>>,
+    #[cfg(test)]
+    pub(crate) test_has_tray: Option<bool>,
     // Declared last so Drop releases runtime handles (pipe/tray/single_instance/hotkey/watcher)
     // before releasing the named quit event handle.
     pub(crate) _quit_guard: Option<QuitSignalGuard>,
@@ -324,11 +340,12 @@ impl ClipRelayReaderApp {
         let auto_refresh_flag = Arc::new(AtomicBool::new(config.auto_refresh));
         let (tx, rx) = mpsc::channel();
 
-        let (items, stats, last_fingerprint, db_error, last_refresh_at) =
+        let (items, stats, excluded_apps, last_fingerprint, db_error, last_refresh_at) =
             match read_db_snapshot(&db_path) {
                 Ok(snap) => (
                     snap.items,
                     snap.stats,
+                    snap.excluded_apps,
                     snap.fingerprint,
                     None,
                     Some(Local::now().format("%H:%M:%S").to_string()),
@@ -336,6 +353,7 @@ impl ClipRelayReaderApp {
                 Err(err) => (
                     Vec::new(),
                     StorageStats::default(),
+                    default_excluded_apps(),
                     fingerprint_db(&db_path),
                     Some(err),
                     None,
@@ -424,6 +442,11 @@ impl ClipRelayReaderApp {
             pending_window_size: None,
             pending_unmaximize_for_mini: false,
             pending_hide_to_tray: false,
+            pending_direct_paste_dismiss: false,
+            paste_target_window: None,
+            paste_target_saw_focus: false,
+            pending_direct_paste_target: None,
+            excluded_apps,
             single_instance: None,
             tray: None,
             tray_init_attempted: false,
@@ -479,6 +502,10 @@ impl ClipRelayReaderApp {
             input_focused_last_frame: false,
             #[cfg(test)]
             test_clipboard_sink: None,
+            #[cfg(test)]
+            test_direct_paste_log: None,
+            #[cfg(test)]
+            test_has_tray: None,
         }
     }
 
@@ -631,13 +658,25 @@ impl ClipRelayReaderApp {
         true
     }
 
-    pub(crate) fn trigger_keyboard_enter(&mut self) {
+    pub(crate) fn is_search_settling(&self) -> bool {
+        self.search_debounce.has_pending()
+            || (!self.search_query.trim().is_empty() && self.search_match_ids.is_none())
+    }
+
+    pub(crate) fn trigger_keyboard_enter(&mut self, direct_paste: bool) {
+        self.sync_search_query();
+        if direct_paste && self.is_search_settling() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
         if !self.ensure_visible_target_for_action() {
             return;
         }
         if self.mini_mode {
             if !self.checked_ids.is_empty() {
-                self.trigger_copy_for_ai();
+                self.trigger_copy_for_ai_with_paste(direct_paste);
             } else if let Some(sel_id) = self.selected_id.clone() {
                 let is_plain_native = self
                     .items
@@ -645,13 +684,29 @@ impl ClipRelayReaderApp {
                     .find(|it| it.id == sel_id)
                     .is_some_and(|it| matches!(it.kind, ItemKind::Text | ItemKind::Image));
                 if is_plain_native {
-                    self.trigger_copy_native(sel_id);
+                    self.trigger_copy_native_with_paste(sel_id, direct_paste);
                 } else {
-                    self.trigger_copy_for_ai_ids(vec![sel_id]);
+                    self.trigger_copy_for_ai_ids_with_paste(vec![sel_id], direct_paste);
                 }
             }
         } else {
-            self.trigger_copy_for_ai();
+            self.trigger_copy_for_ai_with_paste(direct_paste);
+        }
+    }
+
+    pub(crate) fn trigger_keyboard_shift_enter(&mut self, direct_paste: bool) {
+        self.sync_search_query();
+        if direct_paste && self.is_search_settling() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
+        if !self.ensure_visible_target_for_action() {
+            return;
+        }
+        if let Some(sel_id) = self.selected_id.clone() {
+            self.trigger_copy_native_with_paste(sel_id, direct_paste);
         }
     }
 

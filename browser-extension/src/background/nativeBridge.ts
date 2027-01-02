@@ -6,7 +6,25 @@ import type { RestoreMode } from '../shared/settings'
 
 export const NATIVE_HOST_NAME = 'io.cliprelay.reader'
 export const NATIVE_LIST_PAGE_LIMIT = 500
+export const NATIVE_SIDEPANEL_PAGE_LIMIT = 50
 export const NATIVE_MAX_LIST_PAGES = 200
+
+export interface NativeListPageOptions {
+  kind?: string
+  query?: string
+  offset?: number
+  limit?: number
+  includeStats?: boolean
+}
+
+export interface NativeListPageResult {
+  dbPath: string
+  items: NativeDbItemSummary[]
+  stats?: NativeDbStats
+  totalMatched: number
+  hasMore: boolean
+  nextOffset: number
+}
 
 export interface NativeExportHeader {
   transferId: string
@@ -417,6 +435,48 @@ export class NativeReaderBridge {
         errorCode: classified.errorCode,
         diagnosticDetail: classified.diagnosticDetail
       }
+    }
+  }
+
+  async listOrSearchItemsPage(options: NativeListPageOptions = {}): Promise<NativeListPageResult> {
+    const kind = options.kind || 'all'
+    const trimmed = (options.query || '').trim()
+    const method = trimmed ? 'searchItems' : 'listItems'
+    const offset =
+      typeof options.offset === 'number' && Number.isFinite(options.offset) && options.offset >= 0
+        ? Math.floor(options.offset)
+        : 0
+    const limit =
+      typeof options.limit === 'number' && Number.isFinite(options.limit) && options.limit >= 1
+        ? Math.floor(options.limit)
+        : NATIVE_SIDEPANEL_PAGE_LIMIT
+    const includeStats = options.includeStats ?? offset === 0
+
+    const params: Record<string, unknown> = trimmed
+      ? { kind, query: trimmed, offset, limit, includeStats }
+      : { kind, offset, limit, includeStats }
+
+    const res = await this.sendRequest(method, params, 15_000)
+    const items = Array.isArray(res.items) ? (res.items as NativeDbItemSummary[]) : []
+    const dbPath = res.dbPath ? String(res.dbPath) : ''
+    const stats = res.stats ? (res.stats as NativeDbStats) : undefined
+    const nextOffset =
+      typeof res.nextOffset === 'number' && Number.isFinite(res.nextOffset) ? res.nextOffset : offset + items.length
+    const hasMore = res.hasMore === true && nextOffset > offset && items.length > 0
+    const totalMatched =
+      typeof res.totalMatched === 'number' && Number.isFinite(res.totalMatched)
+        ? res.totalMatched
+        : hasMore
+          ? nextOffset
+          : offset + items.length
+
+    return {
+      dbPath,
+      items,
+      stats,
+      totalMatched,
+      hasMore,
+      nextOffset
     }
   }
 

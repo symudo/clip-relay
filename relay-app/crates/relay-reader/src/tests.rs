@@ -9,6 +9,7 @@ use crate::worker::{
     format_reader_preview_text, load_preview_with_cache, prepare_native_copy_payload, send_status,
 };
 use cpui::{App, Key, Shortcut, Ui, Waker, Window};
+use relay_core::direct_paste::{CapturedPasteTarget, TargetWindow, DEFAULT_PASTE_TARGET_TTL};
 use relay_core::hotkey::{HotkeyParseError, HotkeyStatus, DEFAULT_READER_HOTKEY};
 use relay_core::ingest::{
     build_outbound_payload_from_loaded, is_plain_text_excluded, save_item_bytes_to_disk,
@@ -1877,6 +1878,7 @@ fn plain_text_override_and_batch_combo_redaction_preserve_read_only_db() {
             db_path: db_path.clone(),
             items: kept_items,
             stats: app.stats.clone(),
+            excluded_apps: app.excluded_apps.clone(),
             fingerprint: app.last_fingerprint.clone(),
             broadcast_to_browser: false,
             silent: true,
@@ -2757,6 +2759,287 @@ fn reader_archive_tree_stats_matches_reference_and_caches_across_hits() {
 }
 
 #[test]
+fn direct_paste_enter_shift_enter_ctrl_c_and_multipart_behavior() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("reader_direct_paste.db");
+    let mut db = RelayDb::open_path(&db_path).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+    let item = match ingest_text(&mut db, &mut ra, "reader direct paste text".to_string(), &settings)
+        .expect("ingest")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    let item2 = match ingest_text(&mut db, &mut ra, "reader second beta".to_string(), &settings)
+        .expect("ingest")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    db.prepare_clean_close();
+    drop(db);
+
+    let mut cfg = ReaderConfig::default();
+    assert!(
+        !cfg.direct_paste_on_enter,
+        "ReaderConfig::direct_paste_on_enter must default to false (opt-in)"
+    );
+    cfg.direct_paste_on_enter = true;
+    let sink = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mut app = ClipRelayReaderApp::new(cfg, Some(db_path));
+    app.bg_started = true;
+    app.nav = NavSection::AllItems;
+    app.selected_id = Some(item.id.clone());
+    app.test_clipboard_sink = Some(Arc::clone(&sink));
+    app.test_direct_paste_log = Some(Vec::new());
+    app.test_has_tray = Some(true);
+
+    let mut target = Offscreen::new(1040.0, 680.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+    ctx.frame(&mut target, &mut app);
+
+    let fake_hwnd = TargetWindow::from_raw(0xCAFE).unwrap();
+
+    // 1. Single-part ExportCopied with direct_paste=true + tray hides window and dispatches paste
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(ReaderEvent::ExportCopied {
+        archive_name: "note.txt".to_string(),
+        parts: vec!["reader direct paste text".to_string()],
+        is_plain_text: true,
+        file_count: 1,
+        media_count: 0,
+        direct_paste: true,
+    });
+    let out = ctx.frame(&mut target, &mut app);
+    assert!(
+        out.hide_window,
+        "single-part ExportCopied with direct_paste=true and tray must hide Window::MAIN"
+    );
+    assert!(!out.minimize_window);
+    assert!(app.paste_target_window.is_none());
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap(), &[fake_hwnd]);
+
+    // 1b. Without tray (tray.is_none()), direct paste MUST degrade to minimize_window
+    app.test_has_tray = Some(false);
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(ReaderEvent::ExportCopied {
+        archive_name: "note.txt".to_string(),
+        parts: vec!["reader direct paste text".to_string()],
+        is_plain_text: true,
+        file_count: 1,
+        media_count: 0,
+        direct_paste: true,
+    });
+    let no_tray_out = ctx.frame(&mut target, &mut app);
+    assert!(
+        !no_tray_out.hide_window,
+        "without tray, reader direct paste must NOT hide window into a black hole"
+    );
+    assert!(
+        no_tray_out.minimize_window,
+        "without tray, reader direct paste must degrade to minimize_window"
+    );
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
+    app.test_has_tray = Some(true);
+
+    // 2. Multi-part ExportCopied (parts.len() > 1) keeps window open and does NOT paste
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(ReaderEvent::ExportCopied {
+        archive_name: "huge.zip".to_string(),
+        parts: vec!["part1".to_string(), "part2".to_string()],
+        is_plain_text: false,
+        file_count: 10,
+        media_count: 0,
+        direct_paste: true,
+    });
+    let multi_out = ctx.frame(&mut target, &mut app);
+    assert!(
+        !multi_out.hide_window,
+        "multi-part export must keep reader window open"
+    );
+    assert!(app.multipart.is_some());
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
+
+    // 3. Shift+Enter triggers native copy with direct_paste=true and NativeCopyDone hides + pastes
+    app.set_paste_target(Some(fake_hwnd));
+    ctx.input.push_shortcut(Shortcut::new(Key::Enter).shift());
+    ctx.frame(&mut target, &mut app);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_hide = false;
+    while Instant::now() < deadline {
+        let f_out = ctx.frame(&mut target, &mut app);
+        if f_out.hide_window {
+            saw_hide = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_hide,
+        "Shift+Enter native copy completion must hide window and dispatch direct paste"
+    );
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+    assert_eq!(
+        sink.lock().unwrap().last().map(String::as_str),
+        Some("reader direct paste text")
+    );
+
+    // 4. Ctrl+C unfocused copies without hiding or pasting
+    app.set_paste_target(Some(fake_hwnd));
+    let sink_before = sink.lock().unwrap().len();
+    ctx.input.push_shortcut(Shortcut::command('c'));
+    ctx.frame(&mut target, &mut app);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && sink.lock().unwrap().len() == sink_before {
+        let f_out = ctx.frame(&mut target, &mut app);
+        assert!(!f_out.hide_window, "Ctrl+C must never hide reader window");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let post_out = ctx.frame(&mut target, &mut app);
+    assert!(!post_out.hide_window);
+    assert_eq!(sink.lock().unwrap().len(), sink_before + 1);
+    assert_eq!(
+        app.test_direct_paste_log.as_ref().unwrap().len(),
+        3,
+        "Ctrl+C must not dispatch direct paste"
+    );
+
+    // 5. Ctrl+C while search input is focused must NOT hijack copy
+    ctx.input.push_shortcut(Shortcut::command('f'));
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    let busy_before = app.busy_count;
+    ctx.input.push_shortcut(Shortcut::command('c'));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.busy_count, busy_before,
+        "Ctrl+C must not be hijacked while search input is focused"
+    );
+
+    // 6. Hidden-summon focus transition: first frame before Focused(true) preserves target,
+    //    second frame with Focused(true) latches focus, subsequent blur invalidates target.
+    ctx.set_window_focused(true);
+    ctx.frame(&mut target, &mut app);
+    app.prepare_hide_main_window();
+    app.set_paste_target(Some(fake_hwnd));
+    ctx.set_window_focused(false);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.paste_target_window.is_some(),
+        "first frame after hidden hotkey summon with window_focused=false must preserve reader paste_target_window"
+    );
+    assert!(
+        !app.paste_target_saw_focus,
+        "reader paste_target_saw_focus must remain false until Focused(true) arrives"
+    );
+    ctx.set_window_focused(true);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.paste_target_window.is_some());
+    assert!(
+        app.paste_target_saw_focus,
+        "second frame with window_focused=true must latch reader paste_target_saw_focus"
+    );
+    ctx.set_window_focused(false);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.paste_target_window.is_none(),
+        "losing window focus after gaining focus must immediately invalidate reader paste_target_window"
+    );
+    assert!(!app.paste_target_saw_focus);
+    ctx.set_window_focused(true);
+    ctx.frame(&mut target, &mut app);
+
+    // 7. TTL expiry invalidates paste_target_window
+    app.paste_target_window = Some(CapturedPasteTarget::with_captured_at(
+        fake_hwnd,
+        Instant::now() - DEFAULT_PASTE_TARGET_TTL - Duration::from_secs(2),
+    ));
+    let _ = app.tx.send(ReaderEvent::NativeCopyDone {
+        status: "copied".to_string(),
+        direct_paste: true,
+    });
+    let expired_out = ctx.frame(&mut target, &mut app);
+    assert!(!expired_out.hide_window);
+    assert!(!expired_out.minimize_window);
+    assert!(app.paste_target_window.is_none());
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+
+    // 8. Search debounce pending: Enter with direct_paste_on_enter=true must NOT paste stale selection
+    let busy_before_search = app.busy_count;
+    app.search_query = "beta".to_string();
+    app.search_match_ids = None;
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.busy_count, busy_before_search,
+        "Enter while search debounce is pending must not direct-paste stale results"
+    );
+    // Settled search allows Enter to proceed and direct-paste the matched item
+    app.search_match_ids = Some([item2.id.clone()].into_iter().collect());
+    app.set_paste_target(Some(fake_hwnd));
+    let sink_before_settled = sink.lock().unwrap().len();
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_settled_hide = false;
+    while Instant::now() < deadline {
+        let f_out = ctx.frame(&mut target, &mut app);
+        if f_out.hide_window {
+            saw_settled_hide = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        saw_settled_hide,
+        "Enter after search results settle must proceed with export and direct-paste hide"
+    );
+    assert_eq!(sink.lock().unwrap().len(), sink_before_settled + 1);
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 4);
+    app.search_query.clear();
+    app.search_match_ids = None;
+
+    // 8b. SnapshotLoaded syncs custom excluded_apps to UI thread and hide clears pending_direct_paste_dismiss
+    let custom_excluded = vec!["my-vault.exe".to_string(), "keepassxc.exe".to_string()];
+    let _ = app.tx.send(ReaderEvent::SnapshotLoaded {
+        db_path: app.db_path.clone(),
+        items: app.items.clone(),
+        stats: app.stats.clone(),
+        excluded_apps: custom_excluded.clone(),
+        fingerprint: app.last_fingerprint.clone(),
+        broadcast_to_browser: false,
+        silent: true,
+    });
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.excluded_apps, custom_excluded,
+        "SnapshotLoaded must sync custom excluded_apps to the UI thread"
+    );
+    app.pending_direct_paste_dismiss = true;
+    app.prepare_hide_main_window();
+    assert!(
+        !app.pending_direct_paste_dismiss,
+        "hiding main window must clear pending_direct_paste_dismiss"
+    );
+
+    // 9. Disabling direct_paste_on_enter stops direct paste on Enter
+    app.config.direct_paste_on_enter = false;
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(ReaderEvent::NativeCopyDone {
+        status: "copied".to_string(),
+        direct_paste: true,
+    });
+    let disabled_out = ctx.frame(&mut target, &mut app);
+    assert!(!disabled_out.hide_window);
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 4);
+
+    // 10. Preferences view renders cleanly with direct_paste_on_enter toggle
+    app.nav = NavSection::Preferences;
+    ctx.frame(&mut target, &mut app);
+}
+
+#[test]
 fn read_only_tags_filtering_watcher_reload_and_legacy_db_compat() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("reader_tags_test.db");
@@ -2846,6 +3129,7 @@ fn read_only_tags_filtering_watcher_reload_and_legacy_db_compat() {
         db_path: db_path.clone(),
         items: snap.items,
         stats: snap.stats,
+        excluded_apps: snap.excluded_apps,
         fingerprint: snap.fingerprint,
         broadcast_to_browser: false,
         silent: true,
