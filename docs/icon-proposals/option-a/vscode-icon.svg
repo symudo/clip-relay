@@ -1,88 +1,88 @@
 <svg width="256" height="256" viewBox="0 0 256 256" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <title>ClipRelay — Option A: Spectrum Stack</title>
+  <title>ClipRelay — Option A: Glass Clipboard Relay</title>
   <defs>
     <linearGradient id="a_tile_bg" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
-      <stop offset="65%" stop-color="#F7F8FA"/>
-      <stop offset="100%" stop-color="#ECEEF3"/>
+      <stop offset="68%" stop-color="#F7F8FB"/>
+      <stop offset="100%" stop-color="#ECEFF5"/>
     </linearGradient>
     <linearGradient id="a_tile_rim" x1="128" y1="10" x2="128" y2="246" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E4E7EE"/>
-      <stop offset="50%" stop-color="#CFD4DF"/>
-      <stop offset="100%" stop-color="#BCC3D0"/>
+      <stop offset="0%" stop-color="#E4E8F0"/>
+      <stop offset="50%" stop-color="#CFD6E2"/>
+      <stop offset="100%" stop-color="#BCC5D4"/>
     </linearGradient>
-    <linearGradient id="a_spectrum" x1="92" y1="44" x2="210" y2="176" gradientUnits="userSpaceOnUse">
+    <linearGradient id="a_spectrum" x1="46" y1="52" x2="180" y2="196" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#2563EB"/>
       <stop offset="28%" stop-color="#0D9488"/>
-      <stop offset="52%" stop-color="#16A34A"/>
-      <stop offset="76%" stop-color="#EA8C00"/>
+      <stop offset="54%" stop-color="#16A34A"/>
+      <stop offset="78%" stop-color="#F59E0B"/>
       <stop offset="100%" stop-color="#E11D48"/>
     </linearGradient>
-    <linearGradient id="a_back_fill" x1="148" y1="44" x2="148" y2="176" gradientUnits="userSpaceOnUse">
+    <linearGradient id="a_board_fill" x1="112" y1="52" x2="112" y2="196" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#F8FAFC"/>
       <stop offset="100%" stop-color="#EEF2F7"/>
     </linearGradient>
-    <linearGradient id="a_glass_fill" x1="104" y1="84" x2="104" y2="214" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
-      <stop offset="48%" stop-color="#F8FAFC" stop-opacity="0.76"/>
-      <stop offset="100%" stop-color="#ECEFF5" stop-opacity="0.86"/>
+    <linearGradient id="a_glass_fill" x1="149" y1="92" x2="149" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.90"/>
+      <stop offset="50%" stop-color="#F8FAFC" stop-opacity="0.76"/>
+      <stop offset="100%" stop-color="#ECEFF6" stop-opacity="0.86"/>
     </linearGradient>
-    <linearGradient id="a_glass_rim" x1="104" y1="84" x2="104" y2="214" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#B8C2D1" stop-opacity="0.88"/>
-      <stop offset="50%" stop-color="#CBD5E1" stop-opacity="0.82"/>
-      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.76"/>
+    <linearGradient id="a_glass_rim" x1="149" y1="92" x2="149" y2="212" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C2CCDC" stop-opacity="0.92"/>
+      <stop offset="48%" stop-color="#CBD5E1" stop-opacity="0.86"/>
+      <stop offset="100%" stop-color="#94A3B8" stop-opacity="0.80"/>
     </linearGradient>
-    <filter id="a_back_glow" x="64" y="24" width="174" height="184" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="2" dy="6" stdDeviation="6" flood-color="#64748B" flood-opacity="0.16"/>
+    <linearGradient id="a_track" x1="108" y1="176" x2="164" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <filter id="a_back_shadow" x="28" y="24" width="168" height="196" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="6" stdDeviation="6" flood-color="#64748B" flood-opacity="0.14"/>
     </filter>
-    <filter id="a_front_shadow" x="18" y="72" width="176" height="164" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="9" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.14"/>
+    <filter id="a_front_shadow" x="64" y="80" width="172" height="156" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="10" stdDeviation="8" flood-color="#0F172A" flood-opacity="0.14"/>
     </filter>
-    <clipPath id="a_front_clip">
-      <rect x="34" y="84" width="140" height="128" rx="34"/>
+    <clipPath id="a_glass_clip">
+      <rect x="82" y="92" width="134" height="120" rx="32"/>
     </clipPath>
-    <filter id="a_frost_blur" x="20" y="30" width="210" height="190" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feGaussianBlur stdDeviation="5.5"/>
+    <filter id="a_frost_blur" x="30" y="34" width="190" height="190" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="6"/>
     </filter>
   </defs>
 
-  <!-- Squircle Tile -->
+  <!-- White Squircle Base -->
   <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#a_tile_bg)"/>
   <rect x="11.5" y="11.5" width="233" height="233" rx="54.5" stroke="url(#a_tile_rim)" stroke-width="3"/>
-  <path d="M56 15.5H200" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-opacity="0.9"/>
+  <path d="M56 15.5H200" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-opacity="0.95"/>
 
-  <!-- Back Spectrum Card (tilted) -->
-  <g transform="rotate(12 150 112)" filter="url(#a_back_glow)">
-    <rect x="88" y="46" width="122" height="132" rx="32" fill="url(#a_back_fill)" stroke="url(#a_spectrum)" stroke-width="11"/>
-    <!-- Back card syntax pills -->
-    <rect x="108" y="69" width="52" height="15" rx="7.5" fill="#2563EB"/>
-    <rect x="168" y="69" width="24" height="15" rx="7.5" fill="#059669"/>
+  <!-- Back Layer: Spectrum-Outlined Clipboard with Clasp -->
+  <g filter="url(#a_back_shadow)">
+    <rect x="46" y="54" width="128" height="142" rx="28" fill="url(#a_board_fill)" stroke="url(#a_spectrum)" stroke-width="11"/>
+    <!-- Clipboard Top Clasp -->
+    <rect x="82" y="36" width="56" height="26" rx="13" fill="#18181B"/>
+    <path d="M96 44H124" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-opacity="0.35"/>
+    <!-- Subtle media content hints on exposed left edge of clipboard -->
+    <rect x="66" y="84" width="44" height="12" rx="6" fill="#2563EB" opacity="0.85"/>
+    <rect x="66" y="106" width="30" height="12" rx="6" fill="#059669" opacity="0.85"/>
   </g>
 
-  <!-- Frosted Glass Bleed-through of Back Card inside Front Card -->
-  <g clip-path="url(#a_front_clip)">
-    <g transform="rotate(12 150 112)" filter="url(#a_frost_blur)" opacity="0.48">
-      <rect x="88" y="46" width="122" height="132" rx="32" fill="none" stroke="url(#a_spectrum)" stroke-width="12"/>
-      <rect x="108" y="69" width="52" height="15" rx="7.5" fill="#2563EB"/>
+  <!-- Frosted Glass Color Bleed-Through -->
+  <g clip-path="url(#a_glass_clip)">
+    <g filter="url(#a_frost_blur)" opacity="0.52">
+      <rect x="46" y="54" width="128" height="142" rx="28" fill="none" stroke="url(#a_spectrum)" stroke-width="14"/>
     </g>
   </g>
 
-  <!-- Front Frosted Glass Card -->
+  <!-- Front Layer: Frosted Glass Relay Card -->
   <g filter="url(#a_front_shadow)">
-    <rect x="34" y="84" width="140" height="128" rx="34" fill="url(#a_glass_fill)"/>
-    <rect x="35.5" y="85.5" width="137" height="125" rx="32.5" stroke="url(#a_glass_rim)" stroke-width="3"/>
-    <!-- Glossy top glass highlight -->
-    <path d="M62 96H146" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round" stroke-opacity="0.92"/>
+    <rect x="82" y="92" width="134" height="120" rx="32" fill="url(#a_glass_fill)"/>
+    <rect x="83.5" y="93.5" width="131" height="117" rx="30.5" stroke="url(#a_glass_rim)" stroke-width="3"/>
+    <!-- Glossy top glass specular bar -->
+    <path d="M110 104H188" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round" stroke-opacity="0.92"/>
   </g>
 
-  <!-- Front Card Color-Coded Content Pills -->
-  <!-- Row 1: Primary dark header pill -->
-  <rect x="56" y="116" width="96" height="18" rx="9" fill="#18181B"/>
-  <!-- Row 2: Cobalt Blue + Emerald Green pills -->
-  <rect x="56" y="144" width="50" height="17" rx="8.5" fill="#2563EB"/>
-  <rect x="114" y="144" width="38" height="17" rx="8.5" fill="#059669"/>
-  <!-- Row 3: Warm Amber pill + Crimson Rose relay pill with micro arrow -->
-  <rect x="56" y="171" width="34" height="17" rx="8.5" fill="#D97706"/>
-  <rect x="98" y="171" width="30" height="17" rx="8.5" fill="#E11D48"/>
-  <path d="M108 179.5H118M114.5 175.8L118.4 179.5L114.5 183.2" stroke="#FFFFFF" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- ClipRelay Signature Motif inside Glass Card: Bold Forward Relay Arrow + Signal Track -->
+  <path d="M110 142H184M165 123L185 142L165 161" stroke="#18181B" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="108" y="176" width="56" height="14" rx="7" fill="url(#a_track)"/>
+  <circle cx="182" cy="183" r="7.5" fill="#E11D48"/>
 </svg>
