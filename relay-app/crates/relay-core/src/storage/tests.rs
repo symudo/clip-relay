@@ -62,7 +62,10 @@ fn legacy_settings_v1_json_upgrades_with_privacy_defaults() {
     assert_eq!(reloaded.excluded_apps, vec!["custom-vault.exe".to_string()]);
     assert_eq!(reloaded.global_hotkey, None);
 
+    assert!(!reloaded.direct_paste_on_enter);
+
     updated.global_hotkey = Some("Ctrl+Shift+K".to_string());
+    updated.direct_paste_on_enter = true;
     updated.excluded_apps.clear();
     db.save_settings(&updated)
         .expect("save empty excluded_apps");
@@ -72,6 +75,7 @@ fn legacy_settings_v1_json_upgrades_with_privacy_defaults() {
         reloaded_empty.global_hotkey.as_deref(),
         Some("Ctrl+Shift+K")
     );
+    assert!(reloaded_empty.direct_paste_on_enter);
 }
 
 #[test]

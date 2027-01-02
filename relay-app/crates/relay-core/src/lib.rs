@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod direct_paste;
 pub mod hotkey;
 pub mod ingest;
 pub mod ingest_pipe;
