@@ -553,7 +553,7 @@ pub fn ingest_paths(
 
 #[derive(Debug)]
 pub enum TextIngestOutcome {
-    Stored(RelayItemMeta),
+    Stored(Box<RelayItemMeta>),
     PartialPart {
         name: String,
         received: usize,
@@ -736,7 +736,7 @@ pub fn ingest_text(
     match prepare_text_ingest(reassembler, raw_text, settings)? {
         PreparedTextIngest::Ready(input) => {
             let item = commit_prepared_item(db, input, settings)?;
-            Ok(TextIngestOutcome::Stored(item))
+            Ok(TextIngestOutcome::Stored(Box::new(item)))
         }
         PreparedTextIngest::PartialPart {
             name,

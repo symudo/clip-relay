@@ -320,7 +320,7 @@ mod win_reg {
             }
             return None;
         }
-        let mut buf = vec![0u16; (byte_len as usize + 1) / 2];
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
         let q2 = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -428,7 +428,6 @@ fn register_native_host_in_dir(
         .map_err(|e| format!("生成 Firefox 连接配置失败: {e}"))?;
     std::fs::write(&ff_path, ff_json).map_err(|e| format!("保存 Firefox 连接配置失败: {e}"))?;
 
-    #[allow(unused_mut)]
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut registered: Vec<&'static str> = Vec::new();
 

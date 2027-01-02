@@ -116,7 +116,7 @@ impl<'a> DirNode<'a> {
         }
 
         let mut sorted_files = self.files.clone();
-        sorted_files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+        sorted_files.sort_by_key(|a| a.0.to_lowercase());
         for (file_name, meta) in sorted_files {
             out.push(FlatTreeRow {
                 name: file_name,

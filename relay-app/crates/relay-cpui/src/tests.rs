@@ -387,7 +387,7 @@ fn filters_all_six_categories_and_renders_centered_dialog_offscreen() {
     let text_item = match ingest_text(&mut db, &mut ra, "测试普通文本条目".to_string(), &settings)
         .expect("ingest text")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     db.set_pinned(&text_item.id, true).expect("pin");
@@ -505,14 +505,14 @@ fn loads_detail_on_demand_searches_archive_paths_and_cancels_stale_responses() {
 
     let bc1 = "File: crates/billing/src/invoice_calc.rs\n```rust\npub fn total() -> u32 { 42 }\n```\n\nFile: crates/billing/.env\n```dotenv\nKEY=secret\n```\n";
     let archive1 = match ingest_text(&mut db, &mut ra, bc1.to_string(), &settings).unwrap() {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
     std::thread::sleep(Duration::from_millis(5));
     let bc2 = "File: frontend/widgets/chart_view.ts\n```ts\nexport const chart = true\n```\n";
     let archive2 = match ingest_text(&mut db, &mut ra, bc2.to_string(), &settings).unwrap() {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -620,7 +620,7 @@ fn guards_pinned_delete_supports_undo_and_renders_confirm_clear_dialog() {
     let pinned_item = match ingest_text(&mut db, &mut ra, "置顶保护内容".to_string(), &settings)
         .expect("ingest pinned")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     db.set_pinned(&pinned_item.id, true).expect("pin");
@@ -629,7 +629,7 @@ fn guards_pinned_delete_supports_undo_and_renders_confirm_clear_dialog() {
         match ingest_text(&mut db, &mut ra, "待删除普通内容".to_string(), &settings)
             .expect("ingest unpinned")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -691,14 +691,14 @@ fn reverts_pin_and_unchecked_state_when_sqlite_write_fails() {
     let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings)
         .expect("ingest code")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored archive"),
     };
     std::thread::sleep(Duration::from_millis(5));
     let text_item = match ingest_text(&mut db, &mut ra, "第二条文本".to_string(), &settings)
         .expect("ingest text")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored text"),
     };
     let archive_id = archive_item.id.clone();
@@ -988,7 +988,7 @@ fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let _text = match ingest_text(
@@ -999,7 +999,7 @@ fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -1169,7 +1169,7 @@ fn pending_hide_to_tray_is_consumed_in_ui_frame_and_flushes_state() {
     )
     .expect("ingest")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
@@ -1307,7 +1307,7 @@ fn main_window_multipart_bar_and_all_icon_only_buttons_render_safely_without_pop
     )
     .expect("ingest")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let core = SharedCore::new(db_path, db, false);
@@ -1692,7 +1692,7 @@ fn background_ide_push_preserves_curation_state_and_supports_one_click_jump() {
     )
     .expect("ingest archive")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored archive"),
     };
     let existing_note = match ingest_text(
@@ -1703,7 +1703,7 @@ fn background_ide_push_preserves_curation_state_and_supports_one_click_jump() {
     )
     .expect("ingest note")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored note"),
     };
 
@@ -1831,7 +1831,7 @@ fn offscreen_renders_ide_ingest_banner_and_settings_pipe_diagnostics_in_light_an
     )
     .expect("ingest")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -2141,7 +2141,7 @@ fn renders_plain_text_override_banner_and_combo_batch_redaction_offscreen() {
     )
     .expect("ingest secret 1")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let secret_2 = match relay_core::ingest::ingest_text(
@@ -2152,7 +2152,7 @@ fn renders_plain_text_override_banner_and_combo_batch_redaction_offscreen() {
     )
     .expect("ingest secret 2")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let clean = match relay_core::ingest::ingest_text(
@@ -2163,7 +2163,7 @@ fn renders_plain_text_override_banner_and_combo_batch_redaction_offscreen() {
     )
     .expect("ingest clean")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -2253,21 +2253,21 @@ fn keyboard_list_navigation_multiselect_delete_and_search_non_interference() {
     let item_a = match ingest_text(&mut db, &mut ra, "alpha text note".to_string(), &settings)
         .expect("ingest a")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(Duration::from_millis(5));
     let item_b = match ingest_text(&mut db, &mut ra, "beta text note".to_string(), &settings)
         .expect("ingest b")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(Duration::from_millis(5));
     let item_c = match ingest_text(&mut db, &mut ra, "gamma text note".to_string(), &settings)
         .expect("ingest c")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     // Pin item_a so it sorts first and lets us test pinned Delete protection
@@ -2534,7 +2534,7 @@ fn detail_load_failure_clears_loading_id_and_escape_respects_focused_input() {
     let item = match ingest_text(&mut db, &mut ra, "sample text".to_string(), &settings)
         .expect("ingest")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let core = SharedCore::new(db_path, db, false);
@@ -2804,7 +2804,7 @@ fn tags_and_f2_inline_edit_workflow_and_input_focus_guards() {
     )
     .expect("ingest 1")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(Duration::from_millis(5));
@@ -2816,7 +2816,7 @@ fn tags_and_f2_inline_edit_workflow_and_input_focus_guards() {
     )
     .expect("ingest 2")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -3200,19 +3200,19 @@ fn pending_delete_has_bounded_expiry_hover_pause_extension_tray_flush_and_cmd_z_
     let item1 = match ingest_text(&mut db, &mut ra, "first item to delete".to_string(), &settings)
         .expect("ingest item1")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let item2 = match ingest_text(&mut db, &mut ra, "second item to delete".to_string(), &settings)
         .expect("ingest item2")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let item3 = match ingest_text(&mut db, &mut ra, "third item to delete".to_string(), &settings)
         .expect("ingest item3")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -3466,7 +3466,7 @@ fn pending_delete_ticker_resets_budget_on_generation_switch_and_handles_toctou_r
         )
         .expect("ingest a")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected Stored"),
         };
         let item_b = match ingest_text(
@@ -3477,7 +3477,7 @@ fn pending_delete_ticker_resets_budget_on_generation_switch_and_handles_toctou_r
         )
         .expect("ingest b")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected Stored"),
         };
 
@@ -3516,13 +3516,13 @@ fn direct_paste_enter_shift_enter_ctrl_c_and_multipart_behavior() {
     let item = match ingest_text(&mut db, &mut ra, "hello direct paste".to_string(), &settings)
         .expect("ingest")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let item2 = match ingest_text(&mut db, &mut ra, "second clip beta".to_string(), &settings)
         .expect("ingest")
     {
-        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
