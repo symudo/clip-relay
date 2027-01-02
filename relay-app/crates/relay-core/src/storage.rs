@@ -267,7 +267,7 @@ fn default_global_hotkey() -> Option<String> {
 }
 
 fn default_direct_paste_on_enter() -> bool {
-    true
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1779,8 +1779,10 @@ mod tests {
         assert_eq!(reloaded.excluded_apps, vec!["custom-vault.exe".to_string()]);
         assert_eq!(reloaded.global_hotkey, None);
 
+        assert!(!reloaded.direct_paste_on_enter);
+
         updated.global_hotkey = Some("Ctrl+Shift+K".to_string());
-        updated.direct_paste_on_enter = false;
+        updated.direct_paste_on_enter = true;
         updated.excluded_apps.clear();
         db.save_settings(&updated).expect("save empty excluded_apps");
         let reloaded_empty = db.load_settings();
@@ -1789,7 +1791,7 @@ mod tests {
             reloaded_empty.global_hotkey.as_deref(),
             Some("Ctrl+Shift+K")
         );
-        assert!(!reloaded_empty.direct_paste_on_enter);
+        assert!(reloaded_empty.direct_paste_on_enter);
     }
 
     #[test]

@@ -73,7 +73,7 @@ pub struct ReaderConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_global_hotkey")]
     pub global_hotkey: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub direct_paste_on_enter: bool,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
@@ -102,7 +102,7 @@ impl Default for ReaderConfig {
             mini_window_height: default_mini_window_height(),
             minimize_to_tray: true,
             global_hotkey: default_global_hotkey(),
-            direct_paste_on_enter: true,
+            direct_paste_on_enter: false,
             sidebar_width: default_sidebar_width(),
             chrome_extension_ids: Vec::new(),
             chunk_size_mb: default_chunk_size_mb(),
@@ -266,17 +266,17 @@ mod tests {
             legacy.global_hotkey.as_deref(),
             Some(relay_core::hotkey::DEFAULT_READER_HOTKEY)
         );
-        assert!(legacy.direct_paste_on_enter);
+        assert!(!legacy.direct_paste_on_enter);
 
-        let disabled_json = r#"{
+        let opt_in_json = r#"{
             "theme_mode": "light",
             "global_hotkey": null,
-            "direct_paste_on_enter": false
+            "direct_paste_on_enter": true
         }"#;
-        let disabled: ReaderConfig =
-            serde_json::from_str(disabled_json).expect("disabled hotkey must deserialize");
-        assert_eq!(disabled.global_hotkey, None);
-        assert!(!disabled.direct_paste_on_enter);
+        let opt_in: ReaderConfig =
+            serde_json::from_str(opt_in_json).expect("opt-in config must deserialize");
+        assert_eq!(opt_in.global_hotkey, None);
+        assert!(opt_in.direct_paste_on_enter);
 
         let custom_json = r#"{
             "theme_mode": "dark",
