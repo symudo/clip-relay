@@ -362,6 +362,10 @@ fn default_global_hotkey() -> Option<String> {
     Some(crate::hotkey::DEFAULT_RELAY_HOTKEY.to_string())
 }
 
+fn default_direct_paste_on_enter() -> bool {
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelaySettings {
     pub dark_mode: bool,
@@ -373,6 +377,8 @@ pub struct RelaySettings {
     pub minimize_to_tray: bool,
     #[serde(default = "default_global_hotkey")]
     pub global_hotkey: Option<String>,
+    #[serde(default = "default_direct_paste_on_enter")]
+    pub direct_paste_on_enter: bool,
     pub max_items: usize,
     pub max_total_mb: usize,
     pub max_archive_mb: usize,
@@ -405,6 +411,7 @@ impl Default for RelaySettings {
             always_on_top: false,
             minimize_to_tray: default_minimize_to_tray(),
             global_hotkey: default_global_hotkey(),
+            direct_paste_on_enter: default_direct_paste_on_enter(),
             max_items: DEFAULT_MAX_ITEMS,
             max_total_mb: DEFAULT_MAX_TOTAL_MB,
             max_archive_mb: DEFAULT_MAX_ARCHIVE_MB,
@@ -2385,7 +2392,10 @@ mod tests {
         assert_eq!(reloaded.excluded_apps, vec!["custom-vault.exe".to_string()]);
         assert_eq!(reloaded.global_hotkey, None);
 
+        assert!(!reloaded.direct_paste_on_enter);
+
         updated.global_hotkey = Some("Ctrl+Shift+K".to_string());
+        updated.direct_paste_on_enter = true;
         updated.excluded_apps.clear();
         db.save_settings(&updated).expect("save empty excluded_apps");
         let reloaded_empty = db.load_settings();
@@ -2394,6 +2404,7 @@ mod tests {
             reloaded_empty.global_hotkey.as_deref(),
             Some("Ctrl+Shift+K")
         );
+        assert!(reloaded_empty.direct_paste_on_enter);
     }
 
     #[test]
