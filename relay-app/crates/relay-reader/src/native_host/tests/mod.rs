@@ -110,7 +110,7 @@ fn chunks_large_payload_strictly_under_chrome_1mib_limit_with_sha256_integrity()
             *wire_len < 1024 * 1024,
             "every Native Messaging frame must stay strictly below Chrome 1 MiB limit, got {wire_len}"
         );
-        if idx >= 1 && idx <= 3 {
+        if (1..=3).contains(&idx) {
             assert_eq!(frame["type"], "event");
             assert_eq!(frame["event"], "exportChunk");
             assert_eq!(frame["id"], "req-42");
@@ -151,8 +151,10 @@ fn native_host_methods_ignore_caller_supplied_db_path_and_use_configured_db() {
     let configured_id = create_test_db_with_text(&configured_db, "configured-secret-alpha");
     let other_id = create_test_db_with_text(&other_db, "other-db-secret-beta");
 
-    let mut cfg = ReaderConfig::default();
-    cfg.db_path = Some(configured_db.to_string_lossy().into_owned());
+    let cfg = ReaderConfig {
+        db_path: Some(configured_db.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
 
     let hostile_paths = [
         other_db.to_string_lossy().into_owned(),
@@ -245,8 +247,10 @@ fn native_host_methods_ignore_caller_supplied_db_path_and_use_configured_db() {
 fn ping_handles_missing_local_db_and_rejects_invalid_configured_paths() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let missing_local = tmp.path().join("does-not-exist.db");
-    let mut cfg = ReaderConfig::default();
-    cfg.db_path = Some(missing_local.to_string_lossy().into_owned());
+    let mut cfg = ReaderConfig {
+        db_path: Some(missing_local.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let sink = Mutex::new(Vec::<u8>::new());
 
     let req: HostRequest = serde_json::from_value(json!({
@@ -286,8 +290,10 @@ fn push_to_browser_pins_db_path_to_configured_database_and_rejects_unc_or_mismat
     let _ = create_test_db_with_text(&configured_db, "alpha");
     let _ = create_test_db_with_text(&other_db, "beta");
 
-    let mut cfg = ReaderConfig::default();
-    cfg.db_path = Some(configured_db.to_string_lossy().into_owned());
+    let cfg = ReaderConfig {
+        db_path: Some(configured_db.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
 
     let ok_path = resolve_push_db_path(&configured_db.to_string_lossy(), &cfg)
         .expect("matching configured DB path must be accepted");
@@ -557,7 +563,7 @@ fn create_test_db_with_archive(path: &Path, size_bytes: usize) -> (String, Vec<u
 
     let mut raw_bytes = vec![0u8; size_bytes];
     let mut state: u64 = 0x517c_c1b7_2722_0a95;
-    for chunk in raw_bytes.chunks_exact_mut(8) {
+    for chunk in raw_bytes.as_chunks_mut::<8>().0 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;
@@ -1136,8 +1142,10 @@ fn list_and_search_items_paginate_2600_items_strictly_under_1mib_per_frame() {
         db.prepare_clean_close();
     }
 
-    let mut cfg = ReaderConfig::default();
-    cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+    let cfg = ReaderConfig {
+        db_path: Some(db_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let sink = Mutex::new(Vec::<u8>::new());
 
     // 1. Paginate listItems without explicit limit (pure 768 KiB byte budget)
@@ -1397,8 +1405,10 @@ fn get_item_detail_drops_thumb_first_and_errors_if_manifest_alone_exceeds_limit(
         (thumb_item.id, manifest_item.id)
     };
 
-    let mut cfg = ReaderConfig::default();
-    cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+    let cfg = ReaderConfig {
+        db_path: Some(db_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let sink = Mutex::new(Vec::<u8>::new());
 
     // Case 1: omits thumbBase64 and succeeds strictly under 900 KiB / 1 MiB
@@ -1463,7 +1473,7 @@ fn prepare_export_bytes_and_native_host_redact_secrets_on_demand() {
         redact_ids.insert(item_id.clone());
         let payload = prepare_export_bytes(
             &db_path,
-            &[item_id.clone()],
+            std::slice::from_ref(&item_id),
             &HashMap::new(),
             &redact_ids,
             false,
@@ -1477,8 +1487,10 @@ fn prepare_export_bytes_and_native_host_redact_secrets_on_demand() {
     }
 
     // 2) Native host exportItems with redactSecrets=true streams redacted chunks while DB stays lossless
-    let mut cfg = ReaderConfig::default();
-    cfg.db_path = Some(db_path.to_string_lossy().into_owned());
+    let cfg = ReaderConfig {
+        db_path: Some(db_path.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
     let sink = Mutex::new(Vec::<u8>::new());
     let req: HostRequest = serde_json::from_value(json!({
         "id": "export-redacted",

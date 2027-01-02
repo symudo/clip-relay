@@ -8,10 +8,10 @@ mod tests;
 
 #[allow(unused_imports)]
 pub(crate) use export::prepare_export_bytes_with_shutdown;
+#[cfg(test)]
+pub use framing::write_native_message;
 #[allow(unused_imports)]
-pub use framing::{
-    read_native_message, write_native_message, MAX_OUTBOUND_FRAME_BYTES, NATIVE_CHUNK_RAW_BYTES,
-};
+pub use framing::{read_native_message, MAX_OUTBOUND_FRAME_BYTES, NATIVE_CHUNK_RAW_BYTES};
 
 use crate::config::ReaderConfig;
 use crate::pipe::{GuiToHostMessage, HostToGuiMessage, PipeClientHandle};

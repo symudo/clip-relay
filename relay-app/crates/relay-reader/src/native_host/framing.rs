@@ -34,6 +34,7 @@ pub fn read_native_message<R: Read>(reader: &mut R) -> io::Result<Option<Value>>
     Ok(Some(val))
 }
 
+#[cfg(test)]
 pub fn write_native_message<W: Write, T: Serialize + ?Sized>(
     writer: &mut W,
     msg: &T,
@@ -77,7 +78,7 @@ pub(super) fn serialize_frame_into<T: Serialize + ?Sized>(
 pub(super) fn send_payload_locked<W: Write>(writer: &Mutex<W>, payload: &[u8]) -> io::Result<()> {
     let mut out = writer
         .lock()
-        .map_err(|_| io::Error::new(io::ErrorKind::Other, "stdout lock poisoned"))?;
+        .map_err(|_| io::Error::other("stdout lock poisoned"))?;
     write_native_payload(&mut *out, payload)
 }
 

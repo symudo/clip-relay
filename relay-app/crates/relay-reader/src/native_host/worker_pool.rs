@@ -271,15 +271,14 @@ fn execute_push_job<W: Write>(job: PushJobParams, writer: &Mutex<W>, shutdown: &
             if let Err(err) =
                 stream_chunk_frames_with_shutdown(writer, &stream_params, Some(shutdown))
             {
-                if err.kind() != io::ErrorKind::InvalidData {
-                    shutdown.store(true, Ordering::Release);
-                } else if !shutdown.load(Ordering::Acquire)
-                    && send_push_error_with_fallback(
-                        writer,
-                        &job.transfer_id,
-                        &format!("发送分片失败: {err}"),
-                    )
-                    .is_err()
+                if err.kind() != io::ErrorKind::InvalidData
+                    || (!shutdown.load(Ordering::Acquire)
+                        && send_push_error_with_fallback(
+                            writer,
+                            &job.transfer_id,
+                            &format!("发送分片失败: {err}"),
+                        )
+                        .is_err())
                 {
                     shutdown.store(true, Ordering::Release);
                 }

@@ -22,7 +22,7 @@ fn make_synthetic_50mb_loaded_item() -> LoadedRelayItem {
     let size = 50 * 1024 * 1024;
     let mut raw_bytes = vec![0u8; size];
     let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-    for chunk in raw_bytes.chunks_exact_mut(8) {
+    for chunk in raw_bytes.as_chunks_mut::<8>().0 {
         state ^= state << 13;
         state ^= state >> 7;
         state ^= state << 17;

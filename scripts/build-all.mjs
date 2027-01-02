@@ -108,6 +108,7 @@ async function buildTests() {
     path.join(rootDir, 'test', 'error-recovery.test.ts'),
     path.join(rootDir, 'test', 'tab-status.test.ts'),
     path.join(rootDir, 'test', 'workbench-clear-undo.test.ts'),
+    path.join(rootDir, 'test', 'workbench-store.test.ts'),
     path.join(rootDir, 'test', 'local-library-controller.test.ts'),
     path.join(rootDir, 'test', 'sidepanel-plain-text-controller.test.ts'),
     path.join(rootDir, 'test', 'delivery.test.ts'),

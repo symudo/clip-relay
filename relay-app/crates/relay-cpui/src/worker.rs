@@ -1438,6 +1438,7 @@ pub fn spawn_load_full_text_for_edit(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_save_inline_edit(
     core: Arc<SharedCore>,
     seq: u64,
@@ -1880,7 +1881,7 @@ mod tests {
                     _ => {}
                 }
             }
-            core.with_db(|db| db.set_pinned(&initial_id, concurrent_pins % 2 == 0))
+            core.with_db(|db| db.set_pinned(&initial_id, concurrent_pins.is_multiple_of(2)))
                 .expect("concurrent pin");
             concurrent_pins += 1;
             assert!(Instant::now() < deadline, "timed out waiting for ingest");
@@ -2423,12 +2424,16 @@ mod tests {
         // 5. spawn_save_settings updates live privacy_filter immediately without restarting
         //    and monotonic settings_save_seq prevents older writes from clobbering newer ones.
         let (tx, _rx) = mpsc::channel();
-        let mut stale_settings = RelaySettings::default();
-        stale_settings.excluded_apps = vec!["stale-vault.exe".to_string()];
+        let stale_settings = RelaySettings {
+            excluded_apps: vec!["stale-vault.exe".to_string()],
+            ..Default::default()
+        };
 
-        let mut final_settings = RelaySettings::default();
-        final_settings.respect_privacy_formats = false;
-        final_settings.excluded_apps = vec!["myvault.exe".to_string()];
+        let final_settings = RelaySettings {
+            respect_privacy_formats: false,
+            excluded_apps: vec!["myvault.exe".to_string()],
+            ..Default::default()
+        };
 
         // Hold DB lock while spawning both saves so both threads queue behind the mutex;
         // once released, the stale save must see a newer settings_save_seq and skip writing.
