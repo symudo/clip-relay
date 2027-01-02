@@ -26,6 +26,15 @@ struct MiniViewActions {
     clear_checked: bool,
 }
 
+struct MiniRowActionContext<'a> {
+    pal: &'a MacPalette,
+    item: &'a RelayItemSummary,
+    connected: bool,
+    show_secret_controls: bool,
+    is_redacted: bool,
+    is_overridden: bool,
+}
+
 impl ClipRelayReaderApp {
     /// 简约小窗模式：极简顶栏 + 搜索筛选 + 单栏高频列表（每行一键复制 / 注入对话）+ 底部状态条
     pub(crate) fn render_mini_view(
@@ -573,16 +582,15 @@ impl ClipRelayReaderApp {
                         });
 
                         // Fast Redact / Restore-Block (if secret plain text), Copy & Inject buttons (max 3 buttons)
-                        self.render_mini_item_row_actions(
-                            ui,
+                        let action_ctx = MiniRowActionContext {
                             pal,
                             item,
                             connected,
                             show_secret_controls,
                             is_redacted,
                             is_overridden,
-                            actions,
-                        );
+                        };
+                        Self::render_mini_item_row_actions(ui, &action_ctx, actions);
                     });
 
                 if row_resp.clicked() {
@@ -592,18 +600,19 @@ impl ClipRelayReaderApp {
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_mini_item_row_actions(
-        &self,
         ui: &mut Ui<'_>,
-        pal: &MacPalette,
-        item: &RelayItemSummary,
-        connected: bool,
-        show_secret_controls: bool,
-        is_redacted: bool,
-        is_overridden: bool,
+        ctx: &MiniRowActionContext<'_>,
         actions: &mut MiniViewActions,
     ) {
+        let MiniRowActionContext {
+            pal,
+            item,
+            connected,
+            show_secret_controls,
+            is_redacted,
+            is_overridden,
+        } = *ctx;
         let t = ui.theme();
         ui.row().gap(4).items_center().children(|ui| {
             if show_secret_controls {

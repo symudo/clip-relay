@@ -6,6 +6,32 @@ use relay_core::protocol::format_bytes;
 use relay_core::storage::ItemKind;
 use relay_ui_common::{format_short_time, kind_icon, kind_label};
 
+#[derive(Default)]
+struct ItemsViewActions {
+    trigger_send: bool,
+    trigger_copy_ai: bool,
+    clear_checked: bool,
+    trigger_batch_redact: bool,
+}
+
+struct ItemsToolbarContext<'a> {
+    pal: &'a MacPalette,
+    selected_count: usize,
+    can_send: bool,
+}
+
+struct ItemListRowContext<'a> {
+    pal: &'a MacPalette,
+    fg_color: cpui::Color,
+    selected_cur: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct ItemListRowActions {
+    toggled_check: Option<(String, bool)>,
+    clicked_id: Option<String>,
+}
+
 impl ClipRelayReaderApp {
     pub(crate) fn render_items_view(
         &mut self,
@@ -20,22 +46,20 @@ impl ClipRelayReaderApp {
         let blocked_checked_ids = self.blocked_checked_plain_text_ids();
         let can_send = !self.target_item_ids().is_empty();
 
-        let mut trigger_send = false;
-        let mut trigger_copy_ai = false;
-        let mut clear_checked = false;
-        let mut trigger_batch_redact = false;
+        let mut actions = ItemsViewActions::default();
+        let toolbar_ctx = ItemsToolbarContext {
+            pal: &pal,
+            selected_count,
+            can_send,
+        };
 
         ui.column().fill().bg(pal.canvas_bg).children(|ui| {
             self.render_items_toolbar(
                 ui,
-                &pal,
-                selected_count,
-                can_send,
+                &toolbar_ctx,
                 any_input_focused,
                 search_input_focused,
-                &mut clear_checked,
-                &mut trigger_copy_ai,
-                &mut trigger_send,
+                &mut actions,
             );
 
             if selected_count > 0 && !blocked_checked_ids.is_empty() {
@@ -43,7 +67,7 @@ impl ClipRelayReaderApp {
                     ui,
                     &pal,
                     blocked_checked_ids.len(),
-                    &mut trigger_batch_redact,
+                    &mut actions.trigger_batch_redact,
                 );
             }
 
@@ -57,10 +81,10 @@ impl ClipRelayReaderApp {
             });
         });
 
-        if clear_checked {
+        if actions.clear_checked {
             self.checked_ids.clear();
         }
-        if trigger_batch_redact && !blocked_checked_ids.is_empty() {
+        if actions.trigger_batch_redact && !blocked_checked_ids.is_empty() {
             let count = self.batch_redact_plain_text_items(&blocked_checked_ids);
             if count > 0 {
                 self.push_toast(
@@ -69,27 +93,25 @@ impl ClipRelayReaderApp {
                 );
             }
         }
-        if trigger_copy_ai {
+        if actions.trigger_copy_ai {
             self.trigger_copy_for_ai();
         }
-        if trigger_send {
+        if actions.trigger_send {
             self.trigger_send_to_browser();
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_items_toolbar(
         &mut self,
         ui: &mut Ui<'_>,
-        pal: &MacPalette,
-        selected_count: usize,
-        can_send: bool,
+        ctx: &ItemsToolbarContext<'_>,
         any_input_focused: &mut bool,
         search_input_focused: &mut bool,
-        clear_checked: &mut bool,
-        trigger_copy_ai: &mut bool,
-        trigger_send: &mut bool,
+        actions: &mut ItemsViewActions,
     ) {
+        let pal = ctx.pal;
+        let selected_count = ctx.selected_count;
+        let can_send = ctx.can_send;
         let send_label = if selected_count > 1 {
             format!("发送 {selected_count} 项到浏览器 AI")
         } else {
@@ -142,7 +164,7 @@ impl ClipRelayReaderApp {
                                 .font_medium()
                                 .text_color(pal.nav_active_fg);
                             if ui.button("清空").ghost().small().clicked() {
-                                *clear_checked = true;
+                                actions.clear_checked = true;
                             }
                         });
                 }
@@ -159,7 +181,7 @@ impl ClipRelayReaderApp {
                 ui.tooltip_with(&copy_ai_btn, "编码为 ClipRelay 归档并复制到系统剪贴板")
                     .align(Align::Center);
                 if copy_ai_btn.clicked() {
-                    *trigger_copy_ai = true;
+                    actions.trigger_copy_ai = true;
                 }
 
                 let send_ai_btn = ui
@@ -172,7 +194,7 @@ impl ClipRelayReaderApp {
                 ui.tooltip_with(&send_ai_btn, "通过本地安全通道直接发送到当前 AI 对话")
                     .align(Align::End);
                 if send_ai_btn.clicked() {
-                    *trigger_send = true;
+                    actions.trigger_send = true;
                 }
             });
     }
@@ -221,8 +243,7 @@ impl ClipRelayReaderApp {
         fg_color: cpui::Color,
         filtered: &[usize],
     ) {
-        let mut clicked_id: Option<String> = None;
-        let mut toggled_check: Option<(String, bool)> = None;
+        let mut row_actions = ItemListRowActions::default();
 
         ui.column()
             .w(300)
@@ -255,6 +276,11 @@ impl ClipRelayReaderApp {
                     });
                 } else {
                     let selected_cur = self.selected_id.clone();
+                    let row_ctx = ItemListRowContext {
+                        pal,
+                        fg_color,
+                        selected_cur: selected_cur.as_deref(),
+                    };
                     let list_resp = ui
                         .list(filtered.len())
                         .row_height(64.0)
@@ -262,12 +288,9 @@ impl ClipRelayReaderApp {
                         .show(|ui, row_idx| {
                             self.render_item_list_row(
                                 ui,
-                                pal,
-                                fg_color,
+                                &row_ctx,
                                 filtered[row_idx],
-                                selected_cur.as_deref(),
-                                &mut toggled_check,
-                                &mut clicked_id,
+                                &mut row_actions,
                             );
                         });
 
@@ -285,30 +308,27 @@ impl ClipRelayReaderApp {
                 }
             });
 
-        if let Some((id, chk)) = toggled_check {
+        if let Some((id, chk)) = row_actions.toggled_check {
             if chk {
                 self.checked_ids.insert(id);
             } else {
                 self.checked_ids.remove(&id);
             }
-        } else if let Some(id) = clicked_id {
+        } else if let Some(id) = row_actions.clicked_id {
             self.select_item(id);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_item_list_row(
         &self,
         ui: &mut Ui<'_>,
-        pal: &MacPalette,
-        fg_color: cpui::Color,
+        ctx: &ItemListRowContext<'_>,
         item_idx: usize,
-        selected_cur: Option<&str>,
-        toggled_check: &mut Option<(String, bool)>,
-        clicked_id: &mut Option<String>,
+        actions: &mut ItemListRowActions,
     ) {
+        let pal = ctx.pal;
         let item = &self.items[item_idx];
-        let is_selected = selected_cur == Some(item.id.as_str());
+        let is_selected = ctx.selected_cur == Some(item.id.as_str());
         let mut is_checked = self.checked_ids.contains(&item.id);
         let row_bg = if is_selected {
             pal.nav_active_bg
@@ -332,7 +352,7 @@ impl ClipRelayReaderApp {
             })
             .children_with_response(|ui| {
                 if ui.checkbox(&mut is_checked, "").changed() {
-                    *toggled_check = Some((item.id.clone(), is_checked));
+                    actions.toggled_check = Some((item.id.clone(), is_checked));
                 }
                 let (tbg, tfg) = kind_tile_colors(item.kind, pal);
                 tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
@@ -415,7 +435,7 @@ impl ClipRelayReaderApp {
                             .text_color(if is_selected {
                                 pal.nav_active_fg
                             } else {
-                                fg_color
+                                ctx.fg_color
                             });
                     });
                     ui.text(format!(
@@ -430,7 +450,7 @@ impl ClipRelayReaderApp {
                 });
             });
         if resp.clicked() {
-            *clicked_id = Some(item.id.clone());
+            actions.clicked_id = Some(item.id.clone());
         }
     }
 }

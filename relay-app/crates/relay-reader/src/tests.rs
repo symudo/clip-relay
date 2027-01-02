@@ -24,7 +24,39 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-fn collect_production_rs_sources() -> Vec<(PathBuf, String)> {
+fn extract_production_rs_source(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n");
+    if normalized
+        .lines()
+        .any(|line| line.trim() == "#![cfg(test)]")
+    {
+        return None;
+    }
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut cut_at = lines.len();
+    for i in 0..lines.len() {
+        if lines[i].trim() == "#[cfg(test)]" {
+            if let Some(next_non_empty) = lines[i + 1..].iter().find(|l| !l.trim().is_empty()) {
+                let next = next_non_empty.trim();
+                if next.starts_with("mod ") && next.contains('{') {
+                    cut_at = i;
+                    break;
+                }
+            }
+        }
+    }
+    let prod = lines[..cut_at].join("\n");
+    let has_prod_code = prod.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty() && !trimmed.starts_with("//")
+    });
+    if !has_prod_code {
+        return None;
+    }
+    Some(prod)
+}
+
+fn collect_production_rs_sources_under(src_root: &Path) -> Vec<(PathBuf, String)> {
     fn walk(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .expect("read src dir")
@@ -33,30 +65,89 @@ fn collect_production_rs_sources() -> Vec<(PathBuf, String)> {
         entries.sort();
         for path in entries {
             if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                    continue;
+                }
                 walk(&path, out);
             } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
                 if path.file_name().and_then(|n| n.to_str()) == Some("tests.rs") {
                     continue;
                 }
                 let raw = std::fs::read_to_string(&path).expect("read rs source");
-                let prod = raw
-                    .split("\n#[cfg(test)]\nmod tests")
-                    .next()
-                    .unwrap_or(&raw)
-                    .to_string();
-                out.push((path, prod));
+                if let Some(prod) = extract_production_rs_source(&raw) {
+                    out.push((path, prod));
+                }
             }
         }
     }
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut out = Vec::new();
-    walk(&src_root, &mut out);
+    walk(src_root, &mut out);
+    out
+}
+
+fn collect_production_rs_sources() -> Vec<(PathBuf, String)> {
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let out = collect_production_rs_sources_under(&src_root);
     assert!(
         !out.is_empty(),
         "expected production .rs files under {}",
         src_root.display()
     );
     out
+}
+
+#[test]
+fn collect_production_rs_sources_skips_tests_dir_and_cfg_test_only_files() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("native_host/tests")).expect("mkdir native_host/tests");
+    std::fs::write(
+        root.join("main.rs"),
+        "#[cfg(test)]\nmod tests;\nfn main() { let _ = 1; }\n",
+    )
+    .expect("write main.rs");
+    std::fs::write(root.join("tests.rs"), "fn top_level_test() {}\n").expect("write tests.rs");
+    std::fs::write(
+        root.join("native_host/tests/mod.rs"),
+        "fn nested_test_dir_file() {}\n",
+    )
+    .expect("write native_host/tests/mod.rs");
+    std::fs::write(
+        root.join("native_host/tests/benchmarks.rs"),
+        "fn nested_bench_file() {}\n",
+    )
+    .expect("write native_host/tests/benchmarks.rs");
+    std::fs::write(
+        root.join("inner_cfg_test_only.rs"),
+        "#![cfg(test)]\nfn inner_attr_test() {}\n",
+    )
+    .expect("write inner_cfg_test_only.rs");
+    std::fs::write(
+        root.join("inline_cfg_test_only.rs"),
+        "#[cfg(test)]\nmod extra_tests {\n    fn only_test() {}\n}\n",
+    )
+    .expect("write inline_cfg_test_only.rs");
+    std::fs::write(
+        root.join("mixed.rs"),
+        "pub fn prod_fn() {}\n\n#[cfg(test)]\nmod tests {\n    fn test_only() {}\n}\n",
+    )
+    .expect("write mixed.rs");
+
+    let collected = collect_production_rs_sources_under(root);
+    let names: Vec<String> = collected
+        .iter()
+        .map(|(p, _)| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert_eq!(names, vec!["main.rs", "mixed.rs"]);
+    assert!(
+        collected[0].1.contains("fn main()"),
+        "main.rs must not be truncated at `#[cfg(test)] mod tests;`"
+    );
+    assert!(collected[1].1.contains("pub fn prod_fn()"));
+    assert!(
+        !collected[1].1.contains("fn test_only()"),
+        "inline #[cfg(test)] mod tests block must be stripped"
+    );
 }
 use cpui::{Context, Offscreen};
 use relay_core::ingest::ingest_text;

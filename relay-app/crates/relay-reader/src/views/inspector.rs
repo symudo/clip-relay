@@ -12,6 +12,27 @@ use relay_ui_common::tree::{
 use relay_ui_common::{format_short_time, kind_icon, kind_label};
 use std::collections::HashSet;
 
+#[derive(Default)]
+struct InspectorActions {
+    do_copy_native: bool,
+    do_save_dialog: bool,
+    preview_entry_req: Option<String>,
+    next_unchecked: Option<Vec<String>>,
+    toggle_redact_to: Option<bool>,
+    toggle_override_to: Option<bool>,
+    toggle_collapse_dir: Option<String>,
+    toggle_wrap: bool,
+}
+
+struct ArchiveTreeRenderContext<'a> {
+    pal: &'a MacPalette,
+    theme: &'a cpui::Theme,
+    manifest: &'a [ArchiveEntryMeta],
+    cur_unchecked: &'a [String],
+    tree_filter: &'a str,
+    active_entry: Option<&'a str>,
+}
+
 impl ClipRelayReaderApp {
     pub(crate) fn render_inspector_card(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
@@ -46,14 +67,7 @@ impl ClipRelayReaderApp {
             self.load_item_detail_async(item.id.clone());
         }
 
-        let mut do_copy_native = false;
-        let mut do_save_dialog = false;
-        let mut preview_entry_req: Option<String> = None;
-        let mut next_unchecked: Option<Vec<String>> = None;
-        let mut toggle_redact_to: Option<bool> = None;
-        let mut toggle_override_to: Option<bool> = None;
-        let mut toggle_collapse_dir: Option<String> = None;
-        let mut toggle_wrap = false;
+        let mut actions = InspectorActions::default();
 
         ui.column()
             .fill()
@@ -66,19 +80,12 @@ impl ClipRelayReaderApp {
                     &pal,
                     t.font_size_heading,
                     &item,
-                    &mut do_copy_native,
-                    &mut do_save_dialog,
+                    &mut actions,
                 );
                 ui.separator();
 
                 if item.kind == ItemKind::Text {
-                    self.render_inspector_plain_text_banner(
-                        ui,
-                        &pal,
-                        &item,
-                        &mut toggle_redact_to,
-                        &mut toggle_override_to,
-                    );
+                    self.render_inspector_plain_text_banner(ui, &pal, &item, &mut actions);
                 }
 
                 if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
@@ -88,30 +95,27 @@ impl ClipRelayReaderApp {
                         &t,
                         &item,
                         any_input_focused,
-                        &mut next_unchecked,
-                        &mut toggle_redact_to,
-                        &mut toggle_collapse_dir,
-                        &mut preview_entry_req,
+                        &mut actions,
                     );
                 }
 
-                self.render_inspector_preview_pane(ui, &pal, &item.id, &mut toggle_wrap);
+                self.render_inspector_preview_pane(ui, &pal, &item.id, &mut actions.toggle_wrap);
             });
 
-        if toggle_wrap {
+        if actions.toggle_wrap {
             self.preview_word_wrap = !self.preview_word_wrap;
             self.save_config();
         }
-        if let Some(dir) = toggle_collapse_dir {
+        if let Some(dir) = actions.toggle_collapse_dir {
             if !self.collapsed_dirs.remove(&dir) {
                 self.collapsed_dirs.insert(dir);
             }
             self.tree_version = self.tree_version.wrapping_add(1);
         }
-        if let Some(nu) = next_unchecked {
+        if let Some(nu) = actions.next_unchecked {
             self.apply_temp_unchecked_override(&item.id, nu);
         }
-        if let Some(enable_redact) = toggle_redact_to {
+        if let Some(enable_redact) = actions.toggle_redact_to {
             self.apply_redaction_toggle(&item.id, item.kind, enable_redact);
             if enable_redact {
                 self.push_toast(
@@ -123,7 +127,7 @@ impl ClipRelayReaderApp {
             }
             self.load_item_detail_async(item.id.clone());
         }
-        if let Some(allow_original) = toggle_override_to {
+        if let Some(allow_original) = actions.toggle_override_to {
             self.apply_plain_text_override_toggle(&item.id, allow_original);
             if allow_original {
                 self.push_toast(
@@ -135,13 +139,13 @@ impl ClipRelayReaderApp {
             }
             self.load_item_detail_async(item.id.clone());
         }
-        if let Some(ep) = preview_entry_req {
+        if let Some(ep) = actions.preview_entry_req {
             self.load_preview_async(item.id.clone(), ep);
         }
-        if do_copy_native {
+        if actions.do_copy_native {
             self.trigger_copy_native(item.id.clone());
         }
-        if do_save_dialog {
+        if actions.do_save_dialog {
             let suggested = sanitize_suggested_filename(&item.title, item.kind == ItemKind::Text);
             self.pending_save_item_id = Some(item.id.clone());
             ui.show_file_dialog(
@@ -158,8 +162,7 @@ impl ClipRelayReaderApp {
         pal: &MacPalette,
         heading_size: f32,
         item: &RelayItemSummary,
-        do_copy_native: &mut bool,
-        do_save_dialog: &mut bool,
+        actions: &mut InspectorActions,
     ) {
         ui.row()
             .w_fill()
@@ -189,10 +192,10 @@ impl ClipRelayReaderApp {
                 if matches!(item.kind, ItemKind::Text | ItemKind::Image)
                     && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
                 {
-                    *do_copy_native = true;
+                    actions.do_copy_native = true;
                 }
                 if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
-                    *do_save_dialog = true;
+                    actions.do_save_dialog = true;
                 }
             });
     }
@@ -202,8 +205,7 @@ impl ClipRelayReaderApp {
         ui: &mut Ui<'_>,
         pal: &MacPalette,
         item: &RelayItemSummary,
-        toggle_redact_to: &mut Option<bool>,
-        toggle_override_to: &mut Option<bool>,
+        actions: &mut InspectorActions,
     ) {
         let is_redacted = self.redacted_items.contains(&item.id);
         let is_overridden = self.plain_text_override_items.contains(&item.id);
@@ -242,7 +244,7 @@ impl ClipRelayReaderApp {
                         .truncate()
                         .w_fill();
                     if ui.button("撤销脱敏").outline().small().clicked() {
-                        *toggle_redact_to = Some(false);
+                        actions.toggle_redact_to = Some(false);
                     }
                 });
             ui.separator();
@@ -265,10 +267,10 @@ impl ClipRelayReaderApp {
                         .truncate()
                         .w_fill();
                     if ui.button("一键脱敏").outline().small().clicked() {
-                        *toggle_redact_to = Some(true);
+                        actions.toggle_redact_to = Some(true);
                     }
                     if ui.button("恢复拦截").outline().small().clicked() {
-                        *toggle_override_to = Some(false);
+                        actions.toggle_override_to = Some(false);
                     }
                 });
             ui.separator();
@@ -299,7 +301,7 @@ impl ClipRelayReaderApp {
                         .truncate()
                         .w_fill();
                     if ui.button("一键脱敏").outline().small().clicked() {
-                        *toggle_redact_to = Some(true);
+                        actions.toggle_redact_to = Some(true);
                     }
                     if item.plain_text_secret_excluded {
                         let allow_btn = ui.button("允许原样导出").ghost().small().response();
@@ -309,7 +311,7 @@ impl ClipRelayReaderApp {
                         )
                         .align(Align::End);
                         if allow_btn.clicked() {
-                            *toggle_override_to = Some(true);
+                            actions.toggle_override_to = Some(true);
                         }
                     }
                 });
@@ -319,7 +321,6 @@ impl ClipRelayReaderApp {
 }
 
 impl ClipRelayReaderApp {
-    #[allow(clippy::too_many_arguments)]
     fn render_inspector_archive_tree(
         &mut self,
         ui: &mut Ui<'_>,
@@ -327,10 +328,7 @@ impl ClipRelayReaderApp {
         t: &cpui::Theme,
         item: &RelayItemSummary,
         any_input_focused: &mut bool,
-        next_unchecked: &mut Option<Vec<String>>,
-        toggle_redact_to: &mut Option<bool>,
-        toggle_collapse_dir: &mut Option<String>,
-        preview_entry_req: &mut Option<String>,
+        actions: &mut InspectorActions,
     ) {
         let Some(detail) = self.detail_cache.get(&item.id).cloned() else {
             return;
@@ -375,11 +373,11 @@ impl ClipRelayReaderApp {
                         .muted()
                         .tabular_nums(true);
                     if ui.button("全选").ghost().small().clicked() {
-                        *next_unchecked = Some(Vec::new());
+                        actions.next_unchecked = Some(Vec::new());
                     }
                     if is_redacted {
                         if ui.button("已脱敏 · 撤销").outline().small().clicked() {
-                            *toggle_redact_to = Some(false);
+                            actions.toggle_redact_to = Some(false);
                         }
                     } else if secret_match_total > 0
                         && ui
@@ -388,7 +386,7 @@ impl ClipRelayReaderApp {
                             .small()
                             .clicked()
                     {
-                        *toggle_redact_to = Some(true);
+                        actions.toggle_redact_to = Some(true);
                     }
                     if ui.button("排除敏感").ghost().small().clicked() {
                         let mut set: HashSet<String> = cur_unchecked.iter().cloned().collect();
@@ -399,7 +397,7 @@ impl ClipRelayReaderApp {
                         }
                         let mut v: Vec<String> = set.into_iter().collect();
                         v.sort();
-                        *next_unchecked = Some(v);
+                        actions.next_unchecked = Some(v);
                     }
                 });
             ui.separator();
@@ -415,43 +413,33 @@ impl ClipRelayReaderApp {
                     .as_ref()
                     .filter(|p| p.item_id == item.id)
                     .map(|p| p.entry_path.as_str());
+                let tree_ctx = ArchiveTreeRenderContext {
+                    pal,
+                    theme: t,
+                    manifest: &detail.manifest,
+                    cur_unchecked: &cur_unchecked,
+                    tree_filter: &self.tree_filter,
+                    active_entry,
+                };
                 ui.list(rows.len())
                     .row_height(26.0)
                     .fill()
                     .show(|ui, idx| {
-                        Self::render_inspector_tree_row(
-                            ui,
-                            pal,
-                            t,
-                            &rows[idx],
-                            &detail.manifest,
-                            &cur_unchecked,
-                            &self.tree_filter,
-                            active_entry,
-                            next_unchecked,
-                            toggle_collapse_dir,
-                            preview_entry_req,
-                        );
+                        Self::render_inspector_tree_row(ui, &tree_ctx, &rows[idx], actions);
                     });
             }
         });
         ui.separator();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_inspector_tree_row(
         ui: &mut Ui<'_>,
-        pal: &MacPalette,
-        t: &cpui::Theme,
+        ctx: &ArchiveTreeRenderContext<'_>,
         row: &FlatTreeRow,
-        manifest: &[ArchiveEntryMeta],
-        cur_unchecked: &[String],
-        tree_filter: &str,
-        active_entry: Option<&str>,
-        next_unchecked: &mut Option<Vec<String>>,
-        toggle_collapse_dir: &mut Option<String>,
-        preview_entry_req: &mut Option<String>,
+        actions: &mut InspectorActions,
     ) {
+        let pal = ctx.pal;
+        let t = ctx.theme;
         let indent = 10.0 + (row.depth as f32) * 14.0;
         match &row.kind {
             FlatTreeRowKind::Dir {
@@ -482,12 +470,12 @@ impl ClipRelayReaderApp {
                         .size(12)
                         .text_color(t.muted_foreground);
                         if ui.checkbox(&mut chk, "").changed() {
-                            *next_unchecked = Some(toggle_dir_unchecked(
-                                manifest,
-                                cur_unchecked,
+                            actions.next_unchecked = Some(toggle_dir_unchecked(
+                                ctx.manifest,
+                                ctx.cur_unchecked,
                                 full_path,
                                 chk,
-                                tree_filter,
+                                ctx.tree_filter,
                             ));
                         }
                         ui.icon(if *collapsed {
@@ -504,7 +492,7 @@ impl ClipRelayReaderApp {
                             .muted();
                     });
                 if resp.clicked() {
-                    *toggle_collapse_dir = Some(full_path.clone());
+                    actions.toggle_collapse_dir = Some(full_path.clone());
                 }
             }
             FlatTreeRowKind::File {
@@ -519,7 +507,7 @@ impl ClipRelayReaderApp {
                 ..
             } => {
                 let mut chk = *checked;
-                let active_file = active_entry == Some(full_path.as_str());
+                let active_file = ctx.active_entry == Some(full_path.as_str());
                 let (_, resp) = ui
                     .row()
                     .w_fill()
@@ -542,7 +530,8 @@ impl ClipRelayReaderApp {
                     })
                     .children_with_response(|ui| {
                         if ui.checkbox(&mut chk, "").changed() {
-                            let mut set: HashSet<String> = cur_unchecked.iter().cloned().collect();
+                            let mut set: HashSet<String> =
+                                ctx.cur_unchecked.iter().cloned().collect();
                             if chk {
                                 set.remove(full_path);
                             } else {
@@ -550,7 +539,7 @@ impl ClipRelayReaderApp {
                             }
                             let mut v: Vec<String> = set.into_iter().collect();
                             v.sort();
-                            *next_unchecked = Some(v);
+                            actions.next_unchecked = Some(v);
                         }
                         let fic = if *is_media || is_image_path(full_path) {
                             IconName::FileImage
@@ -596,7 +585,7 @@ impl ClipRelayReaderApp {
                         ui.text(format_bytes(*size)).text_sm().muted();
                     });
                 if resp.clicked() {
-                    *preview_entry_req = Some(full_path.clone());
+                    actions.preview_entry_req = Some(full_path.clone());
                 }
             }
         }
