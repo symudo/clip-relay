@@ -940,6 +940,21 @@ export function activate(context: vscode.ExtensionContext) {
     }
   })
 
+  const showStackExportSuccessWithClear = (message: string, level: 'info' | 'warning' = 'info'): void => {
+    const clearBtn = vscode.l10n.t('Clear Stack')
+    const promptPromise =
+      level === 'warning'
+        ? vscode.window.showWarningMessage(message, clearBtn)
+        : vscode.window.showInformationMessage(message, clearBtn)
+
+    void promptPromise.then((choice) => {
+      if (choice === clearBtn) {
+        stackManager.clear()
+        vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
+      }
+    })
+  }
+
   // 6. 复制暂存栈中的所有代码（附带估算体积/Token 及一键清空按钮）
   const copyStackCommand = vscode.commands.registerCommand('copy-code-with-path.copyStack', async () => {
     if (stackManager.count() === 0) {
@@ -1006,21 +1021,6 @@ export function activate(context: vscode.ExtensionContext) {
       vscode.window.showErrorMessage(vscode.l10n.t('Failed to copy file content: {0}', message))
     }
   })
-
-  const showStackExportSuccessWithClear = (message: string, level: 'info' | 'warning' = 'info'): void => {
-    const clearBtn = vscode.l10n.t('Clear Stack')
-    const promptPromise =
-      level === 'warning'
-        ? vscode.window.showWarningMessage(message, clearBtn)
-        : vscode.window.showInformationMessage(message, clearBtn)
-
-    void promptPromise.then((choice) => {
-      if (choice === clearBtn) {
-        stackManager.clear()
-        vscode.window.showInformationMessage(vscode.l10n.t('Cleared clip stack.'))
-      }
-    })
-  }
 
   // 7. 清空暂存栈
   const clearStackCommand = vscode.commands.registerCommand('copy-code-with-path.clearStack', () => {

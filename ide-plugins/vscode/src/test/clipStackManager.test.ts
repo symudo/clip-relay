@@ -67,6 +67,14 @@ function flushMicrotasks(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve))
 }
 
+function makeTestPipeAddress(tag: string, pipeDir: string): string {
+  const uniq = `${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
+  if (process.platform === 'win32') {
+    return `\\\\.\\pipe\\cliprelay_vscode_stack_test_${tag}_${uniq}`
+  }
+  return path.join(pipeDir, 'relay.sock')
+}
+
 describe('VS Code Clip Stack manager actions and export Clear Stack notifications', () => {
   const registeredCommands = new Map<string, (...args: any[]) => Promise<void> | void>()
   const executedCommands: string[] = []
@@ -95,20 +103,23 @@ describe('VS Code Clip Stack manager actions and export Clear Stack notification
   let clipboardText = ''
   let tempRoot = ''
   let workspaceRoot = ''
-  let xdgConfigHome = ''
+  let configRoot = ''
   let originalXdgConfigHome: string | undefined
+  let originalAppData: string | undefined
   let originalLoad: any
   let extensionModule: { activate: (ctx: any) => void; deactivate: () => void } | undefined
 
   before(async () => {
     tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'clip-relay-stack-mgr-test-'))
     workspaceRoot = path.join(tempRoot, 'workspace')
-    xdgConfigHome = path.join(tempRoot, 'xdg-config')
+    configRoot = path.join(tempRoot, process.platform === 'win32' ? 'appdata' : 'xdg-config')
     await fsp.mkdir(workspaceRoot, { recursive: true })
-    await fsp.mkdir(xdgConfigHome, { recursive: true })
+    await fsp.mkdir(configRoot, { recursive: true })
 
     originalXdgConfigHome = process.env.XDG_CONFIG_HOME
-    process.env.XDG_CONFIG_HOME = xdgConfigHome
+    originalAppData = process.env.APPDATA
+    process.env.XDG_CONFIG_HOME = configRoot
+    process.env.APPDATA = configRoot
 
     const getWorkspaceFolder = (uri: MockUri) => {
       const rel = path.relative(workspaceRoot, uri.fsPath)
@@ -274,6 +285,11 @@ describe('VS Code Clip Stack manager actions and export Clear Stack notification
     } else {
       process.env.XDG_CONFIG_HOME = originalXdgConfigHome
     }
+    if (originalAppData === undefined) {
+      delete process.env.APPDATA
+    } else {
+      process.env.APPDATA = originalAppData
+    }
     if (tempRoot) {
       await fsp.rm(tempRoot, { recursive: true, force: true })
     }
@@ -380,9 +396,12 @@ describe('VS Code Clip Stack manager actions and export Clear Stack notification
 
   it('attaches Clear Stack button to sendStackToRelay success notification and preserves fallback on failure', async () => {
     const pipeDir = path.join(tempRoot, 'pipe')
-    await fsp.mkdir(pipeDir, { recursive: true })
-    const pipePath = path.join(pipeDir, 'relay.sock')
-    const endpointDir = path.join(xdgConfigHome, 'clip-relay')
+    if (process.platform !== 'win32') {
+      await fsp.mkdir(pipeDir, { recursive: true })
+    }
+    const pipePath = makeTestPipeAddress('send_stack', pipeDir)
+    const endpointBase = process.platform === 'win32' ? (process.env.APPDATA ?? configRoot) : configRoot
+    const endpointDir = path.join(endpointBase, 'clip-relay')
     await fsp.mkdir(endpointDir, { recursive: true })
     const endpointPath = path.join(endpointDir, 'ingest-endpoint.json')
 
@@ -436,6 +455,9 @@ describe('VS Code Clip Stack manager actions and export Clear Stack notification
       assert.equal(infoMessages[1].message, 'Cleared clip stack.')
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()))
+      if (process.platform !== 'win32') {
+        await fsp.rm(pipePath, { force: true })
+      }
       await fsp.rm(endpointPath, { force: true })
     }
 
