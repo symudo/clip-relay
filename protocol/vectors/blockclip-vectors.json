@@ -1,0 +1,402 @@
+{
+  "schemaVersion": 1,
+  "checksumAlgorithm": "sha256-canonical-v1",
+  "checksum": "0cec95dc78d21e855418cfd92889396c178ca6927f60007ea587f4eee8c1cd8b",
+  "description": "Versioned cross-repo BlockClip golden vectors shared between symudo/block-clip (VS Code & IntelliJ producers) and symudo/clip-relay (TypeScript & Rust parsers).",
+  "cases": [
+    {
+      "name": "multi_file_separator",
+      "description": "Multiple text files separated by --- block separators",
+      "producerInputs": [
+        {
+          "relativePath": "src/index.ts",
+          "isBinary": false,
+          "language": "typescript",
+          "content": "export const greeting = 'hello'\nconsole.log(greeting)"
+        },
+        {
+          "relativePath": "src/utils/math.py",
+          "isBinary": false,
+          "language": "python",
+          "content": "def add(a: int, b: int) -> int:\n    return a + b"
+        }
+      ],
+      "blockClipText": "File: src/index.ts\n\n```typescript\nexport const greeting = 'hello'\nconsole.log(greeting)\n```\n\n\n---\n\nFile: src/utils/math.py\n\n```python\ndef add(a: int, b: int) -> int:\n    return a + b\n```\n",
+      "expectedRustEmpty": false,
+      "expectedFiles": [
+        {
+          "relativePath": "src/index.ts",
+          "language": "typescript",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "export const greeting = 'hello'\nconsole.log(greeting)"
+        },
+        {
+          "relativePath": "src/utils/math.py",
+          "language": "python",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "def add(a: int, b: int) -> int:\n    return a + b"
+        }
+      ]
+    },
+    {
+      "name": "nested_backtick_fences",
+      "description": "Markdown content containing triple and quadruple backtick fences requires dynamic 5-backtick outer fence",
+      "producerInputs": [
+        {
+          "relativePath": "docs/README.md",
+          "isBinary": false,
+          "language": "markdown",
+          "content": "# Example\n\n```ts\nconst x = 1\n```\n\n````text\nouter\n````"
+        }
+      ],
+      "blockClipText": "File: docs/README.md\n\n`````markdown\n# Example\n\n```ts\nconst x = 1\n```\n\n````text\nouter\n````\n`````\n",
+      "expectedRustEmpty": false,
+      "expectedFiles": [
+        {
+          "relativePath": "docs/README.md",
+          "language": "markdown",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "# Example\n\n```ts\nconst x = 1\n```\n\n````text\nouter\n````"
+        }
+      ]
+    },
+    {
+      "name": "multi_snippet_line_ranges",
+      "description": "Multiple line-range snippets from the same file plus a single-line Python snippet preserve language-aware comment headers",
+      "producerInputs": [
+        {
+          "relativePath": "src/a.ts",
+          "isBinary": false,
+          "language": "typescript",
+          "lineRange": "lines 10-12",
+          "content": "export function first() {\n  return 1\n}"
+        },
+        {
+          "relativePath": "src/a.ts",
+          "isBinary": false,
+          "language": "typescript",
+          "lineRange": "lines 40-42",
+          "content": "export function second() {\n  return 2\n}"
+        },
+        {
+          "relativePath": "scripts/build.py",
+          "isBinary": false,
+          "language": "python",
+          "lineRange": "line 7",
+          "content": "print('ready')"
+        }
+      ],
+      "blockClipText": "File: src/a.ts (lines 10-12)\n\n```typescript\nexport function first() {\n  return 1\n}\n```\n\n\n---\n\nFile: src/a.ts (lines 40-42)\n\n```typescript\nexport function second() {\n  return 2\n}\n```\n\n\n---\n\nFile: scripts/build.py (line 7)\n\n```python\nprint('ready')\n```\n",
+      "expectedRustEmpty": false,
+      "expectedFiles": [
+        {
+          "relativePath": "src/a.ts",
+          "language": "typescript",
+          "isBinary": false,
+          "snippetCount": 2,
+          "isSensitive": false,
+          "content": "// ==================== Snippet #1 (lines 10-12) ====================\nexport function first() {\n  return 1\n}\n\n// ==================== Snippet #2 (lines 40-42) ====================\nexport function second() {\n  return 2\n}"
+        },
+        {
+          "relativePath": "scripts/build.py",
+          "language": "python",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "# ==================== Snippet (line 7) ====================\nprint('ready')"
+        }
+      ]
+    },
+    {
+      "name": "binary_placeholders_mid_stream_and_eof",
+      "description": "Bare binary File: placeholders both mid-stream and at EOF are preserved alongside code blocks",
+      "producerInputs": [
+        {
+          "relativePath": "src/app.ts",
+          "isBinary": false,
+          "language": "typescript",
+          "content": "export const app = 'demo'"
+        },
+        {
+          "relativePath": "assets/logo.png",
+          "isBinary": true
+        },
+        {
+          "relativePath": "src/style.css",
+          "isBinary": false,
+          "language": "css",
+          "content": ".logo { width: 32px; }"
+        },
+        {
+          "relativePath": "docs/manual.pdf",
+          "isBinary": true
+        }
+      ],
+      "blockClipText": "File: src/app.ts\n\n```typescript\nexport const app = 'demo'\n```\n\n\n---\n\nFile: assets/logo.png\n\n\n---\n\nFile: src/style.css\n\n```css\n.logo { width: 32px; }\n```\n\n\n---\n\nFile: docs/manual.pdf\n",
+      "expectedRustEmpty": false,
+      "expectedFiles": [
+        {
+          "relativePath": "src/app.ts",
+          "language": "typescript",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "export const app = 'demo'"
+        },
+        {
+          "relativePath": "assets/logo.png",
+          "language": "plaintext",
+          "isBinary": true,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "[Binary file omitted: assets/logo.png]\n"
+        },
+        {
+          "relativePath": "src/style.css",
+          "language": "css",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": ".logo { width: 32px; }"
+        },
+        {
+          "relativePath": "docs/manual.pdf",
+          "language": "plaintext",
+          "isBinary": true,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "[Binary file omitted: docs/manual.pdf]\n"
+        }
+      ]
+    },
+    {
+      "name": "crlf_line_endings",
+      "description": "Windows CRLF line endings with UTF-8 BOM, line-range header, and trailing binary placeholder",
+      "producerInputs": null,
+      "blockClipText": "﻿File: src/win.ts (lines 1-2)\r\n\r\n```ts\r\nexport const crlf = true\r\nexport const ok = 1\r\n```\r\n\r\n---\r\n\r\nFile: assets/icon.png\r\n",
+      "expectedRustEmpty": false,
+      "expectedFiles": [
+        {
+          "relativePath": "src/win.ts",
+          "language": "ts",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "// ==================== Snippet (lines 1-2) ====================\nexport const crlf = true\nexport const ok = 1"
+        },
+        {
+          "relativePath": "assets/icon.png",
+          "language": "plaintext",
+          "isBinary": true,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "[Binary file omitted: assets/icon.png]\n"
+        }
+      ]
+    },
+    {
+      "name": "non_ascii_paths",
+      "description": "Non-ASCII / CJK directory and file names with HTML-style Markdown line-range comment header and binary placeholder",
+      "producerInputs": [
+        {
+          "relativePath": "中文目录/说明.md",
+          "isBinary": false,
+          "language": "markdown",
+          "lineRange": "lines 1-2",
+          "content": "# 标题\n你好 BlockClip"
+        },
+        {
+          "relativePath": "资源/图标.png",
+          "isBinary": true
+        }
+      ],
+      "blockClipText": "File: 中文目录/说明.md (lines 1-2)\n\n```markdown\n# 标题\n你好 BlockClip\n```\n\n\n---\n\nFile: 资源/图标.png\n",
+      "expectedRustEmpty": false,
+      "expectedFiles": [
+        {
+          "relativePath": "中文目录/说明.md",
+          "language": "markdown",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "<!-- ==================== Snippet (lines 1-2) ==================== -->\n# 标题\n你好 BlockClip"
+        },
+        {
+          "relativePath": "资源/图标.png",
+          "language": "plaintext",
+          "isBinary": true,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "[Binary file omitted: 资源/图标.png]\n"
+        }
+      ]
+    },
+    {
+      "name": "sensitive_file_bundle",
+      "description": "Sensitive .env.local and safe .env.example template inside a BlockClip payload",
+      "producerInputs": [
+        {
+          "relativePath": "config/.env.local",
+          "isBinary": false,
+          "language": "local",
+          "content": "APP_MODE=staging"
+        },
+        {
+          "relativePath": "config/.env.example",
+          "isBinary": false,
+          "language": "example",
+          "content": "APP_MODE=development"
+        }
+      ],
+      "blockClipText": "File: config/.env.local\n\n```local\nAPP_MODE=staging\n```\n\n\n---\n\nFile: config/.env.example\n\n```example\nAPP_MODE=development\n```\n",
+      "expectedRustEmpty": false,
+      "expectedFiles": [
+        {
+          "relativePath": "config/.env.local",
+          "language": "local",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": true,
+          "content": "APP_MODE=staging"
+        },
+        {
+          "relativePath": "config/.env.example",
+          "language": "example",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "APP_MODE=development"
+        }
+      ]
+    },
+    {
+      "name": "prose_guard_markdown_note",
+      "description": "Ordinary Markdown note mentioning File: followed by prose and a code fence must not be parsed as a BlockClip bundle",
+      "producerInputs": null,
+      "blockClipText": "排查记录如下：\nFile: src/app.ts\n这里先说明上下文，再贴一段示例代码：\n\n```ts\nconsole.log('demo')\n```\n\n以上就是结论。",
+      "expectedRustEmpty": true,
+      "expectedFiles": []
+    },
+    {
+      "name": "prose_guard_long_article_single_block",
+      "description": "Prose-dominated Markdown note containing a single File: block is rejected by Rust heuristic prose guard and TS chat probe",
+      "producerInputs": null,
+      "blockClipText": "这是一段很长的中文排查笔记与背景说明，用来测试单文件块混杂在普通文档中时不会被误判为代码包。这是一段很长的中文排查笔记与背景说明，用来测试单文件块混杂在普通文档中时不会被误判为代码包。这是一段很长的中文排查笔记与背景说明，用来测试单文件块混杂在普通文档中时不会被误判为代码包。这是一段很长的中文排查笔记与背景说明，用来测试单文件块混杂在普通文档中时不会被误判为代码包。这是一段很长的中文排查笔记与背景说明，用来测试单文件块混杂在普通文档中时不会被误判为代码包。这是一段很长的中文排查笔记与背景说明，用来测试单文件块混杂在普通文档中时不会被误判为代码包。\n\nFile: src/demo.ts\n```ts\nexport const a = 1\n```\n",
+      "expectedRustEmpty": true,
+      "expectedFiles": [
+        {
+          "relativePath": "src/demo.ts",
+          "language": "ts",
+          "isBinary": false,
+          "snippetCount": 1,
+          "isSensitive": false,
+          "content": "export const a = 1"
+        }
+      ]
+    }
+  ],
+  "sensitivePathCases": [
+    {
+      "path": ".env",
+      "blockClipExpected": true,
+      "clipRelayExpected": true,
+      "policyNote": "Shared: bare .env file is sensitive in both BlockClip and ClipRelay"
+    },
+    {
+      "path": "config/.env.local",
+      "blockClipExpected": true,
+      "clipRelayExpected": true,
+      "policyNote": "Shared: .env.* non-template variants are sensitive in both"
+    },
+    {
+      "path": ".env.example",
+      "blockClipExpected": false,
+      "clipRelayExpected": false,
+      "policyNote": "Shared: .env.example template is safe in both"
+    },
+    {
+      "path": ".env.template",
+      "blockClipExpected": false,
+      "clipRelayExpected": false,
+      "policyNote": "Shared: .env.template is safe in both"
+    },
+    {
+      "path": "certs/server.pem",
+      "blockClipExpected": true,
+      "clipRelayExpected": true,
+      "policyNote": "Shared: PEM certificate/key extension is sensitive in both"
+    },
+    {
+      "path": "certs/server.key",
+      "blockClipExpected": true,
+      "clipRelayExpected": true,
+      "policyNote": "Shared: .key extension is sensitive in both"
+    },
+    {
+      "path": "ssh/id_rsa",
+      "blockClipExpected": true,
+      "clipRelayExpected": true,
+      "policyNote": "Shared: SSH private key exact filename is sensitive in both"
+    },
+    {
+      "path": ".npmrc",
+      "blockClipExpected": true,
+      "clipRelayExpected": true,
+      "policyNote": "Shared: .npmrc token file is sensitive in both"
+    },
+    {
+      "path": "src/app.ts",
+      "blockClipExpected": false,
+      "clipRelayExpected": false,
+      "policyNote": "Shared: ordinary source file is safe in both"
+    },
+    {
+      "path": "src/secret_helper.ts",
+      "blockClipExpected": false,
+      "clipRelayExpected": false,
+      "policyNote": "Shared: code source files matching secret/credential in name are excluded from ClipRelay heuristic"
+    },
+    {
+      "path": "config/credentials.example.json",
+      "blockClipExpected": false,
+      "clipRelayExpected": false,
+      "policyNote": "Shared: .example credential templates are safe in both"
+    },
+    {
+      "path": "vault/passwords.kdbx",
+      "blockClipExpected": false,
+      "clipRelayExpected": true,
+      "policyNote": "Policy difference: ClipRelay additionally flags KeePass .kdbx databases"
+    },
+    {
+      "path": "auth/.htpasswd",
+      "blockClipExpected": false,
+      "clipRelayExpected": true,
+      "policyNote": "Policy difference: ClipRelay additionally flags .htpasswd exact filename"
+    },
+    {
+      "path": "config/secrets.xml",
+      "blockClipExpected": false,
+      "clipRelayExpected": true,
+      "policyNote": "Policy difference: ClipRelay additionally flags non-code files containing secret/credential/private_key"
+    },
+    {
+      "path": "config/credentials.properties",
+      "blockClipExpected": false,
+      "clipRelayExpected": true,
+      "policyNote": "Policy difference: ClipRelay additionally flags non-code credential config files"
+    },
+    {
+      "path": "keys/private_key.json",
+      "blockClipExpected": false,
+      "clipRelayExpected": true,
+      "policyNote": "Policy difference: ClipRelay additionally flags non-code private_key files"
+    }
+  ]
+}

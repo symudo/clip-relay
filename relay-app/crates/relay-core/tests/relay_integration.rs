@@ -2240,6 +2240,7 @@ fn streaming_zip_redaction_handles_large_non_secret_entry_above_extract_cap_and_
             "src/secret.ts".to_string(),
             "src/manual_skip.ts".to_string(),
         ],
+        tags: Vec::new(),
     };
 
     let loaded = relay_core::ingest::LoadedRelayItem {
@@ -2370,6 +2371,7 @@ fn indexed_zip_archive_matches_load_entry_preview_and_handles_duplicates_dirs_an
         blob_sha256: sha256_hex(&zip_bytes),
         manifest: Vec::new(),
         unchecked_paths: Vec::new(),
+        tags: Vec::new(),
     };
 
     let mut indexed = IndexedZipArchive::new(zip_bytes.clone()).expect("build index");
@@ -3695,3 +3697,923 @@ fn list_item_summaries_handles_malformed_unchecked_json_and_legacy_missing_colum
     assert_eq!(legacy_list.len(), 1);
 }
 
+#[test]
+fn search_item_summaries_paginated_applies_sql_limit_offset_and_kind_filters() {
+    use relay_core::storage::NewItemInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("paginated.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+
+    // Insert 15 items across different kinds; pin item 3 and item 10
+    let mut expected_all_ids = Vec::new();
+    for i in 0..15usize {
+        let kind = match i % 3 {
+            0 => ItemKind::Text,
+            1 => ItemKind::Archive,
+            _ => ItemKind::Image,
+        };
+        let title = format!("alpha_record_{i:02}");
+        let body = format!("body for alpha_record_{i:02}").into_bytes();
+        let inserted = db
+            .insert_item(NewItemInput {
+                kind,
+                title,
+                mime: "text/plain".to_string(),
+                raw_bytes: body,
+                file_count: 1,
+                media_count: usize::from(kind == ItemKind::Image),
+                preview_text: format!("preview alpha_record_{i:02}"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+                estimated_tokens: 10,
+            })
+            .unwrap();
+        if i == 3 || i == 10 {
+            db.set_pinned(&inserted.id, true).unwrap();
+        }
+        expected_all_ids.push(inserted.id);
+    }
+
+    let full_all = db.search_item_summaries("", Some("all")).unwrap();
+    assert_eq!(full_all.len(), 15);
+    let full_all_ids: Vec<&str> = full_all.iter().map(|i| i.id.as_str()).collect();
+
+    // Empty query paginated in 4-item pages matches exact full-scan order
+    let mut paged_ids = Vec::new();
+    for offset in (0..15).step_by(4) {
+        let page = db
+            .search_item_summaries_paginated("", Some("all"), offset, Some(4))
+            .unwrap();
+        assert_eq!(page.total_matched, 15);
+        assert!(page.items.len() <= 4);
+        for it in page.items {
+            paged_ids.push(it.id);
+        }
+    }
+    let paged_refs: Vec<&str> = paged_ids.iter().map(String::as_str).collect();
+    assert_eq!(paged_refs, full_all_ids);
+
+    // Out-of-bounds offset returns empty items with exact total_matched
+    let oob = db
+        .search_item_summaries_paginated("", Some("all"), 50, Some(10))
+        .unwrap();
+    assert_eq!(oob.total_matched, 15);
+    assert!(oob.items.is_empty());
+
+    // Empty query with kind filter ("pinned")
+    let pinned_page = db
+        .search_item_summaries_paginated("", Some("pinned"), 0, Some(1))
+        .unwrap();
+    assert_eq!(pinned_page.total_matched, 2);
+    assert_eq!(pinned_page.items.len(), 1);
+    assert!(pinned_page.items[0].pinned);
+
+    // Non-empty query combined with kind filter ("archive")
+    let full_archive_search = db
+        .search_item_summaries("alpha_record", Some("archive"))
+        .unwrap();
+    assert_eq!(full_archive_search.len(), 5);
+    let page1 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 0, Some(2))
+        .unwrap();
+    let page2 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 2, Some(2))
+        .unwrap();
+    let page3 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 4, Some(2))
+        .unwrap();
+    assert_eq!(page1.total_matched, 5);
+    assert_eq!(page2.total_matched, 5);
+    assert_eq!(page3.total_matched, 5);
+    let combined: Vec<&str> = page1
+        .items
+        .iter()
+        .chain(page2.items.iter())
+        .chain(page3.items.iter())
+        .map(|i| i.id.as_str())
+        .collect();
+    let expected: Vec<&str> = full_archive_search.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(combined, expected);
+}
+
+#[test]
+fn search_item_summaries_paginated_is_deterministic_across_pages_for_same_millisecond_items() {
+    use relay_core::storage::NewItemInput;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("same_ms_paginated.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+
+    // Insert 520 items (> SQLITE_IN_CHUNK=500) so we also cover multi-chunk IN reassembly.
+    let mut inserted_ids = Vec::with_capacity(520);
+    for i in 0..520usize {
+        let kind = if i % 2 == 0 {
+            ItemKind::Text
+        } else {
+            ItemKind::Code
+        };
+        let inserted = db
+            .insert_item(NewItemInput {
+                kind,
+                title: format!("tie_needle_{i:04}"),
+                mime: "text/plain".to_string(),
+                raw_bytes: format!("same-ms payload tie_needle_{i:04}").into_bytes(),
+                file_count: 1,
+                media_count: 0,
+                preview_text: format!("preview tie_needle_{i:04}"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+                estimated_tokens: 8,
+            })
+            .unwrap();
+        if i == 10 || i == 250 || i == 510 {
+            db.set_pinned(&inserted.id, true).unwrap();
+        }
+        inserted_ids.push(inserted.id);
+    }
+
+    // Force every row to share the exact same millisecond updated_at timestamp.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute("UPDATE items SET updated_at = 1700000000000", [])
+            .unwrap();
+    }
+
+    // Expected deterministic order: pinned items (rowid DESC: 510, 250, 10), then unpinned (rowid DESC).
+    let expected_order: Vec<String> = [510usize, 250, 10]
+        .into_iter()
+        .map(|idx| inserted_ids[idx].clone())
+        .chain(
+            (0..520usize)
+                .rev()
+                .filter(|&idx| idx != 10 && idx != 250 && idx != 510)
+                .map(|idx| inserted_ids[idx].clone()),
+        )
+        .collect();
+
+    // 1. Empty query paginated in 37-item pages: zero duplicates, zero missing, exact order.
+    let mut empty_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(37) {
+        let page = db
+            .search_item_summaries_paginated("", Some("all"), offset, Some(37))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            empty_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(empty_paged_ids.len(), 520);
+    assert_eq!(
+        empty_paged_ids.iter().collect::<HashSet<_>>().len(),
+        520,
+        "empty-query pagination must not duplicate or drop same-ms items"
+    );
+    assert_eq!(empty_paged_ids, expected_order);
+
+    // 2. Non-empty FTS search paginated in 53-item pages: exact order, zero duplicates/drops.
+    let mut search_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(53) {
+        let page = db
+            .search_item_summaries_paginated("tie_needle", Some("all"), offset, Some(53))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            search_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(search_paged_ids, expected_order);
+
+    // 3. Single multi-chunk (>500) page lookup preserves exact page_ids / rowid DESC order.
+    let all_in_one_page = db
+        .search_item_summaries_paginated("tie_needle", Some("all"), 0, Some(600))
+        .unwrap();
+    assert_eq!(all_in_one_page.total_matched, 520);
+    let multi_chunk_ids: Vec<String> = all_in_one_page.items.into_iter().map(|i| i.id).collect();
+    assert_eq!(multi_chunk_ids, expected_order);
+
+    // 4. Full search_item_summaries matches paginated order identically.
+    let full_search_ids: Vec<String> = db
+        .search_item_summaries("tie_needle", Some("all"))
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(full_search_ids, expected_order);
+}
+
+#[test]
+fn verifies_cross_repo_blockclip_golden_vectors() {
+    #[derive(serde::Deserialize)]
+    struct ProducerInput {
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        #[serde(rename = "isBinary")]
+        is_binary: bool,
+        language: Option<String>,
+        #[serde(rename = "lineRange")]
+        line_range: Option<String>,
+        content: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ExpectedFile {
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        language: String,
+        #[serde(rename = "isBinary")]
+        is_binary: bool,
+        #[serde(rename = "snippetCount")]
+        snippet_count: usize,
+        #[serde(rename = "isSensitive")]
+        is_sensitive: bool,
+        content: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BlockClipVectorCase {
+        name: String,
+        #[serde(rename = "producerInputs")]
+        producer_inputs: Option<Vec<ProducerInput>>,
+        #[serde(rename = "blockClipText")]
+        block_clip_text: String,
+        #[serde(rename = "expectedRustEmpty", default)]
+        expected_rust_empty: bool,
+        #[serde(rename = "expectedFiles")]
+        expected_files: Vec<ExpectedFile>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SensitivePathCase {
+        path: String,
+        #[serde(rename = "blockClipExpected")]
+        block_clip_expected: bool,
+        #[serde(rename = "clipRelayExpected")]
+        clip_relay_expected: bool,
+        #[serde(rename = "policyNote")]
+        policy_note: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BlockClipVectorFile {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u32,
+        #[serde(rename = "checksumAlgorithm")]
+        checksum_algorithm: String,
+        checksum: String,
+        cases: Vec<BlockClipVectorCase>,
+        #[serde(rename = "sensitivePathCases")]
+        sensitive_path_cases: Vec<SensitivePathCase>,
+    }
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let vec_path = manifest_dir.join("../../../protocol/vectors/blockclip-vectors.json");
+    let raw = std::fs::read_to_string(&vec_path).expect("read blockclip-vectors.json");
+    let doc: BlockClipVectorFile =
+        serde_json::from_str(&raw).expect("parse blockclip-vectors.json");
+
+    assert_eq!(doc.schema_version, 1);
+    assert_eq!(doc.checksum_algorithm, "sha256-canonical-v1");
+    assert!(doc.cases.len() >= 7);
+    assert!(doc.sensitive_path_cases.len() >= 10);
+
+    // Verify canonical SHA-256 checksum
+    let mut canonical = format!("schemaVersion={}\n", doc.schema_version);
+    for c in &doc.cases {
+        canonical.push_str("CASE\n");
+        canonical.push_str(&format!("name={}\n", c.name));
+        match &c.producer_inputs {
+            None => canonical.push_str("producerInputs=none\n"),
+            Some(inputs) => {
+                canonical.push_str(&format!("producerInputs={}\n", inputs.len()));
+                for inp in inputs {
+                    canonical.push_str(&format!(
+                        "INPUT\0{}\0{}\0{}\0{}\0{}\n",
+                        inp.relative_path,
+                        inp.is_binary,
+                        inp.language.as_deref().unwrap_or(""),
+                        inp.line_range.as_deref().unwrap_or(""),
+                        inp.content.as_deref().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+        canonical.push_str(&format!("blockClipText={}\n", c.block_clip_text));
+        canonical.push_str(&format!("expectedRustEmpty={}\n", c.expected_rust_empty));
+        canonical.push_str(&format!("expectedFiles={}\n", c.expected_files.len()));
+        for ef in &c.expected_files {
+            canonical.push_str(&format!(
+                "FILE\0{}\0{}\0{}\0{}\0{}\0{}\n",
+                ef.relative_path,
+                ef.is_binary,
+                ef.language,
+                ef.snippet_count,
+                ef.is_sensitive,
+                ef.content,
+            ));
+        }
+    }
+    for sp in &doc.sensitive_path_cases {
+        canonical.push_str(&format!(
+            "SENSITIVE\0{}\0{}\0{}\n",
+            sp.path, sp.block_clip_expected, sp.clip_relay_expected
+        ));
+    }
+    assert_eq!(
+        sha256_hex(canonical.as_bytes()),
+        doc.checksum,
+        "blockclip-vectors.json canonical checksum mismatch"
+    );
+
+    // Verify parse_blockclip_text parity for every golden case
+    for tc in &doc.cases {
+        let parsed = parse_blockclip_text(&tc.block_clip_text);
+        if tc.expected_rust_empty {
+            assert!(
+                parsed.is_empty(),
+                "expected Rust prose guard to reject {}",
+                tc.name
+            );
+            continue;
+        }
+        assert_eq!(
+            parsed.len(),
+            tc.expected_files.len(),
+            "parsed file count mismatch for {}",
+            tc.name
+        );
+        for (idx, (actual, expected)) in parsed.iter().zip(tc.expected_files.iter()).enumerate() {
+            assert_eq!(
+                actual.relative_path, expected.relative_path,
+                "relative_path mismatch in {}[{}]",
+                tc.name, idx
+            );
+            let actual_text = String::from_utf8(actual.bytes.clone())
+                .unwrap_or_else(|e| panic!("non-UTF8 output in {}[{}]: {e}", tc.name, idx));
+            assert_eq!(
+                actual_text, expected.content,
+                "content mismatch in {}[{}]",
+                tc.name, idx
+            );
+            assert_eq!(
+                is_sensitive_path(&actual.relative_path),
+                expected.is_sensitive,
+                "is_sensitive mismatch in {}[{}]",
+                tc.name, idx
+            );
+        }
+    }
+
+    // Verify sensitive-path policy cases
+    for sp in &doc.sensitive_path_cases {
+        assert_eq!(
+            is_sensitive_path(&sp.path),
+            sp.clip_relay_expected,
+            "is_sensitive_path({}) mismatch ({})",
+            sp.path,
+            sp.policy_note
+        );
+    }
+}
+
+#[test]
+fn guards_against_unfenced_bare_file_lines_empty_file_headers_and_colon_line_ranges() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut db = RelayDb::open_path(&tmp.path().join("bare_file_guard.db")).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // 1. Single-line bare `File:` without any code fence must NOT be swallowed as a BlockClip ZIP
+    let single_line = "File: report.pdf";
+    assert!(
+        parse_blockclip_text(single_line).is_empty(),
+        "single-line bare File: must not parse as BlockClip"
+    );
+    let stored_single = match ingest_text(&mut db, &mut ra, single_line.to_string(), &settings)
+        .expect("ingest single line")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored plain text item"),
+    };
+    assert_eq!(stored_single.kind, relay_core::storage::ItemKind::Text);
+    assert_eq!(
+        db.get_item_bytes(&stored_single.id).expect("read single bytes"),
+        single_line.as_bytes()
+    );
+
+    // 2. Multi-line troubleshooting log (~300 chars) + multiple bare `File:` lines must stay plain text
+    let prose_prefix = "排查记录：今天在排查构建失败问题时，发现本地缓存和增量编译结果不一致，怀疑是路径大小写或符号链接导致文件指纹漂移。以下两个文件在日志中被频繁提及，先记录下来方便后续比对与复现。".repeat(3);
+    assert!(prose_prefix.chars().count() >= 250 && prose_prefix.chars().count() <= 1200);
+    let plain_log = format!("{prose_prefix}\nFile: src/a.ts\nFile: src/b.ts\n");
+    assert!(
+        parse_blockclip_text(&plain_log).is_empty(),
+        "plain troubleshooting log with multiple bare File: lines must not parse as BlockClip"
+    );
+    let stored_log = match ingest_text(&mut db, &mut ra, plain_log.clone(), &settings)
+        .expect("ingest plain log")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored plain text item"),
+    };
+    assert_eq!(stored_log.kind, relay_core::storage::ItemKind::Text);
+    assert_eq!(
+        db.get_item_bytes(&stored_log.id).expect("read log bytes"),
+        plain_log.as_bytes()
+    );
+
+    // 3. Explicit binary placeholders or unclosed fence without any real closed code fence must return empty
+    let only_binary_placeholders =
+        "File: assets/logo.png\n[binary file omitted]\n---\nFile: docs/manual.pdf\n";
+    assert!(parse_blockclip_text(only_binary_placeholders).is_empty());
+
+    let unclosed_fence = "File: src/unclosed.ts\n```ts\nexport const x = 1\n";
+    assert!(parse_blockclip_text(unclosed_fence).is_empty());
+
+    // 4. Empty-path `File:   ` must NOT flush the previous pending file as a binary placeholder
+    let empty_header_between =
+        "File: src/pending.ts\nFile:   \nFile: src/real.ts\n```ts\nexport const ok = true\n```\n";
+    let parsed_after_empty = parse_blockclip_text(empty_header_between);
+    assert_eq!(parsed_after_empty.len(), 1);
+    assert_eq!(parsed_after_empty[0].relative_path, "src/real.ts");
+    assert_eq!(
+        String::from_utf8(parsed_after_empty[0].bytes.clone()).unwrap(),
+        "export const ok = true"
+    );
+
+    // 5. `split_path_and_line_range` charset parity: reject `:` and non-digit ranges, keep valid `[\d\s,-]+`
+    let colon_range = "File: src/sample.ts (lines 10:20)\n```ts\nexport const a = 1\n```\n";
+    let parsed_colon = parse_blockclip_text(colon_range);
+    assert_eq!(parsed_colon.len(), 1);
+    assert_eq!(parsed_colon[0].relative_path, "src/sample.ts (lines 10_20)");
+    assert_eq!(
+        String::from_utf8(parsed_colon[0].bytes.clone()).unwrap(),
+        "export const a = 1"
+    );
+
+    let non_digit_range = "File: src/sample.ts (lines ---)\n```ts\nexport const b = 2\n```\n";
+    let parsed_non_digit = parse_blockclip_text(non_digit_range);
+    assert_eq!(parsed_non_digit.len(), 1);
+    assert_eq!(parsed_non_digit[0].relative_path, "src/sample.ts (lines ---)");
+    assert_eq!(
+        String::from_utf8(parsed_non_digit[0].bytes.clone()).unwrap(),
+        "export const b = 2"
+    );
+
+    let valid_range = "File: src/sample.ts (lines 1, 3-5)\n```ts\nexport const c = 3\n```\n";
+    let parsed_valid = parse_blockclip_text(valid_range);
+    assert_eq!(parsed_valid.len(), 1);
+    assert_eq!(parsed_valid[0].relative_path, "src/sample.ts");
+    assert_eq!(
+        String::from_utf8(parsed_valid[0].bytes.clone()).unwrap(),
+        "// ==================== Snippet (lines 1, 3-5) ====================\nexport const c = 3"
+    );
+}
+
+#[test]
+fn combo_export_streams_raw_zip_with_unchecked_collisions_redaction_and_cancel() {
+    use relay_core::ingest::{
+        build_raw_export_from_loaded, build_raw_export_from_loaded_with_cancel,
+        redact_loaded_item_with_options, LoadedRelayItem,
+    };
+    use relay_core::protocol::ArchiveEntryMeta;
+    use relay_core::storage::RelayItemMeta;
+    use std::collections::HashMap;
+    use std::io::{Cursor, Read, Write};
+    use std::sync::atomic::AtomicBool;
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    let png = sample_png_bytes();
+
+    // Archive 1: contains src/main.rs (duplicated inside the same zip), src/skip_me.rs (unchecked),
+    // and assets/logo.png (media).
+    let mut cur1 = Cursor::new(Vec::<u8>::new());
+    {
+        let mut w = ZipWriter::new(&mut cur1);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("src/main.rs", opts).unwrap();
+        w.write_all(b"fn main() { println!(\"from archive 1\"); }\n")
+            .unwrap();
+        // Duplicate normalized path within Archive 1 must be skipped by per-archive `seen` set
+        w.start_file("./src/main.rs", opts).unwrap();
+        w.write_all(b"fn main() { println!(\"duplicate inside archive 1\"); }\n")
+            .unwrap();
+        w.start_file("src/skip_me.rs", opts).unwrap();
+        w.write_all(b"const EXCLUDED_FROM_A1: &str = \"skip\";\n")
+            .unwrap();
+        w.start_file("assets/logo.png", SimpleFileOptions::default().compression_method(CompressionMethod::Stored))
+            .unwrap();
+        w.write_all(&png).unwrap();
+        w.finish().unwrap();
+    }
+    let zip1 = cur1.into_inner();
+    let arch1 = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-a1".to_string(),
+            kind: ItemKind::Code,
+            title: "arch1.zip".to_string(),
+            mime: "application/zip".to_string(),
+            raw_size: zip1.len(),
+            file_count: 3,
+            media_count: 1,
+            estimated_tokens: 20,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 1,
+            updated_at: 1,
+            manifest: vec![
+                ArchiveEntryMeta {
+                    path: "src/main.rs".to_string(),
+                    size: 41,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "src/skip_me.rs".to_string(),
+                    size: 39,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "assets/logo.png".to_string(),
+                    size: png.len(),
+                    is_binary: true,
+                    is_media: true,
+                    is_sensitive: false,
+                    mime: "image/png".to_string(),
+                    language: "binary".to_string(),
+                    estimated_tokens: 0,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+            ],
+            unchecked_paths: vec!["src/skip_me.rs".to_string()],
+            tags: Vec::new(),
+        },
+        raw_bytes: zip1,
+    };
+
+    // Archive 2: collides on src/main.rs and assets/logo.png, keeps src/skip_me.rs (must NOT get _2
+    // since Archive 1 skipped it), and contains a secret that will be pre-redacted before combo export.
+    let aws_key = ["AKIA", "7W6V5U4T3S2R1Q0P"].concat();
+    let secret_src = format!("pub const KEY: &str = \"{aws_key}\";\n");
+    let mut cur2 = Cursor::new(Vec::<u8>::new());
+    {
+        let mut w = ZipWriter::new(&mut cur2);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("src/main.rs", opts).unwrap();
+        w.write_all(b"fn main() { println!(\"from archive 2\"); }\n")
+            .unwrap();
+        w.start_file("src/skip_me.rs", opts).unwrap();
+        w.write_all(b"const KEPT_FROM_A2: &str = \"kept\";\n")
+            .unwrap();
+        w.start_file("src/creds.rs", opts).unwrap();
+        w.write_all(secret_src.as_bytes()).unwrap();
+        w.start_file("assets/logo.png", SimpleFileOptions::default().compression_method(CompressionMethod::Stored))
+            .unwrap();
+        w.write_all(&png).unwrap();
+        w.finish().unwrap();
+    }
+    let zip2 = cur2.into_inner();
+    let arch2_raw = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-a2".to_string(),
+            kind: ItemKind::Archive,
+            title: "arch2.zip".to_string(),
+            mime: "application/zip".to_string(),
+            raw_size: zip2.len(),
+            file_count: 4,
+            media_count: 1,
+            estimated_tokens: 40,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 2,
+            updated_at: 2,
+            manifest: vec![
+                ArchiveEntryMeta {
+                    path: "src/main.rs".to_string(),
+                    size: 41,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "src/skip_me.rs".to_string(),
+                    size: 35,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: false,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+                ArchiveEntryMeta {
+                    path: "src/creds.rs".to_string(),
+                    size: secret_src.len(),
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: true,
+                    mime: "text/plain".to_string(),
+                    language: "rust".to_string(),
+                    estimated_tokens: 10,
+                    secret_match_count: 1,
+                    secret_rules: vec!["AWS_ACCESS_KEY".to_string()],
+                },
+                ArchiveEntryMeta {
+                    path: "assets/logo.png".to_string(),
+                    size: png.len(),
+                    is_binary: true,
+                    is_media: true,
+                    is_sensitive: false,
+                    mime: "image/png".to_string(),
+                    language: "binary".to_string(),
+                    estimated_tokens: 0,
+                    secret_match_count: 0,
+                    secret_rules: Vec::new(),
+                },
+            ],
+            unchecked_paths: vec!["src/creds.rs".to_string()],
+            tags: Vec::new(),
+        },
+        raw_bytes: zip2,
+    };
+
+    let (arch2_redacted, redacted_count) =
+        redact_loaded_item_with_options(&arch2_raw, true, None).expect("pre-redact arch2");
+    assert_eq!(redacted_count, 1);
+
+    let img_item = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-img".to_string(),
+            kind: ItemKind::Image,
+            title: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            raw_size: png.len(),
+            file_count: 1,
+            media_count: 1,
+            estimated_tokens: 0,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 3,
+            updated_at: 3,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+            tags: Vec::new(),
+        },
+        raw_bytes: png.clone(),
+    };
+
+    let text_item = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-txt".to_string(),
+            kind: ItemKind::Text,
+            title: "release note".to_string(),
+            mime: "text/plain".to_string(),
+            raw_size: 11,
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 3,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 4,
+            updated_at: 4,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+            tags: Vec::new(),
+        },
+        raw_bytes: b"combo notes".to_vec(),
+    };
+
+    // 1. Cancellation flag must short-circuit immediately
+    let cancel_flag = AtomicBool::new(true);
+    let cancel_err = build_raw_export_from_loaded_with_cancel(
+        vec![
+            LoadedRelayItem {
+                meta: arch1.meta.clone(),
+                raw_bytes: arch1.raw_bytes.clone(),
+            },
+            LoadedRelayItem {
+                meta: arch2_redacted.meta.clone(),
+                raw_bytes: arch2_redacted.raw_bytes.clone(),
+            },
+        ],
+        64,
+        Some(&cancel_flag),
+    )
+    .unwrap_err();
+    assert_eq!(cancel_err, "export cancelled");
+
+    // 2. All-unchecked multi-archive combo returns the exact empty-selection error
+    let mut all_unchecked_a1 = arch1.meta.clone();
+    all_unchecked_a1.unchecked_paths = all_unchecked_a1
+        .manifest
+        .iter()
+        .map(|m| m.path.clone())
+        .collect();
+    let mut all_unchecked_a2 = arch2_redacted.meta.clone();
+    all_unchecked_a2.unchecked_paths = all_unchecked_a2
+        .manifest
+        .iter()
+        .map(|m| m.path.clone())
+        .collect();
+    let empty_err = build_raw_export_from_loaded(
+        vec![
+            LoadedRelayItem {
+                meta: all_unchecked_a1,
+                raw_bytes: arch1.raw_bytes.clone(),
+            },
+            LoadedRelayItem {
+                meta: all_unchecked_a2,
+                raw_bytes: arch2_redacted.raw_bytes.clone(),
+            },
+        ],
+        64,
+    )
+    .unwrap_err();
+    assert_eq!(empty_err, "当前没有勾选任何可导出的文件");
+
+    // 3. Full combo export: Arch1 (2 kept: main.rs, logo.png) + Arch2 (4 kept: main_2.rs, skip_me.rs,
+    // creds.rs redacted, logo_2.png) + Image (attachments/shot.png) + Text (notes/release_note.txt)
+    let payload = build_raw_export_from_loaded(
+        vec![arch1, arch2_redacted, img_item, text_item],
+        64,
+    )
+    .expect("combo export should succeed");
+    assert!(!payload.is_plain_text);
+    assert_eq!(payload.file_count, 8);
+    assert_eq!(payload.media_count, 3);
+
+    let mut out_zip = ZipArchive::new(Cursor::new(&payload.raw_bytes)).expect("valid combo zip");
+    assert_eq!(out_zip.len(), 8);
+    let mut entries: HashMap<String, Vec<u8>> = HashMap::new();
+    for i in 0..out_zip.len() {
+        let mut f = out_zip.by_index(i).unwrap();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).unwrap();
+        entries.insert(f.name().to_string(), data);
+    }
+
+    assert_eq!(
+        std::str::from_utf8(entries.get("src/main.rs").unwrap()).unwrap(),
+        "fn main() { println!(\"from archive 1\"); }\n"
+    );
+    assert_eq!(
+        std::str::from_utf8(entries.get("src/main_2.rs").unwrap()).unwrap(),
+        "fn main() { println!(\"from archive 2\"); }\n"
+    );
+    assert_eq!(
+        std::str::from_utf8(entries.get("src/skip_me.rs").unwrap()).unwrap(),
+        "const KEPT_FROM_A2: &str = \"kept\";\n"
+    );
+    let creds = std::str::from_utf8(entries.get("src/creds.rs").unwrap()).unwrap();
+    assert!(creds.contains("[REDACTED:AWS_ACCESS_KEY]"));
+    assert!(!creds.contains(&aws_key));
+    assert_eq!(entries.get("assets/logo.png").unwrap(), &png);
+    assert_eq!(entries.get("assets/logo_2.png").unwrap(), &png);
+    assert_eq!(entries.get("attachments/shot.png").unwrap(), &png);
+    assert_eq!(
+        entries.get("notes/release_note.txt").unwrap().as_slice(),
+        b"combo notes"
+    );
+}
+
+#[test]
+fn combo_export_handles_compressible_archive_above_128mb_extract_cap() {
+    use relay_core::ingest::{build_raw_export_from_loaded, LoadedRelayItem};
+    use relay_core::protocol::ArchiveEntryMeta;
+    use relay_core::storage::RelayItemMeta;
+    use std::io::{Cursor, Read, Write};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+    // 135 MiB of zeros exceeds DEFAULT_MAX_EXTRACT_BYTES (128 MiB) but compresses to ~135 KiB.
+    let large_size: usize = 135 * 1024 * 1024;
+    let zero_chunk = vec![0u8; 1024 * 1024];
+    let mut cursor = Cursor::new(Vec::<u8>::new());
+    {
+        let mut writer = ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        writer.start_file("assets/big_zeros.bin", opts).unwrap();
+        for _ in 0..(large_size / zero_chunk.len()) {
+            writer.write_all(&zero_chunk).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let large_zip = cursor.into_inner();
+    assert!(
+        large_zip.len() < 2 * 1024 * 1024,
+        "compressed fixture should stay compact, got {} bytes",
+        large_zip.len()
+    );
+
+    let large_arch = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-large-135mb".to_string(),
+            kind: ItemKind::Archive,
+            title: "large.zip".to_string(),
+            mime: "application/zip".to_string(),
+            raw_size: large_zip.len(),
+            file_count: 1,
+            media_count: 0,
+            estimated_tokens: 0,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 1,
+            updated_at: 1,
+            manifest: vec![ArchiveEntryMeta {
+                path: "assets/big_zeros.bin".to_string(),
+                size: large_size,
+                is_binary: true,
+                is_media: false,
+                is_sensitive: false,
+                mime: "application/octet-stream".to_string(),
+                language: "binary".to_string(),
+                estimated_tokens: 0,
+                secret_match_count: 0,
+                secret_rules: Vec::new(),
+            }],
+            unchecked_paths: Vec::new(),
+            tags: Vec::new(),
+        },
+        raw_bytes: large_zip,
+    };
+
+    let png = sample_png_bytes();
+    let img_item = LoadedRelayItem {
+        meta: RelayItemMeta {
+            id: "combo-large-img".to_string(),
+            kind: ItemKind::Image,
+            title: "shot.png".to_string(),
+            mime: "image/png".to_string(),
+            raw_size: png.len(),
+            file_count: 1,
+            media_count: 1,
+            estimated_tokens: 0,
+            preview_text: String::new(),
+            thumb_png: None,
+            blob_sha256: String::new(),
+            pinned: false,
+            created_at: 2,
+            updated_at: 2,
+            manifest: Vec::new(),
+            unchecked_paths: Vec::new(),
+            tags: Vec::new(),
+        },
+        raw_bytes: png.clone(),
+    };
+
+    let payload = build_raw_export_from_loaded(vec![large_arch, img_item], 16)
+        .expect("raw-copy combo export must not trip 128 MiB extraction cap");
+    assert_eq!(payload.file_count, 2);
+    assert_eq!(payload.media_count, 1);
+
+    let mut archive = ZipArchive::new(Cursor::new(&payload.raw_bytes)).expect("valid combo zip");
+    assert_eq!(archive.len(), 2);
+    {
+        let big = archive
+            .by_name("assets/big_zeros.bin")
+            .expect("big_zeros.bin present");
+        assert_eq!(big.size(), large_size as u64);
+    }
+    {
+        let mut img_entry = archive
+            .by_name("attachments/shot.png")
+            .expect("shot.png present");
+        let mut got = Vec::new();
+        img_entry.read_to_end(&mut got).unwrap();
+        assert_eq!(got, png);
+    }
+}

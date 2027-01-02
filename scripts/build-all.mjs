@@ -98,6 +98,7 @@ async function buildTests() {
 
   const testFiles = [
     path.join(rootDir, 'test', 'protocol-and-crosslang.test.ts'),
+    path.join(rootDir, 'test', 'blockclip-vectors.test.ts'),
     path.join(rootDir, 'test', 'secret-scanner.test.ts'),
     path.join(rootDir, 'test', 'archive-reassembly-store.test.ts'),
     path.join(rootDir, 'test', 'native-bridge.test.ts'),
@@ -108,6 +109,7 @@ async function buildTests() {
     path.join(rootDir, 'test', 'tab-status.test.ts'),
     path.join(rootDir, 'test', 'workbench-clear-undo.test.ts'),
     path.join(rootDir, 'test', 'local-library-controller.test.ts'),
+    path.join(rootDir, 'test', 'sidepanel-plain-text-controller.test.ts'),
     path.join(rootDir, 'test', 'delivery.test.ts'),
     path.join(rootDir, 'test', 'content-paste.test.ts'),
     path.join(rootDir, 'test', 'sidepanel-a11y.test.ts'),
@@ -120,7 +122,8 @@ async function buildTests() {
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'vscodeFileUtils.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'relayPipeClient.test.ts'),
     path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'stackEntryBuilder.test.ts'),
-    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'l10nBundle.test.ts')
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'l10nBundle.test.ts'),
+    path.join(rootDir, 'ide-plugins', 'vscode', 'src', 'test', 'clipStackManager.test.ts')
   ]
 
   for (const tf of testFiles) {

@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as path from 'node:path'
 import { describe, it } from 'node:test'
 import {
   NATIVE_HOST_NAME,
   NATIVE_LIST_PAGE_LIMIT,
   NATIVE_MAX_LIST_PAGES,
+  NATIVE_SIDEPANEL_PAGE_LIMIT,
   NativeChunkAssembler,
   type NativeExportHeader,
   type NativePortLike,
@@ -891,5 +894,536 @@ describe('Native Messaging reader bridge', () => {
     })
     const status = await p2
     assert.equal(status.connected, true)
+  })
+
+  it('fetches a single 50-item page via listOrSearchItemsPage with includeStats defaulting by offset', async () => {
+    const mock = createMockPort()
+    const stats = {
+      total_items: 2000,
+      pinned_items: 4,
+      total_raw_bytes: 5_000_000,
+      total_stored_bytes: 1_200_000
+    }
+    const origPost = mock.port.postMessage
+    mock.port.postMessage = (msg: any) => {
+      origPost(msg)
+      queueMicrotask(() => {
+        if (msg.offset === 0) {
+          mock.emitMessage({
+            id: msg.id,
+            type: 'response',
+            ok: true,
+            dbPath: 'C:\\relay.db',
+            items: [makeSummary('p0-1'), makeSummary('p0-2')],
+            stats,
+            totalMatched: 2000,
+            hasMore: true,
+            nextOffset: 2
+          })
+        } else {
+          mock.emitMessage({
+            id: msg.id,
+            type: 'response',
+            ok: true,
+            dbPath: 'C:\\relay.db',
+            items: [makeSummary('p1-1')],
+            totalMatched: 2000,
+            hasMore: false,
+            nextOffset: 3
+          })
+        }
+      })
+    }
+
+    const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+    const page0 = await bridge.listOrSearchItemsPage({ kind: 'all', query: '' })
+    assert.equal(mock.posted.length, 1)
+    assert.equal(mock.posted[0].method, 'listItems')
+    assert.equal(mock.posted[0].offset, 0)
+    assert.equal(mock.posted[0].limit, NATIVE_SIDEPANEL_PAGE_LIMIT)
+    assert.equal(mock.posted[0].includeStats, true)
+    assert.equal(page0.totalMatched, 2000)
+    assert.equal(page0.hasMore, true)
+    assert.equal(page0.nextOffset, 2)
+    assert.deepEqual(page0.stats, stats)
+
+    const page1 = await bridge.listOrSearchItemsPage({ kind: 'text', query: '  alpha  ', offset: 2, limit: 50 })
+    assert.equal(mock.posted.length, 2)
+    assert.equal(mock.posted[1].method, 'searchItems')
+    assert.equal(mock.posted[1].query, 'alpha')
+    assert.equal(mock.posted[1].offset, 2)
+    assert.equal(mock.posted[1].limit, 50)
+    assert.equal(mock.posted[1].includeStats, false)
+    assert.equal(page1.stats, undefined)
+    assert.equal(page1.hasMore, false)
+    assert.equal(page1.nextOffset, 3)
+  })
+})
+
+interface NativeMessagingVectorsFile {
+  version: number
+  framing: {
+    lengthPrefixBytes: number
+    byteOrder: string
+    maxOutboundFrameBytes: number
+    nativeChunkRawBytes: number
+    sampleFrames: Array<{
+      name: string
+      payload: Record<string, unknown>
+      expectedByteLength: number
+      expectedLengthPrefixHex: string
+    }>
+  }
+  keyCasingContract: {
+    envelopeCasing: string
+    nestedSummaryCasing: string
+    nestedStatsCasing: string
+    relayItemSummaryKeys: string[]
+    storageStatsKeys: string[]
+    exportHeaderKeys: string[]
+  }
+  rpcs: {
+    ping: {
+      request: Record<string, unknown>
+      expectedResponseKeys: string[]
+      response: Record<string, unknown>
+    }
+    listItems: {
+      request: Record<string, unknown>
+      expectedResponseKeys: string[]
+      response: Record<string, unknown>
+    }
+    searchItems: {
+      request: Record<string, unknown>
+      expectedResponseKeys: string[]
+      response: Record<string, unknown>
+    }
+    exportItems: {
+      request: Record<string, unknown>
+      expectedStartKeys: string[]
+      expectedChunkKeys: string[]
+      expectedEndKeys: string[]
+      expectedResponseKeys: string[]
+      expectedPayloadUtf8: string
+      events: Array<Record<string, unknown>>
+      response: Record<string, unknown>
+    }
+    pushAck: {
+      request: Record<string, unknown>
+      expectedResponseKeys: string[]
+      response: Record<string, unknown>
+    }
+    unknownMethod: {
+      request: Record<string, unknown>
+      expectedResponseKeys: string[]
+      response: Record<string, unknown>
+    }
+  }
+  events: {
+    dbChanged: {
+      expectedKeys: string[]
+      frame: Record<string, unknown>
+    }
+    pushTransfer: {
+      expectedStartKeys: string[]
+      expectedChunkKeys: string[]
+      expectedEndKeys: string[]
+      expectedPayloadUtf8: string
+      frames: Array<Record<string, unknown>>
+    }
+    pushError: {
+      expectedKeys: string[]
+      frame: Record<string, unknown>
+    }
+    hostShutdown: {
+      expectedKeys: string[]
+      frame: Record<string, unknown>
+    }
+  }
+  chunkedBoundary: {
+    rawBytesLength: number
+    chunkRawBytes: number
+    maxOutboundFrameBytes: number
+    expectedChunkCount: number
+    expectedChunkRawSizes: number[]
+    expectedSha256: string
+  }
+  hostOnlyRpcs: {
+    getItemDetail: {
+      status: string
+      deprecated: boolean
+      request: Record<string, unknown>
+      expectedResponseKeys: string[]
+      expectedItemKeys: string[]
+    }
+  }
+}
+
+function encodeNativeFrame(payload: unknown, maxOutboundBytes: number): Buffer {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8')
+  assert.ok(
+    body.byteLength < maxOutboundBytes,
+    `Native Messaging frame (${body.byteLength} bytes) must be strictly under ${maxOutboundBytes} bytes`
+  )
+  const header = Buffer.alloc(4)
+  header.writeUInt32LE(body.byteLength, 0)
+  return Buffer.concat([header, body])
+}
+
+function decodeNativeFrame(frame: Buffer): { byteLength: number; lengthPrefixHex: string; payload: any } {
+  assert.ok(frame.byteLength >= 4, 'frame must include 4-byte LE length prefix')
+  const byteLength = frame.readUInt32LE(0)
+  assert.equal(frame.byteLength - 4, byteLength, 'frame body byteLength must match 4-byte LE prefix')
+  const body = frame.subarray(4)
+  return {
+    byteLength,
+    lengthPrefixHex: frame.subarray(0, 4).toString('hex'),
+    payload: JSON.parse(body.toString('utf8'))
+  }
+}
+
+function sortedKeys(obj: Record<string, unknown>): string[] {
+  return Object.keys(obj).sort()
+}
+
+describe('Cross-Language Native Messaging Golden Vectors', () => {
+  const vecPath = path.resolve(process.cwd(), 'protocol/vectors/native-messaging-vectors.json')
+  const vectors = JSON.parse(fs.readFileSync(vecPath, 'utf8')) as NativeMessagingVectorsFile
+  const maxFrameBytes = vectors.framing.maxOutboundFrameBytes
+
+  it('validates 4-byte little-endian framing and UTF-8 byte lengths against shared sample frames', () => {
+    assert.equal(vectors.framing.lengthPrefixBytes, 4)
+    assert.equal(vectors.framing.byteOrder, 'little-endian')
+    assert.equal(maxFrameBytes, 1024 * 1024)
+    assert.equal(vectors.framing.nativeChunkRawBytes, 512 * 1024)
+
+    for (const sample of vectors.framing.sampleFrames) {
+      const encoded = encodeNativeFrame(sample.payload, maxFrameBytes)
+      const decoded = decodeNativeFrame(encoded)
+      assert.equal(decoded.byteLength, sample.expectedByteLength, `byteLength mismatch for ${sample.name}`)
+      assert.equal(
+        decoded.lengthPrefixHex,
+        sample.expectedLengthPrefixHex,
+        `4-byte LE prefix mismatch for ${sample.name}`
+      )
+      assert.deepEqual(decoded.payload, sample.payload, `round-trip payload mismatch for ${sample.name}`)
+    }
+  })
+
+  it('validates active RPC pairs, mixed camelCase/snake_case keys, and plain_text_secret_excluded fidelity', async () => {
+    const mock = createMockPort()
+    const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+
+    // 1. ping
+    const pingPromise = bridge.getStatus('ext-golden')
+    const pingPosted = mock.posted.at(-1)
+    assert.equal(pingPosted.method, vectors.rpcs.ping.request.method)
+    const pingDecoded = decodeNativeFrame(
+      encodeNativeFrame({ ...vectors.rpcs.ping.response, id: pingPosted.id }, maxFrameBytes)
+    ).payload
+    assert.deepEqual(sortedKeys(pingDecoded), [...vectors.rpcs.ping.expectedResponseKeys].sort())
+    mock.emitMessage(pingDecoded)
+    const status = await pingPromise
+    assert.equal(status.connected, true)
+    assert.equal(status.version, vectors.rpcs.ping.response.version)
+    assert.equal(status.dbPath, vectors.rpcs.ping.response.dbPath)
+    assert.equal(status.dbExists, vectors.rpcs.ping.response.dbExists)
+
+    // 2. listItems (camelCase envelope + snake_case RelayItemSummary & StorageStats)
+    const listPromise = bridge.listOrSearchItems('all', '')
+    const listPosted = mock.posted.at(-1)
+    assert.equal(listPosted.method, vectors.rpcs.listItems.request.method)
+    assert.equal(listPosted.kind, vectors.rpcs.listItems.request.kind)
+    assert.equal(listPosted.offset, vectors.rpcs.listItems.request.offset)
+    assert.equal(listPosted.limit, vectors.rpcs.listItems.request.limit)
+    const listDecoded = decodeNativeFrame(
+      encodeNativeFrame({ ...vectors.rpcs.listItems.response, id: listPosted.id }, maxFrameBytes)
+    ).payload
+    assert.deepEqual(sortedKeys(listDecoded), [...vectors.rpcs.listItems.expectedResponseKeys].sort())
+    assert.deepEqual(sortedKeys(listDecoded.stats), [...vectors.keyCasingContract.storageStatsKeys].sort())
+    for (const item of listDecoded.items) {
+      assert.deepEqual(sortedKeys(item), [...vectors.keyCasingContract.relayItemSummaryKeys].sort())
+    }
+    mock.emitMessage(listDecoded)
+    const listed = await listPromise
+    assert.equal(listed.items.length, 2)
+    assert.equal(listed.items[0].plain_text_secret_excluded, false)
+    assert.equal(listed.items[1].plain_text_secret_excluded, true)
+    assert.equal(listed.stats.total_items, 2)
+    assert.equal(listed.stats.pinned_items, 1)
+
+    // 3. searchItems
+    const searchPromise = bridge.listOrSearchItems('text', 'secret-note')
+    const searchPosted = mock.posted.at(-1)
+    assert.equal(searchPosted.method, vectors.rpcs.searchItems.request.method)
+    assert.equal(searchPosted.kind, vectors.rpcs.searchItems.request.kind)
+    assert.equal(searchPosted.query, vectors.rpcs.searchItems.request.query)
+    const searchDecoded = decodeNativeFrame(
+      encodeNativeFrame({ ...vectors.rpcs.searchItems.response, id: searchPosted.id }, maxFrameBytes)
+    ).payload
+    assert.deepEqual(sortedKeys(searchDecoded), [...vectors.rpcs.searchItems.expectedResponseKeys].sort())
+    assert.deepEqual(sortedKeys(searchDecoded.stats), [...vectors.keyCasingContract.storageStatsKeys].sort())
+    for (const item of searchDecoded.items) {
+      assert.deepEqual(sortedKeys(item), [...vectors.keyCasingContract.relayItemSummaryKeys].sort())
+    }
+    mock.emitMessage(searchDecoded)
+    const searched = await searchPromise
+    assert.equal(searched.items.length, 1)
+    assert.equal(searched.items[0].id, 'item-text-secret-excluded')
+    assert.equal(searched.items[0].plain_text_secret_excluded, true)
+
+    // 4. exportItems (streaming exportStart -> exportChunk -> exportEnd -> response)
+    const exportPromise = bridge.exportItems(['item-text-plain'], 'hybrid_md')
+    const exportPosted = mock.posted.at(-1)
+    assert.equal(exportPosted.method, vectors.rpcs.exportItems.request.method)
+    assert.deepEqual(exportPosted.itemIds, vectors.rpcs.exportItems.request.itemIds)
+    assert.equal(exportPosted.restoreMode, vectors.rpcs.exportItems.request.restoreMode)
+
+    for (const ev of vectors.rpcs.exportItems.events) {
+      const remapped: Record<string, unknown> = { ...ev, id: exportPosted.id }
+      if (ev.event === 'exportStart' && ev.header && typeof ev.header === 'object') {
+        remapped.header = { ...(ev.header as Record<string, unknown>), transferId: exportPosted.id }
+      } else if (ev.event === 'exportChunk' || ev.event === 'exportEnd') {
+        remapped.transferId = exportPosted.id
+      }
+      const decodedEv = decodeNativeFrame(encodeNativeFrame(remapped, maxFrameBytes)).payload
+      if (decodedEv.event === 'exportStart') {
+        assert.deepEqual(sortedKeys(decodedEv), [...vectors.rpcs.exportItems.expectedStartKeys].sort())
+        assert.deepEqual(sortedKeys(decodedEv.header), [...vectors.keyCasingContract.exportHeaderKeys].sort())
+      } else if (decodedEv.event === 'exportChunk') {
+        assert.deepEqual(sortedKeys(decodedEv), [...vectors.rpcs.exportItems.expectedChunkKeys].sort())
+      } else if (decodedEv.event === 'exportEnd') {
+        assert.deepEqual(sortedKeys(decodedEv), [...vectors.rpcs.exportItems.expectedEndKeys].sort())
+      }
+      mock.emitMessage(decodedEv)
+    }
+
+    const exportResp = decodeNativeFrame(
+      encodeNativeFrame(
+        { ...vectors.rpcs.exportItems.response, id: exportPosted.id, transferId: exportPosted.id },
+        maxFrameBytes
+      )
+    ).payload
+    assert.deepEqual(sortedKeys(exportResp), [...vectors.rpcs.exportItems.expectedResponseKeys].sort())
+    mock.emitMessage(exportResp)
+
+    const exported = await exportPromise
+    assert.equal(new TextDecoder().decode(exported.bytes), vectors.rpcs.exportItems.expectedPayloadUtf8)
+    assert.equal(exported.header.restoreMode, 'hybrid_md')
+
+    // 5. unknownMethod error response shape
+    const unknownResp = decodeNativeFrame(encodeNativeFrame(vectors.rpcs.unknownMethod.response, maxFrameBytes)).payload
+    assert.deepEqual(sortedKeys(unknownResp), [...vectors.rpcs.unknownMethod.expectedResponseKeys].sort())
+    assert.equal(unknownResp.ok, false)
+    assert.match(String(unknownResp.error), /nonExistentMethod/)
+
+    // 6. getItemDetail host-only/deprecated contract metadata
+    assert.equal(vectors.hostOnlyRpcs.getItemDetail.status, 'host-only')
+    assert.equal(vectors.hostOnlyRpcs.getItemDetail.deprecated, true)
+  })
+
+  it('validates dbChanged, pushTransfer -> pushAck, pushError propagation, and hostShutdown events', async () => {
+    const mock = createMockPort()
+    const dbChanges: Array<{ dbPath: string; revision: number }> = []
+    const pushPayloads: string[] = []
+    const pushErrors: Array<{ transferId: string; error: string }> = []
+
+    const bridge = new NativeReaderBridge(
+      {
+        onDbChanged: (dbPath, revision) => {
+          dbChanges.push({ dbPath, revision })
+        },
+        onPushPayload: async (_header, bytes) => {
+          pushPayloads.push(new TextDecoder().decode(bytes))
+          return { ok: true, summary: String(vectors.rpcs.pushAck.request.summary) }
+        },
+        onPushError: (transferId, error) => {
+          pushErrors.push({ transferId, error })
+        }
+      },
+      { connectNative: () => mock.port }
+    )
+
+    // Trigger port connection via ping
+    const pingP = bridge.getStatus('ext-events')
+    mock.emitMessage({ ...vectors.rpcs.ping.response, id: mock.posted[0].id })
+    await pingP
+
+    // 1. dbChanged
+    const dbChanged = decodeNativeFrame(encodeNativeFrame(vectors.events.dbChanged.frame, maxFrameBytes)).payload
+    assert.deepEqual(sortedKeys(dbChanged), [...vectors.events.dbChanged.expectedKeys].sort())
+    mock.emitMessage(dbChanged)
+    assert.deepEqual(dbChanges, [{ dbPath: dbChanged.dbPath, revision: dbChanged.revision }])
+
+    // 2. pushStart -> pushChunk -> pushEnd -> pushAck
+    for (const frame of vectors.events.pushTransfer.frames) {
+      const decoded = decodeNativeFrame(encodeNativeFrame(frame, maxFrameBytes)).payload
+      if (decoded.event === 'pushStart') {
+        assert.deepEqual(sortedKeys(decoded), [...vectors.events.pushTransfer.expectedStartKeys].sort())
+        assert.deepEqual(sortedKeys(decoded.header), [...vectors.keyCasingContract.exportHeaderKeys].sort())
+      } else if (decoded.event === 'pushChunk') {
+        assert.deepEqual(sortedKeys(decoded), [...vectors.events.pushTransfer.expectedChunkKeys].sort())
+      } else if (decoded.event === 'pushEnd') {
+        assert.deepEqual(sortedKeys(decoded), [...vectors.events.pushTransfer.expectedEndKeys].sort())
+      }
+      mock.emitMessage(decoded)
+    }
+    await new Promise((r) => setTimeout(r, 20))
+    assert.deepEqual(pushPayloads, [vectors.events.pushTransfer.expectedPayloadUtf8])
+    const ackPosted = mock.posted.find((m) => m.method === 'pushAck')
+    assert.ok(ackPosted, 'expected pushAck RPC after pushEnd')
+    assert.deepEqual(sortedKeys(ackPosted), sortedKeys(vectors.rpcs.pushAck.request))
+    assert.equal(ackPosted.transferId, vectors.rpcs.pushAck.request.transferId)
+    assert.equal(ackPosted.ok, true)
+    assert.equal(ackPosted.summary, vectors.rpcs.pushAck.request.summary)
+    const ackResp = decodeNativeFrame(
+      encodeNativeFrame({ ...vectors.rpcs.pushAck.response, id: ackPosted.id }, maxFrameBytes)
+    ).payload
+    assert.deepEqual(sortedKeys(ackResp), [...vectors.rpcs.pushAck.expectedResponseKeys].sort())
+    mock.emitMessage(ackResp)
+
+    // 3. pushError aborts partial pushAssembler transfer and delivers msg.error to onPushError
+    const errTransferId = String(vectors.events.pushError.frame.transferId)
+    const partialChunk = new TextEncoder().encode('partial-push-data')
+    mock.emitMessage({
+      type: 'event',
+      event: 'pushStart',
+      header: {
+        transferId: errTransferId,
+        archiveName: 'aborted.zip',
+        isPlainText: false,
+        totalBytes: partialChunk.length * 2,
+        totalChunks: 2,
+        sha256: '0'.repeat(64),
+        fileCount: 1,
+        mediaCount: 0,
+        restoreMode: null
+      }
+    })
+    mock.emitMessage({
+      type: 'event',
+      event: 'pushChunk',
+      transferId: errTransferId,
+      chunkIndex: 0,
+      totalChunks: 2,
+      dataBase64: bytesToBase64(partialChunk)
+    })
+    const internalPushMap = (bridge as unknown as { pushAssembler: { transfers: Map<string, unknown> } }).pushAssembler
+      .transfers
+    assert.equal(internalPushMap.has(errTransferId), true)
+
+    const pushErrDecoded = decodeNativeFrame(encodeNativeFrame(vectors.events.pushError.frame, maxFrameBytes)).payload
+    assert.deepEqual(sortedKeys(pushErrDecoded), [...vectors.events.pushError.expectedKeys].sort())
+    mock.emitMessage(pushErrDecoded)
+
+    assert.equal(internalPushMap.has(errTransferId), false, 'pushError must abort partial transfer buffer')
+    assert.deepEqual(pushErrors, [
+      {
+        transferId: errTransferId,
+        error: String(vectors.events.pushError.frame.error)
+      }
+    ])
+
+    // Fallback when pushError omits error text
+    mock.emitMessage({ type: 'event', event: 'pushError', transferId: 'vec-push-err-empty' })
+    assert.equal(pushErrors.length, 2)
+    assert.equal(pushErrors[1].transferId, 'vec-push-err-empty')
+    assert.ok(pushErrors[1].error.length > 0)
+
+    // 4. hostShutdown
+    const inFlight = bridge.listOrSearchItems('all', '')
+    const shutdownDecoded = decodeNativeFrame(
+      encodeNativeFrame(vectors.events.hostShutdown.frame, maxFrameBytes)
+    ).payload
+    assert.deepEqual(sortedKeys(shutdownDecoded), [...vectors.events.hostShutdown.expectedKeys].sort())
+    mock.emitMessage(shutdownDecoded)
+    await assert.rejects(() => inFlight, /disconnected/i)
+  })
+
+  it('enforces 1 MiB frame ceiling across multi-chunk golden boundary transfer', async () => {
+    const spec = vectors.chunkedBoundary
+    const raw = new Uint8Array(spec.rawBytesLength)
+    for (let i = 0; i < raw.length; i++) {
+      raw[i] = (i * 31 + 17) & 0xff
+    }
+    const sha = await sha256Hex(raw)
+    assert.equal(sha, spec.expectedSha256)
+
+    const mock = createMockPort()
+    const bridge = new NativeReaderBridge({}, { connectNative: () => mock.port })
+    const exportPromise = bridge.exportItems(['item-boundary'])
+    const reqId = mock.posted[0].id as string
+
+    const totalChunks = Math.ceil(raw.length / spec.chunkRawBytes)
+    assert.equal(totalChunks, spec.expectedChunkCount)
+
+    const startFrame = encodeNativeFrame(
+      {
+        id: reqId,
+        type: 'event',
+        event: 'exportStart',
+        header: {
+          transferId: reqId,
+          archiveName: 'boundary.zip',
+          isPlainText: false,
+          totalBytes: raw.length,
+          totalChunks,
+          sha256: sha,
+          fileCount: 3,
+          mediaCount: 1,
+          restoreMode: 'zip'
+        }
+      },
+      spec.maxOutboundFrameBytes
+    )
+    mock.emitMessage(decodeNativeFrame(startFrame).payload)
+
+    const chunkRawSizes: number[] = []
+    for (let i = 0; i < totalChunks; i++) {
+      const slice = raw.subarray(i * spec.chunkRawBytes, Math.min(raw.length, (i + 1) * spec.chunkRawBytes))
+      chunkRawSizes.push(slice.byteLength)
+      const chunkFrame = encodeNativeFrame(
+        {
+          id: reqId,
+          type: 'event',
+          event: 'exportChunk',
+          transferId: reqId,
+          chunkIndex: i,
+          totalChunks,
+          dataBase64: bytesToBase64(slice)
+        },
+        spec.maxOutboundFrameBytes
+      )
+      const decodedChunk = decodeNativeFrame(chunkFrame)
+      assert.ok(decodedChunk.byteLength < spec.maxOutboundFrameBytes)
+      mock.emitMessage(decodedChunk.payload)
+    }
+    assert.deepEqual(chunkRawSizes, spec.expectedChunkRawSizes)
+
+    const endFrame = encodeNativeFrame(
+      { id: reqId, type: 'event', event: 'exportEnd', transferId: reqId, ok: true },
+      spec.maxOutboundFrameBytes
+    )
+    mock.emitMessage(decodeNativeFrame(endFrame).payload)
+
+    const respFrame = encodeNativeFrame(
+      {
+        id: reqId,
+        type: 'response',
+        ok: true,
+        transferId: reqId,
+        archiveName: 'boundary.zip',
+        isPlainText: false,
+        totalBytes: raw.length,
+        totalChunks
+      },
+      spec.maxOutboundFrameBytes
+    )
+    mock.emitMessage(decodeNativeFrame(respFrame).payload)
+
+    const assembled = await exportPromise
+    assert.equal(assembled.bytes.byteLength, raw.length)
+    assert.deepEqual(assembled.bytes, raw)
   })
 })

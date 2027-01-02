@@ -30,16 +30,20 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
 
     override fun actionPerformed(e: AnActionEvent) {
         val project = e.project ?: return
-        val stackService = ClipStackService.getInstance(project)
-        val items = stackService.getItems()
-        if (items.isEmpty()) {
-            BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
-            return
-        }
-        copyStackAsArchive(project, items)
+        executeCopyStackAsArchive(project)
     }
 
     companion object {
+        fun executeCopyStackAsArchive(project: Project) {
+            if (project.isDisposed) return
+            val items = ClipStackService.getInstance(project).getItems()
+            if (items.isEmpty()) {
+                BlockClipActionSupport.notify(project, BlockClipBundle.message("notification.stack.empty"), NotificationType.WARNING)
+                return
+            }
+            copyStackAsArchive(project, items)
+        }
+
         fun copyStackAsArchive(project: Project, items: List<ClipItem>) {
             if (project.isDisposed) return
             if (items.isEmpty()) {
@@ -117,7 +121,12 @@ class CopyStackAsArchiveAction : AnAction(), DumbAware {
                                 formattedSize
                             )
                         }
-                        BlockClipActionSupport.notify(project, successMsg, NotificationType.INFORMATION)
+                        BlockClipActionSupport.notify(
+                            project,
+                            successMsg,
+                            NotificationType.INFORMATION,
+                            BlockClipActionSupport.createClearStackNotificationAction(project)
+                        )
                     } catch (ex: Exception) {
                         if (ex is ProcessCanceledException) throw ex
                         BlockClipActionSupport.notify(

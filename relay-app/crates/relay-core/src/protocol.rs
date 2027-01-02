@@ -1257,6 +1257,93 @@ pub fn extract_all_zip_entries_filtered_with_cancel(
     Ok(entries)
 }
 
+/// Copy checked entries from a ZIP archive directly into an existing `ZipWriter` using
+/// raw compressed streams (zero decompression, zero recompression, never trips the 128 MiB
+/// `DEFAULT_MAX_EXTRACT_BYTES` guard).
+///
+/// Preserves per-archive duplicate-path skipping (`seen`) and delegates cross-archive path
+/// disambiguation to `resolve_path`. Returns `(kept_file_count, kept_media_count)`.
+pub fn append_zip_raw_copy_with_cancel<W, F>(
+    writer: &mut ZipWriter<W>,
+    zip_bytes: &[u8],
+    skip_paths: &HashSet<&str>,
+    manifest: &[ArchiveEntryMeta],
+    mut resolve_path: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, usize), String>
+where
+    W: Write + std::io::Seek,
+    F: FnMut(&str) -> String,
+{
+    if is_cancelled(cancel) {
+        return Err("export cancelled".to_string());
+    }
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let media_lookup: HashMap<&str, bool> = manifest
+        .iter()
+        .map(|m| (m.path.as_str(), m.is_media))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
+    let mut kept_files = 0usize;
+    let mut kept_media = 0usize;
+    for i in 0..archive.len() {
+        if is_cancelled(cancel) {
+            return Err("export cancelled".to_string());
+        }
+        let file = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+        if file.is_dir() {
+            continue;
+        }
+        let clean = normalize_rel_path(file.name());
+        if clean.is_empty() || !seen.insert(clean.clone()) || skip_paths.contains(clean.as_str()) {
+            continue;
+        }
+        let target_path = resolve_path(&clean);
+        if target_path.is_empty() {
+            continue;
+        }
+        let is_media = media_lookup
+            .get(clean.as_str())
+            .copied()
+            .unwrap_or_else(|| is_media_path(&clean));
+        writer
+            .raw_copy_file_rename(file, &target_path)
+            .map_err(|e| format!("zip raw_copy failed for {target_path}: {e}"))?;
+        kept_files += 1;
+        if is_media {
+            kept_media += 1;
+        }
+    }
+    Ok((kept_files, kept_media))
+}
+
+/// Write a single raw byte payload directly into an existing `ZipWriter` using the standard
+/// Stored/Deflated selection rule without running token estimation or secret scanning.
+/// Returns `true` if the entry counts as media (`is_media_path || detect_binary`).
+pub fn append_raw_entry_to_zip<W: Write + std::io::Seek>(
+    writer: &mut ZipWriter<W>,
+    relative_path: &str,
+    bytes: &[u8],
+) -> Result<bool, String> {
+    let clean = normalize_rel_path(relative_path);
+    let method = if bytes.len() < 32 || is_already_compressed_ext(&clean) {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    };
+    let opts = SimpleFileOptions::default().compression_method(method);
+    writer
+        .start_file(&clean, opts)
+        .map_err(|e| format!("zip start_file failed for {clean}: {e}"))?;
+    writer
+        .write_all(bytes)
+        .map_err(|e| format!("zip write failed for {clean}: {e}"))?;
+    Ok(is_media_path(&clean) || detect_binary(&clean, bytes))
+}
+
 /// Filter a ZIP archive by copying only checked entries' raw compressed streams directly
 /// (zero decompression, zero recompression, never trips the 128 MB decompressed guard).
 /// Returns `(filtered_zip_bytes, kept_file_count, kept_media_count)`.
@@ -1277,49 +1364,22 @@ pub fn filter_zip_raw_copy_with_cancel(
     if is_cancelled(cancel) {
         return Err("export cancelled".to_string());
     }
-    let reader = Cursor::new(zip_bytes);
-    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
-    let media_lookup: HashMap<&str, bool> = manifest
-        .iter()
-        .map(|m| (m.path.as_str(), m.is_media))
-        .collect();
-    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
     let mut buf = Cursor::new(Vec::with_capacity(zip_bytes.len().min(4 * 1024 * 1024)));
-    let mut kept_files = 0usize;
-    let mut kept_media = 0usize;
-    {
+    let (kept_files, kept_media) = {
         let mut writer = ZipWriter::new(&mut buf);
-        for i in 0..archive.len() {
-            if is_cancelled(cancel) {
-                return Err("export cancelled".to_string());
-            }
-            let file = archive
-                .by_index(i)
-                .map_err(|e| format!("zip entry #{i} error: {e}"))?;
-            if file.is_dir() {
-                continue;
-            }
-            let clean = normalize_rel_path(file.name());
-            if clean.is_empty() || !seen.insert(clean.clone()) || skip_paths.contains(clean.as_str())
-            {
-                continue;
-            }
-            let is_media = media_lookup
-                .get(clean.as_str())
-                .copied()
-                .unwrap_or_else(|| is_media_path(&clean));
-            writer
-                .raw_copy_file_rename(file, &clean)
-                .map_err(|e| format!("zip raw_copy failed for {clean}: {e}"))?;
-            kept_files += 1;
-            if is_media {
-                kept_media += 1;
-            }
-        }
+        let counts = append_zip_raw_copy_with_cancel(
+            &mut writer,
+            zip_bytes,
+            skip_paths,
+            manifest,
+            |clean| clean.to_string(),
+            cancel,
+        )?;
         writer
             .finish()
             .map_err(|e| format!("zip finish failed: {e}"))?;
-    }
+        counts
+    };
     if kept_files == 0 {
         return Err("当前没有勾选任何可导出的文件".to_string());
     }
@@ -1697,45 +1757,51 @@ impl ArchiveReassembler {
     }
 }
 
-fn strip_line_range_suffix(raw: &str) -> &str {
+fn split_path_and_line_range(raw: &str) -> (&str, Option<String>) {
     let trimmed = raw.trim();
     if !trimmed.ends_with(')') {
-        return trimmed;
+        return (trimmed, None);
     }
-    let Some(open_idx) = trimmed.rfind(" (") else {
-        return trimmed;
+    let Some(open_idx) = trimmed.rfind('(') else {
+        return (trimmed, None);
     };
-    let inside = &trimmed[open_idx + 2..trimmed.len() - 1];
+    let inside = trimmed[open_idx + 1..trimmed.len() - 1].trim();
     let lower = inside.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("lines ") {
+    let rest = if let Some(r) = lower.strip_prefix("lines") {
         r
-    } else if let Some(r) = lower.strip_prefix("line ") {
+    } else if let Some(r) = lower.strip_prefix("line") {
         r
     } else {
-        return trimmed;
+        return (trimmed, None);
     };
     let rest = rest.trim();
     if !rest.is_empty()
         && rest.chars().any(|c| c.is_ascii_digit())
         && rest
             .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',' | ' ' | ':'))
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ',') || c.is_ascii_whitespace())
     {
-        trimmed[..open_idx].trim()
+        (trimmed[..open_idx].trim(), Some(inside.to_string()))
     } else {
-        trimmed
+        (trimmed, None)
     }
 }
 
-fn parse_fence_open(line: &str) -> Option<(char, usize)> {
+fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
     let trimmed = line.trim_start_matches(' ');
     let leading_spaces = line.len() - trimmed.len();
     if leading_spaces <= 3 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
         let ch = trimmed.chars().next()?;
         let count = trimmed.chars().take_while(|&c| c == ch).count();
-        let info = &trimmed[count..];
+        let info = trimmed[count..].trim();
         if !(ch == '`' && info.contains('`')) {
-            return Some((ch, count));
+            let lang = info
+                .split_whitespace()
+                .next()
+                .filter(|token| !token.is_empty())
+                .unwrap_or("plaintext")
+                .to_string();
+            return Some((ch, count, lang));
         }
     }
     None
@@ -1751,15 +1817,186 @@ fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
         && trimmed.trim_end().len() >= fence_len
 }
 
+fn is_explicit_binary_placeholder_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("[binary") {
+        return rest.is_empty()
+            || (!rest.as_bytes()[0].is_ascii_alphanumeric() && rest.as_bytes()[0] != b'_');
+    }
+    if let Some(after_gt) = lower.strip_prefix('>') {
+        let after_gt = after_gt.trim_start();
+        if let Some(rest) = after_gt.strip_prefix("*(binary") {
+            return rest.is_empty()
+                || (!rest.as_bytes()[0].is_ascii_alphanumeric() && rest.as_bytes()[0] != b'_');
+        }
+    }
+    false
+}
+
+fn get_comment_block(relative_path: &str, language: &str, comment_text: &str) -> String {
+    let base_name = relative_path.rsplit('/').next().unwrap_or("").to_lowercase();
+    let ext = match base_name.rfind('.') {
+        Some(idx) if idx > 0 => &base_name[idx + 1..],
+        _ => "",
+    };
+    let lang_lower = language.to_lowercase();
+    let key = if !ext.is_empty() {
+        ext
+    } else {
+        lang_lower.as_str()
+    };
+
+    let is_hash = matches!(
+        base_name.as_str(),
+        "dockerfile"
+            | "makefile"
+            | "gnumakefile"
+            | "jenkinsfile"
+            | ".gitignore"
+            | ".dockerignore"
+            | ".env"
+    ) || base_name.starts_with("dockerfile.")
+        || base_name.starts_with(".env.")
+        || matches!(
+            key,
+            "py" | "pyi"
+                | "python"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "fish"
+                | "shell"
+                | "yaml"
+                | "yml"
+                | "rb"
+                | "ruby"
+                | "pl"
+                | "perl"
+                | "r"
+                | "toml"
+                | "ini"
+                | "conf"
+                | "cfg"
+                | "properties"
+                | "ps1"
+                | "powershell"
+                | "tf"
+                | "hcl"
+                | "dockerfile"
+                | "makefile"
+        );
+    if is_hash {
+        return format!("# ==================== {comment_text} ====================");
+    }
+    if matches!(
+        key,
+        "html" | "htm" | "xml" | "svg" | "vue" | "svelte" | "md" | "markdown"
+    ) {
+        return format!("<!-- ==================== {comment_text} ==================== -->");
+    }
+    if matches!(key, "sql" | "lua" | "hs" | "haskell" | "elm") {
+        return format!("-- ==================== {comment_text} ====================");
+    }
+    if matches!(key, "css" | "scss" | "less") {
+        return format!("/* ==================== {comment_text} ==================== */");
+    }
+    if matches!(key, "bat" | "cmd") {
+        return format!("REM ==================== {comment_text} ====================");
+    }
+    format!("// ==================== {comment_text} ====================")
+}
+
+struct PendingBlockFile {
+    relative_path: String,
+    line_range: Option<String>,
+    language: String,
+    is_binary: bool,
+    has_code_block: bool,
+}
+
+struct BlockSnippet {
+    line_range: Option<String>,
+    content: String,
+}
+
+struct MergedBlockEntry {
+    relative_path: String,
+    language: String,
+    snippets: Vec<BlockSnippet>,
+    is_binary: bool,
+}
+
+fn push_parsed_block_file(
+    by_path: &mut Vec<MergedBlockEntry>,
+    idx_map: &mut HashMap<String, usize>,
+    file: PendingBlockFile,
+    content: String,
+) {
+    let clean_path = normalize_rel_path(&file.relative_path);
+    if clean_path.is_empty() {
+        return;
+    }
+    let language = if file.language.is_empty() {
+        "plaintext".to_string()
+    } else {
+        file.language
+    };
+
+    if let Some(&pos) = idx_map.get(&clean_path) {
+        let existing = &mut by_path[pos];
+        let is_incoming_empty_placeholder = file.is_binary && content.is_empty();
+        let is_existing_empty_placeholder =
+            existing.is_binary && existing.snippets.iter().all(|s| s.content.is_empty());
+        if is_incoming_empty_placeholder && !is_existing_empty_placeholder {
+            return;
+        }
+        if is_existing_empty_placeholder && !is_incoming_empty_placeholder {
+            existing.snippets = vec![BlockSnippet {
+                line_range: file.line_range,
+                content,
+            }];
+            existing.is_binary = false;
+        } else {
+            existing.snippets.push(BlockSnippet {
+                line_range: file.line_range,
+                content,
+            });
+            if !file.is_binary {
+                existing.is_binary = false;
+            }
+        }
+        if existing.language == "plaintext" && !language.is_empty() && language != "plaintext" {
+            existing.language = language;
+        }
+    } else {
+        idx_map.insert(clean_path.clone(), by_path.len());
+        by_path.push(MergedBlockEntry {
+            relative_path: clean_path,
+            language,
+            snippets: vec![BlockSnippet {
+                line_range: file.line_range,
+                content,
+            }],
+            is_binary: file.is_binary,
+        });
+    }
+}
+
 /// Lightweight BlockClip text parser (`File: path/to/file\n```lang\n...\n````)
 /// so classic BlockClip text pasted into ClipRelay turns into a real inspectable file tree.
 pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
-    let clean = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    if raw.trim().is_empty() {
+        return Vec::new();
+    }
+    let clean = raw
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
     let lines: Vec<&str> = clean.split('\n').collect();
-    let mut by_path: Vec<(String, Vec<String>)> = Vec::new();
+    let mut by_path: Vec<MergedBlockEntry> = Vec::new();
     let mut idx_map: HashMap<String, usize> = HashMap::new();
 
-    let mut current_path: Option<String> = None;
+    let mut current_file: Option<PendingBlockFile> = None;
     let mut in_fence = false;
     let mut in_stray_fence = false;
     let mut fence_char = '`';
@@ -1767,19 +2004,16 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
     let mut body_lines: Vec<String> = Vec::new();
     let mut prose_chars = 0usize;
     let mut code_chars = 0usize;
+    let mut closed_fenced_blocks = 0usize;
 
-    for line in lines {
+    for (i, &line) in lines.iter().enumerate() {
         if in_fence {
             if is_fence_close(line, fence_char, fence_len) {
-                if let Some(p) = current_path.take() {
+                if let Some(file) = current_file.take() {
                     let content = body_lines.join("\n");
                     code_chars += content.trim().chars().count();
-                    if let Some(&pos) = idx_map.get(&p) {
-                        by_path[pos].1.push(content);
-                    } else {
-                        idx_map.insert(p.clone(), by_path.len());
-                        by_path.push((p, vec![content]));
-                    }
+                    closed_fenced_blocks += 1;
+                    push_parsed_block_file(&mut by_path, &mut idx_map, file, content);
                 }
                 body_lines.clear();
                 in_fence = false;
@@ -1798,20 +2032,72 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
             continue;
         }
 
-        // Check `File: <path>` header
-        if let Some(rest) = line
-            .strip_prefix("File:")
-            .or_else(|| line.strip_prefix("file:"))
-            .or_else(|| line.strip_prefix("FILE:"))
-        {
-            let path_part = strip_line_range_suffix(rest);
+        // Check `File: <path>` header (case-insensitive, requiring non-empty normalized path)
+        if line.len() >= 5 && line.is_char_boundary(5) && line[..5].eq_ignore_ascii_case("file:") {
+            let rest = &line[5..];
+            let (path_part, line_range) = split_path_and_line_range(rest);
             let norm = normalize_rel_path(path_part);
             if !norm.is_empty() {
-                current_path = Some(norm);
+                if let Some(mut prev) = current_file.take() {
+                    if !prev.has_code_block {
+                        prev.is_binary = true;
+                    }
+                    push_parsed_block_file(&mut by_path, &mut idx_map, prev, String::new());
+                }
+                current_file = Some(PendingBlockFile {
+                    relative_path: norm,
+                    line_range,
+                    language: "plaintext".to_string(),
+                    is_binary: false,
+                    has_code_block: false,
+                });
                 body_lines.clear();
-            } else {
-                current_path = None;
+                continue;
             }
+        }
+
+        if current_file.is_some() {
+            if let Some((ch, count, lang)) = parse_fence_open(line) {
+                fence_char = ch;
+                fence_len = count;
+                if let Some(file) = current_file.as_mut() {
+                    file.language = lang;
+                    file.has_code_block = true;
+                }
+                in_fence = true;
+                body_lines.clear();
+                continue;
+            }
+
+            let trimmed_line = line.trim();
+            if trimmed_line.is_empty() {
+                continue;
+            }
+            if trimmed_line == "---" {
+                let upcoming = lines[i + 1..]
+                    .iter()
+                    .copied()
+                    .find(|l| !l.trim().is_empty());
+                if upcoming.and_then(parse_fence_open).is_some() {
+                    continue;
+                }
+                if let Some(mut file) = current_file.take() {
+                    file.is_binary = true;
+                    push_parsed_block_file(&mut by_path, &mut idx_map, file, String::new());
+                }
+                continue;
+            }
+            if is_explicit_binary_placeholder_line(trimmed_line) {
+                if let Some(mut file) = current_file.take() {
+                    file.is_binary = true;
+                    push_parsed_block_file(&mut by_path, &mut idx_map, file, String::new());
+                }
+                continue;
+            }
+
+            // Any non-blank, non-fence prose line cancels the pending `File:` header
+            current_file = None;
+            prose_chars += trimmed_line.chars().count();
             continue;
         }
 
@@ -1820,30 +2106,33 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
             continue;
         }
 
-        if let Some((ch, count)) = parse_fence_open(line) {
+        if let Some((ch, count, _lang)) = parse_fence_open(line) {
             fence_char = ch;
             fence_len = count;
-            if current_path.is_some() {
-                in_fence = true;
-                body_lines.clear();
-            } else {
-                // Consume stray fenced block so `File:` examples inside Markdown docs are never misparsed
-                in_stray_fence = true;
-            }
+            // Consume stray fenced block so `File:` examples inside Markdown docs are never misparsed
+            in_stray_fence = true;
             continue;
-        }
-
-        // Any non-blank, non-fence prose line cancels the pending `File:` header
-        if current_path.is_some() {
-            current_path = None;
         }
 
         prose_chars += trimmed_line.chars().count();
     }
 
-    // Heuristic guard: avoid misclassifying normal Markdown notes / AI replies as BlockClip bundles
+    if let Some(mut file) = current_file.take() {
+        if !in_fence && !file.has_code_block {
+            file.is_binary = true;
+            push_parsed_block_file(&mut by_path, &mut idx_map, file, String::new());
+        } else {
+            let content = body_lines.join("\n");
+            code_chars += content.trim().chars().count();
+            push_parsed_block_file(&mut by_path, &mut idx_map, file, content);
+        }
+    }
+
+    // Heuristic guard: avoid misclassifying normal Markdown notes / AI replies / plain logs as BlockClip bundles
     let total_non_ws = prose_chars + code_chars;
     if by_path.is_empty()
+        || closed_fenced_blocks == 0
+        || by_path.iter().all(|entry| entry.is_binary)
         || (by_path.len() == 1 && total_non_ws > 0 && prose_chars * 2 > total_non_ws)
         || (prose_chars > 1200 && total_non_ws > 0 && prose_chars * 100 > total_non_ws * 45)
     {
@@ -1852,9 +2141,41 @@ pub fn parse_blockclip_text(raw: &str) -> Vec<ZipBuildEntry> {
 
     by_path
         .into_iter()
-        .map(|(path, snippets)| ZipBuildEntry {
-            relative_path: path,
-            bytes: snippets.join("\n\n").into_bytes(),
+        .map(|entry| {
+            let content = if entry.is_binary {
+                format!("[Binary file omitted: {}]\n", entry.relative_path)
+            } else if entry.snippets.len() == 1 {
+                let only = &entry.snippets[0];
+                if let Some(ref lr) = only.line_range {
+                    let header = get_comment_block(
+                        &entry.relative_path,
+                        &entry.language,
+                        &format!("Snippet ({lr})"),
+                    );
+                    format!("{header}\n{}", only.content)
+                } else {
+                    only.content.clone()
+                }
+            } else {
+                entry
+                    .snippets
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, s)| {
+                        let label = match s.line_range {
+                            Some(ref lr) => format!("Snippet #{} ({lr})", idx + 1),
+                            None => format!("Snippet #{}", idx + 1),
+                        };
+                        let header = get_comment_block(&entry.relative_path, &entry.language, &label);
+                        format!("{header}\n{}", s.content)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+            ZipBuildEntry {
+                relative_path: entry.relative_path,
+                bytes: content.into_bytes(),
+            }
         })
         .collect()
 }

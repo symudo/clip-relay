@@ -1,11 +1,21 @@
+import { formatBytes } from '../../../protocol/ts/fileNaming'
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import type { BgNativeListResponse, NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
+
+export const LOCAL_LIBRARY_PAGE_SIZE = 50
+export const LOCAL_LIBRARY_MAX_REFRESH_WINDOW = 250
 
 export type LocalLibraryRefreshTrigger = 'tab' | 'manual' | 'filter' | 'search' | 'db_changed' | 'reset'
 
 export interface LocalLibraryFilter {
   query: string
   kind: string
+}
+
+export interface LocalLibraryListRequest extends LocalLibraryFilter {
+  offset?: number
+  limit?: number
+  includeStats?: boolean
 }
 
 export type LocalLibraryEmptyStateKind = 'loading' | 'disconnected' | 'error' | 'empty_library' | 'zero_match'
@@ -19,13 +29,18 @@ export interface LocalLibraryEmptyState {
 
 export interface LocalLibraryStateSnapshot {
   loading: boolean
+  loadingMore: boolean
   hasLoadedOnce: boolean
   connected: boolean
   items: NativeDbItemSummary[]
+  totalMatched: number
+  hasMore: boolean
+  nextOffset: number
   stats: NativeDbStats | null
   filter: LocalLibraryFilter
   lastStatus: NativeBridgeStatus | null
   errorMessage: string | null
+  loadMoreError: string | null
   technicalDetails: string[] | null
   requestSeq: number
   trigger: LocalLibraryRefreshTrigger | null
@@ -38,7 +53,7 @@ export interface LocalLibraryStatusResponse {
 
 export interface LocalLibraryTransport {
   getStatus: () => Promise<LocalLibraryStatusResponse | undefined>
-  listItems: (filter: LocalLibraryFilter) => Promise<BgNativeListResponse | undefined>
+  listItems: (request: LocalLibraryListRequest) => Promise<BgNativeListResponse | undefined>
 }
 
 export interface LocalLibraryControllerCallbacks {
@@ -124,7 +139,27 @@ export function formatLocalLibraryCountLabel(snapshot: LocalLibraryStateSnapshot
   if (snapshot.errorMessage) {
     return '本地库读取失败'
   }
+  if (!snapshot.hasMore) {
+    return `本地库记录 · ${snapshot.items.length} 条`
+  }
+  const total = Math.max(snapshot.totalMatched, snapshot.items.length)
+  if (total > snapshot.items.length) {
+    return `本地库记录 · 已加载 ${snapshot.items.length} / ${total} 条`
+  }
   return `本地库记录 · ${snapshot.items.length} 条`
+}
+
+export function formatLocalLibraryDbMeta(snapshot: LocalLibraryStateSnapshot): string | null {
+  if (!snapshot.connected && !snapshot.loading) {
+    return '等待连接'
+  }
+  if (snapshot.connected && !snapshot.loading && snapshot.errorMessage) {
+    return '读取失败'
+  }
+  if (snapshot.stats) {
+    return `总计 ${snapshot.stats.total_items} 条 · ${formatBytes(snapshot.stats.total_stored_bytes)}`
+  }
+  return null
 }
 
 export function formatLocalLibraryAnnouncement(snapshot: LocalLibraryStateSnapshot): LocalLibraryAnnouncement | null {
@@ -154,13 +189,18 @@ export class LocalLibraryQueryController {
   private latestSeq = 0
   private state: LocalLibraryStateSnapshot = {
     loading: false,
+    loadingMore: false,
     hasLoadedOnce: false,
     connected: false,
     items: [],
+    totalMatched: 0,
+    hasMore: false,
+    nextOffset: 0,
     stats: null,
     filter: { query: '', kind: 'all' },
     lastStatus: null,
     errorMessage: null,
+    loadMoreError: null,
     technicalDetails: null,
     requestSeq: 0,
     trigger: null
@@ -214,11 +254,18 @@ export class LocalLibraryQueryController {
     const filter = normalizeLocalLibraryFilter(options.filter)
     const silent = options.silent ?? options.trigger !== 'manual'
     const shouldCheckStatus = options.trigger === 'manual' || !this.state.connected
+    const sameFilter = filter.query === this.state.filter.query && filter.kind === this.state.filter.kind
+    const refreshLimit =
+      options.trigger === 'db_changed' && sameFilter && this.state.items.length > LOCAL_LIBRARY_PAGE_SIZE
+        ? Math.min(this.state.items.length, LOCAL_LIBRARY_MAX_REFRESH_WINDOW)
+        : LOCAL_LIBRARY_PAGE_SIZE
 
     this.commit({
       loading: true,
+      loadingMore: false,
       filter,
       errorMessage: null,
+      loadMoreError: null,
       technicalDetails: null,
       requestSeq: seq,
       trigger: options.trigger
@@ -236,9 +283,13 @@ export class LocalLibraryQueryController {
         if (!status?.connected) {
           this.commit({
             loading: false,
+            loadingMore: false,
             hasLoadedOnce: true,
             connected: false,
             items: [],
+            totalMatched: 0,
+            hasMore: false,
+            nextOffset: 0,
             stats: null,
             lastStatus: status ?? { connected: false },
             errorMessage: null,
@@ -253,7 +304,12 @@ export class LocalLibraryQueryController {
         }
       }
 
-      const listRes = await this.transport.listItems(filter)
+      const listRes = await this.transport.listItems({
+        ...filter,
+        offset: 0,
+        limit: refreshLimit,
+        includeStats: true
+      })
       if (!this.isLatest(seq)) return false
 
       if (!listRes?.ok) {
@@ -261,11 +317,35 @@ export class LocalLibraryQueryController {
         return this.isLatest(seq)
       }
 
+      const pageItems = Array.isArray(listRes.items) ? listRes.items : []
+      const seen = new Set<string>()
+      const dedupedItems: NativeDbItemSummary[] = []
+      for (const item of pageItems) {
+        if (item && typeof item.id === 'string') {
+          if (seen.has(item.id)) continue
+          seen.add(item.id)
+        }
+        dedupedItems.push(item)
+      }
+      const nextOffset =
+        typeof listRes.nextOffset === 'number' && Number.isFinite(listRes.nextOffset)
+          ? listRes.nextOffset
+          : pageItems.length
+      const hasMore = listRes.hasMore === true && nextOffset > 0 && pageItems.length > 0
+      const totalMatched =
+        typeof listRes.totalMatched === 'number' && Number.isFinite(listRes.totalMatched)
+          ? listRes.totalMatched
+          : Math.max(dedupedItems.length, nextOffset)
+
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: true,
-        items: listRes.items || [],
+        items: dedupedItems,
+        totalMatched,
+        hasMore,
+        nextOffset,
         stats: listRes.stats ?? this.state.stats,
         errorMessage: null,
         technicalDetails: null
@@ -285,9 +365,13 @@ export class LocalLibraryQueryController {
       this.callbacks.onStatusUpdate?.(failedStatus)
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: false,
         items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
         stats: null,
         lastStatus: failedStatus,
         errorMessage: null,
@@ -295,6 +379,144 @@ export class LocalLibraryQueryController {
       })
       return true
     }
+  }
+
+  async loadMore(): Promise<boolean> {
+    if (this.state.loading || this.state.loadingMore || !this.state.connected || !this.state.hasMore) {
+      return false
+    }
+    const seq = this.latestSeq
+    const filter = { ...this.state.filter }
+    const offset = this.state.nextOffset
+
+    this.commit({
+      loadingMore: true,
+      loadMoreError: null
+    })
+
+    try {
+      const listRes = await this.transport.listItems({
+        ...filter,
+        offset,
+        limit: LOCAL_LIBRARY_PAGE_SIZE,
+        includeStats: false
+      })
+      if (!this.isLatest(seq)) return false
+
+      if (!listRes?.ok) {
+        await this.handleLoadMoreFailure(seq, listRes?.error)
+        return false
+      }
+
+      const pageItems = Array.isArray(listRes.items) ? listRes.items : []
+      const seen = new Set(this.state.items.map((item) => item.id))
+      const merged = this.state.items.slice()
+      for (const item of pageItems) {
+        if (item && typeof item.id === 'string') {
+          if (seen.has(item.id)) continue
+          seen.add(item.id)
+        }
+        merged.push(item)
+      }
+
+      const nextOffset =
+        typeof listRes.nextOffset === 'number' && Number.isFinite(listRes.nextOffset)
+          ? listRes.nextOffset
+          : offset + pageItems.length
+      const hasMore = listRes.hasMore === true && nextOffset > offset && pageItems.length > 0
+      const totalMatched =
+        typeof listRes.totalMatched === 'number' && Number.isFinite(listRes.totalMatched)
+          ? listRes.totalMatched
+          : Math.max(this.state.totalMatched, merged.length)
+
+      this.commit({
+        loadingMore: false,
+        loadMoreError: null,
+        items: merged,
+        totalMatched,
+        hasMore,
+        nextOffset,
+        stats: listRes.stats ?? this.state.stats
+      })
+      return true
+    } catch (err) {
+      if (!this.isLatest(seq)) return false
+      const rawDetail = err instanceof Error ? err.message : String(err)
+      await this.handleLoadMoreFailure(seq, rawDetail)
+      return false
+    }
+  }
+
+  private async handleLoadMoreFailure(seq: number, rawError: string | undefined): Promise<void> {
+    let fallbackStatus: NativeBridgeStatus | undefined
+    try {
+      const statusRes = await this.transport.getStatus()
+      if (!this.isLatest(seq)) return
+      fallbackStatus = statusRes?.status
+    } catch (statusErr) {
+      if (!this.isLatest(seq)) return
+      const statusDetail = statusErr instanceof Error ? statusErr.message : String(statusErr)
+      const disconnectedStatus: NativeBridgeStatus = {
+        connected: false,
+        diagnosticDetail: statusDetail || rawError
+      }
+      this.callbacks.onStatusUpdate?.(disconnectedStatus)
+      this.commit({
+        loading: false,
+        loadingMore: false,
+        hasLoadedOnce: true,
+        connected: false,
+        items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
+        stats: null,
+        lastStatus: disconnectedStatus,
+        errorMessage: null,
+        loadMoreError: null,
+        technicalDetails: ['连接状态：通信异常', `诊断详情：${disconnectedStatus.diagnosticDetail || '未知错误'}`]
+      })
+      return
+    }
+
+    if (fallbackStatus) {
+      this.callbacks.onStatusUpdate?.(fallbackStatus)
+    }
+
+    if (!fallbackStatus?.connected) {
+      const disconnectedStatus: NativeBridgeStatus = fallbackStatus ?? {
+        connected: false,
+        diagnosticDetail: rawError
+      }
+      if (!fallbackStatus) {
+        this.callbacks.onStatusUpdate?.(disconnectedStatus)
+      }
+      this.commit({
+        loading: false,
+        loadingMore: false,
+        hasLoadedOnce: true,
+        connected: false,
+        items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
+        stats: null,
+        lastStatus: disconnectedStatus,
+        errorMessage: null,
+        loadMoreError: null,
+        technicalDetails: null
+      })
+      return
+    }
+
+    const detail = rawError || '未知错误'
+    this.commit({
+      loadingMore: false,
+      lastStatus: fallbackStatus,
+      loadMoreError: detail,
+      technicalDetails: rawError ? ['连接状态：分页读取异常', `诊断详情：${rawError}`] : this.state.technicalDetails
+    })
+    this.callbacks.onUserMessage?.('❌ 加载更多记录失败，请点击「重试加载」或刷新重试')
   }
 
   private async handleListFailure(seq: number, rawError: string | undefined, silent: boolean): Promise<void> {
@@ -313,9 +535,13 @@ export class LocalLibraryQueryController {
       this.callbacks.onStatusUpdate?.(disconnectedStatus)
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: false,
         items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
         stats: null,
         lastStatus: disconnectedStatus,
         errorMessage: null,
@@ -338,9 +564,13 @@ export class LocalLibraryQueryController {
       }
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: false,
         items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
         stats: null,
         lastStatus: disconnectedStatus,
         errorMessage: null,
@@ -352,9 +582,13 @@ export class LocalLibraryQueryController {
     const detail = rawError || '未知错误'
     this.commit({
       loading: false,
+      loadingMore: false,
       hasLoadedOnce: true,
       connected: true,
       items: [],
+      totalMatched: 0,
+      hasMore: false,
+      nextOffset: 0,
       stats: null,
       lastStatus: fallbackStatus,
       errorMessage: detail,

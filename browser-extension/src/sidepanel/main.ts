@@ -15,12 +15,7 @@ import { formatBytes, makeTextFileName, utf8ByteLength } from '../../../protocol
 import { buildSingleMarkdownText } from '../../../protocol/ts/markdownPacker'
 import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { estimateEntryTokens, estimateTokens, formatTokens } from '../../../protocol/ts/tokenEstimator'
-import {
-  type ExtractedZipFile,
-  inferLanguageFromPath,
-  inferMimeFromPath,
-  readZipArchive
-} from '../../../protocol/ts/zipReader'
+import { type ExtractedZipFile, readZipArchive } from '../../../protocol/ts/zipReader'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import { extApi, getCurrentWindowId, sendRuntimeMessage } from '../shared/browserApi'
@@ -65,12 +60,14 @@ import { focusFirstVisible, restoreFocusIfContained } from './focusHandoff'
 import {
   formatLocalLibraryAnnouncement,
   formatLocalLibraryCountLabel,
+  formatLocalLibraryDbMeta,
   formatLocalLibraryRowActionLabels,
   LocalLibraryQueryController,
   type LocalLibraryRefreshTrigger,
   type LocalLibraryStateSnapshot,
   resolveLocalLibraryEmptyState
 } from './localLibraryController'
+import { createPlainTextWorkbenchItem, PlainTextController } from './plainTextController'
 
 const isDemoMode = new URLSearchParams(location.search).get('demo') === '1'
 
@@ -323,11 +320,11 @@ function setManualPasteExpanded(expanded: boolean, focusInput = false): void {
 }
 
 let plainTextSecretScanTimer: ReturnType<typeof setTimeout> | null = null
-let plainTextBeforeRedaction: string | null = null
+const plainTextController = new PlainTextController()
 const PLAIN_TEXT_SECRET_SCAN_DEBOUNCE_MS = 200
 
 function setPasteInputValue(value: string): void {
-  plainTextBeforeRedaction = null
+  plainTextController.setValue(value)
   $<HTMLTextAreaElement>('bc-paste-input').value = value
 }
 
@@ -337,21 +334,13 @@ function renderPlainTextSecretBanner(text: string): void {
   const redactBtn = document.getElementById('btn-redact-plain-text')
   const undoBtn = document.getElementById('btn-undo-redact-plain-text')
   const secretText = document.getElementById('plain-text-secret-text')
-  const scan = scanTextForSecrets(text)
-  if (scan.matchCount > 0) {
+  const banner = plainTextController.getSecretBannerState(text)
+  if (banner.visible) {
     if (secretText) {
-      const rulesLabel = scan.rules.slice(0, 3).join(', ')
-      secretText.textContent = `检测到 ${scan.matchCount} 处敏感密钥（${rulesLabel}）`
+      secretText.textContent = banner.message
     }
-    redactBtn?.classList.remove('hidden')
-    undoBtn?.classList.toggle('hidden', plainTextBeforeRedaction === null)
-    secretBanner.classList.remove('hidden')
-  } else if (plainTextBeforeRedaction !== null) {
-    if (secretText) {
-      secretText.textContent = '已对发送副本一键脱敏（本地原件不受影响）'
-    }
-    redactBtn?.classList.add('hidden')
-    undoBtn?.classList.remove('hidden')
+    redactBtn?.classList.toggle('hidden', !banner.showRedactButton)
+    undoBtn?.classList.toggle('hidden', !banner.showUndoButton)
     secretBanner.classList.remove('hidden')
   } else {
     restoreFocusIfContained(secretBanner, [document.getElementById('bc-paste-input')])
@@ -662,32 +651,17 @@ function importBlockClipText(rawText: string): number {
   return merged.length
 }
 
-function createPlainTextWorkbenchItem(rawText: string, customName: string, ext: string): WorkbenchItem {
-  const { fileName } = makeTextFileName(rawText, customName, ext, settings.smartFileName)
-  const bytes = new TextEncoder().encode(rawText)
-  const scan = scanTextForSecrets(rawText)
-  return {
-    id: `raw_${++itemSeq}`,
-    relativePath: fileName,
-    bytes,
-    isBinary: false,
-    isMedia: false,
-    isSensitive: isSensitivePath(fileName) || scan.matchCount > 0,
-    mimeType: inferMimeFromPath(fileName),
-    language: inferLanguageFromPath(fileName),
-    textContent: rawText,
-    snippetCount: 1,
-    estimatedTokens: estimateTokens(rawText),
-    secretMatchCount: scan.matchCount,
-    secretRules: scan.rules
-  }
-}
-
 function addPlainTextAsSingleWorkbenchFile(rawText: string): void {
   if (!rawText.trim()) return
   const customName = $<HTMLInputElement>('text-custom-name').value.trim()
   const ext = $<HTMLSelectElement>('text-ext-select').value || settings.defaultTextExt
-  const entry = createPlainTextWorkbenchItem(rawText, customName, ext)
+  const entry = createPlainTextWorkbenchItem({
+    id: `raw_${++itemSeq}`,
+    rawText,
+    customName,
+    defaultExt: ext,
+    smartFileName: settings.smartFileName
+  })
   lastArchiveSource = null
   mergeIntoWorkbench([entry])
   setPasteInputValue('')
@@ -1621,14 +1595,138 @@ function renderLocalLibraryLoadingPlaceholder(listEl: HTMLElement): void {
   listEl.appendChild(placeholder)
 }
 
+let libRenderedSeq = -1
+let libRenderedIds: string[] = []
+
+function createLocalLibraryRowElement(item: NativeDbItemSummary): HTMLDivElement {
+  const row = document.createElement('div')
+  row.className = 'lib-item-row'
+  row.dataset.itemId = item.id
+
+  const main = document.createElement('div')
+  main.className = 'lib-item-main'
+
+  const tile = document.createElement('span')
+  tile.className = `tile tile-sm ${libTintClass(item.kind)}`
+  tile.textContent = item.kind === 'image' ? '图' : item.kind === 'file' ? '件' : item.kind === 'text' ? '文' : '档'
+
+  const textBox = document.createElement('div')
+  textBox.className = 'lib-item-text'
+
+  const title = document.createElement('div')
+  title.className = 'lib-item-title'
+  title.title = item.title
+  title.textContent = `${item.pinned ? '★ ' : ''}${item.title}`
+
+  const meta = document.createElement('div')
+  meta.className = 'lib-item-meta tabular'
+  const tokenPart =
+    typeof item.estimated_tokens === 'number' && item.estimated_tokens > 0
+      ? ` · ${formatTokens(item.estimated_tokens)}`
+      : ''
+  meta.textContent = `${libKindLabel(item.kind)} · ${formatBytes(item.raw_size)} · ${item.file_count} 文件${tokenPart}`
+
+  textBox.appendChild(title)
+  textBox.appendChild(meta)
+  main.appendChild(tile)
+  main.appendChild(textBox)
+
+  const actions = document.createElement('div')
+  actions.className = 'lib-item-actions'
+
+  const hasRedactedMarker = item.title.includes('[REDACTED:') || (item.preview_text ?? '').includes('[REDACTED:')
+  const actionLabels = formatLocalLibraryRowActionLabels(item.title, hasRedactedMarker)
+  const injectBtn = document.createElement('button')
+  injectBtn.type = 'button'
+  injectBtn.className = 'btn btn-primary btn-sm'
+  injectBtn.dataset.redactSecrets = hasRedactedMarker ? '1' : '0'
+  injectBtn.textContent = hasRedactedMarker ? '脱敏注入' : '注入'
+  injectBtn.setAttribute('aria-label', actionLabels.inject)
+  injectBtn.title = hasRedactedMarker
+    ? '该条目含疑似密钥：出站自动脱敏后注入当前 AI 对话（不修改本地原件）'
+    : '按当前还原模式直接注入当前 AI 对话'
+  injectBtn.addEventListener('click', () => {
+    void handleLocalLibraryExport(item, 'inject', injectBtn, injectBtn.dataset.redactSecrets === '1')
+  })
+
+  const loadBtn = document.createElement('button')
+  loadBtn.type = 'button'
+  loadBtn.className = 'btn btn-secondary btn-sm'
+  loadBtn.textContent = '工作台'
+  loadBtn.setAttribute('aria-label', actionLabels.load)
+  loadBtn.title = '载入工作台预览、筛选文件或一键脱敏'
+  loadBtn.addEventListener('click', () => {
+    void handleLocalLibraryExport(item, 'workbench', loadBtn, false)
+  })
+
+  actions.appendChild(injectBtn)
+  actions.appendChild(loadBtn)
+
+  row.appendChild(main)
+  row.appendChild(actions)
+  return row
+}
+
+function syncLocalLibraryLoadMoreFooter(listEl: HTMLElement, snapshot: LocalLibraryStateSnapshot): void {
+  const existingFooter = listEl.querySelector<HTMLDivElement>('.lib-load-more-row')
+  if (!snapshot.hasMore) {
+    existingFooter?.remove()
+    return
+  }
+
+  const remaining = Math.max(0, snapshot.totalMatched - snapshot.items.length)
+  const label = snapshot.loadingMore
+    ? '加载更多中…'
+    : snapshot.loadMoreError
+      ? '加载失败，点击重试'
+      : remaining > 0
+        ? `加载更多（剩余 ${remaining} 条）`
+        : '加载更多'
+
+  if (existingFooter) {
+    const btn = existingFooter.querySelector<HTMLButtonElement>('#btn-lib-load-more')
+    if (btn) {
+      btn.disabled = snapshot.loadingMore
+      btn.setAttribute('aria-busy', snapshot.loadingMore ? 'true' : 'false')
+      btn.textContent = label
+    }
+    if (listEl.lastElementChild !== existingFooter) {
+      listEl.appendChild(existingFooter)
+    }
+    return
+  }
+
+  const footer = document.createElement('div')
+  footer.className = 'lib-load-more-row'
+  const btn = document.createElement('button')
+  btn.id = 'btn-lib-load-more'
+  btn.type = 'button'
+  btn.className = 'btn btn-secondary btn-sm lib-load-more-btn'
+  btn.disabled = snapshot.loadingMore
+  btn.setAttribute('aria-busy', snapshot.loadingMore ? 'true' : 'false')
+  btn.textContent = label
+  btn.addEventListener('click', () => {
+    void libController.loadMore()
+  })
+  footer.appendChild(btn)
+  listEl.appendChild(footer)
+}
+
 function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libController.getSnapshot()): void {
   const listEl = $('lib-item-list')
-  listEl.innerHTML = ''
   if (snapshot.loading && snapshot.items.length === 0) {
+    libRenderedSeq = -1
+    libRenderedIds = []
+    listEl.innerHTML = ''
+    listEl.scrollTop = 0
     renderLocalLibraryLoadingPlaceholder(listEl)
     return
   }
   if (snapshot.items.length === 0) {
+    libRenderedSeq = -1
+    libRenderedIds = []
+    listEl.innerHTML = ''
+    listEl.scrollTop = 0
     const emptyState = resolveLocalLibraryEmptyState(snapshot)
     const empty = document.createElement('div')
     empty.className = 'empty-state'
@@ -1662,72 +1760,51 @@ function renderLocalLibraryList(snapshot: LocalLibraryStateSnapshot = libControl
     return
   }
 
+  const canAppend =
+    libRenderedSeq === snapshot.requestSeq &&
+    libRenderedIds.length > 0 &&
+    snapshot.items.length >= libRenderedIds.length &&
+    libRenderedIds.every((id, idx) => snapshot.items[idx]?.id === id)
+
+  if (canAppend) {
+    if (snapshot.items.length > libRenderedIds.length) {
+      const existingFooter = listEl.querySelector<HTMLDivElement>('.lib-load-more-row')
+      const frag = document.createDocumentFragment()
+      for (let i = libRenderedIds.length; i < snapshot.items.length; i++) {
+        const item = snapshot.items[i]
+        frag.appendChild(createLocalLibraryRowElement(item))
+        libRenderedIds.push(item.id)
+      }
+      if (existingFooter) {
+        listEl.insertBefore(frag, existingFooter)
+      } else {
+        listEl.appendChild(frag)
+      }
+    }
+    syncLocalLibraryLoadMoreFooter(listEl, snapshot)
+    return
+  }
+
+  const preserveScroll = snapshot.trigger === 'db_changed'
+  const prevScrollTop = preserveScroll ? listEl.scrollTop : 0
+  listEl.innerHTML = ''
+  const frag = document.createDocumentFragment()
   for (const item of snapshot.items) {
-    const row = document.createElement('div')
-    row.className = 'lib-item-row'
-
-    const main = document.createElement('div')
-    main.className = 'lib-item-main'
-
-    const tile = document.createElement('span')
-    tile.className = `tile tile-sm ${libTintClass(item.kind)}`
-    tile.textContent = item.kind === 'image' ? '图' : item.kind === 'file' ? '件' : item.kind === 'text' ? '文' : '档'
-
-    const textBox = document.createElement('div')
-    textBox.className = 'lib-item-text'
-
-    const title = document.createElement('div')
-    title.className = 'lib-item-title'
-    title.title = item.title
-    title.textContent = `${item.pinned ? '★ ' : ''}${item.title}`
-
-    const meta = document.createElement('div')
-    meta.className = 'lib-item-meta tabular'
-    const tokenPart =
-      typeof item.estimated_tokens === 'number' && item.estimated_tokens > 0
-        ? ` · ${formatTokens(item.estimated_tokens)}`
-        : ''
-    meta.textContent = `${libKindLabel(item.kind)} · ${formatBytes(item.raw_size)} · ${item.file_count} 文件${tokenPart}`
-
-    textBox.appendChild(title)
-    textBox.appendChild(meta)
-    main.appendChild(tile)
-    main.appendChild(textBox)
-
-    const actions = document.createElement('div')
-    actions.className = 'lib-item-actions'
-
-    const hasRedactedMarker = item.title.includes('[REDACTED:') || (item.preview_text ?? '').includes('[REDACTED:')
-    const actionLabels = formatLocalLibraryRowActionLabels(item.title, hasRedactedMarker)
-    const injectBtn = document.createElement('button')
-    injectBtn.type = 'button'
-    injectBtn.className = 'btn btn-primary btn-sm'
-    injectBtn.dataset.redactSecrets = hasRedactedMarker ? '1' : '0'
-    injectBtn.textContent = hasRedactedMarker ? '脱敏注入' : '注入'
-    injectBtn.setAttribute('aria-label', actionLabels.inject)
-    injectBtn.title = hasRedactedMarker
-      ? '该条目含疑似密钥：出站自动脱敏后注入当前 AI 对话（不修改本地原件）'
-      : '按当前还原模式直接注入当前 AI 对话'
-    injectBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(item, 'inject', injectBtn, injectBtn.dataset.redactSecrets === '1')
-    })
-
-    const loadBtn = document.createElement('button')
-    loadBtn.type = 'button'
-    loadBtn.className = 'btn btn-secondary btn-sm'
-    loadBtn.textContent = '工作台'
-    loadBtn.setAttribute('aria-label', actionLabels.load)
-    loadBtn.title = '载入工作台预览、筛选文件或一键脱敏'
-    loadBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(item, 'workbench', loadBtn, false)
-    })
-
-    actions.appendChild(injectBtn)
-    actions.appendChild(loadBtn)
-
-    row.appendChild(main)
-    row.appendChild(actions)
-    listEl.appendChild(row)
+    frag.appendChild(createLocalLibraryRowElement(item))
+  }
+  listEl.appendChild(frag)
+  libRenderedSeq = snapshot.requestSeq
+  libRenderedIds = snapshot.items.map((item) => item.id)
+  syncLocalLibraryLoadMoreFooter(listEl, snapshot)
+  if (preserveScroll) {
+    listEl.scrollTop = prevScrollTop
+  } else if (
+    snapshot.trigger === 'filter' ||
+    snapshot.trigger === 'search' ||
+    snapshot.trigger === 'reset' ||
+    snapshot.trigger === 'manual'
+  ) {
+    listEl.scrollTop = 0
   }
 }
 
@@ -1793,11 +1870,10 @@ function applyLocalLibrarySnapshot(snapshot: LocalLibraryStateSnapshot): void {
   }
   syncLocalLibraryAnnouncements(snapshot)
 
-  if (!snapshot.connected && !snapshot.loading) {
-    $('lib-db-meta').textContent = '等待连接'
-  } else if (snapshot.stats) {
-    $('lib-db-meta').textContent =
-      `总计 ${snapshot.stats.total_items} 条 · ${formatBytes(snapshot.stats.total_stored_bytes)}`
+  const dbMetaEl = $('lib-db-meta')
+  const nextDbMeta = formatLocalLibraryDbMeta(snapshot)
+  if (nextDbMeta !== null && dbMetaEl.textContent !== nextDbMeta) {
+    dbMetaEl.textContent = nextDbMeta
   }
 
   if (snapshot.technicalDetails) {
@@ -1814,11 +1890,14 @@ function applyLocalLibrarySnapshot(snapshot: LocalLibraryStateSnapshot): void {
 const libController = new LocalLibraryQueryController(
   {
     getStatus: () => sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' }),
-    listItems: ({ kind, query }) =>
+    listItems: ({ kind, query, offset, limit, includeStats }) =>
       sendRuntimeMessage<BgNativeListResponse>({
         type: 'bg:nativeListItems',
         kind,
-        query
+        query,
+        offset,
+        limit,
+        includeStats
       })
   },
   {
@@ -1922,7 +2001,13 @@ async function handleLocalLibraryExport(
         return
       }
       const preferredTitle = (res.archiveName || item.title || '').trim()
-      const entry = createPlainTextWorkbenchItem(rawText, preferredTitle, settings.defaultTextExt)
+      const entry = createPlainTextWorkbenchItem({
+        id: `raw_${++itemSeq}`,
+        rawText,
+        customName: preferredTitle,
+        defaultExt: settings.defaultTextExt,
+        smartFileName: settings.smartFileName
+      })
       lastArchiveSource = null
       mergeIntoWorkbench([entry])
       activateTab('pack')
@@ -1955,6 +2040,7 @@ function applySettingsToControls(animateTheme = false, themeOrigin: HTMLElement 
     thresholdInput.value = String(settings.longTextThreshold)
   }
   setSwitchChecked('set-auto-bc', settings.autoInterceptBlockClip)
+  setSwitchChecked('set-persistent-action-toasts', settings.persistentActionToasts)
   setSwitchChecked('set-smart-name', settings.smartFileName)
   setSwitchChecked('set-exclude-sensitive', settings.excludeSensitiveByDefault)
   setSwitchChecked('set-skip-binary', settings.skipBinaryPlaceholders)
@@ -2089,7 +2175,7 @@ function bindEvents(): void {
     setTimeout(() => void tryParsePasteBox(), 30)
   })
   pasteInput.addEventListener('input', () => {
-    plainTextBeforeRedaction = null
+    plainTextController.setValue(pasteInput.value)
     updatePlainTextControls({ immediateScan: false })
   })
   $('btn-parse-bc').addEventListener('click', () => {
@@ -2101,20 +2187,16 @@ function bindEvents(): void {
     void tryParsePasteBox()
   })
   $('btn-clear-paste').addEventListener('click', () => {
-    pasteInput.value = ''
-    plainTextBeforeRedaction = null
+    setPasteInputValue('')
     $('plain-text-controls').classList.add('hidden')
   })
   $('btn-add-raw-as-file').addEventListener('click', () => addPlainTextAsSingleWorkbenchFile(pasteInput.value))
   const redactPlainTextBtn = $('btn-redact-plain-text')
   redactPlainTextBtn.addEventListener('click', () => {
-    const res = redactSecretsInText(pasteInput.value)
-    if (res.matchCount === 0) return
+    const res = plainTextController.redact(pasteInput.value)
+    if (!res.changed) return
     const shouldRestoreFocus = document.activeElement === redactPlainTextBtn
-    if (plainTextBeforeRedaction === null) {
-      plainTextBeforeRedaction = pasteInput.value
-    }
-    pasteInput.value = res.redactedText
+    pasteInput.value = res.value
     updatePlainTextControls()
     setStatus(`✅ 已脱敏 ${res.matchCount} 处密钥（仅修改发送副本，可随时撤销）`)
     if (shouldRestoreFocus && needsFocusHandoff(redactPlainTextBtn)) {
@@ -2127,10 +2209,10 @@ function bindEvents(): void {
   })
   const undoRedactPlainTextBtn = $('btn-undo-redact-plain-text')
   undoRedactPlainTextBtn.addEventListener('click', () => {
-    if (plainTextBeforeRedaction === null) return
+    const res = plainTextController.undo()
+    if (!res.restored) return
     const shouldRestoreFocus = document.activeElement === undoRedactPlainTextBtn
-    pasteInput.value = plainTextBeforeRedaction
-    plainTextBeforeRedaction = null
+    pasteInput.value = res.value
     updatePlainTextControls()
     setStatus('已撤销纯文本脱敏，恢复原始内容')
     if (shouldRestoreFocus && needsFocusHandoff(undoRedactPlainTextBtn)) {
@@ -2295,6 +2377,15 @@ function bindEvents(): void {
       void refreshLocalLibrary('search', true)
     }, 220)
   })
+  const libListEl = $('lib-item-list')
+  libListEl.addEventListener('scroll', () => {
+    if (isDemoMode) return
+    const snap = libController.getSnapshot()
+    if (!snap.connected || !snap.hasMore || snap.loading || snap.loadingMore || snap.loadMoreError) return
+    if (libListEl.scrollTop + libListEl.clientHeight >= libListEl.scrollHeight - 80) {
+      void libController.loadMore()
+    }
+  })
   $('btn-copy-ext-id').addEventListener('click', async () => {
     let extId = libExtensionId
     if (!extId && !isDemoMode) {
@@ -2407,6 +2498,11 @@ function bindEvents(): void {
     const el = e.target as HTMLInputElement
     el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
     void persistSettings({ autoInterceptBlockClip: el.checked })
+  })
+  $('set-persistent-action-toasts').addEventListener('change', (e) => {
+    const el = e.target as HTMLInputElement
+    el.setAttribute('aria-checked', el.checked ? 'true' : 'false')
+    void persistSettings({ persistentActionToasts: el.checked })
   })
   $('set-smart-name').addEventListener('change', (e) => {
     const el = e.target as HTMLInputElement

@@ -48,11 +48,13 @@ export interface NativeDbItemSummary {
   file_count: number
   media_count: number
   estimated_tokens?: number
+  plain_text_secret_excluded?: boolean
   pinned: boolean
   created_at: number
   updated_at: number
   preview_text: string
   blob_sha256: string
+  tags?: string[]
 }
 
 export interface NativeDbStats {
@@ -81,6 +83,9 @@ export interface BgNativeListResponse {
   dbPath?: string
   items: NativeDbItemSummary[]
   stats?: NativeDbStats
+  totalMatched?: number
+  hasMore?: boolean
+  nextOffset?: number
   error?: string
 }
 
@@ -123,7 +128,14 @@ export type BgRequest =
   | { type: 'bg:clearPendingArchive'; id?: string }
   | { type: 'bg:readCompletedArchiveChunk'; token: string; chunkIndex: number }
   | { type: 'bg:nativeStatus' }
-  | { type: 'bg:nativeListItems'; kind?: string; query?: string }
+  | {
+      type: 'bg:nativeListItems'
+      kind?: string
+      query?: string
+      offset?: number
+      limit?: number
+      includeStats?: boolean
+    }
   | {
       type: 'bg:nativeExportItems'
       itemIds: string[]
@@ -137,6 +149,7 @@ export type BgRequest =
   | { type: 'bg:saveSettings'; patch: Partial<ExtensionSettings> }
   | { type: 'bg:broadcastSettings'; settings: ExtensionSettings }
   | { type: 'bg:getActiveTabInfo'; windowId?: number }
+  | { type: 'bg:openSidePanel' }
 
 export interface BgArchiveInjectResult {
   ok: boolean
@@ -194,6 +207,11 @@ export interface BgActiveTabInfoResponse {
   ok: boolean
   status: ActiveTabStatus
   tab?: { id?: number; windowId?: number; url?: string; pendingUrl?: string; title?: string } | null
+}
+
+export interface BgOpenSidePanelResponse {
+  ok: boolean
+  error?: string
 }
 
 export function shouldApplyActiveTabStatusEvent(

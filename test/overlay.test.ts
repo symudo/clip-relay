@@ -8,13 +8,36 @@ class FakeEvent {
   public propagationStopped = false
   public key?: string
   public relatedTarget: FakeNode | null = null
+  public isComposing = false
+  public keyCode = 0
+  public altKey = false
+  public ctrlKey = false
+  public metaKey = false
+  public shiftKey = false
 
   constructor(
     public readonly type: string,
-    init: { key?: string; relatedTarget?: FakeNode | null } = {}
+    init: {
+      key?: string
+      relatedTarget?: FakeNode | null
+      defaultPrevented?: boolean
+      isComposing?: boolean
+      keyCode?: number
+      altKey?: boolean
+      ctrlKey?: boolean
+      metaKey?: boolean
+      shiftKey?: boolean
+    } = {}
   ) {
     this.key = init.key
     this.relatedTarget = init.relatedTarget ?? null
+    this.defaultPrevented = init.defaultPrevented ?? false
+    this.isComposing = init.isComposing ?? false
+    this.keyCode = init.keyCode ?? 0
+    this.altKey = init.altKey ?? false
+    this.ctrlKey = init.ctrlKey ?? false
+    this.metaKey = init.metaKey ?? false
+    this.shiftKey = init.shiftKey ?? false
   }
 
   public preventDefault(): void {
@@ -128,17 +151,39 @@ class FakeShadowRoot extends FakeNode {
   }
 }
 
-function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | null; restore: () => void } {
+function installFakeDom(): {
+  body: FakeNode
+  getShadow: () => FakeShadowRoot | null
+  dispatchDocumentEvent: (evt: FakeEvent) => boolean
+  getDocumentListenerCount: (type: string) => number
+  restore: () => void
+} {
   const prevDocument = (globalThis as any).document
   const body = new FakeNode('body')
   const documentElement = new FakeNode('html')
   documentElement.appendChild(body)
+  const docListeners = new Map<string, Array<(e: FakeEvent) => void>>()
 
   const fakeDoc = {
     body,
     documentElement,
     createElement(tag: string) {
       return new FakeNode(tag)
+    },
+    addEventListener(type: string, listener: (e: FakeEvent) => void) {
+      const list = docListeners.get(type) ?? []
+      list.push(listener)
+      docListeners.set(type, list)
+    },
+    removeEventListener(type: string, listener: (e: FakeEvent) => void) {
+      const list = docListeners.get(type) ?? []
+      const idx = list.indexOf(listener)
+      if (idx >= 0) list.splice(idx, 1)
+    },
+    dispatchEvent(event: FakeEvent): boolean {
+      const list = [...(docListeners.get(event.type) ?? [])]
+      for (const fn of list) fn(event)
+      return !event.defaultPrevented
     },
     getElementById(id: string): FakeNode | null {
       const visit = (node: FakeNode): FakeNode | null => {
@@ -158,6 +203,8 @@ function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | n
   return {
     body,
     getShadow: () => fakeDoc.getElementById(OVERLAY_HOST_ID)?.shadowRootRef ?? null,
+    dispatchDocumentEvent: (evt: FakeEvent) => fakeDoc.dispatchEvent(evt),
+    getDocumentListenerCount: (type: string) => (docListeners.get(type) ?? []).length,
     restore: () => {
       ;(globalThis as any).document = prevDocument
     }
@@ -339,5 +386,194 @@ describe('LazyOverlay WCAG 2.2 Accessibility', () => {
     assert.ok(hoverBg, 'Primary button hover should specify hex background')
     const hoverRatio = contrastRatio(primaryFg, hoverBg)
     assert.ok(hoverRatio >= 4.5, `Primary button hover contrast ${hoverRatio.toFixed(2)}:1 must be >= 4.5:1`)
+  })
+
+  it('always renders a close button on actionable toasts and supports persistent and timed hover/focus pause', async () => {
+    const overlay = new LazyOverlay()
+    let triggered = false
+    let dismissed = false
+
+    // 1. Persistent actionable toast (durationMs = 0) stays mounted and exposes close button + shortcut metadata
+    overlay.showToast(
+      '已将 4,000 字长文本转为附件',
+      'success',
+      0,
+      {
+        label: '改贴原文',
+        title: '改贴原文 (Alt+Shift+U)',
+        ariaKeyShortcuts: 'Alt+Shift+U',
+        onClick: () => {
+          triggered = true
+        }
+      },
+      () => {
+        dismissed = true
+      }
+    )
+
+    await sleep(80)
+    const persistentToast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(persistentToast, 'Persistent actionable toast must remain visible')
+    const actionBtn = persistentToast.findByClass('bc-btn')
+    assert.ok(actionBtn, 'Action button should render')
+    assert.equal(actionBtn.getAttribute('aria-keyshortcuts'), 'Alt+Shift+U')
+    assert.equal(actionBtn.getAttribute('title'), '改贴原文 (Alt+Shift+U)')
+
+    const closeBtn = persistentToast.findByClass('bc-close')
+    assert.ok(closeBtn, 'Persistent actionable toast must render close button')
+    assert.equal(closeBtn.getAttribute('aria-label'), '关闭')
+    assert.equal(closeBtn.children[0]?.getAttribute('aria-hidden'), 'true')
+
+    closeBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(dom.getShadow(), null, 'Close button should dismiss persistent toast')
+    assert.equal(dismissed, true)
+    assert.equal(triggered, false)
+
+    // 2. Timed actionable toast still renders close button and pauses on hover/focus
+    overlay.showToast('限时操作提示', 'success', 70, {
+      label: '改贴原文',
+      onClick: () => {
+        triggered = true
+      }
+    })
+    const timedToast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(timedToast)
+    assert.ok(timedToast.findByClass('bc-close'), 'Timed actionable toast must also render close button')
+
+    timedToast.dispatchEvent(new FakeEvent('mouseenter'))
+    await sleep(110)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Timed actionable toast must stay paused while hovered')
+
+    timedToast.dispatchEvent(new FakeEvent('focusin'))
+    timedToast.dispatchEvent(new FakeEvent('mouseleave'))
+    await sleep(110)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Timed actionable toast must stay paused while focused')
+
+    timedToast.dispatchEvent(new FakeEvent('focusout', { relatedTarget: null }))
+    await sleep(120)
+    assert.equal(dom.getShadow(), null, 'Timed actionable toast should dismiss after hover and focus leave')
+  })
+
+  it('binds bubbling document Escape only for sticky overlays without blocking host Escape', () => {
+    const overlay = new LazyOverlay()
+
+    // 1. Timed toast must NOT bind document Escape or be dismissed by host Escape
+    overlay.showToast('限时提示', 'info', 5000)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
+    const timedEsc = new FakeEvent('keydown', { key: 'Escape' })
+    dom.dispatchDocumentEvent(timedEsc)
+    assert.equal(timedEsc.defaultPrevented, false)
+    assert.equal(timedEsc.propagationStopped, false)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Timed toast must remain visible on host Escape')
+    overlay.hideToast()
+
+    // 2. Sticky toast (durationMs = 0) binds bubbling document Escape, ignores defaultPrevented/modifiers,
+    //    dismisses without preventing/stopping propagation, and unbinds listener on hide
+    let dismissed = false
+    overlay.showToast('常驻提示', 'error', 0, undefined, () => {
+      dismissed = true
+    })
+    assert.equal(dom.getDocumentListenerCount('keydown'), 1)
+
+    const preventedEsc = new FakeEvent('keydown', { key: 'Escape', defaultPrevented: true })
+    dom.dispatchDocumentEvent(preventedEsc)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Already-handled Escape must not dismiss sticky toast')
+
+    const modifiedEsc = new FakeEvent('keydown', { key: 'Escape', ctrlKey: true })
+    dom.dispatchDocumentEvent(modifiedEsc)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Modified Escape must not dismiss sticky toast')
+
+    const plainEsc = new FakeEvent('keydown', { key: 'Escape' })
+    dom.dispatchDocumentEvent(plainEsc)
+    assert.equal(plainEsc.defaultPrevented, false, 'Bubbling document Escape must not preventDefault host Escape')
+    assert.equal(plainEsc.propagationStopped, false, 'Bubbling document Escape must not stopPropagation')
+    assert.equal(dom.getShadow(), null, 'Unhandled bubbling Escape should dismiss sticky toast')
+    assert.equal(dismissed, true)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0, 'Document keydown listener must unbind after dismiss')
+  })
+
+  it('dismisses sticky toast via document-level Escape without stealing focus or hijacking page input', () => {
+    const overlay = new LazyOverlay()
+    let dismissed = 0
+
+    overlay.showToast(
+      '粘性密钥拦截提示',
+      'error',
+      0,
+      [{ label: '脱敏并附加', primary: true, onClick: () => {} }],
+      () => {
+        dismissed += 1
+      }
+    )
+
+    assert.equal(dom.getDocumentListenerCount('keydown'), 1)
+
+    // Non-Escape key, IME composing Escape, modified Escape, and already-handled Escape must be ignored
+    const normalKey = new FakeEvent('keydown', { key: 'a' })
+    dom.dispatchDocumentEvent(normalKey)
+    assert.equal(normalKey.defaultPrevented, false)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', isComposing: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', ctrlKey: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', defaultPrevented: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+    assert.equal(dismissed, 0)
+
+    // Plain unmodified Escape at document level dismisses sticky toast and cleans up listener
+    const plainEsc = new FakeEvent('keydown', { key: 'Escape' })
+    dom.dispatchDocumentEvent(plainEsc)
+    assert.equal(plainEsc.defaultPrevented, false, 'document-level Escape should not hijack page default handling')
+    assert.equal(dismissed, 1)
+    assert.equal(dom.getShadow(), null)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
+  })
+
+  it('keeps toast open when action canClick guard returns false', () => {
+    const overlay = new LazyOverlay()
+    let allowed = false
+    let clicked = 0
+    let dismissed = 0
+
+    overlay.showToast(
+      '粘性提示',
+      'error',
+      0,
+      [
+        {
+          label: '脱敏并附加',
+          primary: true,
+          canClick: () => allowed,
+          onClick: () => {
+            clicked += 1
+          }
+        }
+      ],
+      () => {
+        dismissed += 1
+      }
+    )
+
+    const toast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(toast)
+    const primaryBtn = toast.findAllByTag('button')[0]
+
+    // Blocked while canClick() === false: toast remains mounted and onClick/onDismiss are not invoked
+    primaryBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(clicked, 0)
+    assert.equal(dismissed, 0)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    // Allowed once canClick() === true
+    allowed = true
+    primaryBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(clicked, 1)
+    assert.equal(dismissed, 0)
+    assert.equal(dom.getShadow(), null)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
   })
 })

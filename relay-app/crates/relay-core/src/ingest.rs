@@ -1,12 +1,12 @@
 use crate::ingest_pipe::{coalesce_duplicate_entries, normalize_fs_lookup_key};
 use crate::protocol::{
-    build_zip_from_entries, build_zip_from_entries_with_cancel, detect_binary,
-    encode_archive_parts, estimate_tokens, extract_all_zip_entries_filtered_with_cancel,
-    extract_zip_entry, extract_zip_entry_limited, filter_zip_raw_copy,
-    filter_zip_raw_copy_with_cancel, format_bytes, infer_language, infer_mime, inspect_zip_bytes,
-    is_image_path, is_sensitive_path, normalize_rel_path, parse_blockclip_text,
-    probe_archive_envelope, redact_zip_streaming_with_cancel, ArchiveEntryMeta, ArchiveReassembler,
-    IndexedZipArchive, ZipBuildEntry,
+    append_raw_entry_to_zip, append_zip_raw_copy_with_cancel, build_zip_from_entries,
+    detect_binary, encode_archive_parts, estimate_tokens, extract_zip_entry,
+    extract_zip_entry_limited, filter_zip_raw_copy, filter_zip_raw_copy_with_cancel, format_bytes,
+    infer_language, infer_mime, inspect_zip_bytes, is_image_path, is_sensitive_path,
+    normalize_rel_path, parse_blockclip_text, probe_archive_envelope,
+    redact_zip_streaming_with_cancel, ArchiveEntryMeta, ArchiveReassembler, IndexedZipArchive,
+    ZipBuildEntry,
 };
 use crate::secret_scanner::{redact_secrets_in_text, scan_text_for_secrets};
 use crate::storage::{ItemKind, NewItemInput, RelayDb, RelayItemMeta, RelaySettings};
@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use zip::ZipWriter;
 
 const HARD_IGNORED_DIRS: &[&str] = &[
     ".git",
@@ -1134,78 +1135,98 @@ pub fn build_raw_export_from_loaded_with_cancel(
     }
 
     // Combine / filter entries across 1..N items into one unified ZIP preserving all directory hierarchies!
+    // Uses single-pass streaming raw ZIP copy for archives so large archives (>128 MiB uncompressed)
+    // never decompress, re-compress, or re-scan secrets during combo export.
     let item_count = items.len();
     let single_title = if item_count == 1 {
         Some(items[0].meta.title.clone())
     } else {
         None
     };
-    let mut combined: Vec<ZipBuildEntry> = Vec::new();
+    let estimated_cap: usize = items
+        .iter()
+        .map(|it| it.raw_bytes.len())
+        .fold(0usize, usize::saturating_add)
+        .min(16 * 1024 * 1024);
+    let mut buf = Cursor::new(Vec::with_capacity(estimated_cap));
     let mut used_paths: HashSet<String> = HashSet::new();
+    let mut file_count = 0usize;
+    let mut media_count = 0usize;
 
-    for loaded in items {
+    {
+        let mut writer = ZipWriter::new(&mut buf);
+        for loaded in items {
+            if is_cancelled() {
+                return Err("export cancelled".to_string());
+            }
+            let item = loaded.meta;
+            let raw = loaded.raw_bytes;
+            let unchecked: HashSet<&str> =
+                item.unchecked_paths.iter().map(String::as_str).collect();
+
+            match item.kind {
+                ItemKind::Archive | ItemKind::Code => {
+                    let (kept_files, kept_media) = append_zip_raw_copy_with_cancel(
+                        &mut writer,
+                        &raw,
+                        &unchecked,
+                        &item.manifest,
+                        |clean| make_unique_path(clean, &mut used_paths),
+                        cancel,
+                    )?;
+                    file_count += kept_files;
+                    media_count += kept_media;
+                }
+                ItemKind::Image | ItemKind::File => {
+                    let target_rel = if item_count > 1 {
+                        format!("attachments/{}", normalize_rel_path(&item.title))
+                    } else {
+                        normalize_rel_path(&item.title)
+                    };
+                    let unique = make_unique_path(&target_rel, &mut used_paths);
+                    if unique.is_empty() {
+                        continue;
+                    }
+                    let is_media = append_raw_entry_to_zip(&mut writer, &unique, &raw)?;
+                    file_count += 1;
+                    if is_media {
+                        media_count += 1;
+                    }
+                }
+                ItemKind::Text => {
+                    if is_plain_text_excluded(&item) {
+                        return Err(format!(
+                            "纯文本「{}」包含敏感密钥且已被默认排除，请先点击「一键脱敏」/「批量脱敏」、在单条视图点击「允许原样导出」，或取消勾选该条目后再导出",
+                            item.title
+                        ));
+                    }
+                    let base_name = format!(
+                        "notes/{}.txt",
+                        sanitize_simple_name(&item.title, "note")
+                    );
+                    let unique = make_unique_path(&base_name, &mut used_paths);
+                    let is_media = append_raw_entry_to_zip(&mut writer, &unique, &raw)?;
+                    file_count += 1;
+                    if is_media {
+                        media_count += 1;
+                    }
+                }
+            }
+        }
+
         if is_cancelled() {
             return Err("export cancelled".to_string());
         }
-        let item = loaded.meta;
-        let raw = loaded.raw_bytes;
-        let unchecked: HashSet<&str> = item.unchecked_paths.iter().map(String::as_str).collect();
-
-        match item.kind {
-            ItemKind::Archive | ItemKind::Code => {
-                let entries =
-                    extract_all_zip_entries_filtered_with_cancel(&raw, &unchecked, cancel)?;
-                for ent in entries {
-                    if is_cancelled() {
-                        return Err("export cancelled".to_string());
-                    }
-                    let unique = make_unique_path(&ent.relative_path, &mut used_paths);
-                    combined.push(ZipBuildEntry {
-                        relative_path: unique,
-                        bytes: ent.bytes,
-                    });
-                }
-            }
-            ItemKind::Image | ItemKind::File => {
-                let target_rel = if item_count > 1 {
-                    format!("attachments/{}", normalize_rel_path(&item.title))
-                } else {
-                    normalize_rel_path(&item.title)
-                };
-                let unique = make_unique_path(&target_rel, &mut used_paths);
-                combined.push(ZipBuildEntry {
-                    relative_path: unique,
-                    bytes: raw,
-                });
-            }
-            ItemKind::Text => {
-                if is_plain_text_excluded(&item) {
-                    return Err(format!(
-                        "纯文本「{}」包含敏感密钥且已被默认排除，请先点击「一键脱敏」/「批量脱敏」、在单条视图点击「允许原样导出」，或取消勾选该条目后再导出",
-                        item.title
-                    ));
-                }
-                let base_name = format!(
-                    "notes/{}.txt",
-                    sanitize_simple_name(&item.title, "note")
-                );
-                let unique = make_unique_path(&base_name, &mut used_paths);
-                combined.push(ZipBuildEntry {
-                    relative_path: unique,
-                    bytes: raw,
-                });
-            }
+        if file_count == 0 {
+            return Err("当前没有勾选任何可导出的文件".to_string());
         }
+
+        writer
+            .finish()
+            .map_err(|e| format!("zip finish failed: {e}"))?;
     }
 
-    if is_cancelled() {
-        return Err("export cancelled".to_string());
-    }
-    if combined.is_empty() {
-        return Err("当前没有勾选任何可导出的文件".to_string());
-    }
-
-    let (zip_bytes, manifest) = build_zip_from_entries_with_cancel(&combined, cancel)?;
+    let zip_bytes = buf.into_inner();
     let max_export_bytes = max_archive_mb.max(1) * 1024 * 1024;
     if item_count > 1 && zip_bytes.len() > max_export_bytes {
         return Err(format!(
@@ -1214,7 +1235,6 @@ pub fn build_raw_export_from_loaded_with_cancel(
             format_bytes(max_export_bytes)
         ));
     }
-    let media_count = manifest.iter().filter(|m| m.is_media).count();
     let archive_name = if let Some(title) = single_title {
         ensure_zip_name(&title)
     } else {
@@ -1225,7 +1245,7 @@ pub fn build_raw_export_from_loaded_with_cancel(
         archive_name,
         raw_bytes: zip_bytes,
         is_plain_text: false,
-        file_count: manifest.len(),
+        file_count,
         media_count,
     })
 }
