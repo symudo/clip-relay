@@ -3896,6 +3896,273 @@ fn search_item_summaries_paginated_is_deterministic_across_pages_for_same_millis
 }
 
 #[test]
+fn verifies_cross_repo_blockclip_golden_vectors() {
+    #[derive(serde::Deserialize)]
+    struct ProducerInput {
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        #[serde(rename = "isBinary")]
+        is_binary: bool,
+        language: Option<String>,
+        #[serde(rename = "lineRange")]
+        line_range: Option<String>,
+        content: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ExpectedFile {
+        #[serde(rename = "relativePath")]
+        relative_path: String,
+        language: String,
+        #[serde(rename = "isBinary")]
+        is_binary: bool,
+        #[serde(rename = "snippetCount")]
+        snippet_count: usize,
+        #[serde(rename = "isSensitive")]
+        is_sensitive: bool,
+        content: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BlockClipVectorCase {
+        name: String,
+        #[serde(rename = "producerInputs")]
+        producer_inputs: Option<Vec<ProducerInput>>,
+        #[serde(rename = "blockClipText")]
+        block_clip_text: String,
+        #[serde(rename = "expectedRustEmpty", default)]
+        expected_rust_empty: bool,
+        #[serde(rename = "expectedFiles")]
+        expected_files: Vec<ExpectedFile>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct SensitivePathCase {
+        path: String,
+        #[serde(rename = "blockClipExpected")]
+        block_clip_expected: bool,
+        #[serde(rename = "clipRelayExpected")]
+        clip_relay_expected: bool,
+        #[serde(rename = "policyNote")]
+        policy_note: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct BlockClipVectorFile {
+        #[serde(rename = "schemaVersion")]
+        schema_version: u32,
+        #[serde(rename = "checksumAlgorithm")]
+        checksum_algorithm: String,
+        checksum: String,
+        cases: Vec<BlockClipVectorCase>,
+        #[serde(rename = "sensitivePathCases")]
+        sensitive_path_cases: Vec<SensitivePathCase>,
+    }
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let vec_path = manifest_dir.join("../../../protocol/vectors/blockclip-vectors.json");
+    let raw = std::fs::read_to_string(&vec_path).expect("read blockclip-vectors.json");
+    let doc: BlockClipVectorFile =
+        serde_json::from_str(&raw).expect("parse blockclip-vectors.json");
+
+    assert_eq!(doc.schema_version, 1);
+    assert_eq!(doc.checksum_algorithm, "sha256-canonical-v1");
+    assert!(doc.cases.len() >= 7);
+    assert!(doc.sensitive_path_cases.len() >= 10);
+
+    // Verify canonical SHA-256 checksum
+    let mut canonical = format!("schemaVersion={}\n", doc.schema_version);
+    for c in &doc.cases {
+        canonical.push_str("CASE\n");
+        canonical.push_str(&format!("name={}\n", c.name));
+        match &c.producer_inputs {
+            None => canonical.push_str("producerInputs=none\n"),
+            Some(inputs) => {
+                canonical.push_str(&format!("producerInputs={}\n", inputs.len()));
+                for inp in inputs {
+                    canonical.push_str(&format!(
+                        "INPUT\0{}\0{}\0{}\0{}\0{}\n",
+                        inp.relative_path,
+                        inp.is_binary,
+                        inp.language.as_deref().unwrap_or(""),
+                        inp.line_range.as_deref().unwrap_or(""),
+                        inp.content.as_deref().unwrap_or(""),
+                    ));
+                }
+            }
+        }
+        canonical.push_str(&format!("blockClipText={}\n", c.block_clip_text));
+        canonical.push_str(&format!("expectedRustEmpty={}\n", c.expected_rust_empty));
+        canonical.push_str(&format!("expectedFiles={}\n", c.expected_files.len()));
+        for ef in &c.expected_files {
+            canonical.push_str(&format!(
+                "FILE\0{}\0{}\0{}\0{}\0{}\0{}\n",
+                ef.relative_path,
+                ef.is_binary,
+                ef.language,
+                ef.snippet_count,
+                ef.is_sensitive,
+                ef.content,
+            ));
+        }
+    }
+    for sp in &doc.sensitive_path_cases {
+        canonical.push_str(&format!(
+            "SENSITIVE\0{}\0{}\0{}\n",
+            sp.path, sp.block_clip_expected, sp.clip_relay_expected
+        ));
+    }
+    assert_eq!(
+        sha256_hex(canonical.as_bytes()),
+        doc.checksum,
+        "blockclip-vectors.json canonical checksum mismatch"
+    );
+
+    // Verify parse_blockclip_text parity for every golden case
+    for tc in &doc.cases {
+        let parsed = parse_blockclip_text(&tc.block_clip_text);
+        if tc.expected_rust_empty {
+            assert!(
+                parsed.is_empty(),
+                "expected Rust prose guard to reject {}",
+                tc.name
+            );
+            continue;
+        }
+        assert_eq!(
+            parsed.len(),
+            tc.expected_files.len(),
+            "parsed file count mismatch for {}",
+            tc.name
+        );
+        for (idx, (actual, expected)) in parsed.iter().zip(tc.expected_files.iter()).enumerate() {
+            assert_eq!(
+                actual.relative_path, expected.relative_path,
+                "relative_path mismatch in {}[{}]",
+                tc.name, idx
+            );
+            let actual_text = String::from_utf8(actual.bytes.clone())
+                .unwrap_or_else(|e| panic!("non-UTF8 output in {}[{}]: {e}", tc.name, idx));
+            assert_eq!(
+                actual_text, expected.content,
+                "content mismatch in {}[{}]",
+                tc.name, idx
+            );
+            assert_eq!(
+                is_sensitive_path(&actual.relative_path),
+                expected.is_sensitive,
+                "is_sensitive mismatch in {}[{}]",
+                tc.name, idx
+            );
+        }
+    }
+
+    // Verify sensitive-path policy cases
+    for sp in &doc.sensitive_path_cases {
+        assert_eq!(
+            is_sensitive_path(&sp.path),
+            sp.clip_relay_expected,
+            "is_sensitive_path({}) mismatch ({})",
+            sp.path,
+            sp.policy_note
+        );
+    }
+}
+
+#[test]
+fn guards_against_unfenced_bare_file_lines_empty_file_headers_and_colon_line_ranges() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut db = RelayDb::open_path(&tmp.path().join("bare_file_guard.db")).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+
+    // 1. Single-line bare `File:` without any code fence must NOT be swallowed as a BlockClip ZIP
+    let single_line = "File: report.pdf";
+    assert!(
+        parse_blockclip_text(single_line).is_empty(),
+        "single-line bare File: must not parse as BlockClip"
+    );
+    let stored_single = match ingest_text(&mut db, &mut ra, single_line.to_string(), &settings)
+        .expect("ingest single line")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored plain text item"),
+    };
+    assert_eq!(stored_single.kind, relay_core::storage::ItemKind::Text);
+    assert_eq!(
+        db.get_item_bytes(&stored_single.id).expect("read single bytes"),
+        single_line.as_bytes()
+    );
+
+    // 2. Multi-line troubleshooting log (~300 chars) + multiple bare `File:` lines must stay plain text
+    let prose_prefix = "排查记录：今天在排查构建失败问题时，发现本地缓存和增量编译结果不一致，怀疑是路径大小写或符号链接导致文件指纹漂移。以下两个文件在日志中被频繁提及，先记录下来方便后续比对与复现。".repeat(3);
+    assert!(prose_prefix.chars().count() >= 250 && prose_prefix.chars().count() <= 1200);
+    let plain_log = format!("{prose_prefix}\nFile: src/a.ts\nFile: src/b.ts\n");
+    assert!(
+        parse_blockclip_text(&plain_log).is_empty(),
+        "plain troubleshooting log with multiple bare File: lines must not parse as BlockClip"
+    );
+    let stored_log = match ingest_text(&mut db, &mut ra, plain_log.clone(), &settings)
+        .expect("ingest plain log")
+    {
+        TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored plain text item"),
+    };
+    assert_eq!(stored_log.kind, relay_core::storage::ItemKind::Text);
+    assert_eq!(
+        db.get_item_bytes(&stored_log.id).expect("read log bytes"),
+        plain_log.as_bytes()
+    );
+
+    // 3. Explicit binary placeholders or unclosed fence without any real closed code fence must return empty
+    let only_binary_placeholders =
+        "File: assets/logo.png\n[binary file omitted]\n---\nFile: docs/manual.pdf\n";
+    assert!(parse_blockclip_text(only_binary_placeholders).is_empty());
+
+    let unclosed_fence = "File: src/unclosed.ts\n```ts\nexport const x = 1\n";
+    assert!(parse_blockclip_text(unclosed_fence).is_empty());
+
+    // 4. Empty-path `File:   ` must NOT flush the previous pending file as a binary placeholder
+    let empty_header_between =
+        "File: src/pending.ts\nFile:   \nFile: src/real.ts\n```ts\nexport const ok = true\n```\n";
+    let parsed_after_empty = parse_blockclip_text(empty_header_between);
+    assert_eq!(parsed_after_empty.len(), 1);
+    assert_eq!(parsed_after_empty[0].relative_path, "src/real.ts");
+    assert_eq!(
+        String::from_utf8(parsed_after_empty[0].bytes.clone()).unwrap(),
+        "export const ok = true"
+    );
+
+    // 5. `split_path_and_line_range` charset parity: reject `:` and non-digit ranges, keep valid `[\d\s,-]+`
+    let colon_range = "File: src/sample.ts (lines 10:20)\n```ts\nexport const a = 1\n```\n";
+    let parsed_colon = parse_blockclip_text(colon_range);
+    assert_eq!(parsed_colon.len(), 1);
+    assert_eq!(parsed_colon[0].relative_path, "src/sample.ts (lines 10_20)");
+    assert_eq!(
+        String::from_utf8(parsed_colon[0].bytes.clone()).unwrap(),
+        "export const a = 1"
+    );
+
+    let non_digit_range = "File: src/sample.ts (lines ---)\n```ts\nexport const b = 2\n```\n";
+    let parsed_non_digit = parse_blockclip_text(non_digit_range);
+    assert_eq!(parsed_non_digit.len(), 1);
+    assert_eq!(parsed_non_digit[0].relative_path, "src/sample.ts (lines ---)");
+    assert_eq!(
+        String::from_utf8(parsed_non_digit[0].bytes.clone()).unwrap(),
+        "export const b = 2"
+    );
+
+    let valid_range = "File: src/sample.ts (lines 1, 3-5)\n```ts\nexport const c = 3\n```\n";
+    let parsed_valid = parse_blockclip_text(valid_range);
+    assert_eq!(parsed_valid.len(), 1);
+    assert_eq!(parsed_valid[0].relative_path, "src/sample.ts");
+    assert_eq!(
+        String::from_utf8(parsed_valid[0].bytes.clone()).unwrap(),
+        "// ==================== Snippet (lines 1, 3-5) ====================\nexport const c = 3"
+    );
+}
+
+#[test]
 fn combo_export_streams_raw_zip_with_unchecked_collisions_redaction_and_cancel() {
     use relay_core::ingest::{
         build_raw_export_from_loaded, build_raw_export_from_loaded_with_cancel,
@@ -4339,5 +4606,3 @@ fn combo_export_handles_compressible_archive_above_128mb_extract_cap() {
         assert_eq!(got, png);
     }
 }
-
-
