@@ -423,6 +423,29 @@ fn prepare_native_copy_payload(
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ArchiveTreeStats {
+    total_files: usize,
+    checked_total: usize,
+    secret_match_total: usize,
+}
+
+fn compute_archive_tree_stats(
+    manifest: &[ArchiveEntryMeta],
+    unchecked_paths: &[String],
+) -> ArchiveTreeStats {
+    let total_files = manifest.len();
+    let checked_total = total_files.saturating_sub(unchecked_paths.len());
+    let secret_match_total = manifest
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(m.secret_match_count));
+    ArchiveTreeStats {
+        total_files,
+        checked_total,
+        secret_match_total,
+    }
+}
+
 struct ClipRelayReaderApp {
     config: ReaderConfig,
     db_path: PathBuf,
@@ -482,7 +505,7 @@ struct ClipRelayReaderApp {
     search_query: String,
     search_debounce: SearchDebounceController,
     search_match_ids: Option<HashSet<String>>,
-    detail_cache: HashMap<String, ItemDetail>,
+    detail_cache: HashMap<String, Arc<ItemDetail>>,
     detail_seq: u64,
     detail_loading_id: Option<String>,
     // Session-only temporary unchecked overrides, export-time redaction flags & plain-text false-positive overrides (NEVER persisted to relay.db)
@@ -495,6 +518,9 @@ struct ClipRelayReaderApp {
     tree_cache_sig: (String, String, u64),
     tree_version: u64,
     cached_tree_rows: Vec<FlatTreeRow>,
+    cached_tree_stats: ArchiveTreeStats,
+    #[cfg(test)]
+    tree_cache_rebuilds: usize,
     preview_seq: u64,
     active_preview: Option<PreviewLoaded>,
     image_actual_size: bool,
@@ -660,6 +686,9 @@ impl ClipRelayReaderApp {
             tree_cache_sig: (String::new(), String::new(), 0),
             tree_version: 1,
             cached_tree_rows: Vec::new(),
+            cached_tree_stats: ArchiveTreeStats::default(),
+            #[cfg(test)]
+            tree_cache_rebuilds: 0,
             preview_seq: 0,
             active_preview: None,
             image_actual_size: false,
@@ -1050,6 +1079,9 @@ impl ClipRelayReaderApp {
         };
         self.save_config();
         self.detail_cache.clear();
+        self.cached_tree_rows.clear();
+        self.cached_tree_stats = ArchiveTreeStats::default();
+        self.tree_cache_sig = (String::new(), String::new(), 0);
         self.archive_cache.clear();
         self.temp_unchecked_overrides.clear();
         self.redacted_items.clear();
@@ -1100,6 +1132,28 @@ impl ClipRelayReaderApp {
             .get(item_id)
             .map(|d| d.default_unchecked.clone())
             .unwrap_or_default()
+    }
+
+    fn ensure_tree_cache_for(&mut self, item_id: &str, detail: &ItemDetail) {
+        if self.tree_cache_sig.0 == item_id
+            && self.tree_cache_sig.1 == self.tree_filter
+            && self.tree_cache_sig.2 == self.tree_version
+        {
+            return;
+        }
+        let cur_unchecked = self.effective_unchecked_for(item_id);
+        self.cached_tree_rows = build_flat_tree_rows(
+            &detail.manifest,
+            &cur_unchecked,
+            &self.collapsed_dirs,
+            &self.tree_filter,
+        );
+        self.cached_tree_stats = compute_archive_tree_stats(&detail.manifest, &cur_unchecked);
+        self.tree_cache_sig = (item_id.to_string(), self.tree_filter.clone(), self.tree_version);
+        #[cfg(test)]
+        {
+            self.tree_cache_rebuilds += 1;
+        }
     }
 
     fn select_item(&mut self, item_id: String) {
@@ -1780,7 +1834,7 @@ impl ClipRelayReaderApp {
                         .find(|m| !m.is_sensitive && !m.is_binary)
                         .or_else(|| detail.manifest.first())
                         .map(|m| m.path.clone());
-                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.detail_cache.insert(item_id.clone(), Arc::new(detail));
                     self.tree_version = self.tree_version.wrapping_add(1);
 
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
@@ -4156,29 +4210,14 @@ impl ClipRelayReaderApp {
 
                 // Archive/Code temporary read-only tree filter
                 if matches!(item.kind, ItemKind::Archive | ItemKind::Code) {
-                    if let Some(detail) = self.detail_cache.get(&item.id).cloned() {
+                    if let Some(detail) = self.detail_cache.get(&item.id).map(Arc::clone) {
                         let is_redacted = self.redacted_items.contains(&item.id);
-                        let secret_match_total: usize = detail
-                            .manifest
-                            .iter()
-                            .map(|m| m.secret_match_count)
-                            .sum();
-                        let cur_unchecked = self.effective_unchecked_for(&item.id);
-                        let sig = (item.id.clone(), self.tree_filter.clone(), self.tree_version);
-                        if self.tree_cache_sig != sig {
-                            self.cached_tree_rows = build_flat_tree_rows(
-                                &detail.manifest,
-                                &cur_unchecked,
-                                &self.collapsed_dirs,
-                                &self.tree_filter,
-                            );
-                            self.tree_cache_sig = sig;
-                        }
-
-                        let checked_total = detail
-                            .manifest
-                            .len()
-                            .saturating_sub(cur_unchecked.len());
+                        self.ensure_tree_cache_for(&item.id, &detail);
+                        let ArchiveTreeStats {
+                            total_files,
+                            checked_total,
+                            secret_match_total,
+                        } = self.cached_tree_stats;
                         ui.column().w_fill().h(200).children(|ui| {
                             ui.row()
                                 .w_fill()
@@ -4199,7 +4238,7 @@ impl ClipRelayReaderApp {
                                     if tf_resp.focused() {
                                         *any_input_focused = true;
                                     }
-                                    ui.text(format!("{checked_total}/{}", detail.manifest.len()))
+                                    ui.text(format!("{checked_total}/{total_files}"))
                                         .text_sm()
                                         .muted()
                                         .tabular_nums(true);
@@ -4220,8 +4259,10 @@ impl ClipRelayReaderApp {
                                         toggle_redact_to = Some(true);
                                     }
                                     if ui.button("排除敏感").ghost().small().clicked() {
-                                        let mut set: HashSet<String> =
-                                            cur_unchecked.iter().cloned().collect();
+                                        let mut set: HashSet<String> = self
+                                            .effective_unchecked_for(&item.id)
+                                            .into_iter()
+                                            .collect();
                                         for m in &detail.manifest {
                                             if m.is_sensitive {
                                                 set.insert(m.path.clone());
@@ -4275,6 +4316,8 @@ impl ClipRelayReaderApp {
                                                         .size(12)
                                                         .text_color(t.muted_foreground);
                                                         if ui.checkbox(&mut chk, "").changed() {
+                                                            let cur_unchecked = self
+                                                                .effective_unchecked_for(&item.id);
                                                             next_unchecked =
                                                                 Some(toggle_dir_unchecked(
                                                                     &detail.manifest,
@@ -4345,11 +4388,10 @@ impl ClipRelayReaderApp {
                                                     })
                                                     .children_with_response(|ui| {
                                                         if ui.checkbox(&mut chk, "").changed() {
-                                                            let mut set: HashSet<String> =
-                                                                cur_unchecked
-                                                                    .iter()
-                                                                    .cloned()
-                                                                    .collect();
+                                                            let mut set: HashSet<String> = self
+                                                                .effective_unchecked_for(&item.id)
+                                                                .into_iter()
+                                                                .collect();
                                                             if chk {
                                                                 set.remove(full_path);
                                                             } else {
@@ -6488,10 +6530,10 @@ mod tests {
         app.bg_started = true;
         app.detail_cache.insert(
             item.id.clone(),
-            ItemDetail {
+            Arc::new(ItemDetail {
                 manifest: item.manifest.clone(),
                 default_unchecked: item.unchecked_paths.clone(),
-            },
+            }),
         );
 
         // 1. Enable redaction -> src/config.ts is auto-rechecked in session view.
@@ -6887,10 +6929,10 @@ mod tests {
         .expect("meta exists");
         app.detail_cache.insert(
             secret_item.id.clone(),
-            ItemDetail {
+            Arc::new(ItemDetail {
                 manifest: loaded_meta.manifest,
                 default_unchecked: loaded_meta.unchecked_paths,
-            },
+            }),
         );
         assert!(
             app.effective_unchecked_for(&secret_item.id).is_empty(),
@@ -7825,10 +7867,10 @@ mod tests {
         app.checked_ids.insert(clean_item.id.clone());
         app.detail_cache.insert(
             secret_item.id.clone(),
-            ItemDetail {
+            Arc::new(ItemDetail {
                 manifest: secret_item.manifest.clone(),
                 default_unchecked: secret_item.unchecked_paths.clone(),
-            },
+            }),
         );
         let preview_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
         let preview_len = preview_text.len();
@@ -8498,5 +8540,108 @@ mod tests {
             !prod_src.contains("s.bg(t.muted.alpha("),
             "relay-reader hover backgrounds must use opaque MacPalette tokens instead of translucent t.muted.alpha()"
         );
+    }
+
+    #[test]
+    fn reader_archive_tree_stats_matches_reference_and_caches_across_hits() {
+        let make_entry = |path: &str, is_sensitive: bool, secret_match_count: usize| {
+            ArchiveEntryMeta {
+                path: path.to_string(),
+                size: 64,
+                estimated_tokens: 20,
+                mime: "text/plain".to_string(),
+                language: "rs".to_string(),
+                is_binary: false,
+                is_media: false,
+                is_sensitive,
+                secret_match_count,
+                secret_rules: if secret_match_count > 0 {
+                    vec!["GITHUB_PAT".to_string()]
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+
+        // 1. Empty manifest and saturating_sub parity
+        assert_eq!(
+            compute_archive_tree_stats(&[], &["extra.rs".to_string()]),
+            ArchiveTreeStats {
+                total_files: 0,
+                checked_total: 0,
+                secret_match_total: 0,
+            }
+        );
+
+        let manifest = vec![
+            make_entry("src/lib.rs", false, 0),
+            make_entry("src/secret.env", true, 4),
+            make_entry("docs/guide.md", false, 1),
+        ];
+        let default_unchecked = vec!["src/secret.env".to_string()];
+
+        assert_eq!(
+            compute_archive_tree_stats(&manifest, &default_unchecked),
+            ArchiveTreeStats {
+                total_files: 3,
+                checked_total: 2,
+                secret_match_total: 5,
+            }
+        );
+
+        // 2. Cache hit / miss / invalidation in ClipRelayReaderApp
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("relay.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        let item_id = "reader-archive-stats-test".to_string();
+        let detail = Arc::new(ItemDetail {
+            manifest,
+            default_unchecked,
+        });
+        app.detail_cache.insert(item_id.clone(), Arc::clone(&detail));
+
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 1);
+        assert_eq!(
+            app.cached_tree_stats,
+            ArchiveTreeStats {
+                total_files: 3,
+                checked_total: 2,
+                secret_match_total: 5,
+            }
+        );
+
+        // Repeated steady-state cache hit must not rebuild
+        app.ensure_tree_cache_for(&item_id, &detail);
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(
+            app.tree_cache_rebuilds, 1,
+            "steady-state cache hit in relay-reader must not rebuild tree rows or stats"
+        );
+
+        // Applying a temporary unchecked override invalidates tree_version and updates stats
+        app.apply_temp_unchecked_override(&item_id, Vec::new());
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 2);
+        assert_eq!(
+            app.cached_tree_stats,
+            ArchiveTreeStats {
+                total_files: 3,
+                checked_total: 3,
+                secret_match_total: 5,
+            }
+        );
+
+        // Changing tree_filter invalidates cache once
+        app.tree_filter = "secret".to_string();
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 3);
+        app.ensure_tree_cache_for(&item_id, &detail);
+        assert_eq!(app.tree_cache_rebuilds, 3);
     }
 }
