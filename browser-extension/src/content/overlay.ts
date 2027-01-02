@@ -207,6 +207,32 @@ export class LazyOverlay {
   private readonly toastTimer = new DismissTimer(() => this.hideToast())
   private readonly pillTimer = new DismissTimer(() => this.hideActionPill())
   private toastOnDismiss: (() => void) | null = null
+  private toastSticky = false
+  private pillSticky = false
+  private documentEscapeBound = false
+
+  private readonly onDocumentKeyDown = (e: Event): void => {
+    const keyEvent = e as KeyboardEvent
+    if (keyEvent.key !== 'Escape') return
+    if (keyEvent.defaultPrevented || keyEvent.isComposing || keyEvent.keyCode === 229) return
+    if (keyEvent.altKey || keyEvent.ctrlKey || keyEvent.metaKey || keyEvent.shiftKey) return
+    if (this.toastEl && this.toastSticky) {
+      this.hideToast()
+    } else if (this.pillEl && this.pillSticky) {
+      this.hideActionPill()
+    }
+  }
+
+  private syncDocumentEscapeListener(): void {
+    const shouldBind = Boolean((this.toastEl && this.toastSticky) || (this.pillEl && this.pillSticky))
+    if (shouldBind && !this.documentEscapeBound) {
+      document.addEventListener?.('keydown', this.onDocumentKeyDown)
+      this.documentEscapeBound = true
+    } else if (!shouldBind && this.documentEscapeBound) {
+      document.removeEventListener?.('keydown', this.onDocumentKeyDown)
+      this.documentEscapeBound = false
+    }
+  }
 
   private ensureMounted(): ShadowRoot {
     if (this.host?.isConnected && this.shadow) return this.shadow
@@ -370,11 +396,14 @@ export class LazyOverlay {
     }
 
     this.toastOnDismiss = onDismiss ?? null
+    this.toastSticky = !(Number.isFinite(durationMs) && durationMs > 0)
     this.toastTimer.configure(durationMs)
+    this.syncDocumentEscapeListener()
   }
 
   public hideToast(invokeOnDismiss = true): void {
     this.toastTimer.reset()
+    this.toastSticky = false
     if (this.toastEl) {
       this.toastEl.remove()
       this.toastEl = null
@@ -384,6 +413,7 @@ export class LazyOverlay {
     }
     const dismiss = this.toastOnDismiss
     this.toastOnDismiss = null
+    this.syncDocumentEscapeListener()
     this.maybeUnmount()
     if (invokeOnDismiss && dismiss) {
       dismiss()
@@ -417,15 +447,19 @@ export class LazyOverlay {
     shadow.appendChild(pill)
     this.pillEl = pill
 
+    this.pillSticky = !(Number.isFinite(durationMs) && durationMs > 0)
     this.pillTimer.configure(durationMs)
+    this.syncDocumentEscapeListener()
   }
 
   public hideActionPill(): void {
     this.pillTimer.reset()
+    this.pillSticky = false
     if (this.pillEl) {
       this.pillEl.remove()
       this.pillEl = null
     }
+    this.syncDocumentEscapeListener()
     this.maybeUnmount()
   }
 }

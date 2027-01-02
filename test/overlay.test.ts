@@ -8,13 +8,36 @@ class FakeEvent {
   public propagationStopped = false
   public key?: string
   public relatedTarget: FakeNode | null = null
+  public isComposing = false
+  public keyCode = 0
+  public altKey = false
+  public ctrlKey = false
+  public metaKey = false
+  public shiftKey = false
 
   constructor(
     public readonly type: string,
-    init: { key?: string; relatedTarget?: FakeNode | null } = {}
+    init: {
+      key?: string
+      relatedTarget?: FakeNode | null
+      defaultPrevented?: boolean
+      isComposing?: boolean
+      keyCode?: number
+      altKey?: boolean
+      ctrlKey?: boolean
+      metaKey?: boolean
+      shiftKey?: boolean
+    } = {}
   ) {
     this.key = init.key
     this.relatedTarget = init.relatedTarget ?? null
+    this.defaultPrevented = init.defaultPrevented ?? false
+    this.isComposing = init.isComposing ?? false
+    this.keyCode = init.keyCode ?? 0
+    this.altKey = init.altKey ?? false
+    this.ctrlKey = init.ctrlKey ?? false
+    this.metaKey = init.metaKey ?? false
+    this.shiftKey = init.shiftKey ?? false
   }
 
   public preventDefault(): void {
@@ -128,17 +151,39 @@ class FakeShadowRoot extends FakeNode {
   }
 }
 
-function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | null; restore: () => void } {
+function installFakeDom(): {
+  body: FakeNode
+  getShadow: () => FakeShadowRoot | null
+  dispatchDocumentEvent: (evt: FakeEvent) => boolean
+  getDocumentListenerCount: (type: string) => number
+  restore: () => void
+} {
   const prevDocument = (globalThis as any).document
   const body = new FakeNode('body')
   const documentElement = new FakeNode('html')
   documentElement.appendChild(body)
+  const docListeners = new Map<string, Array<(e: FakeEvent) => void>>()
 
   const fakeDoc = {
     body,
     documentElement,
     createElement(tag: string) {
       return new FakeNode(tag)
+    },
+    addEventListener(type: string, listener: (e: FakeEvent) => void) {
+      const list = docListeners.get(type) ?? []
+      list.push(listener)
+      docListeners.set(type, list)
+    },
+    removeEventListener(type: string, listener: (e: FakeEvent) => void) {
+      const list = docListeners.get(type) ?? []
+      const idx = list.indexOf(listener)
+      if (idx >= 0) list.splice(idx, 1)
+    },
+    dispatchEvent(event: FakeEvent): boolean {
+      const list = [...(docListeners.get(event.type) ?? [])]
+      for (const fn of list) fn(event)
+      return !event.defaultPrevented
     },
     getElementById(id: string): FakeNode | null {
       const visit = (node: FakeNode): FakeNode | null => {
@@ -158,6 +203,8 @@ function installFakeDom(): { body: FakeNode; getShadow: () => FakeShadowRoot | n
   return {
     body,
     getShadow: () => fakeDoc.getElementById(OVERLAY_HOST_ID)?.shadowRootRef ?? null,
+    dispatchDocumentEvent: (evt: FakeEvent) => fakeDoc.dispatchEvent(evt),
+    getDocumentListenerCount: (type: string) => (docListeners.get(type) ?? []).length,
     restore: () => {
       ;(globalThis as any).document = prevDocument
     }
@@ -405,5 +452,43 @@ describe('LazyOverlay WCAG 2.2 Accessibility', () => {
     timedToast.dispatchEvent(new FakeEvent('focusout', { relatedTarget: null }))
     await sleep(120)
     assert.equal(dom.getShadow(), null, 'Timed actionable toast should dismiss after hover and focus leave')
+  })
+
+  it('binds bubbling document Escape only for sticky overlays without blocking host Escape', () => {
+    const overlay = new LazyOverlay()
+
+    // 1. Timed toast must NOT bind document Escape or be dismissed by host Escape
+    overlay.showToast('限时提示', 'info', 5000)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
+    const timedEsc = new FakeEvent('keydown', { key: 'Escape' })
+    dom.dispatchDocumentEvent(timedEsc)
+    assert.equal(timedEsc.defaultPrevented, false)
+    assert.equal(timedEsc.propagationStopped, false)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Timed toast must remain visible on host Escape')
+    overlay.hideToast()
+
+    // 2. Sticky toast (durationMs = 0) binds bubbling document Escape, ignores defaultPrevented/modifiers,
+    //    dismisses without preventing/stopping propagation, and unbinds listener on hide
+    let dismissed = false
+    overlay.showToast('常驻提示', 'error', 0, undefined, () => {
+      dismissed = true
+    })
+    assert.equal(dom.getDocumentListenerCount('keydown'), 1)
+
+    const preventedEsc = new FakeEvent('keydown', { key: 'Escape', defaultPrevented: true })
+    dom.dispatchDocumentEvent(preventedEsc)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Already-handled Escape must not dismiss sticky toast')
+
+    const modifiedEsc = new FakeEvent('keydown', { key: 'Escape', ctrlKey: true })
+    dom.dispatchDocumentEvent(modifiedEsc)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'), 'Modified Escape must not dismiss sticky toast')
+
+    const plainEsc = new FakeEvent('keydown', { key: 'Escape' })
+    dom.dispatchDocumentEvent(plainEsc)
+    assert.equal(plainEsc.defaultPrevented, false, 'Bubbling document Escape must not preventDefault host Escape')
+    assert.equal(plainEsc.propagationStopped, false, 'Bubbling document Escape must not stopPropagation')
+    assert.equal(dom.getShadow(), null, 'Unhandled bubbling Escape should dismiss sticky toast')
+    assert.equal(dismissed, true)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0, 'Document keydown listener must unbind after dismiss')
   })
 })

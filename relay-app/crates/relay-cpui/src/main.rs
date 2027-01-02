@@ -36,7 +36,7 @@ use relay_core::storage::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -272,6 +272,7 @@ struct ClipRelayApp {
     pending_delete_paused_accum: Duration,
     pending_delete_active: Arc<AtomicBool>,
     pending_delete_ticker_running: Arc<AtomicBool>,
+    pending_delete_generation: Arc<AtomicU64>,
     ide_ingest_banner: Option<BackgroundIngestNotice>,
     scroll_to_selected: bool,
     #[cfg(test)]
@@ -451,6 +452,7 @@ impl ClipRelayApp {
             pending_delete_paused_accum: Duration::ZERO,
             pending_delete_active: Arc::new(AtomicBool::new(false)),
             pending_delete_ticker_running: Arc::new(AtomicBool::new(false)),
+            pending_delete_generation: Arc::new(AtomicU64::new(0)),
             ide_ingest_banner: None,
             scroll_to_selected: true,
             #[cfg(test)]
@@ -1825,16 +1827,17 @@ impl ClipRelayApp {
         }
         let active = Arc::clone(&self.pending_delete_active);
         let running = Arc::clone(&self.pending_delete_ticker_running);
+        let generation = Arc::clone(&self.pending_delete_generation);
         let max_ticks = PENDING_DELETE_HARD_CAP.as_secs() + 2;
         std::thread::spawn(move || {
-            for _ in 0..max_ticks {
-                std::thread::sleep(Duration::from_secs(1));
-                if !active.load(Ordering::SeqCst) {
-                    break;
-                }
-                waker.wake();
-            }
-            running.store(false, Ordering::SeqCst);
+            run_pending_delete_ticker_loop(
+                active,
+                running,
+                generation,
+                Duration::from_secs(1),
+                max_ticks,
+                move || waker.wake(),
+            );
         });
     }
 
@@ -1860,6 +1863,8 @@ impl ClipRelayApp {
         self.multipart = None;
         self.reset_pending_delete_timer_state();
         self.pending_delete = Some((id.clone(), Instant::now()));
+        self.pending_delete_generation
+            .fetch_add(1, Ordering::SeqCst);
         self.pending_delete_active.store(true, Ordering::SeqCst);
         self.items_version = self.items_version.wrapping_add(1);
 
@@ -4829,10 +4834,10 @@ impl ClipRelayApp {
                     if ui.button("撤销").primary().small().clicked() {
                         do_undo = true;
                     }
-                    if can_extend && ui.button("延长").outline().small().clicked() {
+                    if can_extend && opaque_amber_banner_button(ui, "延长", &t, &sem) {
                         do_extend = true;
                     }
-                    if ui.button("立即删除").ghost().small().clicked() {
+                    if opaque_amber_banner_button(ui, "立即删除", &t, &sem) {
                         do_flush = true;
                     }
                 });
@@ -5462,6 +5467,76 @@ fn opaque_emerald_banner_button(
             ui.text(label).text_sm().text_color(t.foreground);
         });
     resp.clicked()
+}
+
+/// Secondary action button inside `.bg(sem.amber_bg)` banner with explicit opaque hover
+/// bg & border (zero transparent alpha mixing, avoiding dark-mode blend with `t.muted`).
+fn opaque_amber_banner_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    t: &cpui::Theme,
+    sem: &SemanticPalette,
+) -> bool {
+    let (_, resp) = ui
+        .row()
+        .h(t.control_height_sm)
+        .px(10)
+        .center()
+        .bg(sem.amber_bg)
+        .border(1, sem.amber_border)
+        .rounded_sm()
+        .hover(|s| s.bg(sem.amber_hover).border(1, sem.amber_hover_border))
+        .children_with_response(|ui| {
+            ui.text(label).text_sm().text_color(t.foreground);
+        });
+    resp.clicked()
+}
+
+/// Bounded ticker loop for pending-delete auto-expiry wakeups.
+/// Uses a monotonic `generation` counter so consecutive deletes reset the per-delete tick budget,
+/// and double-checks `active` / `generation` after releasing `running` to close the TOCTOU race.
+fn run_pending_delete_ticker_loop<F>(
+    active: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    tick_interval: Duration,
+    max_ticks_per_gen: u64,
+    mut on_tick: F,
+) where
+    F: FnMut(),
+{
+    loop {
+        let mut current_gen = generation.load(Ordering::SeqCst);
+        let mut ticks_in_gen: u64 = 0;
+        let mut broke_on_inactive = false;
+
+        while ticks_in_gen < max_ticks_per_gen {
+            std::thread::sleep(tick_interval);
+            if !active.load(Ordering::SeqCst) {
+                broke_on_inactive = true;
+                break;
+            }
+            let observed_gen = generation.load(Ordering::SeqCst);
+            if observed_gen != current_gen {
+                current_gen = observed_gen;
+                ticks_in_gen = 0;
+            }
+            ticks_in_gen += 1;
+            on_tick();
+        }
+
+        running.store(false, Ordering::SeqCst);
+
+        if active.load(Ordering::SeqCst)
+            && (broke_on_inactive || generation.load(Ordering::SeqCst) != current_gen)
+            && running
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            continue;
+        }
+        break;
+    }
 }
 
 fn ide_pipe_status_badge(
@@ -6383,6 +6458,14 @@ mod tests {
             assert!(
                 color_dist(sem.emerald_hover_border, sem.emerald_bg) >= 0.15,
                 "{name} emerald banner button hover border must stay clearly visible"
+            );
+            assert!(
+                color_dist(sem.amber_hover, sem.amber_bg) >= 0.06,
+                "{name} amber banner button hover bg must not blend into amber_bg"
+            );
+            assert!(
+                color_dist(sem.amber_hover_border, sem.amber_bg) >= 0.15,
+                "{name} amber banner button hover border must stay clearly visible"
             );
             assert!(
                 color_dist(sem.amber_hover, theme.muted) >= 0.06,
@@ -8012,6 +8095,127 @@ mod tests {
                 .unwrap(),
             "Hiding to tray must commit SQLite DELETE for pending_delete item"
         );
+    }
+
+    #[test]
+    fn pending_delete_ticker_resets_budget_on_generation_switch_and_handles_toctou_race() {
+        // 1. Consecutive delete A -> B while worker is alive resets the per-delete tick budget
+        {
+            let active = Arc::new(AtomicBool::new(true));
+            let running = Arc::new(AtomicBool::new(true));
+            let generation = Arc::new(AtomicU64::new(1));
+            let ticks = Arc::new(AtomicU64::new(0));
+
+            let gen_cb = Arc::clone(&generation);
+            let ticks_cb = Arc::clone(&ticks);
+            run_pending_delete_ticker_loop(
+                Arc::clone(&active),
+                Arc::clone(&running),
+                Arc::clone(&generation),
+                Duration::from_millis(2),
+                3,
+                move || {
+                    let n = ticks_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        // Simulate consecutive delete B right before delete A's 3-tick budget expires
+                        gen_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                5,
+                "Delete B must receive a full 3-tick budget after delete A's 2 ticks"
+            );
+            assert!(
+                !running.load(Ordering::SeqCst),
+                "Ticker must release running flag once the latest generation exhausts its budget"
+            );
+        }
+
+        // 2. Generation bump on the final tick (right before running.store(false)) must re-enter via CAS
+        {
+            let active = Arc::new(AtomicBool::new(true));
+            let running = Arc::new(AtomicBool::new(true));
+            let generation = Arc::new(AtomicU64::new(1));
+            let ticks = Arc::new(AtomicU64::new(0));
+
+            let gen_cb = Arc::clone(&generation);
+            let ticks_cb = Arc::clone(&ticks);
+            run_pending_delete_ticker_loop(
+                Arc::clone(&active),
+                Arc::clone(&running),
+                Arc::clone(&generation),
+                Duration::from_millis(2),
+                3,
+                move || {
+                    let n = ticks_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 3 {
+                        // Arrives after inner loop reaches max_ticks_per_gen, before running.store(false)
+                        gen_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                6,
+                "Post-exhaustion generation bump must re-acquire running and deliver a full 3-tick budget"
+            );
+            assert!(!running.load(Ordering::SeqCst));
+        }
+
+        // 3. Consecutive schedule_delete calls on ClipRelayApp increment generation monotonically
+        //    and reset window/extensions for the new pending item
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let db_path = tmp.path().join("cpui_delete_gen.db");
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let mut ra = ArchiveReassembler::default();
+            let settings = db.load_settings();
+            let item_a = match ingest_text(
+                &mut db,
+                &mut ra,
+                "File: src/gen_a.rs\n```rust\nfn a() {}\n```\n".to_string(),
+                &settings,
+            )
+            .expect("ingest a")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected Stored"),
+            };
+            let item_b = match ingest_text(
+                &mut db,
+                &mut ra,
+                "File: src/gen_b.rs\n```rust\nfn b() {}\n```\n".to_string(),
+                &settings,
+            )
+            .expect("ingest b")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected Stored"),
+            };
+
+            let core = SharedCore::new(db_path, db, false);
+            let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+            assert_eq!(app.pending_delete_generation.load(Ordering::SeqCst), 0);
+            app.schedule_delete(item_a.id.clone());
+            assert_eq!(app.pending_delete_generation.load(Ordering::SeqCst), 1);
+            app.extend_pending_delete();
+            assert_eq!(app.pending_delete_extensions, 1);
+
+            app.schedule_delete(item_b.id.clone());
+            assert_eq!(
+                app.pending_delete_generation.load(Ordering::SeqCst),
+                2,
+                "Consecutive schedule_delete must bump pending_delete_generation"
+            );
+            assert_eq!(app.pending_delete_extensions, 0);
+            assert_eq!(app.pending_delete_window, PENDING_DELETE_UNDO_WINDOW);
+            assert!(app.pending_delete_active.load(Ordering::SeqCst));
+        }
     }
 
     #[test]

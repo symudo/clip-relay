@@ -954,5 +954,21 @@ describe('Content script onPaste trusted event guard', () => {
     assert.ok(fallbackToast, 'Fallback toast must be shown when original editor is detached')
     const fallbackText = fallbackToast.children.find((c) => c.className === 'bc-toast-text')?.textContent ?? ''
     assert.match(fallbackText, /原输入框已失效/)
+
+    // 6. Sticky paste-undo toast (durationMs = 0) dismisses on unhandled bubbling Escape without hijacking host Escape
+    harness.doc.body.appendChild(harness.editor)
+    harness.dispatchPaste(makePasteEvent(longText, harness.editor, true))
+    await waitFor(() => harness!.deliveredFiles.length === 3)
+    await flushMicrotasks()
+    assert.ok(harness.doc.getElementById(OVERLAY_HOST_ID))
+
+    const stickyEsc = harness.dispatchKeyDown({ key: 'Escape' })
+    assert.equal(stickyEsc.defaultPrevented, false)
+    assert.equal(stickyEsc.propagationStopped, false)
+    assert.equal(
+      harness.doc.getElementById(OVERLAY_HOST_ID),
+      null,
+      'Unhandled bubbling Escape should dismiss sticky toast'
+    )
   })
 })
