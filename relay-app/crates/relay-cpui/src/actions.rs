@@ -1,7 +1,7 @@
 use crate::filter::ListNavStep;
 use crate::worker::{
-    persist_pinned_async, persist_unchecked_async, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_full_text_for_edit,
+    persist_pinned_async, persist_unchecked_async, spawn_copy_native, spawn_delete_item,
+    spawn_export_ai, spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_full_text_for_edit,
     spawn_load_item_detail, spawn_load_preview, spawn_save_inline_edit, spawn_save_item,
     spawn_save_settings, spawn_set_item_tags,
 };
@@ -10,10 +10,14 @@ use cpui::{Key, Shortcut, Ui};
 use relay_core::clipboard::parse_excluded_apps_input;
 use relay_core::storage::{normalize_tags, ItemKind, RelaySettings};
 use relay_ui_common::{PendingToast, ThemeChoice};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub(crate) const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
+pub(crate) const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const PENDING_DELETE_EXTEND_STEP: Duration = Duration::from_secs(10);
+pub(crate) const PENDING_DELETE_MAX_EXTENSIONS: u8 = 10;
+pub(crate) const PENDING_DELETE_HARD_CAP: Duration = Duration::from_secs(120);
 
 pub(crate) struct InlineEditState {
     pub(crate) item_id: String,
@@ -242,8 +246,19 @@ impl ClipRelayApp {
         self.schedule_delete(id);
     }
 
-    pub(crate) fn trigger_keyboard_export(&mut self) {
+    pub(crate) fn is_search_settling(&self) -> bool {
+        self.search_debounce.has_pending()
+            || (!self.search_query.trim().is_empty() && self.search_match_ids.is_none())
+    }
+
+    pub(crate) fn trigger_keyboard_export(&mut self, direct_paste: bool) {
         self.ensure_filtered_cache();
+        if direct_paste && self.is_search_settling() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
         if self.cached_filtered_indices.is_empty() {
             if self.search_debounce.has_pending() {
                 self.dispatch_search_query();
@@ -255,7 +270,50 @@ impl ClipRelayApp {
             self.select_item(first_id);
             self.scroll_to_selected = true;
         }
-        self.trigger_export_ai(None);
+        self.trigger_export_ai_with_paste(None, direct_paste);
+    }
+
+    pub(crate) fn trigger_keyboard_native_copy(&mut self, direct_paste: bool) {
+        self.ensure_filtered_cache();
+        if direct_paste && self.is_search_settling() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
+        if self.cached_filtered_indices.is_empty() {
+            if self.search_debounce.has_pending() {
+                self.dispatch_search_query();
+            }
+            return;
+        }
+        let target_id = if let Some(id) = self.active_filtered_selected_id() {
+            id
+        } else {
+            let first_id = self.items[self.cached_filtered_indices[0]].id.clone();
+            self.select_item(first_id.clone());
+            self.scroll_to_selected = true;
+            first_id
+        };
+        self.trigger_copy_native(target_id, direct_paste);
+    }
+
+    pub(crate) fn trigger_copy_native(&mut self, item_id: String, direct_paste: bool) {
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_native_copy_log {
+            log.push((item_id, direct_paste));
+            self.status_text = "测试桩：已捕获原生复制请求".to_string();
+            self.status_is_error = false;
+            return;
+        }
+        self.busy_count += 1;
+        spawn_copy_native(
+            Arc::clone(&self.core),
+            item_id,
+            direct_paste,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
     }
 
     pub(crate) fn request_preview(&mut self, item_id: String, entry_path: String) {
@@ -349,6 +407,14 @@ impl ClipRelayApp {
     }
 
     pub(crate) fn trigger_export_ai(&mut self, explicit_ids: Option<Vec<String>>) {
+        self.trigger_export_ai_with_paste(explicit_ids, false);
+    }
+
+    pub(crate) fn trigger_export_ai_with_paste(
+        &mut self,
+        explicit_ids: Option<Vec<String>>,
+        direct_paste: bool,
+    ) {
         let ids = if let Some(list) = explicit_ids {
             list
         } else if !self.checked_ids.is_empty() {
@@ -378,6 +444,9 @@ impl ClipRelayApp {
         #[cfg(test)]
         if let Some(log) = &mut self.test_export_log {
             log.push(ids);
+            if let Some(dp_log) = &mut self.test_export_direct_paste_log {
+                dp_log.push(direct_paste);
+            }
             self.status_text = "测试桩：已捕获导出请求".to_string();
             self.status_is_error = false;
             return;
@@ -393,6 +462,7 @@ impl ClipRelayApp {
         spawn_export_ai(
             Arc::clone(&self.core),
             ids,
+            direct_paste,
             self.tx.clone(),
             self.waker.clone(),
         );
@@ -486,6 +556,93 @@ impl ClipRelayApp {
         }
     }
 
+    pub(crate) fn reset_pending_delete_timer_state(&mut self) {
+        self.pending_delete_window = PENDING_DELETE_UNDO_WINDOW;
+        self.pending_delete_extensions = 0;
+        self.pending_delete_hovered = false;
+        self.pending_delete_hover_since = None;
+        self.pending_delete_paused_accum = Duration::ZERO;
+        self.pending_delete_active.store(false, Ordering::SeqCst);
+    }
+
+    pub(crate) fn pending_delete_remaining(&self, started: Instant) -> Duration {
+        let total_elapsed = started.elapsed();
+        let hard_remaining = PENDING_DELETE_HARD_CAP.saturating_sub(total_elapsed);
+        let live_pause = self
+            .pending_delete_hover_since
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        let effective_elapsed =
+            total_elapsed.saturating_sub(self.pending_delete_paused_accum.saturating_add(live_pause));
+        let window_remaining = self.pending_delete_window.saturating_sub(effective_elapsed);
+        window_remaining.min(hard_remaining)
+    }
+
+    pub(crate) fn extend_pending_delete(&mut self) {
+        if self.pending_delete.is_some()
+            && self.pending_delete_extensions < PENDING_DELETE_MAX_EXTENSIONS
+        {
+            self.pending_delete_extensions += 1;
+            self.pending_delete_window = self
+                .pending_delete_window
+                .saturating_add(PENDING_DELETE_EXTEND_STEP)
+                .min(PENDING_DELETE_HARD_CAP);
+        }
+    }
+
+    pub(crate) fn check_pending_delete_expiry(&mut self) {
+        let Some((_, started)) = self.pending_delete else {
+            return;
+        };
+        let total_elapsed = started.elapsed();
+        if total_elapsed >= PENDING_DELETE_HARD_CAP {
+            self.flush_pending_delete();
+            return;
+        }
+        if self.pending_delete_hovered {
+            if let Some(prev) = self.pending_delete_hover_since.replace(Instant::now()) {
+                self.pending_delete_paused_accum = self
+                    .pending_delete_paused_accum
+                    .saturating_add(prev.elapsed());
+            }
+            return;
+        } else if let Some(prev) = self.pending_delete_hover_since.take() {
+            self.pending_delete_paused_accum = self
+                .pending_delete_paused_accum
+                .saturating_add(prev.elapsed());
+        }
+        let effective_elapsed = total_elapsed.saturating_sub(self.pending_delete_paused_accum);
+        if effective_elapsed >= self.pending_delete_window {
+            self.flush_pending_delete();
+        }
+    }
+
+    pub(crate) fn spawn_pending_delete_ticker(&self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        if self
+            .pending_delete_ticker_running
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let active = Arc::clone(&self.pending_delete_active);
+        let running = Arc::clone(&self.pending_delete_ticker_running);
+        let generation = Arc::clone(&self.pending_delete_generation);
+        let max_ticks = PENDING_DELETE_HARD_CAP.as_secs() + 2;
+        std::thread::spawn(move || {
+            run_pending_delete_ticker_loop(
+                active,
+                running,
+                generation,
+                Duration::from_secs(1),
+                max_ticks,
+                move || waker.wake(),
+            );
+        });
+    }
+
     pub(crate) fn schedule_delete(&mut self, id: String) {
         let Some(target) = self.items.iter().find(|it| it.id == id) else {
             return;
@@ -506,7 +663,11 @@ impl ClipRelayApp {
         self.core.archive_cache.evict_sha256(&deleted_sha);
         self.checked_ids.remove(&id);
         self.multipart = None;
+        self.reset_pending_delete_timer_state();
         self.pending_delete = Some((id.clone(), Instant::now()));
+        self.pending_delete_generation
+            .fetch_add(1, Ordering::SeqCst);
+        self.pending_delete_active.store(true, Ordering::SeqCst);
         self.items_version = self.items_version.wrapping_add(1);
 
         if self.selected_id.as_deref() == Some(id.as_str()) {
@@ -524,23 +685,19 @@ impl ClipRelayApp {
             self.request_default_preview_for_selected();
         }
 
-        self.status_text = format!("已删除「{title}」（5 秒内可撤销）");
+        self.status_text = format!(
+            "已删除「{title}」（{} 秒内可撤销，悬停暂停或按 Ctrl+Z 恢复）",
+            PENDING_DELETE_UNDO_WINDOW.as_secs()
+        );
         self.status_is_error = false;
-
-        if let Some(waker) = self.waker.clone() {
-            std::thread::spawn(move || {
-                for _ in 0..6 {
-                    std::thread::sleep(Duration::from_secs(1));
-                    waker.wake();
-                }
-            });
-        }
+        self.spawn_pending_delete_ticker();
     }
 
     pub(crate) fn undo_pending_delete(&mut self) {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         if self.selected_id.is_none() && self.items.iter().any(|it| it.id == id) {
             self.selected_id = Some(id.clone());
@@ -559,6 +716,7 @@ impl ClipRelayApp {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         self.busy_count += 1;
         spawn_delete_item(
@@ -573,6 +731,7 @@ impl ClipRelayApp {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         let _ = self.core.with_db(|db| {
             let deleted_sha = db
@@ -586,14 +745,6 @@ impl ClipRelayApp {
             }
             Ok(())
         });
-    }
-
-    pub(crate) fn check_pending_delete_expiry(&mut self) {
-        if let Some((_, started)) = &self.pending_delete {
-            if started.elapsed() >= PENDING_DELETE_UNDO_WINDOW {
-                self.flush_pending_delete();
-            }
-        }
     }
 
     pub(crate) fn handle_file_drop_and_dialogs(&mut self, ui: &mut Ui<'_>) {
@@ -635,6 +786,12 @@ impl ClipRelayApp {
         // Global shortcuts (never hijack active text/number inputs, open modals, or hotkey recording)
         let dialog_open = ui.is_dialog_open("settings") || ui.is_dialog_open("confirm-clear");
         if !dialog_open && !self.hotkey_recording && !hotkey_recording_this_frame {
+            let shift_enter_pressed = ui.shortcut_pressed(Shortcut::new(Key::Enter).shift())
+                || (search_input_focused
+                    && ui
+                        .input()
+                        .shortcuts
+                        .contains(&Shortcut::new(Key::Enter).shift()));
             if self.inline_edit.is_some() {
                 if ui.shortcut_pressed(Shortcut::command('s')) {
                     self.save_inline_edit();
@@ -643,8 +800,15 @@ impl ClipRelayApp {
                 }
             } else if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
+            } else if !any_input_focused
+                && self.pending_delete.is_some()
+                && ui.shortcut_pressed(Shortcut::command('z'))
+            {
+                self.undo_pending_delete();
             } else if !any_input_focused && ui.take_key(Key::F2) {
                 self.start_inline_edit_for_selected();
+            } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('c')) {
+                self.trigger_keyboard_export(false);
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {
@@ -659,8 +823,11 @@ impl ClipRelayApp {
                 self.toggle_selected_checked();
             } else if !any_input_focused && ui.take_key(Key::Delete) {
                 self.delete_selected_item();
+            } else if (!any_input_focused || search_input_focused) && shift_enter_pressed {
+                let _ = ui.take_key(Key::Enter);
+                self.trigger_keyboard_native_copy(self.settings.direct_paste_on_enter);
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Enter) {
-                self.trigger_keyboard_export();
+                self.trigger_keyboard_export(self.settings.direct_paste_on_enter);
             } else if !any_input_focused
                 && !self.input_focused_last_frame
                 && ui.take_key(Key::Escape)
@@ -669,5 +836,52 @@ impl ClipRelayApp {
                 self.checked_ids.clear();
             }
         }
+    }
+}
+
+/// Bounded ticker loop for pending-delete auto-expiry wakeups.
+/// Uses a monotonic `generation` counter so consecutive deletes reset the per-delete tick budget,
+/// and double-checks `active` / `generation` after releasing `running` to close the TOCTOU race.
+pub(crate) fn run_pending_delete_ticker_loop<F>(
+    active: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    tick_interval: Duration,
+    max_ticks_per_gen: u64,
+    mut on_tick: F,
+) where
+    F: FnMut(),
+{
+    loop {
+        let mut current_gen = generation.load(Ordering::SeqCst);
+        let mut ticks_in_gen: u64 = 0;
+        let mut broke_on_inactive = false;
+
+        while ticks_in_gen < max_ticks_per_gen {
+            std::thread::sleep(tick_interval);
+            if !active.load(Ordering::SeqCst) {
+                broke_on_inactive = true;
+                break;
+            }
+            let observed_gen = generation.load(Ordering::SeqCst);
+            if observed_gen != current_gen {
+                current_gen = observed_gen;
+                ticks_in_gen = 0;
+            }
+            ticks_in_gen += 1;
+            on_tick();
+        }
+
+        running.store(false, Ordering::SeqCst);
+
+        if active.load(Ordering::SeqCst)
+            && (broke_on_inactive || generation.load(Ordering::SeqCst) != current_gen)
+            && running
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            continue;
+        }
+        break;
     }
 }

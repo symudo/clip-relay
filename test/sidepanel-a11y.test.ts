@@ -299,6 +299,75 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
     }
   })
 
+  it('uses h2.group-label headings for all eight section titles, preserves form label, and resets heading margin in CSS', () => {
+    // No <span class="group-label"> should remain
+    assert.doesNotMatch(html, /<span\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*>/)
+
+    // Exactly 8 <h2 ... class="group-label"> section headings
+    const h2Matches = [...html.matchAll(/<h2\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*>/g)]
+    assert.equal(h2Matches.length, 8, 'Expected all 8 section titles to be rendered as h2.group-label')
+
+    // Form label for #bc-paste-input must remain a <label>
+    assert.match(html, /<label\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*\bfor="bc-paste-input"[^>]*>/)
+
+    // #lib-count-label live region span must sit inside <h2 class="group-label"> so h2 role is not overridden
+    assert.match(
+      html,
+      /<h2\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*>\s*<span\b[^>]*\bid="lib-count-label"[^>]*\brole="status"[^>]*\baria-live="polite"[^>]*\baria-atomic="true"[^>]*>[\s\S]*?<\/span>\s*<\/h2>/
+    )
+    assert.doesNotMatch(html, /<h2\b[^>]*\brole="status"[^>]*>/)
+
+    // .group-label resets default h2 margin in styles.css
+    const rules = parseCssRuleBlocks(css)
+    const groupLabelRule = rules.find((r) => r.selectors.includes('.group-label'))
+    assert.ok(groupLabelRule, 'Expected .group-label rule in styles.css')
+    assert.match(groupLabelRule.body, /\bmargin\s*:\s*0(?:px)?\b/)
+  })
+
+  it('adds role="group" and valid aria-labelledby references to #mode-segmented and #theme-segmented', () => {
+    const modeTag = html.match(/<div\b[^>]*\bid="mode-segmented"[^>]*>/)?.[0]
+    assert.ok(modeTag, 'Expected #mode-segmented container')
+    assert.match(modeTag, /\brole="group"/, '#mode-segmented must declare role="group"')
+    const modeLabelId = modeTag.match(/\baria-labelledby="([^"]+)"/)?.[1]
+    assert.ok(modeLabelId, '#mode-segmented must declare aria-labelledby')
+    assert.match(
+      html,
+      new RegExp(`<h2\\b[^>]*\\bid="${modeLabelId}"[^>]*>`),
+      `Expected heading #${modeLabelId} referenced by #mode-segmented`
+    )
+
+    const themeTag = html.match(/<div\b[^>]*\bid="theme-segmented"[^>]*>/)?.[0]
+    assert.ok(themeTag, 'Expected #theme-segmented container')
+    assert.match(themeTag, /\brole="group"/, '#theme-segmented must declare role="group"')
+    const themeLabelId = themeTag.match(/\baria-labelledby="([^"]+)"/)?.[1]
+    assert.ok(themeLabelId, '#theme-segmented must declare aria-labelledby')
+    assert.match(
+      html,
+      new RegExp(`<\\w+\\b[^>]*\\bid="${themeLabelId}"[^>]*>`),
+      `Expected label element #${themeLabelId} referenced by #theme-segmented`
+    )
+  })
+
+  it('exposes and wires #set-persistent-action-toasts switch for WCAG 2.2 timing control', () => {
+    const tag = html.match(/<input\b[^>]*\bid="set-persistent-action-toasts"[^>]*>/)?.[0]
+    assert.ok(tag, 'Expected #set-persistent-action-toasts switch in index.html')
+    assert.match(tag, /\btype="checkbox"/)
+    assert.match(tag, /\brole="switch"/)
+    assert.match(tag, /\baria-checked="(?:true|false)"/)
+
+    const applyBody = extractFunctionBody(mainTs, 'function applySettingsToControls(')
+    assert.match(applyBody, /setSwitchChecked\(\s*['"]set-persistent-action-toasts['"]\s*,/)
+
+    const marker = "$('set-persistent-action-toasts').addEventListener('change',"
+    const startIdx = mainTs.indexOf(marker)
+    assert.ok(startIdx >= 0, 'Expected change listener for set-persistent-action-toasts in main.ts')
+    const listenerBody = extractFunctionBody(mainTs.slice(startIdx), marker)
+    assert.match(
+      listenerBody,
+      /\.setAttribute\(\s*['"]aria-checked['"]\s*,\s*[^)]*\.checked\s*\?\s*['"]true['"]\s*:\s*['"]false['"]\s*\)/
+    )
+  })
+
   it('meets WCAG 2.2 AA contrast minimums across light and dark CSS theme tokens', () => {
     interface RgbaColor {
       r: number

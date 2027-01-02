@@ -12,7 +12,7 @@ mod theme;
 mod ui;
 mod worker;
 
-use actions::InlineEditState;
+use actions::{InlineEditState, PENDING_DELETE_UNDO_WINDOW};
 use cpui::{App, AppControl, Appearance, Bitmap, Style, Ui, Waker, Window};
 use cpui_desktop::{Acquired, SingleInstance, Tray};
 use events::ArchiveTreeStats;
@@ -20,6 +20,7 @@ use filter::FilterKind;
 use platform::{build_window_options, resolve_initial_hotkey_state};
 #[cfg(test)]
 use platform::unique_test_ingest_pipe_name;
+use relay_core::direct_paste::{CapturedPasteTarget, TargetWindow};
 use relay_core::hotkey::{GlobalHotkeyManager, HotkeyStatus};
 use relay_core::ingest_pipe::IngestPipeServer;
 #[cfg(test)]
@@ -41,7 +42,7 @@ use relay_ui_common::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,6 +71,10 @@ struct ClipRelayApp {
     tray_init_attempted: bool,
     tray_menu_dirty: bool,
     pending_hide_to_tray: bool,
+    pending_direct_paste_dismiss: bool,
+    paste_target_window: Option<CapturedPasteTarget>,
+    paste_target_saw_focus: bool,
+    pending_direct_paste_target: Option<TargetWindow>,
     hotkey_manager: Option<GlobalHotkeyManager>,
     hotkey_init_attempted: bool,
     hotkey_toggle_requested: Arc<AtomicBool>,
@@ -154,6 +159,14 @@ struct ClipRelayApp {
     open_settings_requested: bool,
     open_confirm_clear_requested: bool,
     pending_delete: Option<(String, Instant)>,
+    pending_delete_window: Duration,
+    pending_delete_extensions: u8,
+    pending_delete_hovered: bool,
+    pending_delete_hover_since: Option<Instant>,
+    pending_delete_paused_accum: Duration,
+    pending_delete_active: Arc<AtomicBool>,
+    pending_delete_ticker_running: Arc<AtomicBool>,
+    pending_delete_generation: Arc<AtomicU64>,
     ide_ingest_banner: Option<BackgroundIngestNotice>,
     scroll_to_selected: bool,
     #[cfg(test)]
@@ -178,6 +191,14 @@ struct ClipRelayApp {
     settings_show_advanced: bool,
     #[cfg(test)]
     test_export_log: Option<Vec<Vec<String>>>,
+    #[cfg(test)]
+    test_export_direct_paste_log: Option<Vec<bool>>,
+    #[cfg(test)]
+    test_native_copy_log: Option<Vec<(String, bool)>>,
+    #[cfg(test)]
+    test_direct_paste_log: Option<Vec<TargetWindow>>,
+    #[cfg(test)]
+    test_has_tray: Option<bool>,
 }
 
 impl ClipRelayApp {
@@ -221,6 +242,10 @@ impl ClipRelayApp {
             tray_init_attempted: false,
             tray_menu_dirty: false,
             pending_hide_to_tray: false,
+            pending_direct_paste_dismiss: false,
+            paste_target_window: None,
+            paste_target_saw_focus: false,
+            pending_direct_paste_target: None,
             hotkey_manager: None,
             hotkey_init_attempted: false,
             hotkey_toggle_requested: Arc::new(AtomicBool::new(false)),
@@ -299,6 +324,14 @@ impl ClipRelayApp {
             open_settings_requested: false,
             open_confirm_clear_requested: false,
             pending_delete: None,
+            pending_delete_window: PENDING_DELETE_UNDO_WINDOW,
+            pending_delete_extensions: 0,
+            pending_delete_hovered: false,
+            pending_delete_hover_since: None,
+            pending_delete_paused_accum: Duration::ZERO,
+            pending_delete_active: Arc::new(AtomicBool::new(false)),
+            pending_delete_ticker_running: Arc::new(AtomicBool::new(false)),
+            pending_delete_generation: Arc::new(AtomicU64::new(0)),
             ide_ingest_banner: None,
             scroll_to_selected: true,
             #[cfg(test)]
@@ -313,6 +346,14 @@ impl ClipRelayApp {
             settings_show_advanced: false,
             #[cfg(test)]
             test_export_log: None,
+            #[cfg(test)]
+            test_export_direct_paste_log: None,
+            #[cfg(test)]
+            test_native_copy_log: None,
+            #[cfg(test)]
+            test_direct_paste_log: None,
+            #[cfg(test)]
+            test_has_tray: None,
         }
     }
 }
@@ -350,6 +391,7 @@ impl App for ClipRelayApp {
 
         self.check_pending_delete_expiry();
         self.drain_events();
+        self.handle_pending_window_dismiss_app(app);
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -374,17 +416,16 @@ impl App for ClipRelayApp {
         if self.quit_requested.load(Ordering::SeqCst) {
             return;
         }
-        if self.pending_hide_to_tray {
-            self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
-            ui.hide_window();
+        self.invalidate_paste_target_if_stale(ui.window_focused());
+        if self.handle_pending_window_dismiss_ui(ui) {
             return;
         }
         self.register_waker(ui.waker());
         self.check_pending_delete_expiry();
         self.drain_events();
+        if self.handle_pending_window_dismiss_ui(ui) {
+            return;
+        }
         self.apply_frame_prelude(ui);
         self.handle_file_drop_and_dialogs(ui);
 

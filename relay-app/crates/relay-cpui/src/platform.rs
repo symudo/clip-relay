@@ -4,6 +4,10 @@ use crate::worker::{handle_ingest_pipe_request, AppEvent, SharedCore};
 use crate::{ClipRelayApp, APP_ICON_PNG, TRAY_APP_ID};
 use cpui::{AppControl, Bitmap, Options, Ui, Waker, Window};
 use cpui_desktop::{Tray, TrayEvent, TrayItem, TrayMenu};
+use relay_core::direct_paste::{
+    capture_external_foreground_window, prepare_foreground_handoff, restore_focus_and_paste,
+    CapturedPasteTarget, TargetWindow, DEFAULT_PASTE_TARGET_TTL,
+};
 use relay_core::hotkey::{
     normalize_optional_hotkey, GlobalHotkeyManager, HotkeySpec, HotkeyStatus,
     DEFAULT_RELAY_HOTKEY,
@@ -20,7 +24,7 @@ use relay_core::storage::{RelayItemSummary, RelaySettings};
 use relay_ui_common::{app_locale, format_tray_toggle_label};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 impl ClipRelayApp {
     pub(crate) fn ingest_pipe_spawn_config(&self) -> (Option<String>, bool) {
@@ -316,10 +320,163 @@ impl ClipRelayApp {
             && self.tray.is_some()
     }
 
-    pub(crate) fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+    pub(crate) fn has_tray_for_hide(&self) -> bool {
+        #[cfg(test)]
+        if let Some(has_tray) = self.test_has_tray {
+            return has_tray;
+        }
+        self.tray.is_some()
+    }
+
+    pub(crate) fn clear_paste_target(&mut self) {
+        self.paste_target_window = None;
+        self.paste_target_saw_focus = false;
+    }
+
+    pub(crate) fn set_paste_target(&mut self, target: Option<TargetWindow>) {
+        self.paste_target_window = target.map(CapturedPasteTarget::new);
+        self.paste_target_saw_focus = false;
+    }
+
+    pub(crate) fn invalidate_paste_target_if_stale(&mut self, window_focused: bool) {
+        if self
+            .paste_target_window
+            .as_ref()
+            .is_some_and(|t| t.is_expired(Instant::now(), DEFAULT_PASTE_TARGET_TTL))
+        {
+            self.clear_paste_target();
+        }
+        if window_focused {
+            if self.paste_target_window.is_some() {
+                self.paste_target_saw_focus = true;
+            }
+        } else if self.paste_target_saw_focus {
+            self.clear_paste_target();
+        }
+    }
+
+    pub(crate) fn prepare_hide_main_window(&mut self) {
         self.set_hotkey_recording(false);
+        self.flush_pending_delete();
         self.flush_pending_excluded_apps_if_dirty();
         self.core.archive_cache.clear();
+        self.pending_direct_paste_dismiss = false;
+        self.clear_paste_target();
+    }
+
+    pub(crate) fn dispatch_pending_direct_paste(&mut self) {
+        let Some(target) = self.pending_direct_paste_target.take() else {
+            return;
+        };
+        #[cfg(test)]
+        if let Some(log) = &mut self.test_direct_paste_log {
+            log.push(target);
+            return;
+        }
+        let excluded_apps = self.settings.excluded_apps.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let outcome = restore_focus_and_paste(target, &excluded_apps);
+            if let Some(msg) = outcome.failure_status_message() {
+                let _ = tx.send(AppEvent::Message {
+                    text: msg.to_string(),
+                    is_error: true,
+                    toast: true,
+                    clears_busy: false,
+                });
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+        });
+    }
+
+    pub(crate) fn hide_main_window_app(&mut self, app: &mut AppControl<'_>) {
+        self.prepare_hide_main_window();
+        app.hide_window(Window::MAIN);
+    }
+
+    pub(crate) fn hide_main_window_ui(&mut self, ui: &mut Ui<'_>) {
+        self.prepare_hide_main_window();
+        ui.hide_window();
+    }
+
+    pub(crate) fn dismiss_for_direct_paste_app(&mut self, app: &mut AppControl<'_>) {
+        let excluded_apps = self.settings.excluded_apps.clone();
+        if let Some(target) = self.pending_direct_paste_target {
+            // Hand off foreground activation privilege while ClipRelay is still foreground.
+            prepare_foreground_handoff(target, &excluded_apps);
+        }
+        self.prepare_hide_main_window();
+        if self.has_tray_for_hide() {
+            app.hide_window(Window::MAIN);
+        } else {
+            app.minimize_window(Window::MAIN);
+        }
+        self.dispatch_pending_direct_paste();
+    }
+
+    pub(crate) fn dismiss_for_direct_paste_ui(&mut self, ui: &mut Ui<'_>) {
+        let excluded_apps = self.settings.excluded_apps.clone();
+        if let Some(target) = self.pending_direct_paste_target {
+            // Hand off foreground activation privilege while ClipRelay is still foreground.
+            prepare_foreground_handoff(target, &excluded_apps);
+        }
+        self.prepare_hide_main_window();
+        if self.has_tray_for_hide() {
+            ui.hide_window();
+        } else {
+            ui.minimize_window();
+        }
+        self.dispatch_pending_direct_paste();
+    }
+
+    pub(crate) fn handle_pending_window_dismiss_app(&mut self, app: &mut AppControl<'_>) {
+        if self.pending_direct_paste_dismiss {
+            self.pending_direct_paste_dismiss = false;
+            self.dismiss_for_direct_paste_app(app);
+        }
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.hide_main_window_app(app);
+        }
+    }
+
+    pub(crate) fn handle_pending_window_dismiss_ui(&mut self, ui: &mut Ui<'_>) -> bool {
+        if self.pending_direct_paste_dismiss {
+            self.pending_direct_paste_dismiss = false;
+            self.dismiss_for_direct_paste_ui(ui);
+            return true;
+        }
+        if self.pending_hide_to_tray {
+            self.pending_hide_to_tray = false;
+            self.hide_main_window_ui(ui);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn schedule_direct_paste_after_copy(&mut self) {
+        if !self.settings.direct_paste_on_enter {
+            return;
+        }
+        let Some(captured) = self.paste_target_window.take() else {
+            return;
+        };
+        self.paste_target_saw_focus = false;
+        if captured.is_expired(Instant::now(), DEFAULT_PASTE_TARGET_TTL) {
+            return;
+        }
+        self.pending_direct_paste_target = Some(captured.window);
+        self.pending_direct_paste_dismiss = true;
+        if let Some(w) = &self.waker {
+            w.wake();
+        }
+    }
+
+    pub(crate) fn minimize_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.prepare_hide_main_window();
         ui.minimize_window();
     }
 
@@ -329,10 +486,9 @@ impl ClipRelayApp {
 
     pub(crate) fn close_or_hide_main_window_with(&mut self, hide_to_tray: bool, ui: &mut Ui<'_>) {
         if hide_to_tray {
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
-            ui.hide_window();
+            self.pending_direct_paste_target = None;
+            self.pending_direct_paste_dismiss = false;
+            self.hide_main_window_ui(ui);
         } else {
             ui.request_close();
         }
@@ -400,6 +556,7 @@ impl ClipRelayApp {
                         .chain(act.args().iter().map(|s| s.to_string_lossy().into_owned())),
                 );
                 if !start_hidden {
+                    self.clear_paste_target();
                     app.focus_window_with_token(Window::MAIN, act.activation_token());
                 }
             }
@@ -409,23 +566,27 @@ impl ClipRelayApp {
     pub(crate) fn poll_hotkey_and_tray_events(&mut self, app: &mut AppControl<'_>) -> bool {
         if self.hotkey_toggle_requested.swap(false, Ordering::SeqCst) && !self.hotkey_recording {
             if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
-                self.set_hotkey_recording(false);
-                self.flush_pending_excluded_apps_if_dirty();
-                self.core.archive_cache.clear();
-                app.hide_window(Window::MAIN);
+                self.pending_direct_paste_target = None;
+                self.pending_direct_paste_dismiss = false;
+                if self.has_tray_for_hide() {
+                    self.hide_main_window_app(app);
+                } else {
+                    self.prepare_hide_main_window();
+                    app.minimize_window(Window::MAIN);
+                }
             } else {
+                let target = self
+                    .hotkey_manager
+                    .as_ref()
+                    .and_then(|mgr| mgr.take_captured_foreground_window())
+                    .or_else(capture_external_foreground_window);
+                self.set_paste_target(target);
                 self.focus_search_requested = true;
                 app.focus_window(Window::MAIN);
             }
         }
 
-        if self.pending_hide_to_tray {
-            self.pending_hide_to_tray = false;
-            self.set_hotkey_recording(false);
-            self.flush_pending_excluded_apps_if_dirty();
-            self.core.archive_cache.clear();
-            app.hide_window(Window::MAIN);
-        }
+        self.handle_pending_window_dismiss_app(app);
 
         if let Some(tray) = &self.tray {
             let events: Vec<TrayEvent> = tray.events().collect();
@@ -435,27 +596,28 @@ impl ClipRelayApp {
                         if app.is_window_visible(Window::MAIN)
                             && !app.is_window_minimized(Window::MAIN)
                         {
-                            self.set_hotkey_recording(false);
-                            self.flush_pending_excluded_apps_if_dirty();
-                            self.core.archive_cache.clear();
-                            app.hide_window(Window::MAIN);
+                            self.pending_direct_paste_target = None;
+                            self.pending_direct_paste_dismiss = false;
+                            self.hide_main_window_app(app);
                         } else {
+                            self.clear_paste_target();
                             app.focus_window(Window::MAIN);
                         }
                     }
                     TrayEvent::Menu(id) => match id.as_str() {
                         "show" => {
+                            self.clear_paste_target();
                             app.focus_window(Window::MAIN);
                         }
                         "toggle" => {
                             if app.is_window_visible(Window::MAIN)
                                 && !app.is_window_minimized(Window::MAIN)
                             {
-                                self.set_hotkey_recording(false);
-                                self.flush_pending_excluded_apps_if_dirty();
-                                self.core.archive_cache.clear();
-                                app.hide_window(Window::MAIN);
+                                self.pending_direct_paste_target = None;
+                                self.pending_direct_paste_dismiss = false;
+                                self.hide_main_window_app(app);
                             } else {
+                                self.clear_paste_target();
                                 app.focus_window(Window::MAIN);
                             }
                         }
@@ -474,6 +636,7 @@ impl ClipRelayApp {
                             self.save_settings_async(false);
                         }
                         "clear_unpinned" => {
+                            self.clear_paste_target();
                             self.open_confirm_clear_requested = true;
                             app.focus_window(Window::MAIN);
                         }

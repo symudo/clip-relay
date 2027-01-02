@@ -535,8 +535,10 @@ html[data-theme="dark"] .circle-btn .icon-moon {
 }
 
 .group-label {
+  margin: 0;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.4;
   color: var(--muted);
 }
 
@@ -1653,6 +1655,17 @@ html.theme-transitioning .status-bar {
   align-items: center;
   gap: 5px;
   flex: none;
+}
+
+.lib-load-more-row {
+  display: flex;
+  justify-content: center;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.lib-load-more-btn {
+  min-width: 140px;
 }
 
 @media (forced-colors: active) {

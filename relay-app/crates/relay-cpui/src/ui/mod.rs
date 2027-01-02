@@ -168,6 +168,29 @@ pub(crate) fn opaque_emerald_banner_button(
     resp.clicked()
 }
 
+/// Secondary action button inside `.bg(sem.amber_bg)` banner with explicit opaque hover
+/// bg & border (zero transparent alpha mixing, avoiding dark-mode blend with `t.muted`).
+pub(crate) fn opaque_amber_banner_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    t: &cpui::Theme,
+    sem: &SemanticPalette,
+) -> bool {
+    let (_, resp) = ui
+        .row()
+        .h(t.control_height_sm)
+        .px(10)
+        .center()
+        .bg(sem.amber_bg)
+        .border(1, sem.amber_border)
+        .rounded_sm()
+        .hover(|s| s.bg(sem.amber_hover).border(1, sem.amber_hover_border))
+        .children_with_response(|ui| {
+            ui.text(label).text_sm().text_color(t.foreground);
+        });
+    resp.clicked()
+}
+
 pub(crate) fn ide_pipe_status_badge(
     ui: &mut Ui<'_>,
     state: IngestPipeState,

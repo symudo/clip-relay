@@ -291,7 +291,7 @@
             <!-- Workbench File List Group -->
             <div class="section-block">
               <div class="group-header">
-                <span id="pack-count-label" class="group-label">已选 0 / 0 个文件</span>
+                <h2 id="pack-count-label" class="group-label">已选 0 / 0 个文件</h2>
                 <div class="row gap-xs">
                   <button id="btn-select-all" class="link" type="button">全选</button>
                   <button id="btn-select-none" class="link" type="button">反选</button>
@@ -304,10 +304,11 @@
             <!-- Restore Mode & Delivery Card -->
             <div class="section-block">
               <div class="group-header">
-                <span class="group-label">还原与注入模式（全局记忆）</span>
+                <h2 id="mode-segmented-label" class="group-label">还原与注入模式（全局记忆）</h2>
               </div>
               <div class="card card-padded stack-col">
-                <div class="seg full" id="mode-segmented">
+                <!-- biome-ignore lint/a11y/useSemanticElements: segmented toggle button group uses role="group" with aria-labelledby per WCAG ARIA17 -->
+                <div class="seg full" id="mode-segmented" role="group" aria-labelledby="mode-segmented-label">
                   <button class="seg-item active" data-mode="zip" type="button" aria-pressed="true">
                     <svg class="ic-xs" aria-hidden="true" viewBox="0 0 24 24">
                       <path
@@ -379,7 +380,7 @@
           <section id="panel-library" class="tab-panel">
             <div class="section-block">
               <div class="group-header">
-                <span class="group-label">本地资料库</span>
+                <h2 class="group-label">本地资料库</h2>
                 <button id="btn-lib-refresh" class="link" type="button" aria-busy="false">刷新</button>
               </div>
               <div class="card card-padded stack-col">
@@ -438,9 +439,9 @@
 
             <div class="section-block">
               <div class="group-header">
-                <span id="lib-count-label" class="group-label" role="status" aria-live="polite" aria-atomic="true">
-                  本地库记录
-                </span>
+                <h2 class="group-label">
+                  <span id="lib-count-label" role="status" aria-live="polite" aria-atomic="true">本地库记录</span>
+                </h2>
                 <span id="lib-db-meta" class="muted tabular">本地只读</span>
               </div>
               <div id="lib-item-list" class="card file-list" aria-busy="false"></div>
@@ -453,15 +454,16 @@
           <section id="panel-settings" class="tab-panel">
             <div class="section-block">
               <div class="group-header">
-                <span class="group-label">外观</span>
+                <h2 class="group-label">外观</h2>
               </div>
               <div class="card group-list">
                 <div class="group-row">
                   <div class="group-row-main">
-                    <div class="row-title">主题外观</div>
+                    <div id="theme-segmented-label" class="row-title">主题外观</div>
                     <div class="row-sub">默认跟随系统深浅色，可随时手动锁定</div>
                   </div>
-                  <div class="seg" id="theme-segmented">
+                  <!-- biome-ignore lint/a11y/useSemanticElements: segmented toggle button group uses role="group" with aria-labelledby per WCAG ARIA17 -->
+                  <div class="seg" id="theme-segmented" role="group" aria-labelledby="theme-segmented-label">
                     <button class="seg-item active" data-theme-choice="system" type="button" aria-pressed="true">
                       自动
                     </button>
@@ -478,7 +480,7 @@
 
             <div class="section-block">
               <div class="group-header">
-                <span class="group-label">还原与投递通道</span>
+                <h2 class="group-label">还原与投递通道</h2>
               </div>
               <div class="card group-list">
                 <div class="group-row group-row-stack">
@@ -524,7 +526,7 @@
 
             <div class="section-block">
               <div class="group-header">
-                <span class="group-label">粘贴拦截与安全过滤</span>
+                <h2 class="group-label">粘贴拦截与安全过滤</h2>
               </div>
               <div class="card group-list">
                 <label class="group-row switch-row">
@@ -545,6 +547,17 @@
                   </div>
                   <span class="mac-switch">
                     <input id="set-auto-bc" type="checkbox" role="switch" aria-checked="false" />
+                    <span class="mac-switch-track"><span class="mac-switch-thumb"></span></span>
+                  </span>
+                </label>
+
+                <label class="group-row switch-row">
+                  <div class="group-row-main">
+                    <div class="row-title">「改贴原文」提示保持常驻</div>
+                    <div class="row-sub">默认延时自动消失（悬停或聚焦暂停）；开启后需手动关闭或聚焦提示按 Esc</div>
+                  </div>
+                  <span class="mac-switch">
+                    <input id="set-persistent-action-toasts" type="checkbox" role="switch" aria-checked="false" />
                     <span class="mac-switch-track"><span class="mac-switch-thumb"></span></span>
                   </span>
                 </label>
@@ -586,7 +599,7 @@
 
             <div class="section-block">
               <div class="group-header">
-                <span class="group-label">快捷方式</span>
+                <h2 class="group-label">快捷方式</h2>
               </div>
               <div class="card group-list">
                 <div class="group-row">
@@ -609,6 +622,13 @@
                     <div class="row-sub">无论当前默认模式均输出完整 .zip</div>
                   </div>
                   <kbd class="kbd">Alt+Shift+Z</kbd>
+                </div>
+                <div class="group-row">
+                  <div class="group-row-main">
+                    <div class="row-title">改贴原文（粘贴拦截提示可见时）</div>
+                    <div class="row-sub">立即将刚转附件的文本改贴回原输入框</div>
+                  </div>
+                  <kbd class="kbd">Alt+Shift+U</kbd>
                 </div>
               </div>
             </div>

@@ -2,8 +2,7 @@ use crate::events::ArchiveTreeStats;
 use crate::theme::SemanticPalette;
 use crate::ui::kv_row;
 use crate::worker::{
-    spawn_batch_set_items_redacted, spawn_copy_native, spawn_set_item_redacted,
-    spawn_set_plain_text_override,
+    spawn_batch_set_items_redacted, spawn_set_item_redacted, spawn_set_plain_text_override,
 };
 use crate::ClipRelayApp;
 use cpui::{Align, FileDialog, IconName, Key, Ui};
@@ -359,13 +358,7 @@ impl ClipRelayApp {
                                         )
                                         .align(Align::Center);
                                         if copy_native_btn.clicked() {
-                                            self.busy_count += 1;
-                                            spawn_copy_native(
-                                                Arc::clone(&self.core),
-                                                item.id.clone(),
-                                                self.tx.clone(),
-                                                self.waker.clone(),
-                                            );
+                                            self.trigger_copy_native(item.id.clone(), false);
                                         }
                                     }
                                     let save_btn = ui

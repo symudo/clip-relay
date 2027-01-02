@@ -1,4 +1,8 @@
 use super::*;
+use crate::actions::{
+    run_pending_delete_ticker_loop, PENDING_DELETE_EXTEND_STEP, PENDING_DELETE_HARD_CAP,
+    PENDING_DELETE_UNDO_WINDOW,
+};
 use crate::events::{compute_archive_tree_stats, ArchiveTreeStats};
 use crate::filter::ListNavStep;
 use crate::platform::restart_ingest_pipe_toast;
@@ -6,6 +10,7 @@ use crate::theme::{zinc_dark, zinc_light, zinc_light_for, SemanticPalette};
 use crate::ui::hotkey_status_badge_style;
 use crate::worker::{handle_ingest_pipe_request, SnapshotPayload};
 use cpui::{Color, Context, Key, Offscreen, Shortcut};
+use relay_core::direct_paste::{CapturedPasteTarget, TargetWindow, DEFAULT_PASTE_TARGET_TTL};
 use relay_core::hotkey::{HotkeyParseError, DEFAULT_RELAY_HOTKEY};
 use relay_core::ingest::ingest_text;
 use relay_core::ingest_pipe::{EndpointPublishState, IngestPipeState};
@@ -1121,6 +1126,14 @@ fn dark_and_light_hover_button_tokens_stay_distinct_from_card_and_muted_surfaces
         assert!(
             color_dist(sem.emerald_hover_border, sem.emerald_bg) >= 0.15,
             "{name} emerald banner button hover border must stay clearly visible"
+        );
+        assert!(
+            color_dist(sem.amber_hover, sem.amber_bg) >= 0.06,
+            "{name} amber banner button hover bg must not blend into amber_bg"
+        );
+        assert!(
+            color_dist(sem.amber_hover_border, sem.amber_bg) >= 0.15,
+            "{name} amber banner button hover border must stay clearly visible"
         );
         assert!(
             color_dist(sem.amber_hover, theme.muted) >= 0.06,
@@ -2817,6 +2830,7 @@ fn tags_and_f2_inline_edit_workflow_and_input_focus_guards() {
     let core = SharedCore::new(db_path, db, false);
     let mut app = ClipRelayApp::new(core, settings);
     app.test_export_log = Some(Vec::new());
+    app.test_native_copy_log = Some(Vec::new());
 
     // 1. Tag counts & sidebar tag filter
     app.ensure_filtered_cache();
@@ -2863,7 +2877,7 @@ fn tags_and_f2_inline_edit_workflow_and_input_focus_guards() {
     let mut ctx_dark = Context::new(zinc_dark());
     ctx_dark.frame(&mut target, &mut app);
 
-    // 3. Global shortcuts (Delete, Space, Enter, F2) must stay disabled while inline_edit is active
+    // 3. Global shortcuts (Delete, Space, Enter, F2, Ctrl+C, Shift+Enter) must stay disabled while inline_edit is active
     for key in [Key::Delete, Key::Space, Key::Enter, Key::F2] {
         ctx.input.push_key(key);
         ctx.frame(&mut target, &mut app);
@@ -2871,6 +2885,14 @@ fn tags_and_f2_inline_edit_workflow_and_input_focus_guards() {
         assert!(app.pending_delete.is_none());
         assert!(app.checked_ids.is_empty());
         assert!(app.test_export_log.as_ref().unwrap().is_empty());
+        assert!(app.test_native_copy_log.as_ref().unwrap().is_empty());
+    }
+    for shortcut in [Shortcut::command('c'), Shortcut::new(Key::Enter).shift()] {
+        ctx.input.push_shortcut(shortcut);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.inline_edit.is_some());
+        assert!(app.test_export_log.as_ref().unwrap().is_empty());
+        assert!(app.test_native_copy_log.as_ref().unwrap().is_empty());
     }
 
     // 4. Modify draft and press Escape -> discards unsaved changes
@@ -3165,4 +3187,589 @@ fn apply_snapshot_resets_mismatched_selected_tag_for_newly_selected_item() {
             .any(|&idx| app.items[idx].id == id2),
         "newly pasted item must be visible in filtered list"
     );
+}
+
+#[test]
+fn pending_delete_has_bounded_expiry_hover_pause_extension_tray_flush_and_cmd_z_undo() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("cpui_bounded_delete_undo.db");
+    let mut db = RelayDb::open_path(&db_path).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = db.load_settings();
+
+    let item1 = match ingest_text(&mut db, &mut ra, "first item to delete".to_string(), &settings)
+        .expect("ingest item1")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    let item2 = match ingest_text(&mut db, &mut ra, "second item to delete".to_string(), &settings)
+        .expect("ingest item2")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    let item3 = match ingest_text(&mut db, &mut ra, "third item to delete".to_string(), &settings)
+        .expect("ingest item3")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    let core = SharedCore::new(db_path.clone(), db, false);
+    let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+    let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(zinc_light());
+    ctx.frame(&mut target, &mut app);
+
+    // 1. Schedule delete: Cmd/Ctrl+Z is ignored in focused search input, inline edit, and open modal dialog
+    app.schedule_delete(item1.id.clone());
+    assert_eq!(
+        app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+        Some(item1.id.as_str())
+    );
+
+    ctx.input.push_shortcut(Shortcut::command('f'));
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_shortcut(Shortcut::command('z'));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+        Some(item1.id.as_str()),
+        "Cmd/Ctrl+Z in focused search input must not hijack text undo"
+    );
+
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // Inline edit must take priority over Cmd/Ctrl+Z delete undo
+    app.selected_id = Some(item2.id.clone());
+    app.start_inline_edit_for_selected();
+    assert!(app.inline_edit.is_some());
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_shortcut(Shortcut::command('z'));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+        Some(item1.id.as_str()),
+        "Cmd/Ctrl+Z while inline_edit is active must not undo pending_delete"
+    );
+    app.cancel_inline_edit();
+    ctx.frame(&mut target, &mut app);
+
+    app.open_settings_requested = true;
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_shortcut(Shortcut::command('z'));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+        Some(item1.id.as_str()),
+        "Cmd/Ctrl+Z while settings modal is open must not undo pending_delete"
+    );
+
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+
+    // 2. Cmd/Ctrl+Z when unfocused and no modal is open undoes pending_delete
+    ctx.input.push_shortcut(Shortcut::command('z'));
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.pending_delete.is_none(),
+        "Cmd/Ctrl+Z when unfocused must undo pending_delete"
+    );
+    assert_eq!(app.count_for_filter(FilterKind::All), 3);
+
+    // 3. Hover pause prevents expiry past initial 10s window, extend adds bounded time,
+    //    and unhovering after window expiry commits SQLite DELETE
+    app.schedule_delete(item1.id.clone());
+    app.pending_delete_hovered = true;
+    if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(15)) {
+        app.pending_delete = Some((item1.id.clone(), old_ts));
+    }
+    app.check_pending_delete_expiry();
+    assert_eq!(
+        app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+        Some(item1.id.as_str()),
+        "Hovering the pending-delete bar must pause auto-expiry below hard cap"
+    );
+
+    // Hard cap (120s) still flushes even if hovered so deletion cannot hang indefinitely
+    if let Some(old_ts) = Instant::now().checked_sub(PENDING_DELETE_HARD_CAP + Duration::from_secs(1)) {
+        app.pending_delete = Some((item1.id.clone(), old_ts));
+    }
+    app.check_pending_delete_expiry();
+    assert!(
+        app.pending_delete.is_none(),
+        "Hard cap must flush pending_delete even while hovered"
+    );
+
+    // Wait for async SQLite delete of item1 to complete
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        let exists = core
+            .with_db(|db| Ok(db.get_item_blob_ref(&item1.id)?.is_some()))
+            .unwrap_or(true);
+        if !exists {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !core
+            .with_db(|db| Ok(db.get_item_blob_ref(&item1.id)?.is_some()))
+            .unwrap(),
+        "Expired pending_delete must be committed to SQLite"
+    );
+
+    // 4. Extend increases window up to bounded max, and normal expiry without hover flushes
+    app.schedule_delete(item2.id.clone());
+    app.extend_pending_delete();
+    assert_eq!(app.pending_delete_extensions, 1);
+    assert_eq!(
+        app.pending_delete_window,
+        PENDING_DELETE_UNDO_WINDOW + PENDING_DELETE_EXTEND_STEP
+    );
+    if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(12)) {
+        app.pending_delete = Some((item2.id.clone(), old_ts));
+    }
+    app.check_pending_delete_expiry();
+    assert_eq!(
+        app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+        Some(item2.id.as_str()),
+        "Extended window (20s) must keep pending_delete active at 12s"
+    );
+    if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(25)) {
+        app.pending_delete = Some((item2.id.clone(), old_ts));
+    }
+    app.check_pending_delete_expiry();
+    assert!(
+        app.pending_delete.is_none(),
+        "Pending delete must flush once extended window expires"
+    );
+
+    // 5. Hiding to tray immediately flushes pending_delete to SQLite so companion/extension stay consistent
+    app.schedule_delete(item3.id.clone());
+    assert!(app.pending_delete.is_some());
+    app.pending_hide_to_tray = true;
+    let hide_out = ctx.frame(&mut target, &mut app);
+    assert!(hide_out.hide_window);
+    assert!(
+        app.pending_delete.is_none(),
+        "Hiding to tray must immediately flush pending_delete"
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        let exists = core
+            .with_db(|db| Ok(db.get_item_blob_ref(&item3.id)?.is_some()))
+            .unwrap_or(true);
+        if !exists {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !core
+            .with_db(|db| Ok(db.get_item_blob_ref(&item3.id)?.is_some()))
+            .unwrap(),
+        "Hiding to tray must commit SQLite DELETE for pending_delete item"
+    );
+}
+
+#[test]
+fn pending_delete_ticker_resets_budget_on_generation_switch_and_handles_toctou_race() {
+    // 1. Consecutive delete A -> B while worker is alive resets the per-delete tick budget
+    {
+        let active = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let generation = Arc::new(AtomicU64::new(1));
+        let ticks = Arc::new(AtomicU64::new(0));
+
+        let gen_cb = Arc::clone(&generation);
+        let ticks_cb = Arc::clone(&ticks);
+        run_pending_delete_ticker_loop(
+            Arc::clone(&active),
+            Arc::clone(&running),
+            Arc::clone(&generation),
+            Duration::from_millis(2),
+            3,
+            move || {
+                let n = ticks_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 2 {
+                    // Simulate consecutive delete B right before delete A's 3-tick budget expires
+                    gen_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            5,
+            "Delete B must receive a full 3-tick budget after delete A's 2 ticks"
+        );
+        assert!(
+            !running.load(Ordering::SeqCst),
+            "Ticker must release running flag once the latest generation exhausts its budget"
+        );
+    }
+
+    // 2. Generation bump on the final tick (right before running.store(false)) must re-enter via CAS
+    {
+        let active = Arc::new(AtomicBool::new(true));
+        let running = Arc::new(AtomicBool::new(true));
+        let generation = Arc::new(AtomicU64::new(1));
+        let ticks = Arc::new(AtomicU64::new(0));
+
+        let gen_cb = Arc::clone(&generation);
+        let ticks_cb = Arc::clone(&ticks);
+        run_pending_delete_ticker_loop(
+            Arc::clone(&active),
+            Arc::clone(&running),
+            Arc::clone(&generation),
+            Duration::from_millis(2),
+            3,
+            move || {
+                let n = ticks_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 3 {
+                    // Arrives after inner loop reaches max_ticks_per_gen, before running.store(false)
+                    gen_cb.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
+
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            6,
+            "Post-exhaustion generation bump must re-acquire running and deliver a full 3-tick budget"
+        );
+        assert!(!running.load(Ordering::SeqCst));
+    }
+
+    // 3. Consecutive schedule_delete calls on ClipRelayApp increment generation monotonically
+    //    and reset window/extensions for the new pending item
+    {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_delete_gen.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+        let item_a = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/gen_a.rs\n```rust\nfn a() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest a")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected Stored"),
+        };
+        let item_b = match ingest_text(
+            &mut db,
+            &mut ra,
+            "File: src/gen_b.rs\n```rust\nfn b() {}\n```\n".to_string(),
+            &settings,
+        )
+        .expect("ingest b")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected Stored"),
+        };
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+        assert_eq!(app.pending_delete_generation.load(Ordering::SeqCst), 0);
+        app.schedule_delete(item_a.id.clone());
+        assert_eq!(app.pending_delete_generation.load(Ordering::SeqCst), 1);
+        app.extend_pending_delete();
+        assert_eq!(app.pending_delete_extensions, 1);
+
+        app.schedule_delete(item_b.id.clone());
+        assert_eq!(
+            app.pending_delete_generation.load(Ordering::SeqCst),
+            2,
+            "Consecutive schedule_delete must bump pending_delete_generation"
+        );
+        assert_eq!(app.pending_delete_extensions, 0);
+        assert_eq!(app.pending_delete_window, PENDING_DELETE_UNDO_WINDOW);
+        assert!(app.pending_delete_active.load(Ordering::SeqCst));
+    }
+}
+
+#[test]
+fn direct_paste_enter_shift_enter_ctrl_c_and_multipart_behavior() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("cpui_direct_paste.db");
+    let mut db = RelayDb::open_path(&db_path).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let mut settings = db.load_settings();
+    assert!(
+        !settings.direct_paste_on_enter,
+        "direct_paste_on_enter must default to false (opt-in)"
+    );
+    let item = match ingest_text(&mut db, &mut ra, "hello direct paste".to_string(), &settings)
+        .expect("ingest")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    let item2 = match ingest_text(&mut db, &mut ra, "second clip beta".to_string(), &settings)
+        .expect("ingest")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+
+    // Opt-in to direct_paste_on_enter for direct-paste workflow tests
+    settings.direct_paste_on_enter = true;
+    let core = SharedCore::new(db_path, db, false);
+    let mut app = ClipRelayApp::new(core, settings);
+    app.test_export_log = Some(Vec::new());
+    app.test_export_direct_paste_log = Some(Vec::new());
+    app.test_native_copy_log = Some(Vec::new());
+    app.test_direct_paste_log = Some(Vec::new());
+    app.test_has_tray = Some(true);
+    app.selected_id = Some(item.id.clone());
+
+    let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(zinc_light());
+    ctx.frame(&mut target, &mut app);
+
+    // 1. Enter triggers export with direct_paste = true when opted in
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(app.test_export_log.as_ref().unwrap().len(), 1);
+    assert_eq!(app.test_export_direct_paste_log.as_ref().unwrap(), &[true]);
+
+    // Single-part ExportDone with saved external TargetWindow + tray hides window and dispatches paste
+    let fake_hwnd = TargetWindow::from_raw(0xBEEF).unwrap();
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+        archive_name: "note.txt".to_string(),
+        parts: Vec::new(),
+        status: "copied".to_string(),
+        direct_paste: true,
+    }));
+    let out = ctx.frame(&mut target, &mut app);
+    assert!(
+        out.hide_window,
+        "single-part direct paste completion with tray must hide Window::MAIN"
+    );
+    assert!(!out.minimize_window);
+    assert!(
+        app.paste_target_window.is_none(),
+        "saved target window handle must be cleared after hiding"
+    );
+    assert_eq!(
+        app.test_direct_paste_log.as_ref().unwrap(),
+        &[fake_hwnd],
+        "direct paste must dispatch with the captured TargetWindow"
+    );
+
+    // 1b. Without tray (tray.is_none()), direct paste MUST degrade to minimize_window instead of hide_window
+    app.test_has_tray = Some(false);
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+        archive_name: "note.txt".to_string(),
+        parts: Vec::new(),
+        status: "copied".to_string(),
+        direct_paste: true,
+    }));
+    let no_tray_out = ctx.frame(&mut target, &mut app);
+    assert!(
+        !no_tray_out.hide_window,
+        "without tray, direct paste must NOT hide window into a black hole"
+    );
+    assert!(
+        no_tray_out.minimize_window,
+        "without tray, direct paste must degrade to minimize_window"
+    );
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
+    app.test_has_tray = Some(true);
+
+    // 2. Multi-part ExportDone (parts.len() > 1) must NOT hide or paste
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+        archive_name: "big.zip".to_string(),
+        parts: vec!["p1".to_string(), "p2".to_string()],
+        status: "multipart".to_string(),
+        direct_paste: true,
+    }));
+    let multi_out = ctx.frame(&mut target, &mut app);
+    assert!(
+        !multi_out.hide_window,
+        "multi-part export must keep window open"
+    );
+    assert!(app.multipart.is_some());
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 2);
+
+    // 3. Shift+Enter (both unfocused and with search input focused) triggers native copy + direct paste
+    ctx.input.push_shortcut(Shortcut::new(Key::Enter).shift());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.test_native_copy_log.as_ref().unwrap(),
+        &[(item.id.clone(), true)]
+    );
+    // Also when search input is focused (with empty/settled search)
+    ctx.input.push_shortcut(Shortcut::command('f'));
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_shortcut(Shortcut::new(Key::Enter).shift());
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.test_native_copy_log.as_ref().unwrap().len(),
+        2,
+        "Shift+Enter must also trigger native direct paste while search input is focused"
+    );
+    // NativeCopyDone with saved TargetWindow hides and pastes
+    app.set_paste_target(Some(fake_hwnd));
+    let _ = app.tx.send(AppEvent::NativeCopyDone {
+        status: "native copied".to_string(),
+        direct_paste: true,
+    });
+    let native_out = ctx.frame(&mut target, &mut app);
+    assert!(native_out.hide_window);
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+
+    // 4. Ctrl+C while search input is focused must NOT hijack text selection copy
+    let exports_before = app.test_export_log.as_ref().unwrap().len();
+    ctx.input.push_shortcut(Shortcut::command('c'));
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.test_export_log.as_ref().unwrap().len(),
+        exports_before,
+        "Ctrl+C must not be hijacked while search input is focused"
+    );
+
+    // Blur search input, then Ctrl+C triggers copy-only (direct_paste = false) without hiding
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    app.set_paste_target(Some(fake_hwnd));
+    ctx.input.push_shortcut(Shortcut::command('c'));
+    let ctrl_c_out = ctx.frame(&mut target, &mut app);
+    assert!(!ctrl_c_out.hide_window);
+    assert_eq!(
+        app.test_export_direct_paste_log
+            .as_ref()
+            .unwrap()
+            .last()
+            .copied(),
+        Some(false),
+        "Ctrl+C must trigger copy-only with direct_paste = false"
+    );
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+
+    // 5. Hidden-summon focus transition: first frame before Focused(true) preserves target,
+    //    second frame with Focused(true) latches focus, subsequent blur invalidates target.
+    ctx.set_window_focused(true);
+    ctx.frame(&mut target, &mut app);
+    app.prepare_hide_main_window();
+    app.set_paste_target(Some(fake_hwnd));
+    ctx.set_window_focused(false);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.paste_target_window.is_some(),
+        "first frame after hidden hotkey summon with window_focused=false must preserve paste_target_window"
+    );
+    assert!(
+        !app.paste_target_saw_focus,
+        "paste_target_saw_focus must remain false until Focused(true) arrives"
+    );
+    ctx.set_window_focused(true);
+    ctx.frame(&mut target, &mut app);
+    assert!(app.paste_target_window.is_some());
+    assert!(
+        app.paste_target_saw_focus,
+        "second frame with window_focused=true must latch paste_target_saw_focus"
+    );
+    ctx.set_window_focused(false);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.paste_target_window.is_none(),
+        "losing window focus after gaining focus must immediately invalidate paste_target_window"
+    );
+    assert!(!app.paste_target_saw_focus);
+    ctx.set_window_focused(true);
+    ctx.frame(&mut target, &mut app);
+
+    // 6. TTL expiry invalidates paste_target_window
+    app.paste_target_window = Some(CapturedPasteTarget::with_captured_at(
+        fake_hwnd,
+        Instant::now() - DEFAULT_PASTE_TARGET_TTL - Duration::from_secs(2),
+    ));
+    let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+        archive_name: "note.txt".to_string(),
+        parts: Vec::new(),
+        status: "copied".to_string(),
+        direct_paste: true,
+    }));
+    let expired_out = ctx.frame(&mut target, &mut app);
+    assert!(!expired_out.hide_window);
+    assert!(!expired_out.minimize_window);
+    assert!(app.paste_target_window.is_none());
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+
+    // 7. Search debounce pending: pressing Enter with direct_paste_on_enter=true must NOT paste stale selection
+    let exports_before_search = app.test_export_log.as_ref().unwrap().len();
+    app.search_query = "beta".to_string();
+    app.search_match_ids = None;
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.test_export_log.as_ref().unwrap().len(),
+        exports_before_search,
+        "Enter while search debounce is pending must not direct-paste stale results"
+    );
+    // Once search results settle, Enter exports the settled match
+    app.search_match_ids = Some([item2.id.clone()].into_iter().collect());
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.test_export_log.as_ref().unwrap().len(),
+        exports_before_search + 1
+    );
+    app.search_query.clear();
+    app.search_match_ids = None;
+
+    // 8. Disabling direct_paste_on_enter stops direct paste on Enter
+    app.settings.direct_paste_on_enter = false;
+    ctx.input.push_key(Key::Enter);
+    ctx.frame(&mut target, &mut app);
+    assert_eq!(
+        app.test_export_direct_paste_log
+            .as_ref()
+            .unwrap()
+            .last()
+            .copied(),
+        Some(false),
+        "Enter with direct_paste_on_enter=false must not request direct paste"
+    );
+    let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+        archive_name: "note.txt".to_string(),
+        parts: Vec::new(),
+        status: "copied".to_string(),
+        direct_paste: true,
+    }));
+    let disabled_out = ctx.frame(&mut target, &mut app);
+    assert!(!disabled_out.hide_window);
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+
+    // 9. No saved TargetWindow (e.g. tray summon) keeps window open and skips paste
+    app.settings.direct_paste_on_enter = true;
+    app.clear_paste_target();
+    let _ = app.tx.send(AppEvent::ExportDone(worker::ExportOutcome {
+        archive_name: "note.txt".to_string(),
+        parts: Vec::new(),
+        status: "copied".to_string(),
+        direct_paste: true,
+    }));
+    let no_target_out = ctx.frame(&mut target, &mut app);
+    assert!(!no_target_out.hide_window);
+    assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
 }

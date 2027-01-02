@@ -1,6 +1,6 @@
-use crate::actions::PENDING_DELETE_UNDO_WINDOW;
+use crate::actions::{PENDING_DELETE_HARD_CAP, PENDING_DELETE_MAX_EXTENSIONS};
 use crate::theme::SemanticPalette;
-use crate::ui::opaque_emerald_banner_button;
+use crate::ui::{opaque_amber_banner_button, opaque_emerald_banner_button};
 use crate::worker::spawn_clear_unpinned;
 use crate::ClipRelayApp;
 use cpui::{IconName, Ui};
@@ -64,28 +64,34 @@ impl ClipRelayApp {
         }
     }
 
-    /// 5 秒内可撤销单条删除的内联提示条
+    /// 有界可撤销单条删除的内联提示条（悬停暂停、可延长、超时/隐藏到托盘/下一次删除/退出时落库）
     pub(crate) fn render_pending_delete_bar(&mut self, ui: &mut Ui<'_>) {
         let Some((pending_id, started)) = &self.pending_delete else {
             return;
         };
-        let remaining = PENDING_DELETE_UNDO_WINDOW
-            .saturating_sub(started.elapsed())
-            .as_secs()
-            .max(1);
+        let remaining = self.pending_delete_remaining(*started).as_secs().max(1);
+        let can_extend = self.pending_delete_extensions < PENDING_DELETE_MAX_EXTENSIONS
+            && remaining < PENDING_DELETE_HARD_CAP.as_secs();
         let title = self
             .items
             .iter()
             .find(|it| it.id == *pending_id)
             .map(|it| it.title.clone())
             .unwrap_or_else(|| "条目".to_string());
+        let label = if self.pending_delete_hovered {
+            format!("已删除「{title}」· 悬停暂停中（{remaining} 秒后永久移除 · Ctrl+Z 撤销）")
+        } else {
+            format!("已删除「{title}」· {remaining} 秒后永久移除（Ctrl+Z 撤销）")
+        };
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         let mut do_undo = false;
+        let mut do_extend = false;
         let mut do_flush = false;
 
         ui.separator();
-        ui.row()
+        let (_, bar_resp) = ui
+            .row()
             .w_fill()
             .px(14)
             .py(7)
@@ -93,12 +99,12 @@ impl ClipRelayApp {
             .items_center()
             .justify_between()
             .bg(sem.amber_bg)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.icon(IconName::Trash)
                         .size(14)
                         .text_color(sem.amber_fg);
-                    ui.text(format!("已删除「{title}」· {remaining} 秒后永久移除"))
+                    ui.text(label)
                         .text_sm()
                         .font_medium()
                         .text_color(t.foreground)
@@ -109,7 +115,10 @@ impl ClipRelayApp {
                     if ui.button("撤销").primary().small().clicked() {
                         do_undo = true;
                     }
-                    if ui.button("立即删除").ghost().small().clicked() {
+                    if can_extend && opaque_amber_banner_button(ui, "延长", &t, &sem) {
+                        do_extend = true;
+                    }
+                    if opaque_amber_banner_button(ui, "立即删除", &t, &sem) {
                         do_flush = true;
                     }
                 });
@@ -119,6 +128,11 @@ impl ClipRelayApp {
             self.undo_pending_delete();
         } else if do_flush {
             self.flush_pending_delete();
+        } else {
+            if do_extend {
+                self.extend_pending_delete();
+            }
+            self.pending_delete_hovered = bar_resp.hovered();
         }
     }
 

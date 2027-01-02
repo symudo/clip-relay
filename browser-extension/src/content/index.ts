@@ -114,6 +114,8 @@ function removePastedTextFromEditor(editor: HTMLElement | null, pastedText: stri
   return false
 }
 
+const TIMED_ACTION_TOAST_DURATION_MS = 10_000
+
 export function initContentScript(): void {
   if (window.__clipRelayContentLoaded) return
   window.__clipRelayContentLoaded = true
@@ -124,6 +126,7 @@ export function initContentScript(): void {
   let decodingArchive = false
   let pendingFailedDelivery: { files: File[]; label: string } | null = null
   let failedDeliverySeq = 0
+  let activePasteUndoAction: (() => void) | null = null
   let pendingSecretBlocked: (SecretBlockedPayload & { id: number }) | null = null
   let secretBlockedSeq = 0
 
@@ -195,6 +198,7 @@ export function initContentScript(): void {
     cachedSettings = {
       autoInterceptLongText: s.autoInterceptLongText,
       autoInterceptBlockClip: s.autoInterceptBlockClip,
+      persistentActionToasts: s.persistentActionToasts,
       longTextThreshold: s.longTextThreshold,
       restoreMode: s.restoreMode
     }
@@ -462,8 +466,38 @@ export function initContentScript(): void {
   let cachedSettings = {
     autoInterceptLongText: true,
     autoInterceptBlockClip: false,
+    persistentActionToasts: false,
     longTextThreshold: 4000,
     restoreMode: 'zip' as RestoreMode
+  }
+
+  function showPasteUndoToast(message: string, editor: HTMLElement, originalText: string, persistent: boolean): void {
+    const triggerUndo = () => {
+      activePasteUndoAction = null
+      if (!editor.isConnected) {
+        overlay.showToast('原输入框已失效或页面已切换，无法改贴原文', 'info', 3500)
+        return
+      }
+      insertPlainTextIntoEditor(editor, originalText)
+    }
+    const durationMs = persistent ? 0 : TIMED_ACTION_TOAST_DURATION_MS
+    overlay.showToast(
+      message,
+      'success',
+      durationMs,
+      {
+        label: '改贴原文',
+        title: '改贴原文 (Alt+Shift+U)',
+        ariaKeyShortcuts: 'Alt+Shift+U',
+        onClick: triggerUndo
+      },
+      () => {
+        if (activePasteUndoAction === triggerUndo) {
+          activePasteUndoAction = null
+        }
+      }
+    )
+    activePasteUndoAction = triggerUndo
   }
 
   void loadFreshSettings()
@@ -531,14 +565,11 @@ export function initContentScript(): void {
         void loadFreshSettings().then(async (fresh) => {
           const ok = await packBlockClipTextAndDeliver(text, fresh.restoreMode)
           if (!ok) return
-          overlay.showToast(
+          showPasteUndoToast(
             `已自动转为${fresh.restoreMode === 'hybrid_md' ? '单文件 MD' : '完整 ZIP'}附件`,
-            'success',
-            3600,
-            {
-              label: '改贴原文',
-              onClick: () => insertPlainTextIntoEditor(editor, text)
-            }
+            editor,
+            text,
+            fresh.persistentActionToasts
           )
         })
       } else {
@@ -567,14 +598,29 @@ export function initContentScript(): void {
       e.stopImmediatePropagation()
       void deliverPlainTextAsFile(text).then((ok) => {
         if (!ok) return
-        overlay.showToast(`已将 ${text.length.toLocaleString()} 字长文本转为附件`, 'success', 3500, {
-          label: '改贴原文',
-          onClick: () => insertPlainTextIntoEditor(editor, text)
-        })
+        const persistent = latestSettings?.persistentActionToasts ?? cachedSettings.persistentActionToasts
+        showPasteUndoToast(`已将 ${text.length.toLocaleString()} 字长文本转为附件`, editor, text, persistent)
       })
     }
   }
   window.addEventListener('paste', onPaste, true)
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (!isExtensionContextAlive()) {
+      document.removeEventListener('keydown', onKeyDown)
+      return
+    }
+    if (!activePasteUndoAction) return
+    if (e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && (e.key === 'u' || e.key === 'U' || e.code === 'KeyU')) {
+      e.preventDefault()
+      e.stopPropagation()
+      const undo = activePasteUndoAction
+      activePasteUndoAction = null
+      overlay.hideToast(false)
+      undo()
+    }
+  }
+  document.addEventListener?.('keydown', onKeyDown)
 
   // Handle commands from Background / Side Panel
   const useFirefoxPromise = typeof (globalThis as any).browser !== 'undefined'

@@ -451,6 +451,24 @@ impl ClipRelayApp {
                         });
                     } else {
                         self.multipart = None;
+                        if out.direct_paste {
+                            self.schedule_direct_paste_after_copy();
+                        }
+                    }
+                }
+                AppEvent::NativeCopyDone {
+                    status,
+                    direct_paste,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.status_text = status.clone();
+                    self.status_is_error = false;
+                    self.pending_toasts.push(PendingToast {
+                        text: status,
+                        is_error: false,
+                    });
+                    if direct_paste {
+                        self.schedule_direct_paste_after_copy();
                     }
                 }
                 AppEvent::ItemRedactionUpdated {

@@ -698,6 +698,16 @@ impl ClipRelayApp {
 
         if ui
             .switch(
+                &mut self.settings.direct_paste_on_enter,
+                "按 Enter / Shift+Enter 后自动隐藏窗口并直接粘贴到上一个应用",
+            )
+            .changed()
+        {
+            actions.save_regular = true;
+        }
+
+        if ui
+            .switch(
                 &mut self.settings.respect_privacy_formats,
                 "自动捕获时跳过 Windows 隐私格式（密码管理器 / 隐藏剪贴板项）",
             )
