@@ -491,4 +491,89 @@ describe('LazyOverlay WCAG 2.2 Accessibility', () => {
     assert.equal(dismissed, true)
     assert.equal(dom.getDocumentListenerCount('keydown'), 0, 'Document keydown listener must unbind after dismiss')
   })
+
+  it('dismisses sticky toast via document-level Escape without stealing focus or hijacking page input', () => {
+    const overlay = new LazyOverlay()
+    let dismissed = 0
+
+    overlay.showToast(
+      '粘性密钥拦截提示',
+      'error',
+      0,
+      [{ label: '脱敏并附加', primary: true, onClick: () => {} }],
+      () => {
+        dismissed += 1
+      }
+    )
+
+    assert.equal(dom.getDocumentListenerCount('keydown'), 1)
+
+    // Non-Escape key, IME composing Escape, modified Escape, and already-handled Escape must be ignored
+    const normalKey = new FakeEvent('keydown', { key: 'a' })
+    dom.dispatchDocumentEvent(normalKey)
+    assert.equal(normalKey.defaultPrevented, false)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', isComposing: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', ctrlKey: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    dom.dispatchDocumentEvent(new FakeEvent('keydown', { key: 'Escape', defaultPrevented: true }))
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+    assert.equal(dismissed, 0)
+
+    // Plain unmodified Escape at document level dismisses sticky toast and cleans up listener
+    const plainEsc = new FakeEvent('keydown', { key: 'Escape' })
+    dom.dispatchDocumentEvent(plainEsc)
+    assert.equal(plainEsc.defaultPrevented, false, 'document-level Escape should not hijack page default handling')
+    assert.equal(dismissed, 1)
+    assert.equal(dom.getShadow(), null)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
+  })
+
+  it('keeps toast open when action canClick guard returns false', () => {
+    const overlay = new LazyOverlay()
+    let allowed = false
+    let clicked = 0
+    let dismissed = 0
+
+    overlay.showToast(
+      '粘性提示',
+      'error',
+      0,
+      [
+        {
+          label: '脱敏并附加',
+          primary: true,
+          canClick: () => allowed,
+          onClick: () => {
+            clicked += 1
+          }
+        }
+      ],
+      () => {
+        dismissed += 1
+      }
+    )
+
+    const toast = dom.getShadow()?.findByClass('bc-toast')
+    assert.ok(toast)
+    const primaryBtn = toast.findAllByTag('button')[0]
+
+    // Blocked while canClick() === false: toast remains mounted and onClick/onDismiss are not invoked
+    primaryBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(clicked, 0)
+    assert.equal(dismissed, 0)
+    assert.ok(dom.getShadow()?.findByClass('bc-toast'))
+
+    // Allowed once canClick() === true
+    allowed = true
+    primaryBtn.dispatchEvent(new FakeEvent('click'))
+    assert.equal(clicked, 1)
+    assert.equal(dismissed, 0)
+    assert.equal(dom.getShadow(), null)
+    assert.equal(dom.getDocumentListenerCount('keydown'), 0)
+  })
 })

@@ -6,6 +6,7 @@ export interface PillAction {
   title?: string
   ariaKeyShortcuts?: string
   onClick: () => void
+  canClick?: () => boolean
 }
 
 export const OVERLAY_CSS = `
@@ -380,6 +381,7 @@ export class LazyOverlay {
       if (act.ariaKeyShortcuts) attrs['aria-keyshortcuts'] = act.ariaKeyShortcuts
       const btn = el('button', attrs, act.label)
       btn.addEventListener('click', () => {
+        if (act.canClick && !act.canClick()) return
         this.hideToast(false)
         act.onClick()
       })
@@ -431,6 +433,7 @@ export class LazyOverlay {
     for (const act of actions) {
       const btn = el('button', { class: 'bc-btn', type: 'button', 'data-primary': act.primary ? '1' : '0' }, act.label)
       btn.addEventListener('click', () => {
+        if (act.canClick && !act.canClick()) return
         this.hideActionPill()
         act.onClick()
       })
