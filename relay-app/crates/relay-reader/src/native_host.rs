@@ -4109,4 +4109,456 @@ mod tests {
         assert_eq!(frames[0].1["type"], "event");
         assert_eq!(frames[0].1["event"], "hostShutdown");
     }
+
+    fn sorted_json_keys(val: &Value) -> Vec<String> {
+        let mut keys: Vec<String> = val
+            .as_object()
+            .expect("expected JSON object")
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    fn sorted_str_array(val: &Value) -> Vec<String> {
+        let mut keys: Vec<String> = val
+            .as_array()
+            .expect("expected JSON string array")
+            .iter()
+            .map(|v| v.as_str().expect("string element").to_string())
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    #[test]
+    fn validates_shared_native_messaging_golden_vectors() {
+        use relay_core::ingest::{ingest_text, TextIngestOutcome};
+        use relay_core::protocol::ArchiveReassembler;
+        use relay_core::storage::RelaySettings;
+
+        let vec_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../protocol/vectors/native-messaging-vectors.json");
+        let raw_json = std::fs::read_to_string(&vec_path)
+            .expect("read protocol/vectors/native-messaging-vectors.json");
+        let vectors: Value =
+            serde_json::from_str(&raw_json).expect("parse native-messaging-vectors.json");
+
+        // 1. Framing constants and 4-byte little-endian sample frames
+        assert_eq!(
+            vectors["framing"]["maxOutboundFrameBytes"]
+                .as_u64()
+                .unwrap() as usize,
+            MAX_OUTBOUND_FRAME_BYTES
+        );
+        assert_eq!(
+            vectors["framing"]["nativeChunkRawBytes"]
+                .as_u64()
+                .unwrap() as usize,
+            NATIVE_CHUNK_RAW_BYTES
+        );
+
+        for sample in vectors["framing"]["sampleFrames"].as_array().unwrap() {
+            let name = sample["name"].as_str().unwrap();
+            let payload = &sample["payload"];
+            let mut framed = Vec::new();
+            write_native_message(&mut framed, payload).expect("write sample frame");
+            let expected_len = sample["expectedByteLength"].as_u64().unwrap() as usize;
+            let expected_hex = sample["expectedLengthPrefixHex"].as_str().unwrap();
+            let actual_hex = format!(
+                "{:02x}{:02x}{:02x}{:02x}",
+                framed[0], framed[1], framed[2], framed[3]
+            );
+            assert_eq!(actual_hex, expected_hex, "4-byte LE prefix mismatch for {name}");
+            assert_eq!(framed.len() - 4, expected_len, "byteLength mismatch for {name}");
+            assert!(expected_len < MAX_OUTBOUND_FRAME_BYTES);
+            let mut cursor = Cursor::new(framed);
+            let decoded = read_native_message(&mut cursor)
+                .expect("read sample frame")
+                .expect("some sample frame");
+            assert_eq!(&decoded, payload, "round-trip mismatch for {name}");
+        }
+
+        // Seed temporary SQLite DB with normal and secret-excluded plain text items
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("native_messaging_golden.db");
+        let export_utf8 = vectors["rpcs"]["exportItems"]["expectedPayloadUtf8"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let aws_key = ["AKIA", "9X8Y7Z6W5V4U3T2S"].concat();
+        let (plain_id, secret_id) = {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let mut ra = ArchiveReassembler::default();
+            let settings = RelaySettings::default();
+            let plain_item = match ingest_text(&mut db, &mut ra, export_utf8.clone(), &settings)
+                .expect("ingest plain item")
+            {
+                TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored plain text item"),
+            };
+            let secret_item = match ingest_text(
+                &mut db,
+                &mut ra,
+                format!("secret-note AWS_ACCESS_KEY_ID={aws_key}\n"),
+                &settings,
+            )
+            .expect("ingest secret item")
+            {
+                TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected stored secret text item"),
+            };
+            db.prepare_clean_close();
+            (plain_item.id, secret_item.id)
+        };
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+
+        let summary_keys = sorted_str_array(&vectors["keyCasingContract"]["relayItemSummaryKeys"]);
+        let stats_keys = sorted_str_array(&vectors["keyCasingContract"]["storageStatsKeys"]);
+        let header_keys = sorted_str_array(&vectors["keyCasingContract"]["exportHeaderKeys"]);
+
+        let frame_and_decode = |resp: &Value| -> (usize, Value) {
+            let mut buf = Vec::new();
+            write_native_message(&mut buf, resp).expect("frame response");
+            let frames = decode_all_frames(&buf);
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].0 < MAX_OUTBOUND_FRAME_BYTES);
+            frames.into_iter().next().unwrap()
+        };
+
+        // 2. ping RPC
+        let ping_req: HostRequest =
+            serde_json::from_value(vectors["rpcs"]["ping"]["request"].clone())
+                .expect("deserialize ping request");
+        let sink = Mutex::new(Vec::<u8>::new());
+        let ping_resp = handle_request_with_config(ping_req, &cfg, &sink, |_| {});
+        let (_, ping_val) = frame_and_decode(&ping_resp);
+        assert_eq!(
+            sorted_json_keys(&ping_val),
+            sorted_str_array(&vectors["rpcs"]["ping"]["expectedResponseKeys"])
+        );
+        assert_eq!(ping_val["ok"], true);
+        assert_eq!(ping_val["dbExists"], true);
+
+        // 3. listItems RPC (mixed camelCase envelope + snake_case RelayItemSummary & StorageStats)
+        let list_req: HostRequest =
+            serde_json::from_value(vectors["rpcs"]["listItems"]["request"].clone())
+                .expect("deserialize listItems request");
+        let list_resp = handle_request_with_config(list_req, &cfg, &sink, |_| {});
+        let (_, list_val) = frame_and_decode(&list_resp);
+        assert_eq!(
+            sorted_json_keys(&list_val),
+            sorted_str_array(&vectors["rpcs"]["listItems"]["expectedResponseKeys"])
+        );
+        assert_eq!(sorted_json_keys(&list_val["stats"]), stats_keys);
+        let listed_items = list_val["items"].as_array().expect("items array");
+        assert_eq!(listed_items.len(), 2);
+        let mut saw_plain_false = false;
+        let mut saw_secret_true = false;
+        for item in listed_items {
+            assert_eq!(sorted_json_keys(item), summary_keys);
+            if item["id"] == plain_id {
+                assert_eq!(item["plain_text_secret_excluded"], false);
+                saw_plain_false = true;
+            }
+            if item["id"] == secret_id {
+                assert_eq!(item["plain_text_secret_excluded"], true);
+                saw_secret_true = true;
+            }
+        }
+        assert!(saw_plain_false && saw_secret_true);
+
+        // 4. searchItems RPC
+        let search_req: HostRequest =
+            serde_json::from_value(vectors["rpcs"]["searchItems"]["request"].clone())
+                .expect("deserialize searchItems request");
+        let search_resp = handle_request_with_config(search_req, &cfg, &sink, |_| {});
+        let (_, search_val) = frame_and_decode(&search_resp);
+        assert_eq!(
+            sorted_json_keys(&search_val),
+            sorted_str_array(&vectors["rpcs"]["searchItems"]["expectedResponseKeys"])
+        );
+        assert_eq!(sorted_json_keys(&search_val["stats"]), stats_keys);
+        let searched_items = search_val["items"].as_array().expect("search items array");
+        assert_eq!(searched_items.len(), 1);
+        assert_eq!(sorted_json_keys(&searched_items[0]), summary_keys);
+        assert_eq!(searched_items[0]["id"], secret_id);
+        assert_eq!(searched_items[0]["plain_text_secret_excluded"], true);
+
+        // 5. exportItems RPC (exportStart -> exportChunk -> exportEnd + response)
+        let mut export_req_val = vectors["rpcs"]["exportItems"]["request"].clone();
+        export_req_val["itemIds"] = json!([plain_id]);
+        let export_req: HostRequest =
+            serde_json::from_value(export_req_val).expect("deserialize exportItems request");
+        let export_sink = Mutex::new(Vec::<u8>::new());
+        let export_resp = handle_request_with_config(export_req, &cfg, &export_sink, |_| {});
+        let (_, export_resp_val) = frame_and_decode(&export_resp);
+        assert_eq!(
+            sorted_json_keys(&export_resp_val),
+            sorted_str_array(&vectors["rpcs"]["exportItems"]["expectedResponseKeys"])
+        );
+        assert_eq!(export_resp_val["ok"], true);
+        let export_frames = decode_all_frames(&export_sink.into_inner().unwrap());
+        assert_eq!(export_frames.len(), 3);
+        for (len, _) in &export_frames {
+            assert!(*len < MAX_OUTBOUND_FRAME_BYTES);
+        }
+        assert_eq!(export_frames[0].1["event"], "exportStart");
+        assert_eq!(
+            sorted_json_keys(&export_frames[0].1),
+            sorted_str_array(&vectors["rpcs"]["exportItems"]["expectedStartKeys"])
+        );
+        assert_eq!(
+            sorted_json_keys(&export_frames[0].1["header"]),
+            header_keys
+        );
+        assert_eq!(export_frames[1].1["event"], "exportChunk");
+        assert_eq!(
+            sorted_json_keys(&export_frames[1].1),
+            sorted_str_array(&vectors["rpcs"]["exportItems"]["expectedChunkKeys"])
+        );
+        assert_eq!(export_frames[2].1["event"], "exportEnd");
+        assert_eq!(
+            sorted_json_keys(&export_frames[2].1),
+            sorted_str_array(&vectors["rpcs"]["exportItems"]["expectedEndKeys"])
+        );
+        let decoded_export = BASE64
+            .decode(export_frames[1].1["dataBase64"].as_str().unwrap())
+            .expect("decode export chunk");
+        assert_eq!(String::from_utf8(decoded_export).unwrap(), export_utf8);
+
+        // 6. pushAck RPC
+        let ack_req: HostRequest =
+            serde_json::from_value(vectors["rpcs"]["pushAck"]["request"].clone())
+                .expect("deserialize pushAck request");
+        let mut captured_acks = Vec::new();
+        let ack_resp = handle_request_with_config(ack_req, &cfg, &sink, |msg| {
+            captured_acks.push(msg);
+        });
+        let (_, ack_val) = frame_and_decode(&ack_resp);
+        assert_eq!(
+            sorted_json_keys(&ack_val),
+            sorted_str_array(&vectors["rpcs"]["pushAck"]["expectedResponseKeys"])
+        );
+        assert_eq!(ack_val["ok"], true);
+        assert_eq!(captured_acks.len(), 1);
+        match &captured_acks[0] {
+            HostToGuiMessage::PushAck {
+                transfer_id,
+                ok,
+                summary,
+            } => {
+                assert_eq!(
+                    transfer_id,
+                    vectors["rpcs"]["pushAck"]["request"]["transferId"]
+                        .as_str()
+                        .unwrap()
+                );
+                assert!(*ok);
+                assert_eq!(
+                    summary,
+                    vectors["rpcs"]["pushAck"]["request"]["summary"]
+                        .as_str()
+                        .unwrap()
+                );
+            }
+            other => panic!("expected PushAck, got {other:?}"),
+        }
+
+        // 7. unknownMethod RPC
+        let unknown_req: HostRequest =
+            serde_json::from_value(vectors["rpcs"]["unknownMethod"]["request"].clone())
+                .expect("deserialize unknownMethod request");
+        let unknown_resp = handle_request_with_config(unknown_req, &cfg, &sink, |_| {});
+        let (_, unknown_val) = frame_and_decode(&unknown_resp);
+        assert_eq!(
+            sorted_json_keys(&unknown_val),
+            sorted_str_array(&vectors["rpcs"]["unknownMethod"]["expectedResponseKeys"])
+        );
+        assert_eq!(unknown_val["ok"], false);
+        assert_eq!(
+            unknown_val["error"],
+            vectors["rpcs"]["unknownMethod"]["response"]["error"]
+        );
+
+        // 8. hostOnlyRpcs.getItemDetail (explicit host-side contract verification)
+        assert_eq!(vectors["hostOnlyRpcs"]["getItemDetail"]["status"], "host-only");
+        assert_eq!(vectors["hostOnlyRpcs"]["getItemDetail"]["deprecated"], true);
+        let mut detail_req_val = vectors["hostOnlyRpcs"]["getItemDetail"]["request"].clone();
+        detail_req_val["itemId"] = json!(plain_id);
+        let detail_req: HostRequest =
+            serde_json::from_value(detail_req_val).expect("deserialize getItemDetail request");
+        let detail_resp = handle_request_with_config(detail_req, &cfg, &sink, |_| {});
+        let (_, detail_val) = frame_and_decode(&detail_resp);
+        assert_eq!(
+            sorted_json_keys(&detail_val),
+            sorted_str_array(&vectors["hostOnlyRpcs"]["getItemDetail"]["expectedResponseKeys"])
+        );
+        assert_eq!(
+            sorted_json_keys(&detail_val["item"]),
+            sorted_str_array(&vectors["hostOnlyRpcs"]["getItemDetail"]["expectedItemKeys"])
+        );
+
+        // 9. Host-emitted events: dbChanged, pushStart/pushChunk/pushEnd, pushError, hostShutdown
+        let event_writer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let event_shutdown = Arc::new(AtomicBool::new(false));
+        let event_pool = ExportWorkerPool::new(
+            1,
+            2,
+            Arc::clone(&event_writer),
+            Arc::clone(&event_shutdown),
+        );
+        let event_submitter = event_pool.submitter();
+
+        handle_gui_message(
+            GuiToHostMessage::DbChanged {
+                db_path: vectors["events"]["dbChanged"]["frame"]["dbPath"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+                revision: vectors["events"]["dbChanged"]["frame"]["revision"]
+                    .as_u64()
+                    .unwrap(),
+            },
+            event_writer.as_ref(),
+            &event_submitter,
+            event_shutdown.as_ref(),
+            ReaderConfig::default,
+        );
+
+        let push_payload = vectors["events"]["pushTransfer"]["expectedPayloadUtf8"]
+            .as_str()
+            .unwrap()
+            .as_bytes();
+        stream_chunk_frames_with_shutdown(
+            event_writer.as_ref(),
+            "push",
+            None,
+            "vec-push-1",
+            push_payload,
+            "pushed-note.txt",
+            true,
+            1,
+            0,
+            None,
+            None,
+        )
+        .expect("stream push frames");
+
+        send_push_error_with_fallback(
+            event_writer.as_ref(),
+            vectors["events"]["pushError"]["frame"]["transferId"]
+                .as_str()
+                .unwrap(),
+            vectors["events"]["pushError"]["frame"]["error"]
+                .as_str()
+                .unwrap(),
+        )
+        .expect("send pushError");
+
+        handle_gui_message(
+            GuiToHostMessage::Shutdown,
+            event_writer.as_ref(),
+            &event_submitter,
+            event_shutdown.as_ref(),
+            ReaderConfig::default,
+        );
+
+        let event_frames = decode_all_frames(&event_writer.lock().unwrap());
+        assert_eq!(event_frames.len(), 6);
+        for (len, _) in &event_frames {
+            assert!(*len < MAX_OUTBOUND_FRAME_BYTES);
+        }
+        assert_eq!(
+            sorted_json_keys(&event_frames[0].1),
+            sorted_str_array(&vectors["events"]["dbChanged"]["expectedKeys"])
+        );
+        assert_eq!(
+            sorted_json_keys(&event_frames[1].1),
+            sorted_str_array(&vectors["events"]["pushTransfer"]["expectedStartKeys"])
+        );
+        assert_eq!(sorted_json_keys(&event_frames[1].1["header"]), header_keys);
+        assert_eq!(
+            sorted_json_keys(&event_frames[2].1),
+            sorted_str_array(&vectors["events"]["pushTransfer"]["expectedChunkKeys"])
+        );
+        assert_eq!(
+            sorted_json_keys(&event_frames[3].1),
+            sorted_str_array(&vectors["events"]["pushTransfer"]["expectedEndKeys"])
+        );
+        assert_eq!(
+            sorted_json_keys(&event_frames[4].1),
+            sorted_str_array(&vectors["events"]["pushError"]["expectedKeys"])
+        );
+        assert_eq!(
+            event_frames[4].1["error"],
+            vectors["events"]["pushError"]["frame"]["error"]
+        );
+        assert_eq!(
+            sorted_json_keys(&event_frames[5].1),
+            sorted_str_array(&vectors["events"]["hostShutdown"]["expectedKeys"])
+        );
+
+        // 10. Multi-chunk 1 MiB boundary verification
+        let boundary = &vectors["chunkedBoundary"];
+        let raw_len = boundary["rawBytesLength"].as_u64().unwrap() as usize;
+        let boundary_raw: Vec<u8> = (0..raw_len)
+            .map(|i| ((i.wrapping_mul(31).wrapping_add(17)) & 0xff) as u8)
+            .collect();
+        assert_eq!(
+            sha256_hex(&boundary_raw),
+            boundary["expectedSha256"].as_str().unwrap()
+        );
+
+        let boundary_writer = Mutex::new(Vec::<u8>::new());
+        let total_chunks = stream_chunk_frames_with_shutdown(
+            &boundary_writer,
+            "export",
+            Some("vec-boundary-1"),
+            "vec-boundary-1",
+            &boundary_raw,
+            "boundary.zip",
+            false,
+            3,
+            1,
+            Some("zip"),
+            None,
+        )
+        .expect("stream boundary chunks");
+        assert_eq!(
+            total_chunks,
+            boundary["expectedChunkCount"].as_u64().unwrap() as usize
+        );
+
+        let boundary_frames = decode_all_frames(&boundary_writer.into_inner().unwrap());
+        assert_eq!(boundary_frames.len(), total_chunks + 2);
+        let mut decoded_sizes = Vec::new();
+        let mut reassembled = Vec::with_capacity(raw_len);
+        for (wire_len, frame) in &boundary_frames {
+            assert!(
+                *wire_len < MAX_OUTBOUND_FRAME_BYTES,
+                "boundary frame {wire_len} bytes must stay strictly under 1 MiB"
+            );
+            if frame["event"] == "exportChunk" {
+                let bytes = BASE64
+                    .decode(frame["dataBase64"].as_str().unwrap())
+                    .expect("decode boundary chunk");
+                decoded_sizes.push(bytes.len());
+                reassembled.extend_from_slice(&bytes);
+            }
+        }
+        let expected_sizes: Vec<usize> = boundary["expectedChunkRawSizes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as usize)
+            .collect();
+        assert_eq!(decoded_sizes, expected_sizes);
+        assert_eq!(reassembled, boundary_raw);
+    }
 }

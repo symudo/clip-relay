@@ -103,10 +103,13 @@ impl SearchDebounceController {
             return SearchSyncOutcome::Idle;
         }
         if trimmed == self.last_dispatched_search {
-            self.pending_search_query = None;
-            self.pending_search_deadline = None;
-            self.search_debounce_timer.cancel();
-            return SearchSyncOutcome::Idle;
+            if self.pending_search_query.is_none() || has_cached_matches {
+                self.pending_search_query = None;
+                self.pending_search_deadline = None;
+                self.search_debounce_timer.cancel();
+                return SearchSyncOutcome::Idle;
+            }
+            self.last_dispatched_search.clear();
         }
         if self.pending_search_query.as_deref() != Some(trimmed.as_str()) {
             let deadline = now + SEARCH_DEBOUNCE_WINDOW;
@@ -409,5 +412,84 @@ mod tests {
         assert!(ctrl.last_dispatched().is_empty());
         assert!(ctrl.pending_query().is_none());
         assert!(ctrl.pending_deadline().is_none());
+    }
+
+    #[test]
+    fn controller_reschedules_after_edit_and_backspace_when_cache_was_cleared() {
+        let mut ctrl = SearchDebounceController::new();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            ctrl.sync_at("invoice", false, t0, None),
+            SearchSyncOutcome::Scheduled
+        );
+        let t1 = t0 + SEARCH_DEBOUNCE_WINDOW;
+        assert_eq!(
+            ctrl.flush_if_due("invoice", false, t1, None),
+            SearchSyncOutcome::Dispatch {
+                seq: 1,
+                query: "invoice".to_string(),
+            }
+        );
+
+        // While the dispatched search is still in flight (no pending edit, no cached matches),
+        // subsequent syncs for the same query must stay Idle without re-scheduling.
+        let t2 = t1 + Duration::from_millis(20);
+        assert_eq!(ctrl.sync_at("invoice", false, t2, None), SearchSyncOutcome::Idle);
+        assert!(!ctrl.has_pending());
+        assert_eq!(ctrl.last_dispatched(), "invoice");
+
+        // User edits the query; caller clears cached matches on Scheduled.
+        let t3 = t2 + Duration::from_millis(20);
+        assert_eq!(
+            ctrl.sync_at("invoicex", true, t3, None),
+            SearchSyncOutcome::Scheduled
+        );
+        assert_eq!(ctrl.pending_query(), Some("invoicex"));
+
+        // User backspaces back to "invoice" within the debounce window after cache was cleared.
+        // Controller must re-schedule "invoice" instead of returning Idle.
+        let t4 = t3 + Duration::from_millis(40);
+        assert_eq!(
+            ctrl.sync_at("invoice", false, t4, None),
+            SearchSyncOutcome::Scheduled
+        );
+        assert_eq!(ctrl.pending_query(), Some("invoice"));
+        assert_eq!(ctrl.pending_deadline(), Some(t4 + SEARCH_DEBOUNCE_WINDOW));
+        assert!(ctrl.last_dispatched().is_empty());
+
+        // Before the new debounce deadline, sync remains Idle.
+        assert_eq!(
+            ctrl.flush_if_due("invoice", false, t4 + Duration::from_millis(100), None),
+            SearchSyncOutcome::Idle
+        );
+        assert_eq!(ctrl.seq(), 1);
+
+        // Once the new debounce deadline elapses, "invoice" dispatches again with a new seq.
+        let t5 = t4 + SEARCH_DEBOUNCE_WINDOW;
+        assert_eq!(
+            ctrl.flush_if_due("invoice", false, t5, None),
+            SearchSyncOutcome::Dispatch {
+                seq: 2,
+                query: "invoice".to_string(),
+            }
+        );
+        assert_eq!(ctrl.seq(), 2);
+        assert_eq!(ctrl.last_dispatched(), "invoice");
+        assert!(!ctrl.has_pending());
+
+        // If a caller still has cached matches when backspacing back to the dispatched query,
+        // the pending edit is cancelled and sync returns Idle.
+        let t6 = t5 + Duration::from_millis(20);
+        assert_eq!(
+            ctrl.sync_at("invoicey", true, t6, None),
+            SearchSyncOutcome::Scheduled
+        );
+        assert_eq!(
+            ctrl.sync_at("invoice", true, t6 + Duration::from_millis(20), None),
+            SearchSyncOutcome::Idle
+        );
+        assert!(!ctrl.has_pending());
+        assert_eq!(ctrl.last_dispatched(), "invoice");
     }
 }

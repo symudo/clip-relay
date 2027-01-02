@@ -48,6 +48,7 @@ export interface NativeDbItemSummary {
   file_count: number
   media_count: number
   estimated_tokens?: number
+  plain_text_secret_excluded?: boolean
   pinned: boolean
   created_at: number
   updated_at: number

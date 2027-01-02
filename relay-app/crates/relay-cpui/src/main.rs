@@ -28,7 +28,7 @@ use relay_core::ipc::{
     spawn_quit_listener, CliAction, QuitSignalGuard,
 };
 use relay_core::protocol::{
-    format_bytes, format_tokens, is_image_path, sanitize_suggested_filename,
+    format_bytes, format_tokens, is_image_path, sanitize_suggested_filename, ArchiveEntryMeta,
 };
 use relay_core::register::{
     expected_reader_exe, inspect_registration_status, load_saved_chrome_extension_ids,
@@ -139,6 +139,41 @@ impl FilterKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ArchiveTreeStats {
+    total_files: usize,
+    selected_files: usize,
+    total_tokens: usize,
+    selected_tokens: usize,
+    sensitive_count: usize,
+    secret_match_total: usize,
+}
+
+fn compute_archive_tree_stats(
+    manifest: &[ArchiveEntryMeta],
+    unchecked_paths: &[String],
+) -> ArchiveTreeStats {
+    let unchecked_set: HashSet<&str> = unchecked_paths.iter().map(String::as_str).collect();
+    let mut stats = ArchiveTreeStats {
+        total_files: manifest.len(),
+        ..ArchiveTreeStats::default()
+    };
+    for m in manifest {
+        stats.total_tokens = stats.total_tokens.saturating_add(m.estimated_tokens);
+        if !unchecked_set.contains(m.path.as_str()) {
+            stats.selected_files += 1;
+            stats.selected_tokens = stats.selected_tokens.saturating_add(m.estimated_tokens);
+        }
+        if m.is_sensitive {
+            stats.sensitive_count += 1;
+        }
+        stats.secret_match_total = stats
+            .secret_match_total
+            .saturating_add(m.secret_match_count);
+    }
+    stats
+}
+
 struct ClipRelayApp {
     core: Arc<SharedCore>,
     tx: Sender<AppEvent>,
@@ -200,12 +235,15 @@ struct ClipRelayApp {
     filter_cache_sig: (FilterKind, String, u64, u64),
     cached_filtered_indices: Vec<usize>,
     cached_filter_counts: [usize; 6],
-    detail_cache: HashMap<String, ItemDetail>,
+    detail_cache: HashMap<String, Arc<ItemDetail>>,
     detail_seq: u64,
     detail_loading_id: Option<String>,
     tree_cache_sig: (String, String, u64),
     tree_version: u64,
     cached_tree_rows: Vec<FlatTreeRow>,
+    cached_tree_stats: ArchiveTreeStats,
+    #[cfg(test)]
+    tree_cache_rebuilds: usize,
 
     // Active preview
     preview_seq: u64,
@@ -394,6 +432,9 @@ impl ClipRelayApp {
             tree_cache_sig: (String::new(), String::new(), u64::MAX),
             tree_version: 0,
             cached_tree_rows: Vec::new(),
+            cached_tree_stats: ArchiveTreeStats::default(),
+            #[cfg(test)]
+            tree_cache_rebuilds: 0,
             preview_seq: 0,
             active_preview: None,
             image_actual_size: false,
@@ -1099,16 +1140,22 @@ impl ClipRelayApp {
     }
 
     fn ensure_tree_cache(&mut self) {
-        let Some(item_id) = self.selected_id.clone() else {
+        let Some(item_id) = self.selected_id.as_deref() else {
             self.cached_tree_rows.clear();
+            self.cached_tree_stats = ArchiveTreeStats::default();
+            self.tree_cache_sig = (String::new(), String::new(), u64::MAX);
             return;
         };
-        let Some(detail) = self.detail_cache.get(&item_id) else {
+        let Some(detail) = self.detail_cache.get(item_id) else {
             self.cached_tree_rows.clear();
+            self.cached_tree_stats = ArchiveTreeStats::default();
+            self.tree_cache_sig = (String::new(), String::new(), u64::MAX);
             return;
         };
-        let sig = (item_id, self.tree_filter.clone(), self.tree_version);
-        if self.tree_cache_sig == sig {
+        if self.tree_cache_sig.0 == item_id
+            && self.tree_cache_sig.1 == self.tree_filter
+            && self.tree_cache_sig.2 == self.tree_version
+        {
             return;
         }
         self.cached_tree_rows = build_flat_tree_rows(
@@ -1117,7 +1164,13 @@ impl ClipRelayApp {
             &self.collapsed_dirs,
             &self.tree_filter,
         );
-        self.tree_cache_sig = sig;
+        self.cached_tree_stats =
+            compute_archive_tree_stats(&detail.manifest, &detail.unchecked_paths);
+        self.tree_cache_sig = (item_id.to_string(), self.tree_filter.clone(), self.tree_version);
+        #[cfg(test)]
+        {
+            self.tree_cache_rebuilds += 1;
+        }
     }
 
     fn drain_events(&mut self) {
@@ -1136,7 +1189,7 @@ impl ClipRelayApp {
                 AppEvent::ItemDetail(loaded) => {
                     if self.items.iter().any(|it| it.id == loaded.item_id) {
                         self.detail_cache
-                            .insert(loaded.item_id.clone(), loaded.detail);
+                            .insert(loaded.item_id.clone(), Arc::new(loaded.detail));
                     }
                     if loaded.seq == self.detail_seq
                         && self.selected_id.as_deref() == Some(loaded.item_id.as_str())
@@ -1222,7 +1275,8 @@ impl ClipRelayApp {
                     redacted_count,
                 } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
-                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.detail_cache
+                        .insert(item_id.clone(), Arc::new(detail));
                     self.tree_version = self.tree_version.wrapping_add(1);
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
                         let preview_path = self
@@ -1259,7 +1313,8 @@ impl ClipRelayApp {
                 } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
                     if self.items.iter().any(|it| it.id == item_id) {
-                        self.detail_cache.insert(item_id.clone(), detail);
+                        self.detail_cache
+                            .insert(item_id.clone(), Arc::new(detail));
                     }
                     self.tree_version = self.tree_version.wrapping_add(1);
                     if self.selected_id.as_deref() == Some(item_id.as_str()) {
@@ -1296,7 +1351,8 @@ impl ClipRelayApp {
                     let mut selected_affected = false;
                     for (item_id, detail) in updated {
                         if self.items.iter().any(|it| it.id == item_id) {
-                            self.detail_cache.insert(item_id.clone(), detail);
+                            self.detail_cache
+                                .insert(item_id.clone(), Arc::new(detail));
                         }
                         if self.selected_id.as_deref() == Some(item_id.as_str()) {
                             selected_affected = true;
@@ -1393,7 +1449,7 @@ impl ClipRelayApp {
                     }
                     self.unchecked_mutation_seq.remove(&item_id);
                     if let Some(detail) = self.detail_cache.get_mut(&item_id) {
-                        detail.unchecked_paths = unchecked;
+                        Arc::make_mut(detail).unchecked_paths = unchecked;
                         self.tree_version = self.tree_version.wrapping_add(1);
                     }
                     self.status_text = error.clone();
@@ -1869,6 +1925,7 @@ impl ClipRelayApp {
 
     fn update_unchecked(&mut self, item_id: &str, next: Vec<String>) {
         if let Some(detail) = self.detail_cache.get_mut(item_id) {
+            let detail = Arc::make_mut(detail);
             let prev = detail.unchecked_paths.clone();
             detail.unchecked_paths = next.clone();
             self.tree_version = self.tree_version.wrapping_add(1);
@@ -3348,7 +3405,7 @@ impl ClipRelayApp {
     ) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
-        let Some(detail) = self.detail_cache.get(&item.id).cloned() else {
+        let Some(detail) = self.detail_cache.get(&item.id).map(Arc::clone) else {
             let loading_msg = if self.detail_loading_id.as_deref() == Some(item.id.as_str()) {
                 "正在加载目录树…"
             } else {
@@ -3367,29 +3424,14 @@ impl ClipRelayApp {
             return;
         };
 
-        let total_files = detail.manifest.len();
-        let unchecked_set: HashSet<&str> =
-            detail.unchecked_paths.iter().map(String::as_str).collect();
-        let selected_files = detail
-            .manifest
-            .iter()
-            .filter(|m| !unchecked_set.contains(m.path.as_str()))
-            .count();
-        let total_tokens: usize = detail
-            .manifest
-            .iter()
-            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens));
-        let selected_tokens: usize = detail
-            .manifest
-            .iter()
-            .filter(|m| !unchecked_set.contains(m.path.as_str()))
-            .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens));
-        let sensitive_count = detail.manifest.iter().filter(|m| m.is_sensitive).count();
-        let secret_match_total: usize = detail
-            .manifest
-            .iter()
-            .map(|m| m.secret_match_count)
-            .sum();
+        let ArchiveTreeStats {
+            total_files,
+            selected_files,
+            total_tokens,
+            selected_tokens,
+            sensitive_count,
+            secret_match_total,
+        } = self.cached_tree_stats;
         let has_collapsed = !self.collapsed_dirs.is_empty();
 
         let is_redacted = self.core.is_item_redacted(&item.id);
@@ -3753,6 +3795,10 @@ impl ClipRelayApp {
                         });
                 }
             });
+
+        // Release the temporary Arc handle before mutating detail_cache via update_unchecked
+        // so Arc::make_mut stays copy-free.
+        drop(detail);
 
         if let Some(enable_redact) = toggle_redact_to {
             self.busy_count += 1;
@@ -6436,9 +6482,52 @@ mod tests {
             .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
             .unwrap_or(false));
 
+        // Edit and backspace back to the prior query within the debounce window:
+        // Scheduled clears search_match_ids, so backspacing must re-schedule and re-dispatch.
+        app.search_query = "invoice_calc.rsx".to_string();
+        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+        assert!(app.search_match_ids.is_none());
+        assert_eq!(app.search_debounce.pending_query(), Some("invoice_calc.rsx"));
+
+        app.search_query = "invoice_calc.rs".to_string();
+        let backspace_at = t0 + Duration::from_millis(360);
+        assert!(!app.sync_search_query_at(backspace_at));
+        assert!(app.search_match_ids.is_none());
+        assert_eq!(app.search_debounce.pending_query(), Some("invoice_calc.rs"));
+        assert_eq!(
+            app.search_debounce.pending_deadline(),
+            Some(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW)
+        );
+        assert_eq!(app.search_debounce.seq(), 1);
+
+        // Before the re-scheduled deadline elapses, no dispatch occurs
+        assert!(!app.sync_search_query_at(backspace_at + Duration::from_millis(100)));
+        assert_eq!(app.search_debounce.seq(), 1);
+
+        // Once the re-scheduled deadline elapses, search dispatches again and restores matches
+        assert!(app.sync_search_query_at(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW));
+        assert_eq!(app.search_debounce.seq(), 2);
+        assert_eq!(app.search_debounce.last_dispatched(), "invoice_calc.rs");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.search_match_ids.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app
+            .search_match_ids
+            .as_ref()
+            .map(|ids| ids.contains(&archive1.id) && ids.len() == 1)
+            .unwrap_or(false));
+
         // Clearing search resets results immediately without waiting for debounce
         app.search_query.clear();
-        assert!(!app.sync_search_query_at(t0 + Duration::from_millis(310)));
+        assert!(!app.sync_search_query_at(
+            backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW + Duration::from_millis(10)
+        ));
         assert!(app.search_match_ids.is_none());
         assert!(app.search_debounce.last_dispatched().is_empty());
         assert!(app.search_debounce.pending_query().is_none());
@@ -7522,10 +7611,10 @@ mod tests {
         app.selected_id = Some(secret_1.id.clone());
         app.detail_cache.insert(
             secret_1.id.clone(),
-            ItemDetail {
+            Arc::new(ItemDetail {
                 manifest: secret_1.manifest.clone(),
                 unchecked_paths: secret_1.unchecked_paths.clone(),
-            },
+            }),
         );
         app.active_preview = Some(PreviewLoaded {
             seq: app.preview_seq,
@@ -8182,5 +8271,145 @@ mod tests {
         let no_target_out = ctx.frame(&mut target, &mut app);
         assert!(!no_target_out.hide_window);
         assert_eq!(app.test_direct_paste_log.as_ref().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn archive_tree_stats_matches_multipass_reference_and_caches_across_hits() {
+        let make_entry = |path: &str,
+                          tokens: usize,
+                          is_sensitive: bool,
+                          secret_match_count: usize| {
+            ArchiveEntryMeta {
+                path: path.to_string(),
+                size: 128,
+                estimated_tokens: tokens,
+                mime: "text/plain".to_string(),
+                language: "rs".to_string(),
+                is_binary: false,
+                is_media: false,
+                is_sensitive,
+                secret_match_count,
+                secret_rules: if secret_match_count > 0 {
+                    vec!["AWS_ACCESS_KEY".to_string()]
+                } else {
+                    Vec::new()
+                },
+            }
+        };
+
+        // 1. Empty manifest parity
+        assert_eq!(
+            compute_archive_tree_stats(&[], &[]),
+            ArchiveTreeStats::default()
+        );
+
+        // 2. Non-empty manifest parity with sensitive files, secret matches, unchecked paths, and saturating_add
+        let manifest = vec![
+            make_entry("src/main.rs", 120, false, 0),
+            make_entry("src/secrets.env", 45, true, 3),
+            make_entry("src/config.toml", usize::MAX - 10, true, 2),
+            make_entry("README.md", 80, false, 0),
+        ];
+        let unchecked = vec!["src/secrets.env".to_string(), "README.md".to_string()];
+
+        let unchecked_set: HashSet<&str> = unchecked.iter().map(String::as_str).collect();
+        let expected = ArchiveTreeStats {
+            total_files: manifest.len(),
+            selected_files: manifest
+                .iter()
+                .filter(|m| !unchecked_set.contains(m.path.as_str()))
+                .count(),
+            total_tokens: manifest
+                .iter()
+                .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens)),
+            selected_tokens: manifest
+                .iter()
+                .filter(|m| !unchecked_set.contains(m.path.as_str()))
+                .fold(0usize, |acc, m| acc.saturating_add(m.estimated_tokens)),
+            sensitive_count: manifest.iter().filter(|m| m.is_sensitive).count(),
+            secret_match_total: manifest.iter().map(|m| m.secret_match_count).sum(),
+        };
+        assert_eq!(compute_archive_tree_stats(&manifest, &unchecked), expected);
+
+        // 3. Cache hit / miss / invalidation / rollback / clear in ClipRelayApp::ensure_tree_cache
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("relay.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = db.load_settings();
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+        let item_id = "archive-stats-test".to_string();
+        app.selected_id = Some(item_id.clone());
+        app.detail_cache.insert(
+            item_id.clone(),
+            Arc::new(ItemDetail {
+                manifest: manifest.clone(),
+                unchecked_paths: unchecked.clone(),
+            }),
+        );
+
+        app.ensure_tree_cache();
+        assert_eq!(app.tree_cache_rebuilds, 1);
+        assert_eq!(app.cached_tree_stats, expected);
+
+        // Repeated cache hit must not recompute stats or tree rows
+        app.ensure_tree_cache();
+        app.ensure_tree_cache();
+        assert_eq!(
+            app.tree_cache_rebuilds, 1,
+            "steady-state cache hit must not rebuild tree cache or stats"
+        );
+        assert_eq!(app.cached_tree_stats, expected);
+
+        // Mutating unchecked paths via update_unchecked increments tree_version and stays copy-free
+        assert_eq!(
+            Arc::strong_count(app.detail_cache.get(&item_id).unwrap()),
+            1
+        );
+        let ptr_before = Arc::as_ptr(app.detail_cache.get(&item_id).unwrap());
+        app.update_unchecked(&item_id, Vec::new());
+        let ptr_after = Arc::as_ptr(app.detail_cache.get(&item_id).unwrap());
+        assert_eq!(
+            ptr_before, ptr_after,
+            "Arc::make_mut in update_unchecked must mutate in place when strong_count == 1"
+        );
+
+        app.ensure_tree_cache();
+        assert_eq!(app.tree_cache_rebuilds, 2);
+        assert_eq!(app.cached_tree_stats.selected_files, 4);
+        assert_eq!(app.cached_tree_stats.selected_tokens, usize::MAX);
+
+        // RollbackUnchecked restores unchecked_paths and invalidates cached stats
+        let rollback_seq = *app.unchecked_mutation_seq.get(&item_id).unwrap();
+        let _ = app.tx.send(AppEvent::RollbackUnchecked {
+            item_id: item_id.clone(),
+            unchecked: unchecked.clone(),
+            seq: rollback_seq,
+            error: "simulated persist error".to_string(),
+        });
+        app.drain_events();
+        app.ensure_tree_cache();
+        assert_eq!(app.tree_cache_rebuilds, 3);
+        assert_eq!(app.cached_tree_stats, expected);
+
+        // Manual tree_version increment triggers a single recompute
+        app.tree_version = app.tree_version.wrapping_add(1);
+        app.ensure_tree_cache();
+        assert_eq!(app.tree_cache_rebuilds, 4);
+        app.ensure_tree_cache();
+        assert_eq!(app.tree_cache_rebuilds, 4);
+
+        // Clearing selection resets cached_tree_stats and cached_tree_rows
+        app.selected_id = None;
+        app.ensure_tree_cache();
+        assert_eq!(app.cached_tree_stats, ArchiveTreeStats::default());
+        assert!(app.cached_tree_rows.is_empty());
+
+        // Re-selecting the same item recomputes cleanly (no stale tree_cache_sig)
+        app.selected_id = Some(item_id);
+        app.ensure_tree_cache();
+        assert_eq!(app.tree_cache_rebuilds, 5);
+        assert_eq!(app.cached_tree_stats, expected);
     }
 }
