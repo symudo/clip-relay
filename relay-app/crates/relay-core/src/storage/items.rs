@@ -2,6 +2,7 @@ use super::models::{ItemBlobRef, ItemKind, NewItemInput, RelayItemMeta, RelayIte
 use super::search::{
     extract_manifest_paths_from_entries, truncate_utf8_bytes, MAX_FTS_INDEX_BYTES,
 };
+use super::tags::parse_tags_json;
 use super::RelayDb;
 use crate::protocol::sha256_hex;
 use chrono::Utc;
@@ -203,21 +204,27 @@ impl RelayDb {
             .ok_or_else(|| "Inserted item disappeared".to_string())
     }
 
-    fn meta_select_columns(&self) -> &'static str {
-        match (self.has_estimated_tokens_col, self.has_unchecked_json_col) {
-            (true, true) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, COALESCE(unchecked_json, '[]'), estimated_tokens",
-            (true, false) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, '[]' AS unchecked_json, estimated_tokens",
-            (false, true) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, COALESCE(unchecked_json, '[]'), 0 AS estimated_tokens",
-            (false, false) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, '[]' AS unchecked_json, 0 AS estimated_tokens",
-        }
+    fn meta_select_columns(&self) -> String {
+        let unchecked_col = if self.has_unchecked_json_col {
+            "COALESCE(unchecked_json, '[]')"
+        } else {
+            "'[]' AS unchecked_json"
+        };
+        let tokens_col = if self.has_estimated_tokens_col {
+            "estimated_tokens"
+        } else {
+            "0 AS estimated_tokens"
+        };
+        let tags_col = if self.has_tags_json_col {
+            "COALESCE(tags_json, '[]')"
+        } else {
+            "'[]' AS tags_json"
+        };
+        format!(
+            "id, kind, title, mime, raw_size, file_count, media_count,
+             pinned, created_at, updated_at, preview_text, thumb_png,
+             blob_sha256, manifest_json, {unchecked_col}, {tokens_col}, {tags_col}"
+        )
     }
 
     pub fn get_item_meta(&self, id: &str) -> Result<Option<RelayItemMeta>, String> {
@@ -244,25 +251,27 @@ impl RelayDb {
             .map_err(|e| format!("Query item blob ref failed: {e}"))
     }
 
-    pub(super) fn summary_select_columns(&self) -> &'static str {
-        match (self.has_estimated_tokens_col, self.has_unchecked_json_col) {
-            (true, true) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 estimated_tokens,
-                 CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json",
-            (true, false) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 estimated_tokens,
-                 '' AS plain_text_unchecked_json",
-            (false, true) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 0 AS estimated_tokens,
-                 CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json",
-            (false, false) => "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 0 AS estimated_tokens,
-                 '' AS plain_text_unchecked_json",
-        }
+    pub(super) fn summary_select_columns(&self) -> String {
+        let tokens_col = if self.has_estimated_tokens_col {
+            "estimated_tokens"
+        } else {
+            "0 AS estimated_tokens"
+        };
+        let unchecked_col = if self.has_unchecked_json_col {
+            "CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json"
+        } else {
+            "'' AS plain_text_unchecked_json"
+        };
+        let tags_col = if self.has_tags_json_col {
+            "COALESCE(tags_json, '[]')"
+        } else {
+            "'[]' AS tags_json"
+        };
+        format!(
+            "id, kind, title, mime, raw_size, file_count, media_count,
+             pinned, created_at, updated_at, preview_text, blob_sha256,
+             {tokens_col}, {unchecked_col}, {tags_col}"
+        )
     }
 
     pub fn list_item_summaries(&self) -> Result<Vec<RelayItemSummary>, String> {
@@ -300,6 +309,7 @@ impl RelayDb {
             updated_at: row.get(9)?,
             preview_text: row.get(10)?,
             blob_sha256: row.get(11)?,
+            tags: parse_tags_json(&row.get::<_, String>(14)?),
         })
     }
 
@@ -317,6 +327,7 @@ impl RelayDb {
         let kind_str: String = row.get(1)?;
         let manifest_json: String = row.get(13)?;
         let unchecked_json: String = row.get(14)?;
+        let tags_json: String = row.get(16)?;
         Ok(RelayItemMeta {
             id: row.get(0)?,
             kind: ItemKind::from_str(&kind_str),
@@ -334,6 +345,7 @@ impl RelayDb {
             blob_sha256: row.get(12)?,
             manifest: serde_json::from_str(&manifest_json).unwrap_or_default(),
             unchecked_paths: serde_json::from_str(&unchecked_json).unwrap_or_default(),
+            tags: parse_tags_json(&tags_json),
         })
     }
 

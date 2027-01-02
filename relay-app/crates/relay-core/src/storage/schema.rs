@@ -1,5 +1,7 @@
+use super::items::decompress_blob;
+use super::search::{extract_manifest_paths_from_json, truncate_utf8_bytes, MAX_FTS_INDEX_BYTES};
 use super::RelayDb;
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
@@ -54,7 +56,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             blob_sha256 TEXT NOT NULL,
             manifest_json TEXT NOT NULL DEFAULT '[]',
             unchecked_json TEXT NOT NULL DEFAULT '[]',
-            estimated_tokens INTEGER NOT NULL DEFAULT 0
+            estimated_tokens INTEGER NOT NULL DEFAULT 0,
+            tags_json TEXT NOT NULL DEFAULT '[]'
         );
 
         CREATE INDEX IF NOT EXISTS idx_items_order ON items(pinned DESC, updated_at DESC);
@@ -99,6 +102,17 @@ fn migrate_unchecked_json(conn: &Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("Failed migrating items.unchecked_json column: {e}"))?;
+    }
+    Ok(())
+}
+
+fn migrate_tags_json(conn: &Connection) -> Result<(), String> {
+    if !table_has_column(conn, "items", "tags_json")? {
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .map_err(|e| format!("Failed migrating items.tags_json column: {e}"))?;
     }
     Ok(())
 }
@@ -148,6 +162,7 @@ impl RelayDb {
         init_schema(&conn)?;
         migrate_estimated_tokens(&conn)?;
         migrate_unchecked_json(&conn)?;
+        migrate_tags_json(&conn)?;
         migrate_blobs_stored_size(&mut conn)?;
 
         let mut db = Self {
@@ -155,6 +170,7 @@ impl RelayDb {
             path: path_buf,
             has_estimated_tokens_col: true,
             has_unchecked_json_col: true,
+            has_tags_json_col: true,
             has_blob_stored_size_col: true,
         };
         db.backfill_fts_text_items()?;
@@ -223,6 +239,7 @@ impl RelayDb {
 
         let has_estimated_tokens_col = table_has_column(&conn, "items", "estimated_tokens")?;
         let has_unchecked_json_col = table_has_column(&conn, "items", "unchecked_json")?;
+        let has_tags_json_col = table_has_column(&conn, "items", "tags_json")?;
         let has_blob_stored_size_col = table_has_column(&conn, "blobs", "stored_size")?;
 
         Ok(Self {
@@ -230,6 +247,7 @@ impl RelayDb {
             path: path_buf,
             has_estimated_tokens_col,
             has_unchecked_json_col,
+            has_tags_json_col,
             has_blob_stored_size_col,
         })
     }
@@ -268,5 +286,135 @@ impl RelayDb {
 
     pub fn db_path(&self) -> &Path {
         &self.path
+    }
+
+    fn backfill_fts_manifest_items(&mut self) -> Result<(), String> {
+        const BATCH_SIZE: i64 = 64;
+        let mut last_rowid: i64 = 0;
+
+        loop {
+            let batch: Vec<(i64, String, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT i.rowid, i.id, i.manifest_json
+                         FROM items i
+                         WHERE i.rowid > ?1
+                           AND i.manifest_json != '[]' AND i.manifest_json != ''
+                           AND NOT EXISTS (
+                               SELECT 1 FROM item_manifest_fts f WHERE f.item_id = i.id
+                           )
+                         ORDER BY i.rowid ASC
+                         LIMIT ?2",
+                    )
+                    .map_err(|e| format!("Prepare manifest FTS backfill query failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![last_rowid, BATCH_SIZE], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Query manifest FTS backfill rows failed: {e}"))?;
+                rows.map(|r| r.map_err(|e| format!("Read manifest FTS backfill row failed: {e}")))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            if batch.is_empty() {
+                break;
+            }
+            if let Some((rowid, _, _)) = batch.last() {
+                last_rowid = *rowid;
+            }
+
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|e| format!("Begin manifest FTS backfill transaction failed: {e}"))?;
+            {
+                let mut insert_stmt = tx
+                    .prepare("INSERT INTO item_manifest_fts(item_id, paths) VALUES (?1, ?2)")
+                    .map_err(|e| format!("Prepare manifest FTS backfill insert failed: {e}"))?;
+                for (_, item_id, manifest_json) in &batch {
+                    let paths = extract_manifest_paths_from_json(manifest_json);
+                    if !paths.is_empty() {
+                        insert_stmt
+                            .execute(params![item_id, paths])
+                            .map_err(|e| format!("Insert manifest FTS backfill row failed: {e}"))?;
+                    }
+                }
+            }
+            tx.commit()
+                .map_err(|e| format!("Commit manifest FTS backfill failed: {e}"))?;
+
+            if (batch.len() as i64) < BATCH_SIZE {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn backfill_fts_text_items(&mut self) -> Result<(), String> {
+        let missing: Vec<(String, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT i.id, i.blob_sha256
+                     FROM items i
+                     WHERE i.kind = 'text'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM item_text_fts f WHERE f.item_id = i.id
+                       )",
+                )
+                .map_err(|e| format!("Prepare FTS backfill query failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("Query FTS backfill rows failed: {e}"))?;
+            rows.map(|r| r.map_err(|e| format!("Read FTS backfill row failed: {e}")))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        if missing.is_empty() {
+            return Ok(());
+        }
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin FTS backfill transaction failed: {e}"))?;
+        {
+            let mut blob_stmt = tx
+                .prepare("SELECT compression, raw_size, data FROM blobs WHERE sha256 = ?1")
+                .map_err(|e| format!("Prepare FTS backfill blob query failed: {e}"))?;
+            let mut insert_stmt = tx
+                .prepare("INSERT INTO item_text_fts(item_id, body) VALUES (?1, ?2)")
+                .map_err(|e| format!("Prepare FTS backfill insert failed: {e}"))?;
+
+            for (item_id, sha256) in &missing {
+                let blob_opt: Option<(String, i64, Vec<u8>)> = blob_stmt
+                    .query_row(params![sha256], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    })
+                    .optional()
+                    .map_err(|e| format!("Load blob {sha256} for FTS backfill failed: {e}"))?;
+                let Some((compression, raw_size, data)) = blob_opt else {
+                    continue;
+                };
+                let Ok(bytes) = decompress_blob(&compression, raw_size, data) else {
+                    continue;
+                };
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let indexed = truncate_utf8_bytes(text, MAX_FTS_INDEX_BYTES);
+                    insert_stmt
+                        .execute(params![item_id, indexed])
+                        .map_err(|e| format!("Insert FTS backfill row failed: {e}"))?;
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("Commit FTS backfill failed: {e}"))
     }
 }

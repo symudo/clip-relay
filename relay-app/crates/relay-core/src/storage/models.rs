@@ -57,6 +57,8 @@ pub struct RelayItemMeta {
     pub blob_sha256: String,
     pub manifest: Vec<ArchiveEntryMeta>,
     pub unchecked_paths: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +85,8 @@ pub struct RelayItemSummary {
     pub updated_at: i64,
     pub preview_text: String,
     pub blob_sha256: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl From<RelayItemMeta> for RelayItemSummary {
@@ -108,6 +112,7 @@ impl From<RelayItemMeta> for RelayItemSummary {
             updated_at: m.updated_at,
             preview_text: m.preview_text,
             blob_sha256: m.blob_sha256,
+            tags: m.tags,
         }
     }
 }
@@ -135,6 +140,7 @@ impl From<&RelayItemMeta> for RelayItemSummary {
             updated_at: m.updated_at,
             preview_text: m.preview_text.clone(),
             blob_sha256: m.blob_sha256.clone(),
+            tags: m.tags.clone(),
         }
     }
 }

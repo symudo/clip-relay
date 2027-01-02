@@ -1,10 +1,12 @@
-use super::items::decompress_blob;
 use super::models::RelayItemSummary;
+use super::tags::{
+    parse_search_query_tokens, tags_json_contains_substr, tags_json_matches_all_filters,
+};
 use super::RelayDb;
 use crate::protocol::ArchiveEntryMeta;
 use rusqlite::{params, OptionalExtension, Params, Statement};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const MAX_FTS_INDEX_BYTES: usize = 1024 * 1024;
 
@@ -23,7 +25,7 @@ pub(super) fn extract_manifest_paths_from_entries(entries: &[ArchiveEntryMeta]) 
     entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>().join("\n")
 }
 
-fn extract_manifest_paths_from_json(manifest_json: &str) -> String {
+pub(super) fn extract_manifest_paths_from_json(manifest_json: &str) -> String {
     serde_json::from_str::<Vec<ManifestPathOnly>>(manifest_json)
         .map(|entries| entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>().join("\n"))
         .unwrap_or_default()
@@ -72,23 +74,44 @@ fn collect_manifest_filtered_ids<P: Params>(
 ) -> Result<Vec<String>, String> {
     let rows = stmt
         .query_map(query_params, |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
         })
         .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
 
     let mut out = Vec::new();
     for r in rows {
-        let (id, manifest_opt) = r.map_err(|e| format!("Read search row failed: {e}"))?;
-        match manifest_opt {
-            None => out.push(id),
-            Some(manifest_json) if manifest_paths_contain(&manifest_json, q) => out.push(id),
-            Some(_) => {}
+        let (id, manifest_opt, tags_opt) = r.map_err(|e| format!("Read search row failed: {e}"))?;
+        match (manifest_opt, tags_opt) {
+            (None, _) => out.push(id),
+            (Some(manifest_json), tags_json_opt) => {
+                let tag_hit = tags_json_opt
+                    .as_deref()
+                    .map(|tj| tags_json_contains_substr(tj, q))
+                    .unwrap_or(false);
+                if tag_hit || manifest_paths_contain(&manifest_json, q) {
+                    out.push(id);
+                }
+            }
         }
     }
     Ok(out)
 }
 
-fn build_sql_search_query(ctes: &str, manifest_cond: &str) -> String {
+fn build_sql_search_query(ctes: &str, manifest_cond: &str, has_tags: bool) -> String {
+    let tags_select_col = if has_tags {
+        "COALESCE(i.tags_json, '[]')"
+    } else {
+        "'[]'"
+    };
+    let tags_where_clause = if has_tags {
+        "OR INSTR(LOWER(COALESCE(i.tags_json, '[]')), ?1) > 0"
+    } else {
+        ""
+    };
     format!(
         "WITH {ctes}
          SELECT i.id,
@@ -98,127 +121,25 @@ fn build_sql_search_query(ctes: &str, manifest_cond: &str) -> String {
                       OR i.id IN (SELECT item_id FROM fts_hits)
                     THEN NULL
                     ELSE i.manifest_json
-                END AS manifest_json
+                END AS manifest_json,
+                CASE
+                    WHEN INSTR(LOWER(i.title), ?1) > 0
+                      OR INSTR(LOWER(i.preview_text), ?1) > 0
+                      OR i.id IN (SELECT item_id FROM fts_hits)
+                    THEN NULL
+                    ELSE {tags_select_col}
+                END AS tags_json
          FROM items i
          WHERE INSTR(LOWER(i.title), ?1) > 0
             OR INSTR(LOWER(i.preview_text), ?1) > 0
             OR i.id IN (SELECT item_id FROM fts_hits)
             OR {manifest_cond}
+            {tags_where_clause}
          ORDER BY i.pinned DESC, i.updated_at DESC"
     )
 }
 
 impl RelayDb {
-    pub(super) fn backfill_fts_manifest_items(&mut self) -> Result<(), String> {
-        const BATCH_SIZE: i64 = 64;
-        let mut last_rowid: i64 = 0;
-
-        loop {
-            let batch: Vec<(i64, String, String)> = {
-                let mut stmt = self
-                    .conn
-                    .prepare(
-                        "SELECT i.rowid, i.id, i.manifest_json
-                         FROM items i
-                         WHERE i.rowid > ?1
-                           AND i.manifest_json != '[]' AND i.manifest_json != ''
-                           AND NOT EXISTS (
-                               SELECT 1 FROM item_manifest_fts f WHERE f.item_id = i.id
-                           )
-                         ORDER BY i.rowid ASC
-                         LIMIT ?2",
-                    )
-                    .map_err(|e| format!("Prepare manifest FTS backfill query failed: {e}"))?;
-                let rows = stmt
-                    .query_map(params![last_rowid, BATCH_SIZE], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
-                    })
-                    .map_err(|e| format!("Query manifest FTS backfill rows failed: {e}"))?;
-                rows.map(|r| r.map_err(|e| format!("Read manifest FTS backfill row failed: {e}")))
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-
-            if batch.is_empty() {
-                break;
-            }
-            if let Some((rowid, _, _)) = batch.last() {
-                last_rowid = *rowid;
-            }
-
-            let tx = self.conn.transaction()
-                .map_err(|e| format!("Begin manifest FTS backfill transaction failed: {e}"))?;
-            {
-                let mut insert_stmt = tx
-                    .prepare("INSERT INTO item_manifest_fts(item_id, paths) VALUES (?1, ?2)")
-                    .map_err(|e| format!("Prepare manifest FTS backfill insert failed: {e}"))?;
-                for (_, item_id, manifest_json) in &batch {
-                    let paths = extract_manifest_paths_from_json(manifest_json);
-                    if !paths.is_empty() {
-                        insert_stmt.execute(params![item_id, paths])
-                            .map_err(|e| format!("Insert manifest FTS backfill row failed: {e}"))?;
-                    }
-                }
-            }
-            tx.commit().map_err(|e| format!("Commit manifest FTS backfill failed: {e}"))?;
-
-            if (batch.len() as i64) < BATCH_SIZE {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn backfill_fts_text_items(&mut self) -> Result<(), String> {
-        let missing: Vec<(String, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT i.id, i.blob_sha256
-                     FROM items i
-                     WHERE i.kind = 'text'
-                       AND NOT EXISTS (
-                           SELECT 1 FROM item_text_fts f WHERE f.item_id = i.id
-                       )",
-                )
-                .map_err(|e| format!("Prepare FTS backfill query failed: {e}"))?;
-            let rows = stmt
-                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-                .map_err(|e| format!("Query FTS backfill rows failed: {e}"))?;
-            rows.map(|r| r.map_err(|e| format!("Read FTS backfill row failed: {e}")))
-                .collect::<Result<Vec<_>, _>>()?
-        };
-
-        if missing.is_empty() {
-            return Ok(());
-        }
-
-        let tx = self.conn.transaction()
-            .map_err(|e| format!("Begin FTS backfill transaction failed: {e}"))?;
-        {
-            let mut blob_stmt = tx
-                .prepare("SELECT compression, raw_size, data FROM blobs WHERE sha256 = ?1")
-                .map_err(|e| format!("Prepare FTS backfill blob query failed: {e}"))?;
-            let mut insert_stmt = tx
-                .prepare("INSERT INTO item_text_fts(item_id, body) VALUES (?1, ?2)")
-                .map_err(|e| format!("Prepare FTS backfill insert failed: {e}"))?;
-
-            for (item_id, sha256) in &missing {
-                let blob_opt: Option<(String, i64, Vec<u8>)> = blob_stmt
-                    .query_row(params![sha256], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                    .optional()
-                    .map_err(|e| format!("Load blob {sha256} for FTS backfill failed: {e}"))?;
-                let Some((compression, raw_size, data)) = blob_opt else { continue; };
-                let Ok(bytes) = decompress_blob(&compression, raw_size, data) else { continue; };
-                if let Ok(text) = std::str::from_utf8(&bytes) {
-                    let indexed = truncate_utf8_bytes(text, MAX_FTS_INDEX_BYTES);
-                    insert_stmt.execute(params![item_id, indexed])
-                        .map_err(|e| format!("Insert FTS backfill row failed: {e}"))?;
-                }
-            }
-        }
-        tx.commit().map_err(|e| format!("Commit FTS backfill failed: {e}"))
-    }
-
     pub fn search_item_summaries(
         &self,
         query: &str,
@@ -285,8 +206,8 @@ impl RelayDb {
     }
 
     pub fn search_item_ids(&self, query: &str) -> Result<Vec<String>, String> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             let mut stmt = self
                 .conn
                 .prepare("SELECT id FROM items ORDER BY pinned DESC, updated_at DESC")
@@ -299,6 +220,54 @@ impl RelayDb {
                 .collect();
         }
 
+        let (tag_filters, remaining_text) = parse_search_query_tokens(trimmed);
+        if !tag_filters.is_empty() && !self.has_tags_json_col {
+            return Ok(Vec::new());
+        }
+
+        let tag_matched_set: Option<HashSet<String>> = if !tag_filters.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, COALESCE(tags_json, '[]')
+                     FROM items
+                     ORDER BY pinned DESC, updated_at DESC",
+                )
+                .map_err(|e| format!("Prepare tag filter query failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("Query tag filter rows failed: {e}"))?;
+            let mut ordered = Vec::new();
+            let mut set = HashSet::new();
+            for r in rows {
+                let (id, tags_json) =
+                    r.map_err(|e| format!("Read tag filter row failed: {e}"))?;
+                if tags_json_matches_all_filters(&tags_json, &tag_filters) {
+                    set.insert(id.clone());
+                    ordered.push(id);
+                }
+            }
+            if remaining_text.is_empty() {
+                return Ok(ordered);
+            }
+            if set.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(set)
+        } else {
+            None
+        };
+
+        let mut matched = self.search_item_ids_free_text(&remaining_text)?;
+        if let Some(allowed) = tag_matched_set {
+            matched.retain(|id| allowed.contains(id));
+        }
+        Ok(matched)
+    }
+
+    fn search_item_ids_free_text(&self, q: &str) -> Result<Vec<String>, String> {
         // SQLite's built-in LOWER() is ASCII-only; when the query has no non-ASCII cased
         // characters (true for ASCII and CJK), we can pre-filter in SQLite and skip
         // transferring manifest_json whenever title, preview_text, or FTS body already matches.
@@ -309,20 +278,26 @@ impl RelayDb {
         });
         let has_fts = self.has_fts_table()?;
         let has_manifest_fts = self.has_manifest_fts_table()?;
+        let has_tags = self.has_tags_json_col;
         let char_count = q.chars().count();
 
         if sql_lower_exact && has_fts && !q.contains('\0') {
             return if char_count >= 3 {
-                self.search_item_ids_trigram(&q, has_manifest_fts)
+                self.search_item_ids_trigram(q, has_manifest_fts, has_tags)
             } else {
-                self.search_item_ids_short(&q)
+                self.search_item_ids_short(q, has_tags)
             };
         }
 
-        self.search_item_ids_fallback(&q, has_fts)
+        self.search_item_ids_fallback(q, has_fts, has_tags)
     }
 
-    fn search_item_ids_trigram(&self, q: &str, has_manifest_fts: bool) -> Result<Vec<String>, String> {
+    fn search_item_ids_trigram(
+        &self,
+        q: &str,
+        has_manifest_fts: bool,
+        has_tags: bool,
+    ) -> Result<Vec<String>, String> {
         let fts_query = fts5_quoted_literal(q);
         let (ctes, manifest_cond) = if has_manifest_fts {
             (
@@ -342,51 +317,81 @@ impl RelayDb {
                 "INSTR(LOWER(i.manifest_json), ?1) > 0",
             )
         };
-        let sql = build_sql_search_query(ctes, manifest_cond);
-        let mut stmt = self.conn.prepare(&sql)
+        let sql = build_sql_search_query(ctes, manifest_cond, has_tags);
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
             .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
         collect_manifest_filtered_ids(&mut stmt, params![q, &fts_query], q)
     }
 
-    fn search_item_ids_short(&self, q: &str) -> Result<Vec<String>, String> {
+    fn search_item_ids_short(&self, q: &str, has_tags: bool) -> Result<Vec<String>, String> {
         let sql = build_sql_search_query(
             "fts_hits(item_id) AS MATERIALIZED (
                  SELECT item_id FROM item_text_fts WHERE INSTR(LOWER(body), ?1) > 0
              )",
             "INSTR(LOWER(i.manifest_json), ?1) > 0",
+            has_tags,
         );
-        let mut stmt = self.conn.prepare(&sql)
+        let mut stmt = self
+            .conn
+            .prepare(&sql)
             .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
         collect_manifest_filtered_ids(&mut stmt, params![q], q)
     }
 
-    fn search_item_ids_fallback(&self, q: &str, has_fts: bool) -> Result<Vec<String>, String> {
-        let mut stmt = self.conn
-            .prepare(
-                "SELECT id, kind, title, preview_text, blob_sha256, manifest_json
-                 FROM items
-                 ORDER BY pinned DESC, updated_at DESC",
-            )
+    fn search_item_ids_fallback(
+        &self,
+        q: &str,
+        has_fts: bool,
+        has_tags: bool,
+    ) -> Result<Vec<String>, String> {
+        let tags_col = if has_tags {
+            "COALESCE(tags_json, '[]')"
+        } else {
+            "'[]' AS tags_json"
+        };
+        let fallback_sql = format!(
+            "SELECT id, kind, title, preview_text, blob_sha256, manifest_json, {tags_col}
+             FROM items
+             ORDER BY pinned DESC, updated_at DESC"
+        );
+        let mut stmt = self
+            .conn
+            .prepare(&fallback_sql)
             .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
             })
             .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
 
         let mut fts_body_stmt = if has_fts {
-            Some(self.conn.prepare("SELECT body FROM item_text_fts WHERE item_id = ?1 LIMIT 1")
-                .map_err(|e| format!("Prepare FTS body lookup failed: {e}"))?)
+            Some(
+                self.conn
+                    .prepare("SELECT body FROM item_text_fts WHERE item_id = ?1 LIMIT 1")
+                    .map_err(|e| format!("Prepare FTS body lookup failed: {e}"))?,
+            )
         } else {
             None
         };
         let mut blob_match_cache: HashMap<String, bool> = HashMap::new();
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, title, preview_text, blob_sha256, manifest_json) =
+            let (id, kind, title, preview_text, blob_sha256, manifest_json, tags_json) =
                 r.map_err(|e| format!("Read search row failed: {e}"))?;
-            if title.to_lowercase().contains(q) || preview_text.to_lowercase().contains(q) {
+            if title.to_lowercase().contains(q)
+                || preview_text.to_lowercase().contains(q)
+                || tags_json_contains_substr(&tags_json, q)
+            {
                 out.push(id);
                 continue;
             }

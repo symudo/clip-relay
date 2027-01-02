@@ -30,6 +30,32 @@ internal object BlockClipActionSupport {
         notification.notify(project)
     }
 
+    fun createClearStackNotificationAction(project: Project): NotificationAction {
+        return createClearStackNotificationAction(
+            project = project,
+            label = BlockClipBundle.message("action.ClearStack.short.text"),
+            onClear = {
+                ClipStackService.getInstance(project).clear()
+                notify(
+                    project,
+                    BlockClipBundle.message("notification.stack.cleared"),
+                    NotificationType.INFORMATION
+                )
+            }
+        )
+    }
+
+    internal fun createClearStackNotificationAction(
+        project: Project,
+        label: String,
+        onClear: () -> Unit
+    ): NotificationAction {
+        return NotificationAction.createSimpleExpiring(label) {
+            if (project.isDisposed) return@createSimpleExpiring
+            onClear()
+        }
+    }
+
     fun isPopupPlace(place: String): Boolean {
         return place == ActionPlaces.PROJECT_VIEW_POPUP ||
             place == ActionPlaces.EDITOR_TAB_POPUP ||
