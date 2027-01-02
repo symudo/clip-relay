@@ -223,6 +223,8 @@ class FakeShadowRoot {
   constructor(private readonly ownerDocument: FakeDocument) {}
 
   public appendChild(child: FakeElement): FakeElement {
+    if (child.parentNode) child.remove()
+    child.parentNode = this as unknown as FakeElement
     child.ownerDocument = this.ownerDocument
     this.children.push(child)
     return child
@@ -233,11 +235,30 @@ class FakeDocument {
   public readonly documentElement: FakeElement
   public readonly body: FakeElement
   public activeElement: FakeElement | null = null
+  private readonly listeners = new Map<string, Array<(evt: any) => void>>()
 
   constructor() {
     this.documentElement = new FakeElement('html', this)
     this.body = new FakeElement('body', this)
     this.documentElement.appendChild(this.body)
+  }
+
+  public addEventListener(type: string, fn: (evt: any) => void): void {
+    const list = this.listeners.get(type) ?? []
+    list.push(fn)
+    this.listeners.set(type, list)
+  }
+
+  public removeEventListener(type: string, fn: (evt: any) => void): void {
+    const list = this.listeners.get(type) ?? []
+    const idx = list.indexOf(fn)
+    if (idx >= 0) list.splice(idx, 1)
+  }
+
+  public dispatchEvent(evt: any): boolean {
+    const list = [...(this.listeners.get(evt.type) ?? [])]
+    for (const fn of list) fn(evt)
+    return !evt.defaultPrevented
   }
 
   public createElement(tag: string): FakeElement {
@@ -1034,5 +1055,177 @@ describe('Content script onPaste trusted event guard', () => {
     stalePrimaryBtn.dispatchEvent({ type: 'click', defaultPrevented: false })
     await flushMicrotasks()
     assert.equal(harness.deliveredFiles.length, 0)
+  })
+
+  it('dismisses sticky secret toast when Escape is pressed on document while focus remains in the AI editor', async () => {
+    const secretText = `${'Editor focused dismissal test.\n'.repeat(8)}GITHUB_TOKEN=ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j\n`
+
+    harness = setupContentHarness({
+      settings: {
+        excludeSensitiveByDefault: true,
+        autoInterceptLongText: true,
+        longTextThreshold: 50
+      }
+    })
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
+
+    // Focus stays in the AI editor textarea
+    harness.editor.focus()
+    assert.equal(harness.doc.activeElement, harness.editor)
+
+    harness.dispatchPaste(makePasteEvent(secretText, harness.editor, true))
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
+    const toast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toast)
+    const stalePrimaryBtn = toast.children.filter((c) => c.tagName === 'BUTTON')[0]
+
+    // Normal typing & IME Escape do not dismiss toast
+    harness.doc.dispatchEvent({ type: 'keydown', key: 'Enter', defaultPrevented: false })
+    harness.doc.dispatchEvent({ type: 'keydown', key: 'Escape', isComposing: true, defaultPrevented: false })
+    assert.ok(harness.doc.getElementById(OVERLAY_HOST_ID))
+
+    // Plain Escape on document dismisses sticky toast and clears pending secret text
+    harness.doc.dispatchEvent({ type: 'keydown', key: 'Escape', defaultPrevented: false })
+    assert.equal(harness.doc.getElementById(OVERLAY_HOST_ID), null)
+
+    // Clicking stale button after Escape dismissal must not attach anything
+    stalePrimaryBtn.dispatchEvent({ type: 'click', defaultPrevented: false })
+    await flushMicrotasks()
+    assert.equal(harness.deliveredFiles.length, 0)
+  })
+
+  it('aborts redacted injection and shows error toast when post-redaction rescan still detects secrets', async () => {
+    const nestedPem = [
+      'Log header '.repeat(10),
+      '-----BEGIN PRIVATE KEY-----',
+      '-----BEGIN PRIVATE KEY-----',
+      'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC',
+      '-----END PRIVATE KEY-----',
+      '-----END PRIVATE KEY-----'
+    ].join('\n')
+
+    harness = setupContentHarness({
+      settings: {
+        excludeSensitiveByDefault: true,
+        autoInterceptLongText: true,
+        longTextThreshold: 50
+      }
+    })
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
+
+    harness.dispatchPaste(makePasteEvent(nestedPem, harness.editor, true))
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
+    const toast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toast)
+    const primaryBtn = toast.children.filter((c) => c.tagName === 'BUTTON')[0]
+    assert.equal(primaryBtn.textContent, '脱敏并附加')
+
+    primaryBtn.dispatchEvent({ type: 'click', defaultPrevented: false })
+    await waitFor(() => {
+      const t = harness!.doc
+        .getElementById(OVERLAY_HOST_ID)
+        ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+      const txt = t?.children.find((c) => c.getAttribute('class') === 'bc-toast-text')?.textContent ?? ''
+      return txt.includes('脱敏复检仍检测到')
+    })
+
+    assert.equal(harness.deliveredFiles.length, 0, 'residual secret text must never be attached')
+    const errToast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.equal(errToast?.getAttribute('data-kind'), 'error')
+  })
+
+  it('guards 脱敏并附加 against busy delivery race so clicking while another upload is in flight does not trigger Busy or dismiss the sticky toast', async () => {
+    const githubSecret = 'ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j'
+    const secretText = `${'Busy race test payload.\n'.repeat(8)}GITHUB_TOKEN=${githubSecret}\n`
+
+    harness = setupContentHarness({
+      settings: {
+        excludeSensitiveByDefault: true,
+        autoInterceptLongText: true,
+        longTextThreshold: 50
+      }
+    })
+    await waitFor(() => harness!.getSettingsReadCount() > 0)
+    await flushMicrotasks()
+
+    // 1. Trigger sticky secret-blocked toast first
+    harness.dispatchPaste(makePasteEvent(secretText, harness.editor, true))
+    await waitFor(() => harness!.doc.getElementById(OVERLAY_HOST_ID) !== null)
+    const toast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toast)
+    const redactBtn = toast.children.filter((c) => c.tagName === 'BUTTON')[0]
+    assert.equal(redactBtn.textContent, '脱敏并附加')
+
+    // 2. Start an in-flight cs:injectFiles call and pause storage.local.get so busy === true
+    const storageLocal = (globalThis as any).chrome.storage.local
+    const origGet = storageLocal.get.bind(storageLocal)
+    let releaseBusyGet!: () => void
+    const busyGate = new Promise<void>((resolve) => {
+      releaseBusyGet = resolve
+    })
+    let gatedOnce = false
+    storageLocal.get = async (key: string) => {
+      if (!gatedOnce) {
+        gatedOnce = true
+        await busyGate
+      }
+      return origGet(key)
+    }
+
+    const inFlightInject = harness.dispatchRuntimeMessage({
+      type: 'cs:injectFiles',
+      sourceLabel: 'InFlight',
+      files: [{ fileName: 'other.txt', mimeType: 'text/plain', dataBase64: Buffer.from('hello').toString('base64') }]
+    })
+    await flushMicrotasks()
+
+    // 3. Click "脱敏并附加" while busy === true -> sticky secret toast must stay open and must NOT be replaced by a "Busy" toast
+    redactBtn.dispatchEvent({ type: 'click', defaultPrevented: false })
+    await flushMicrotasks()
+    const toastWhileBusy = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    assert.ok(toastWhileBusy, 'sticky toast should remain open while busy')
+    const toastWhileBusyText =
+      toastWhileBusy.children.find((c) => c.getAttribute('class') === 'bc-toast-text')?.textContent ?? ''
+    assert.match(toastWhileBusyText, /检测到纯文本包含 1 处敏感密钥/)
+    assert.equal(toastWhileBusyText.includes('正在处理上一批附件'), false)
+    assert.equal(harness.deliveredFiles.length, 0)
+
+    // 4. Finish the in-flight delivery (busy becomes false)
+    releaseBusyGet()
+    const inFlightRes = await inFlightInject
+    assert.equal(inFlightRes?.ok, true)
+    assert.equal(harness.deliveredFiles.length, 1)
+
+    // 5. Once idle, triggering and clicking "脱敏并附加" delivers the redacted file cleanly
+    harness.dispatchPaste(makePasteEvent(secretText, harness.editor, true))
+    await waitFor(() => {
+      const t = harness!.doc
+        .getElementById(OVERLAY_HOST_ID)
+        ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+      const txt = t?.children.find((c) => c.getAttribute('class') === 'bc-toast-text')?.textContent ?? ''
+      return txt.includes('检测到纯文本包含 1 处敏感密钥')
+    })
+    const freshToast = harness.doc
+      .getElementById(OVERLAY_HOST_ID)
+      ?.shadowRootRef?.children.find((c) => c.getAttribute('class') === 'bc-toast')
+    const freshRedactBtn = freshToast?.children.filter((c) => c.tagName === 'BUTTON')[0]
+    assert.ok(freshRedactBtn)
+    freshRedactBtn.dispatchEvent({ type: 'click', defaultPrevented: false })
+    await waitFor(() => harness!.deliveredFiles.length === 2)
+    const attachedContent = await harness.deliveredFiles[1][0].text()
+    assert.equal(attachedContent.includes(githubSecret), false)
+    assert.match(attachedContent, /\[REDACTED:GITHUB_TOKEN\]/)
   })
 })

@@ -1,7 +1,7 @@
 import { base64ToBytes, probeArchiveEnvelope } from '../../../protocol/ts/archiveEnvelope'
 import { estimateBlockClipForChat, mergeParsedFiles, parseBlockClipText } from '../../../protocol/ts/blockclipParser'
 import { formatBytes, getMimeType, makeTextFileName, utf8ByteLength } from '../../../protocol/ts/fileNaming'
-import { redactSecretsInText, scanTextForSecrets } from '../../../protocol/ts/secretScanner'
+import { scanTextForSecrets } from '../../../protocol/ts/secretScanner'
 import { buildRestoreAttachments, splitPlainTextAttachment } from '../shared/archiveRestore'
 import { extApi, sendRuntimeMessage } from '../shared/browserApi'
 import type {
@@ -16,7 +16,8 @@ import {
   formatSecretBlockedToastMessage,
   type SecretBlockedPayload,
   SIDE_PANEL_FALLBACK_HINT,
-  shouldShowArchiveInjectFallbackToast
+  shouldShowArchiveInjectFallbackToast,
+  verifyPlainTextRedaction
 } from '../shared/recovery'
 import {
   type ExtensionSettings,
@@ -413,9 +414,12 @@ export function initContentScript(): void {
 
   async function deliverRedactedPlainText(payload: SecretBlockedPayload): Promise<boolean> {
     const settings = await loadFreshSettings()
-    const redacted = redactSecretsInText(payload.text)
-    const redactedCount = redacted.matchCount > 0 ? redacted.matchCount : payload.matchCount
-    return deliverPlainTextAttachments(redacted.redactedText, payload.customName, settings, redactedCount)
+    const verified = verifyPlainTextRedaction(payload.text)
+    if (!verified.ok) {
+      overlay.showToast(verified.errorMessage, 'error', 4500)
+      return false
+    }
+    return deliverPlainTextAttachments(verified.redactedText, payload.customName, settings, verified.matchCount)
   }
 
   async function deliverPlainTextAsFile(text: string, customName = ''): Promise<boolean> {
@@ -431,6 +435,7 @@ export function initContentScript(): void {
           matchCount: scan.matchCount
         }
         const actions = buildSecretBlockedActions({
+          isBusy: () => busy,
           takePendingSecret: takePendingSecretBlocked,
           clearPendingSecret: clearPendingSecretBlocked,
           onRedactAndAttach: (payload) => {

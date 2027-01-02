@@ -1,4 +1,10 @@
 import { makeTextFileName } from '../../../protocol/ts/fileNaming'
+import {
+  type RedactionResult,
+  redactSecretsInText,
+  type SecretScanResult,
+  scanTextForSecrets
+} from '../../../protocol/ts/secretScanner'
 import type { PillAction } from '../content/overlay'
 import { restoreZipBytesToAttachments, splitPlainTextAttachment } from './archiveRestore'
 import type { BgNativeExportResponse, BgPushArchivePartResponse } from './messages'
@@ -67,6 +73,7 @@ export function buildDeliveryErrorActions(opts: DeliveryErrorRecoveryOptions): P
     {
       label: '重试',
       primary: true,
+      canClick: () => !opts.isBusy(),
       onClick: () => {
         if (opts.isBusy()) return
         const failed = opts.takeFailedPayload()
@@ -98,7 +105,58 @@ export interface SecretBlockedPayload {
   matchCount: number
 }
 
+export type VerifiedRedactionResult =
+  | {
+      ok: true
+      redactedText: string
+      matchCount: number
+      rules: string[]
+    }
+  | {
+      ok: false
+      reason: 'zero_redacted' | 'residual_secrets'
+      residualCount: number
+      residualRules: string[]
+      errorMessage: string
+    }
+
+export function verifyPlainTextRedaction(
+  text: string,
+  redactFn: (input: string) => RedactionResult = redactSecretsInText,
+  scanFn: (input: string) => SecretScanResult = scanTextForSecrets
+): VerifiedRedactionResult {
+  const redacted = redactFn(text)
+  if (redacted.matchCount <= 0) {
+    return {
+      ok: false,
+      reason: 'zero_redacted',
+      residualCount: 0,
+      residualRules: [],
+      errorMessage: '❌ 自动脱敏未生效（未替换任何敏感密钥），已中止注入，请打开侧边栏手动处理'
+    }
+  }
+  const rescan = scanFn(redacted.redactedText)
+  if (rescan.matchCount > 0) {
+    const rulesLabel = rescan.rules.slice(0, 3).join(', ')
+    const detail = rulesLabel ? `（${rulesLabel}）` : ''
+    return {
+      ok: false,
+      reason: 'residual_secrets',
+      residualCount: rescan.matchCount,
+      residualRules: rescan.rules,
+      errorMessage: `❌ 脱敏复检仍检测到 ${rescan.matchCount} 处敏感密钥${detail}，已中止注入，请打开侧边栏手动处理`
+    }
+  }
+  return {
+    ok: true,
+    redactedText: redacted.redactedText,
+    matchCount: redacted.matchCount,
+    rules: redacted.rules
+  }
+}
+
 export interface SecretBlockedRecoveryOptions {
+  isBusy: () => boolean
   takePendingSecret: () => SecretBlockedPayload | null
   clearPendingSecret: () => void
   onRedactAndAttach: (payload: SecretBlockedPayload) => void
@@ -110,7 +168,9 @@ export function buildSecretBlockedActions(opts: SecretBlockedRecoveryOptions): P
     {
       label: '脱敏并附加',
       primary: true,
+      canClick: () => !opts.isBusy(),
       onClick: () => {
+        if (opts.isBusy()) return
         const pending = opts.takePendingSecret()
         if (!pending) return
         opts.onRedactAndAttach(pending)

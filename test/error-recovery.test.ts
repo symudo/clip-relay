@@ -14,7 +14,8 @@ import {
   reconstructQuickInjectRecoveryPayload,
   type SecretBlockedPayload,
   SidepanelRecoveryState,
-  shouldShowArchiveInjectFallbackToast
+  shouldShowArchiveInjectFallbackToast,
+  verifyPlainTextRedaction
 } from '../browser-extension/src/shared/recovery'
 import { DEFAULT_SETTINGS } from '../browser-extension/src/shared/settings'
 import { base64ToBytes, bytesToBase64 } from '../protocol/ts/archiveEnvelope'
@@ -322,11 +323,13 @@ describe('Delivery recovery actions & download helpers', () => {
     assert.equal(msg, '⚠️ 检测到纯文本包含 4 处敏感密钥（GitHub PAT, AWS Access Key, OpenAI API Key），已拦截自动注入')
     assert.equal(msg.includes('Slack Token'), false)
 
+    let busy = true
     let pending: SecretBlockedPayload | null = { text: 'SECRET=ghp_xxx', customName: 'log.txt', matchCount: 1 }
     const redactedPayloads: SecretBlockedPayload[] = []
     let sidePanelCalls = 0
 
     const actions = buildSecretBlockedActions({
+      isBusy: () => busy,
       takePendingSecret: () => {
         const cur = pending
         pending = null
@@ -347,7 +350,15 @@ describe('Delivery recovery actions & download helpers', () => {
     assert.equal(actions[1].label, '打开侧边栏')
     assert.equal(actions[1].primary, undefined)
 
-    // Primary action consumes pending payload once and is idempotent if clicked again
+    // While busy is true, primary action must not consume pending payload or trigger delivery
+    assert.equal(actions[0].canClick?.(), false)
+    actions[0].onClick()
+    assert.equal(redactedPayloads.length, 0)
+    assert.ok(pending !== null, 'pending secret payload must remain intact while busy')
+
+    // Once busy is false, primary action consumes pending payload once and is idempotent if clicked again
+    busy = false
+    assert.equal(actions[0].canClick?.(), true)
     actions[0].onClick()
     assert.equal(redactedPayloads.length, 1)
     assert.equal(redactedPayloads[0].customName, 'log.txt')
@@ -360,6 +371,48 @@ describe('Delivery recovery actions & download helpers', () => {
     actions[1].onClick()
     assert.equal(pending, null)
     assert.equal(sidePanelCalls, 1)
+  })
+
+  it('verifyPlainTextRedaction aborts on zero redactions and on residual secrets after post-redaction rescan', () => {
+    const githubSecret = 'ghp_A9kL2mN8pQ4rS7tU1vW5xY3zB6cD0eF9gH2j'
+
+    // 1. Happy path: secret is redacted and rescan is clean
+    const okRes = verifyPlainTextRedaction(`GITHUB_TOKEN=${githubSecret}`)
+    assert.equal(okRes.ok, true)
+    if (okRes.ok) {
+      assert.equal(okRes.matchCount, 1)
+      assert.equal(okRes.redactedText.includes(githubSecret), false)
+      assert.match(okRes.redactedText, /\[REDACTED:GITHUB_TOKEN\]/)
+    }
+
+    // 2. Zero-redacted guard: if redactor reports matchCount === 0, abort and never pass raw text through
+    const zeroRes = verifyPlainTextRedaction(`GITHUB_TOKEN=${githubSecret}`, (raw) => ({
+      redactedText: raw,
+      matchCount: 0,
+      rules: []
+    }))
+    assert.equal(zeroRes.ok, false)
+    if (!zeroRes.ok) {
+      assert.equal(zeroRes.reason, 'zero_redacted')
+      assert.match(zeroRes.errorMessage, /自动脱敏未生效/)
+    }
+
+    // 3. Residual-secret rescan guard: nested PEM key leaves an outer PEM block after first-pass redaction
+    const nestedPem = [
+      '-----BEGIN PRIVATE KEY-----',
+      '-----BEGIN PRIVATE KEY-----',
+      'MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC',
+      '-----END PRIVATE KEY-----',
+      '-----END PRIVATE KEY-----'
+    ].join('\n')
+    const residualRes = verifyPlainTextRedaction(nestedPem)
+    assert.equal(residualRes.ok, false)
+    if (!residualRes.ok) {
+      assert.equal(residualRes.reason, 'residual_secrets')
+      assert.equal(residualRes.residualCount, 1)
+      assert.deepEqual(residualRes.residualRules, ['PRIVATE_KEY_BLOCK'])
+      assert.match(residualRes.errorMessage, /脱敏复检仍检测到 1 处敏感密钥/)
+    }
   })
 
   it('downloads files locally via object URLs and revokes them', () => {
