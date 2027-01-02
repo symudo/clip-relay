@@ -54,6 +54,7 @@ export interface NativeDbItemSummary {
   updated_at: number
   preview_text: string
   blob_sha256: string
+  tags?: string[]
 }
 
 export interface NativeDbStats {
