@@ -106,7 +106,8 @@ fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
     let mut db = RelayDb::open_path(&db_file).expect("open db");
     let settings = RelaySettings::default();
 
-    let (item, _skipped) = ingest_paths(&mut db, &[proj.clone()], &settings).expect("ingest folder");
+    let (item, _skipped) =
+        ingest_paths(&mut db, std::slice::from_ref(&proj), &settings).expect("ingest folder");
     assert_eq!(item.kind, ItemKind::Archive);
     assert_eq!(item.title, "my-app.zip");
 
@@ -125,7 +126,8 @@ fn folder_ingest_preserves_hierarchy_respects_gitignore_and_flags_sensitive() {
     assert!(item.thumb_png.is_some());
 
     // Outbound export should exclude unchecked `.env.local` while preserving hierarchy + PNG + PDF!
-    let outbound = build_outbound_payload(&db, &[item.clone()], 6 * 1024 * 1024).expect("export");
+    let outbound =
+        build_outbound_payload(&db, std::slice::from_ref(&item), 6 * 1024 * 1024).expect("export");
     assert!(!outbound.is_plain_text);
     let (_hdr, zip_bytes) = decode_single_part_archive(&outbound.parts[0]).expect("decode");
     let out_entries = inspect_zip_bytes(&zip_bytes).expect("inspect out");
@@ -149,7 +151,7 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
         // 1. Ingest BlockClip code
         let bc = "File: src/index.ts\n```ts\nexport const ok = 1\n```\n";
         let code_item = match ingest_text(&mut db, &mut reassembler, bc.to_string(), &settings).unwrap() {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         assert_eq!(code_item.kind, ItemKind::Code);
@@ -160,7 +162,7 @@ fn multi_item_combo_merges_folder_screenshot_and_text_with_persistence_and_reten
 
         // 3. Ingest plain text note
         let text_item = match ingest_text(&mut db, &mut reassembler, "Bug reproduction note".to_string(), &settings).unwrap() {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         assert_eq!(text_item.kind, ItemKind::Text);
@@ -323,7 +325,7 @@ fn guards_against_spoofed_raw_size_extensionless_mime_and_prose_markdown() {
 
     // 4. Archive exceeding max_archive_mb must be rejected on ingest_text
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut db = RelayDb::open_path(&tmp.path().join("limit.db")).expect("open db");
+    let mut db = RelayDb::open_path(tmp.path().join("limit.db")).expect("open db");
     let mut ra = ArchiveReassembler::default();
     // Ensure zip > 1 MB by using incompressible pseudo-random bytes
     let mut state: u64 = 0x1234_5678_9abc_def0;
@@ -418,13 +420,15 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     let db_file = tmp.path().join("retention_protect.db");
     let mut db = RelayDb::open_path(&db_file).expect("open db");
     let mut ra = ArchiveReassembler::default();
-    let mut settings = RelaySettings::default();
-    settings.max_items = 1; // Tight cap: 1 pinned item already fills max_items
+    let settings = RelaySettings {
+        max_items: 1, // Tight cap: 1 pinned item already fills max_items
+        ..Default::default()
+    };
 
     let pinned_item = match ingest_text(&mut db, &mut ra, "pinned-content".to_string(), &settings)
         .expect("ingest pinned")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     db.set_pinned(&pinned_item.id, true).expect("pin");
@@ -433,7 +437,7 @@ fn retention_protects_newly_ingested_item_and_preview_utils_handle_boundaries() 
     let fresh = match ingest_text(&mut db, &mut ra, "brand-new-content".to_string(), &settings)
         .expect("ingest fresh")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     assert!(
@@ -514,12 +518,14 @@ fn filtered_export_and_save_respect_unchecked_and_blockclip_guards_work() {
     .unwrap();
     let parts = encode_archive_parts(&zip_bytes, "DEMO.ZIP", Some(2), Some(0), 6 * 1024 * 1024);
     let stored = match ingest_text(&mut db, &mut ra, parts[0].clone(), &settings).expect("ingest") {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     assert!(stored.unchecked_paths.contains(&".env".to_string()));
 
-    let outbound = build_outbound_payload(&db, &[stored.clone()], 6 * 1024 * 1024).expect("export");
+    let outbound =
+        build_outbound_payload(&db, std::slice::from_ref(&stored), 6 * 1024 * 1024)
+            .expect("export");
     assert_eq!(outbound.archive_name, "DEMO.zip");
     let exported_entries = extract_all_zip_entries(outbound.raw_zip_bytes.as_ref().unwrap()).unwrap();
     assert_eq!(exported_entries.len(), 1);
@@ -700,7 +706,8 @@ fn concurrency_and_mutex_hold_time_benchmark_for_split_ingest_and_export() {
         let mut guard = db_before.lock().unwrap();
         let db = guard.as_mut().unwrap();
         let s = db.load_settings();
-        let (item, _) = ingest_paths(db, &[big_dir.clone()], &s).expect("before ingest");
+        let (item, _) =
+            ingest_paths(db, std::slice::from_ref(&big_dir), &s).expect("before ingest");
         item
     };
     let before_ingest_hold = t_before_ingest.elapsed();
@@ -771,7 +778,8 @@ fn concurrency_and_mutex_hold_time_benchmark_for_split_ingest_and_export() {
 
     let ops_before_prepare = fast_ops_completed.load(Ordering::Relaxed);
     let (prepared_input, _) =
-        prepare_paths_ingest(&[big_dir.clone()], &loaded_settings).expect("after prepare");
+        prepare_paths_ingest(std::slice::from_ref(&big_dir), &loaded_settings)
+            .expect("after prepare");
     let ops_during_prepare = fast_ops_completed
         .load(Ordering::Relaxed)
         .saturating_sub(ops_before_prepare);
@@ -842,7 +850,7 @@ fn list_item_summaries_and_search_item_ids_exclude_heavy_blobs_and_match_manifes
         "File: docs/Éclair_Guide.txt\n```txt\nhello\n```\n"
     );
     let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -861,7 +869,7 @@ fn list_item_summaries_and_search_item_ids_exclude_heavy_blobs_and_match_manifes
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     db.set_pinned(&text_item.id, true).unwrap();
@@ -927,7 +935,7 @@ fn delete_item_blocks_pinned_and_preserves_blob_until_unpinned() {
 
     let payload = "important pinned payload for blob preservation check".to_string();
     let item = match ingest_text(&mut db, &mut ra, payload.clone(), &settings).expect("ingest") {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -984,7 +992,7 @@ fn read_only_short_connection_reads_live_wal_rejects_writes_and_unblocks_clean_c
     )
     .expect("ingest")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -1036,7 +1044,7 @@ fn fts5_full_text_search_matches_beyond_preview_and_handles_special_queries() {
         "Line 7: Punctuation & operators: 100%_quoted \"AND OR NOT\" foo*bar (baz:qux)\n",
     );
     let long_item = match ingest_text(&mut db, &mut ra, long_log.to_string(), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     assert!(!long_item.preview_text.contains("FatalConnectionTimeoutError"));
@@ -1053,7 +1061,7 @@ fn fts5_full_text_search_matches_beyond_preview_and_handles_special_queries() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -1066,7 +1074,7 @@ fn fts5_full_text_search_matches_beyond_preview_and_handles_special_queries() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     db.set_pinned(&pinned_item.id, true).unwrap();
@@ -1155,18 +1163,18 @@ fn fts5_deletions_cleanup_index_on_delete_clear_and_retention() {
     };
 
     let item_delete = match ingest_text(&mut db, &mut ra, mk_long("TOK_DELETE_ONE"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(std::time::Duration::from_millis(5));
     let item_pinned = match ingest_text(&mut db, &mut ra, mk_long("TOK_PINNED_KEEP"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     db.set_pinned(&item_pinned.id, true).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(5));
     let _item_clear = match ingest_text(&mut db, &mut ra, mk_long("TOK_CLEAR_UNPIN"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -1189,12 +1197,12 @@ fn fts5_deletions_cleanup_index_on_delete_clear_and_retention() {
     // 3. enforce_retention_protecting cleans up evicted item_text_fts rows
     std::thread::sleep(std::time::Duration::from_millis(5));
     let _evict_me = match ingest_text(&mut db, &mut ra, mk_long("TOK_RETENTION_EVICT"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(std::time::Duration::from_millis(5));
     let keep_me = match ingest_text(&mut db, &mut ra, mk_long("TOK_RETENTION_KEEP"), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -1373,7 +1381,7 @@ fn fts5_caps_indexed_text_at_one_mib_utf8_boundary() {
     huge.push_str("\nBeyondOneMibSentinelToken");
 
     let item = match ingest_text(&mut db, &mut ra, huge, &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -1438,7 +1446,7 @@ fn build_raw_export_from_loaded_matches_outbound_across_all_paths() {
     let text_meta = match ingest_text(&mut db, &mut reassembler, "hello note".to_string(), &settings)
         .expect("ingest text")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored text"),
     };
 
@@ -1698,7 +1706,7 @@ fn verifies_cross_language_token_vectors_and_ingest_persistence() {
     // BlockClip code bundle ingest
     let bc = format!("File: src/app.ts\n```ts\n{code_text}```\n");
     let bc_item = match ingest_text(&mut db, &mut ra, bc, &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     assert!(bc_item.estimated_tokens > 0);
@@ -1706,7 +1714,7 @@ fn verifies_cross_language_token_vectors_and_ingest_persistence() {
 
     // Plain text ingest
     let plain_item = match ingest_text(&mut db, &mut ra, cjk_text.to_string(), &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     assert_eq!(plain_item.estimated_tokens, estimate_tokens(cjk_text));
@@ -1803,7 +1811,7 @@ fn legacy_sqlite_db_without_estimated_tokens_column_opens_in_read_only_and_read_
     let new_item = match ingest_text(&mut rw, &mut ra, "你好 ClipRelay!".to_string(), &settings)
         .expect("insert after migration")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     assert!(new_item.estimated_tokens > 0);
@@ -1899,7 +1907,8 @@ fn detects_and_redacts_secrets_in_source_files_archives_and_plain_text_without_t
     let settings = RelaySettings::default(); // exclude_sensitive_by_default = true
 
     // 1. Folder ingest flags src/config.ts as sensitive and unchecks it by default
-    let (item, _) = ingest_paths(&mut db, &[project_dir.clone()], &settings).unwrap();
+    let (item, _) =
+        ingest_paths(&mut db, std::slice::from_ref(&project_dir), &settings).unwrap();
     let cfg_meta = item
         .manifest
         .iter()
@@ -1964,7 +1973,7 @@ fn detects_and_redacts_secrets_in_source_files_archives_and_plain_text_without_t
     let log_line = format!("Authorization: Bearer {bearer_tok}\nstatus=401\n");
     let mut ra = ArchiveReassembler::default();
     let text_item = match ingest_text(&mut db, &mut ra, log_line, &settings).unwrap() {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored text item"),
     };
     assert_eq!(text_item.manifest.len(), 1);
@@ -2030,7 +2039,7 @@ fn secret_scanner_meets_50_file_performance_budget_and_skips_oversized() {
 #[test]
 fn plain_text_unchecked_paths_blocks_raw_export_and_save_until_redacted() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut db = RelayDb::open_path(&tmp.path().join("relay.db")).unwrap();
+    let mut db = RelayDb::open_path(tmp.path().join("relay.db")).unwrap();
     let settings = db.load_settings();
     let mut ra = ArchiveReassembler::default();
 
@@ -2043,7 +2052,7 @@ fn plain_text_unchecked_paths_blocks_raw_export_and_save_until_redacted() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored secret text item"),
     };
     let clean_item = match ingest_text(
@@ -2054,7 +2063,7 @@ fn plain_text_unchecked_paths_blocks_raw_export_and_save_until_redacted() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored clean text item"),
     };
 
@@ -2793,7 +2802,7 @@ fn blobs_stored_size_backfill_insert_gc_and_read_only_fallback() {
     )
     .expect("ingest new text")
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -3080,7 +3089,7 @@ fn manifest_fts5_lifecycle_backfill_delete_clear_retention_and_read_only_fallbac
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let a2 = match ingest_text(
@@ -3091,7 +3100,7 @@ fn manifest_fts5_lifecycle_backfill_delete_clear_retention_and_read_only_fallbac
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let _plain = match ingest_text(
@@ -3102,7 +3111,7 @@ fn manifest_fts5_lifecycle_backfill_delete_clear_retention_and_read_only_fallbac
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
 
@@ -3130,7 +3139,7 @@ fn manifest_fts5_lifecycle_backfill_delete_clear_retention_and_read_only_fallbac
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3142,7 +3151,7 @@ fn manifest_fts5_lifecycle_backfill_delete_clear_retention_and_read_only_fallbac
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     let evicted = db.enforce_retention(2, 500).expect("retention");
@@ -3262,7 +3271,7 @@ fn search_item_summaries_filters_by_query_and_kind_in_sql_with_ordering() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3274,7 +3283,7 @@ fn search_item_summaries_filters_by_query_and_kind_in_sql_with_ordering() {
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored"),
     };
     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -3457,7 +3466,7 @@ fn list_item_summaries_exposes_plain_text_secret_excluded_without_loading_manife
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored secret text"),
     };
     let clean_text = match ingest_text(
@@ -3468,7 +3477,7 @@ fn list_item_summaries_exposes_plain_text_secret_excluded_without_loading_manife
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored clean text"),
     };
     let archive_with_secret = match ingest_text(
@@ -3479,11 +3488,13 @@ fn list_item_summaries_exposes_plain_text_secret_excluded_without_loading_manife
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored archive"),
     };
-    let mut allow_settings = RelaySettings::default();
-    allow_settings.exclude_sensitive_by_default = false;
+    let allow_settings = RelaySettings {
+        exclude_sensitive_by_default: false,
+        ..Default::default()
+    };
     let unexcluded_secret_text = match ingest_text(
         &mut db,
         &mut ra,
@@ -3492,7 +3503,7 @@ fn list_item_summaries_exposes_plain_text_secret_excluded_without_loading_manife
     )
     .unwrap()
     {
-        TextIngestOutcome::Stored(it) => it,
+        TextIngestOutcome::Stored(it) => *it,
         _ => panic!("expected stored unexcluded secret text"),
     };
 
@@ -3687,6 +3698,215 @@ fn list_item_summaries_handles_malformed_unchecked_json_and_legacy_missing_colum
 }
 
 #[test]
+fn search_item_summaries_paginated_applies_sql_limit_offset_and_kind_filters() {
+    use relay_core::storage::NewItemInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("paginated.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+
+    // Insert 15 items across different kinds; pin item 3 and item 10
+    let mut expected_all_ids = Vec::new();
+    for i in 0..15usize {
+        let kind = match i % 3 {
+            0 => ItemKind::Text,
+            1 => ItemKind::Archive,
+            _ => ItemKind::Image,
+        };
+        let title = format!("alpha_record_{i:02}");
+        let body = format!("body for alpha_record_{i:02}").into_bytes();
+        let inserted = db
+            .insert_item(NewItemInput {
+                kind,
+                title,
+                mime: "text/plain".to_string(),
+                raw_bytes: body,
+                file_count: 1,
+                media_count: usize::from(kind == ItemKind::Image),
+                preview_text: format!("preview alpha_record_{i:02}"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+                estimated_tokens: 10,
+            })
+            .unwrap();
+        if i == 3 || i == 10 {
+            db.set_pinned(&inserted.id, true).unwrap();
+        }
+        expected_all_ids.push(inserted.id);
+    }
+
+    let full_all = db.search_item_summaries("", Some("all")).unwrap();
+    assert_eq!(full_all.len(), 15);
+    let full_all_ids: Vec<&str> = full_all.iter().map(|i| i.id.as_str()).collect();
+
+    // Empty query paginated in 4-item pages matches exact full-scan order
+    let mut paged_ids = Vec::new();
+    for offset in (0..15).step_by(4) {
+        let page = db
+            .search_item_summaries_paginated("", Some("all"), offset, Some(4))
+            .unwrap();
+        assert_eq!(page.total_matched, 15);
+        assert!(page.items.len() <= 4);
+        for it in page.items {
+            paged_ids.push(it.id);
+        }
+    }
+    let paged_refs: Vec<&str> = paged_ids.iter().map(String::as_str).collect();
+    assert_eq!(paged_refs, full_all_ids);
+
+    // Out-of-bounds offset returns empty items with exact total_matched
+    let oob = db
+        .search_item_summaries_paginated("", Some("all"), 50, Some(10))
+        .unwrap();
+    assert_eq!(oob.total_matched, 15);
+    assert!(oob.items.is_empty());
+
+    // Empty query with kind filter ("pinned")
+    let pinned_page = db
+        .search_item_summaries_paginated("", Some("pinned"), 0, Some(1))
+        .unwrap();
+    assert_eq!(pinned_page.total_matched, 2);
+    assert_eq!(pinned_page.items.len(), 1);
+    assert!(pinned_page.items[0].pinned);
+
+    // Non-empty query combined with kind filter ("archive")
+    let full_archive_search = db
+        .search_item_summaries("alpha_record", Some("archive"))
+        .unwrap();
+    assert_eq!(full_archive_search.len(), 5);
+    let page1 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 0, Some(2))
+        .unwrap();
+    let page2 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 2, Some(2))
+        .unwrap();
+    let page3 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 4, Some(2))
+        .unwrap();
+    assert_eq!(page1.total_matched, 5);
+    assert_eq!(page2.total_matched, 5);
+    assert_eq!(page3.total_matched, 5);
+    let combined: Vec<&str> = page1
+        .items
+        .iter()
+        .chain(page2.items.iter())
+        .chain(page3.items.iter())
+        .map(|i| i.id.as_str())
+        .collect();
+    let expected: Vec<&str> = full_archive_search.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(combined, expected);
+}
+
+#[test]
+fn search_item_summaries_paginated_is_deterministic_across_pages_for_same_millisecond_items() {
+    use relay_core::storage::NewItemInput;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("same_ms_paginated.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+
+    // Insert 520 items (> SQLITE_IN_CHUNK=500) so we also cover multi-chunk IN reassembly.
+    let mut inserted_ids = Vec::with_capacity(520);
+    for i in 0..520usize {
+        let kind = if i % 2 == 0 {
+            ItemKind::Text
+        } else {
+            ItemKind::Code
+        };
+        let inserted = db
+            .insert_item(NewItemInput {
+                kind,
+                title: format!("tie_needle_{i:04}"),
+                mime: "text/plain".to_string(),
+                raw_bytes: format!("same-ms payload tie_needle_{i:04}").into_bytes(),
+                file_count: 1,
+                media_count: 0,
+                preview_text: format!("preview tie_needle_{i:04}"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+                estimated_tokens: 8,
+            })
+            .unwrap();
+        if i == 10 || i == 250 || i == 510 {
+            db.set_pinned(&inserted.id, true).unwrap();
+        }
+        inserted_ids.push(inserted.id);
+    }
+
+    // Force every row to share the exact same millisecond updated_at timestamp.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute("UPDATE items SET updated_at = 1700000000000", [])
+            .unwrap();
+    }
+
+    // Expected deterministic order: pinned items (rowid DESC: 510, 250, 10), then unpinned (rowid DESC).
+    let expected_order: Vec<String> = [510usize, 250, 10]
+        .into_iter()
+        .map(|idx| inserted_ids[idx].clone())
+        .chain(
+            (0..520usize)
+                .rev()
+                .filter(|&idx| idx != 10 && idx != 250 && idx != 510)
+                .map(|idx| inserted_ids[idx].clone()),
+        )
+        .collect();
+
+    // 1. Empty query paginated in 37-item pages: zero duplicates, zero missing, exact order.
+    let mut empty_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(37) {
+        let page = db
+            .search_item_summaries_paginated("", Some("all"), offset, Some(37))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            empty_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(empty_paged_ids.len(), 520);
+    assert_eq!(
+        empty_paged_ids.iter().collect::<HashSet<_>>().len(),
+        520,
+        "empty-query pagination must not duplicate or drop same-ms items"
+    );
+    assert_eq!(empty_paged_ids, expected_order);
+
+    // 2. Non-empty FTS search paginated in 53-item pages: exact order, zero duplicates/drops.
+    let mut search_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(53) {
+        let page = db
+            .search_item_summaries_paginated("tie_needle", Some("all"), offset, Some(53))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            search_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(search_paged_ids, expected_order);
+
+    // 3. Single multi-chunk (>500) page lookup preserves exact page_ids / rowid DESC order.
+    let all_in_one_page = db
+        .search_item_summaries_paginated("tie_needle", Some("all"), 0, Some(600))
+        .unwrap();
+    assert_eq!(all_in_one_page.total_matched, 520);
+    let multi_chunk_ids: Vec<String> = all_in_one_page.items.into_iter().map(|i| i.id).collect();
+    assert_eq!(multi_chunk_ids, expected_order);
+
+    // 4. Full search_item_summaries matches paginated order identically.
+    let full_search_ids: Vec<String> = db
+        .search_item_summaries("tie_needle", Some("all"))
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(full_search_ids, expected_order);
+}
+
+#[test]
 fn verifies_cross_repo_blockclip_golden_vectors() {
     #[derive(serde::Deserialize)]
     struct ProducerInput {
@@ -3863,7 +4083,7 @@ fn verifies_cross_repo_blockclip_golden_vectors() {
 #[test]
 fn guards_against_unfenced_bare_file_lines_empty_file_headers_and_colon_line_ranges() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let mut db = RelayDb::open_path(&tmp.path().join("bare_file_guard.db")).expect("open db");
+    let mut db = RelayDb::open_path(tmp.path().join("bare_file_guard.db")).expect("open db");
     let mut ra = ArchiveReassembler::default();
     let settings = RelaySettings::default();
 

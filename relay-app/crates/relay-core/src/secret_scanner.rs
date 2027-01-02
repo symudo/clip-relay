@@ -355,39 +355,39 @@ fn scan_prefixed_tokens(text: &str, out: &mut Vec<CandidateMatch>) {
         match b {
             b'A' => {
                 // AWS Access Key: (AKIA|ASIA)[0-9A-Z]{16}
-                if i + 20 <= len && (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA") {
-                    if bytes[i + 4..i + 20].iter().all(|&c| is_upper_alnum(c))
-                        && has_alnum_boundary(bytes, i, i + 20)
-                    {
-                        let body = &text[i + 4..i + 20];
-                        if !is_safe_placeholder(body, false) {
-                            out.push(CandidateMatch {
-                                rule: "AWS_ACCESS_KEY",
-                                start: i,
-                                end: i + 20,
-                                priority: 2,
-                            });
-                            i += 20;
-                            continue;
-                        }
+                if i + 20 <= len
+                    && (&bytes[i..i + 4] == b"AKIA" || &bytes[i..i + 4] == b"ASIA")
+                    && bytes[i + 4..i + 20].iter().all(|&c| is_upper_alnum(c))
+                    && has_alnum_boundary(bytes, i, i + 20)
+                {
+                    let body = &text[i + 4..i + 20];
+                    if !is_safe_placeholder(body, false) {
+                        out.push(CandidateMatch {
+                            rule: "AWS_ACCESS_KEY",
+                            start: i,
+                            end: i + 20,
+                            priority: 2,
+                        });
+                        i += 20;
+                        continue;
                     }
                 }
                 // GCP API Key: AIza[0-9A-Za-z_-]{35}
-                if i + 39 <= len && &bytes[i..i + 4] == b"AIza" {
-                    if bytes[i + 4..i + 39].iter().all(|&c| is_token_char(c))
-                        && has_token_boundary(bytes, i, i + 39)
-                    {
-                        let body = &text[i + 4..i + 39];
-                        if !is_safe_placeholder(body, false) {
-                            out.push(CandidateMatch {
-                                rule: "GCP_API_KEY",
-                                start: i,
-                                end: i + 39,
-                                priority: 3,
-                            });
-                            i += 39;
-                            continue;
-                        }
+                if i + 39 <= len
+                    && &bytes[i..i + 4] == b"AIza"
+                    && bytes[i + 4..i + 39].iter().all(|&c| is_token_char(c))
+                    && has_token_boundary(bytes, i, i + 39)
+                {
+                    let body = &text[i + 4..i + 39];
+                    if !is_safe_placeholder(body, false) {
+                        out.push(CandidateMatch {
+                            rule: "GCP_API_KEY",
+                            start: i,
+                            end: i + 39,
+                            priority: 3,
+                        });
+                        i += 39;
+                        continue;
                     }
                 }
             }

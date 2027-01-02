@@ -27,7 +27,7 @@ impl ItemKind {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_db_str(s: &str) -> Self {
         match s {
             "archive" => ItemKind::Archive,
             "code" => ItemKind::Code,
@@ -87,6 +87,12 @@ pub struct RelayItemSummary {
     pub blob_sha256: String,
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaginatedItemSummaries {
+    pub items: Vec<RelayItemSummary>,
+    pub total_matched: usize,
 }
 
 impl From<RelayItemMeta> for RelayItemSummary {

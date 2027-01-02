@@ -50,11 +50,13 @@ function parseCssRuleBlocks(css: string): Array<{ selectors: string[]; body: str
 
 describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
   const htmlPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/index.html')
-  const mainTsPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts')
+  const settingsTsPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/settingsController.ts')
+  const workbenchViewTsPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/workbenchView.ts')
   const cssPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/styles.css')
 
   const html = fs.readFileSync(htmlPath, 'utf8')
-  const mainTs = fs.readFileSync(mainTsPath, 'utf8')
+  const settingsTs = fs.readFileSync(settingsTsPath, 'utf8')
+  const workbenchViewTs = fs.readFileSync(workbenchViewTsPath, 'utf8')
   const css = fs.readFileSync(cssPath, 'utf8')
 
   it('declares role="switch" and aria-checked on all five switch inputs in index.html', () => {
@@ -69,7 +71,7 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
   })
 
   it('syncs aria-checked in setSwitchChecked and applies it to all five switches in applySettingsToControls', () => {
-    const helperBody = extractFunctionBody(mainTs, 'function setSwitchChecked(')
+    const helperBody = extractFunctionBody(settingsTs, 'function setSwitchChecked(')
     assert.match(helperBody, /\.checked\s*=\s*checked/, 'setSwitchChecked should update .checked')
     assert.match(
       helperBody,
@@ -77,7 +79,7 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
       'setSwitchChecked should sync aria-checked'
     )
 
-    const applyBody = extractFunctionBody(mainTs, 'function applySettingsToControls(')
+    const applyBody = extractFunctionBody(settingsTs, 'function applySettingsToControls(')
     for (const id of SWITCH_IDS) {
       assert.match(
         applyBody,
@@ -87,12 +89,12 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
     }
   })
 
-  it('updates aria-checked inside each switch change listener in main.ts', () => {
+  it('updates aria-checked inside each switch change listener in settingsController.ts', () => {
     for (const id of SWITCH_IDS) {
       const marker = `$('${id}').addEventListener('change',`
-      const startIdx = mainTs.indexOf(marker)
-      assert.ok(startIdx >= 0, `Expected change listener for ${id} in sidepanel/main.ts`)
-      const listenerBody = extractFunctionBody(mainTs.slice(startIdx), marker)
+      const startIdx = settingsTs.indexOf(marker)
+      assert.ok(startIdx >= 0, `Expected change listener for ${id} in sidepanel/settingsController.ts`)
+      const listenerBody = extractFunctionBody(settingsTs.slice(startIdx), marker)
       assert.match(
         listenerBody,
         /\.setAttribute\(\s*['"]aria-checked['"]\s*,\s*[^)]*\.checked\s*\?\s*['"]true['"]\s*:\s*['"]false['"]\s*\)/,
@@ -102,7 +104,7 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
   })
 
   it('renders sibling label.file-row-main and button.row-remove-btn inside div.file-row without nesting button in label', () => {
-    const renderBody = extractFunctionBody(mainTs, 'function renderFileList(')
+    const renderBody = extractFunctionBody(workbenchViewTs, 'function renderFileList(')
 
     assert.match(renderBody, /const\s+row\s*=\s*document\.createElement\(\s*['"]div['"]\s*\)/)
     assert.match(renderBody, /row\.className\s*=\s*`file-row/)
@@ -297,6 +299,75 @@ describe('Sidepanel WCAG 2.2 accessibility regressions', () => {
       )
       assertNoBoxShadowRing(focusVisibleBody, `${field}:focus-visible`)
     }
+  })
+
+  it('uses h2.group-label headings for all eight section titles, preserves form label, and resets heading margin in CSS', () => {
+    // No <span class="group-label"> should remain
+    assert.doesNotMatch(html, /<span\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*>/)
+
+    // Exactly 8 <h2 ... class="group-label"> section headings
+    const h2Matches = [...html.matchAll(/<h2\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*>/g)]
+    assert.equal(h2Matches.length, 8, 'Expected all 8 section titles to be rendered as h2.group-label')
+
+    // Form label for #bc-paste-input must remain a <label>
+    assert.match(html, /<label\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*\bfor="bc-paste-input"[^>]*>/)
+
+    // #lib-count-label live region span must sit inside <h2 class="group-label"> so h2 role is not overridden
+    assert.match(
+      html,
+      /<h2\b[^>]*\bclass="[^"]*\bgroup-label\b[^"]*"[^>]*>\s*<span\b[^>]*\bid="lib-count-label"[^>]*\brole="status"[^>]*\baria-live="polite"[^>]*\baria-atomic="true"[^>]*>[\s\S]*?<\/span>\s*<\/h2>/
+    )
+    assert.doesNotMatch(html, /<h2\b[^>]*\brole="status"[^>]*>/)
+
+    // .group-label resets default h2 margin in styles.css
+    const rules = parseCssRuleBlocks(css)
+    const groupLabelRule = rules.find((r) => r.selectors.includes('.group-label'))
+    assert.ok(groupLabelRule, 'Expected .group-label rule in styles.css')
+    assert.match(groupLabelRule.body, /\bmargin\s*:\s*0(?:px)?\b/)
+  })
+
+  it('adds role="group" and valid aria-labelledby references to #mode-segmented and #theme-segmented', () => {
+    const modeTag = html.match(/<div\b[^>]*\bid="mode-segmented"[^>]*>/)?.[0]
+    assert.ok(modeTag, 'Expected #mode-segmented container')
+    assert.match(modeTag, /\brole="group"/, '#mode-segmented must declare role="group"')
+    const modeLabelId = modeTag.match(/\baria-labelledby="([^"]+)"/)?.[1]
+    assert.ok(modeLabelId, '#mode-segmented must declare aria-labelledby')
+    assert.match(
+      html,
+      new RegExp(`<h2\\b[^>]*\\bid="${modeLabelId}"[^>]*>`),
+      `Expected heading #${modeLabelId} referenced by #mode-segmented`
+    )
+
+    const themeTag = html.match(/<div\b[^>]*\bid="theme-segmented"[^>]*>/)?.[0]
+    assert.ok(themeTag, 'Expected #theme-segmented container')
+    assert.match(themeTag, /\brole="group"/, '#theme-segmented must declare role="group"')
+    const themeLabelId = themeTag.match(/\baria-labelledby="([^"]+)"/)?.[1]
+    assert.ok(themeLabelId, '#theme-segmented must declare aria-labelledby')
+    assert.match(
+      html,
+      new RegExp(`<\\w+\\b[^>]*\\bid="${themeLabelId}"[^>]*>`),
+      `Expected label element #${themeLabelId} referenced by #theme-segmented`
+    )
+  })
+
+  it('exposes and wires #set-persistent-action-toasts switch for WCAG 2.2 timing control', () => {
+    const tag = html.match(/<input\b[^>]*\bid="set-persistent-action-toasts"[^>]*>/)?.[0]
+    assert.ok(tag, 'Expected #set-persistent-action-toasts switch in index.html')
+    assert.match(tag, /\btype="checkbox"/)
+    assert.match(tag, /\brole="switch"/)
+    assert.match(tag, /\baria-checked="(?:true|false)"/)
+
+    const applyBody = extractFunctionBody(settingsTs, 'function applySettingsToControls(')
+    assert.match(applyBody, /setSwitchChecked\(\s*['"]set-persistent-action-toasts['"]\s*,/)
+
+    const marker = "$('set-persistent-action-toasts').addEventListener('change',"
+    const startIdx = settingsTs.indexOf(marker)
+    assert.ok(startIdx >= 0, 'Expected change listener for set-persistent-action-toasts in settingsController.ts')
+    const listenerBody = extractFunctionBody(settingsTs.slice(startIdx), marker)
+    assert.match(
+      listenerBody,
+      /\.setAttribute\(\s*['"]aria-checked['"]\s*,\s*[^)]*\.checked\s*\?\s*['"]true['"]\s*:\s*['"]false['"]\s*\)/
+    )
   })
 
   it('meets WCAG 2.2 AA contrast minimums across light and dark CSS theme tokens', () => {

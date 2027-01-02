@@ -41,7 +41,7 @@ use relay_core::storage::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -73,7 +73,10 @@ use worker::{
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-256.png");
 const TRAY_APP_ID: &str = "io.cliprelay.main";
 const SINGLE_INSTANCE_ID: &str = "io.cliprelay.main.instance";
-const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(5);
+const PENDING_DELETE_UNDO_WINDOW: Duration = Duration::from_secs(10);
+const PENDING_DELETE_EXTEND_STEP: Duration = Duration::from_secs(10);
+const PENDING_DELETE_MAX_EXTENSIONS: u8 = 10;
+const PENDING_DELETE_HARD_CAP: Duration = Duration::from_secs(120);
 
 /// 6 项快捷筛选分类
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +297,14 @@ struct ClipRelayApp {
     open_settings_requested: bool,
     open_confirm_clear_requested: bool,
     pending_delete: Option<(String, Instant)>,
+    pending_delete_window: Duration,
+    pending_delete_extensions: u8,
+    pending_delete_hovered: bool,
+    pending_delete_hover_since: Option<Instant>,
+    pending_delete_paused_accum: Duration,
+    pending_delete_active: Arc<AtomicBool>,
+    pending_delete_ticker_running: Arc<AtomicBool>,
+    pending_delete_generation: Arc<AtomicU64>,
     ide_ingest_banner: Option<BackgroundIngestNotice>,
     scroll_to_selected: bool,
     #[cfg(test)]
@@ -485,6 +496,14 @@ impl ClipRelayApp {
             open_settings_requested: false,
             open_confirm_clear_requested: false,
             pending_delete: None,
+            pending_delete_window: PENDING_DELETE_UNDO_WINDOW,
+            pending_delete_extensions: 0,
+            pending_delete_hovered: false,
+            pending_delete_hover_since: None,
+            pending_delete_paused_accum: Duration::ZERO,
+            pending_delete_active: Arc::new(AtomicBool::new(false)),
+            pending_delete_ticker_running: Arc::new(AtomicBool::new(false)),
+            pending_delete_generation: Arc::new(AtomicU64::new(0)),
             ide_ingest_banner: None,
             scroll_to_selected: true,
             #[cfg(test)]
@@ -840,6 +859,7 @@ impl ClipRelayApp {
 
     fn prepare_hide_main_window(&mut self) {
         self.set_hotkey_recording(false);
+        self.flush_pending_delete();
         self.flush_pending_excluded_apps_if_dirty();
         self.core.archive_cache.clear();
         self.pending_direct_paste_dismiss = false;
@@ -2261,6 +2281,93 @@ impl ClipRelayApp {
         }
     }
 
+    fn reset_pending_delete_timer_state(&mut self) {
+        self.pending_delete_window = PENDING_DELETE_UNDO_WINDOW;
+        self.pending_delete_extensions = 0;
+        self.pending_delete_hovered = false;
+        self.pending_delete_hover_since = None;
+        self.pending_delete_paused_accum = Duration::ZERO;
+        self.pending_delete_active.store(false, Ordering::SeqCst);
+    }
+
+    fn pending_delete_remaining(&self, started: Instant) -> Duration {
+        let total_elapsed = started.elapsed();
+        let hard_remaining = PENDING_DELETE_HARD_CAP.saturating_sub(total_elapsed);
+        let live_pause = self
+            .pending_delete_hover_since
+            .map(|t| t.elapsed())
+            .unwrap_or(Duration::ZERO);
+        let effective_elapsed =
+            total_elapsed.saturating_sub(self.pending_delete_paused_accum.saturating_add(live_pause));
+        let window_remaining = self.pending_delete_window.saturating_sub(effective_elapsed);
+        window_remaining.min(hard_remaining)
+    }
+
+    fn extend_pending_delete(&mut self) {
+        if self.pending_delete.is_some()
+            && self.pending_delete_extensions < PENDING_DELETE_MAX_EXTENSIONS
+        {
+            self.pending_delete_extensions += 1;
+            self.pending_delete_window = self
+                .pending_delete_window
+                .saturating_add(PENDING_DELETE_EXTEND_STEP)
+                .min(PENDING_DELETE_HARD_CAP);
+        }
+    }
+
+    fn check_pending_delete_expiry(&mut self) {
+        let Some((_, started)) = self.pending_delete else {
+            return;
+        };
+        let total_elapsed = started.elapsed();
+        if total_elapsed >= PENDING_DELETE_HARD_CAP {
+            self.flush_pending_delete();
+            return;
+        }
+        if self.pending_delete_hovered {
+            if let Some(prev) = self.pending_delete_hover_since.replace(Instant::now()) {
+                self.pending_delete_paused_accum = self
+                    .pending_delete_paused_accum
+                    .saturating_add(prev.elapsed());
+            }
+            return;
+        } else if let Some(prev) = self.pending_delete_hover_since.take() {
+            self.pending_delete_paused_accum = self
+                .pending_delete_paused_accum
+                .saturating_add(prev.elapsed());
+        }
+        let effective_elapsed = total_elapsed.saturating_sub(self.pending_delete_paused_accum);
+        if effective_elapsed >= self.pending_delete_window {
+            self.flush_pending_delete();
+        }
+    }
+
+    fn spawn_pending_delete_ticker(&self) {
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        if self
+            .pending_delete_ticker_running
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let active = Arc::clone(&self.pending_delete_active);
+        let running = Arc::clone(&self.pending_delete_ticker_running);
+        let generation = Arc::clone(&self.pending_delete_generation);
+        let max_ticks = PENDING_DELETE_HARD_CAP.as_secs() + 2;
+        std::thread::spawn(move || {
+            run_pending_delete_ticker_loop(
+                active,
+                running,
+                generation,
+                Duration::from_secs(1),
+                max_ticks,
+                move || waker.wake(),
+            );
+        });
+    }
+
     fn schedule_delete(&mut self, id: String) {
         let Some(target) = self.items.iter().find(|it| it.id == id) else {
             return;
@@ -2281,7 +2388,11 @@ impl ClipRelayApp {
         self.core.archive_cache.evict_sha256(&deleted_sha);
         self.checked_ids.remove(&id);
         self.multipart = None;
+        self.reset_pending_delete_timer_state();
         self.pending_delete = Some((id.clone(), Instant::now()));
+        self.pending_delete_generation
+            .fetch_add(1, Ordering::SeqCst);
+        self.pending_delete_active.store(true, Ordering::SeqCst);
         self.items_version = self.items_version.wrapping_add(1);
 
         if self.selected_id.as_deref() == Some(id.as_str()) {
@@ -2299,23 +2410,19 @@ impl ClipRelayApp {
             self.request_default_preview_for_selected();
         }
 
-        self.status_text = format!("已删除「{title}」（5 秒内可撤销）");
+        self.status_text = format!(
+            "已删除「{title}」（{} 秒内可撤销，悬停暂停或按 Ctrl+Z 恢复）",
+            PENDING_DELETE_UNDO_WINDOW.as_secs()
+        );
         self.status_is_error = false;
-
-        if let Some(waker) = self.waker.clone() {
-            std::thread::spawn(move || {
-                for _ in 0..6 {
-                    std::thread::sleep(Duration::from_secs(1));
-                    waker.wake();
-                }
-            });
-        }
+        self.spawn_pending_delete_ticker();
     }
 
     fn undo_pending_delete(&mut self) {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         if self.selected_id.is_none() && self.items.iter().any(|it| it.id == id) {
             self.selected_id = Some(id.clone());
@@ -2334,6 +2441,7 @@ impl ClipRelayApp {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         self.busy_count += 1;
         spawn_delete_item(
@@ -2348,6 +2456,7 @@ impl ClipRelayApp {
         let Some((id, _)) = self.pending_delete.take() else {
             return;
         };
+        self.reset_pending_delete_timer_state();
         self.items_version = self.items_version.wrapping_add(1);
         let _ = self.core.with_db(|db| {
             let deleted_sha = db
@@ -2361,14 +2470,6 @@ impl ClipRelayApp {
             }
             Ok(())
         });
-    }
-
-    fn check_pending_delete_expiry(&mut self) {
-        if let Some((_, started)) = &self.pending_delete {
-            if started.elapsed() >= PENDING_DELETE_UNDO_WINDOW {
-                self.flush_pending_delete();
-            }
-        }
     }
 
     /// 顶部栏（无边框自定义标题栏：品牌 + 并排快进快出双主按钮 + 右侧高频工具键 + 自绘窗口三键）
@@ -5032,14 +5133,14 @@ impl ClipRelayApp {
                                         });
                                 }
 
-                                let conflict_msg = self.hotkey_error.as_deref().or_else(|| {
+                                let conflict_msg = self.hotkey_error.as_deref().or(
                                     match &self.hotkey_status {
                                         HotkeyStatus::Conflict { reason, .. } => {
                                             Some(reason.as_str())
                                         }
                                         _ => None,
-                                    }
-                                });
+                                    },
+                                );
                                 if let Some(msg) = conflict_msg {
                                     ui.row()
                                         .w_fill()
@@ -5706,28 +5807,34 @@ impl ClipRelayApp {
         }
     }
 
-    /// 5 秒内可撤销单条删除的内联提示条
+    /// 有界可撤销单条删除的内联提示条（悬停暂停、可延长、超时/隐藏到托盘/下一次删除/退出时落库）
     fn render_pending_delete_bar(&mut self, ui: &mut Ui<'_>) {
         let Some((pending_id, started)) = &self.pending_delete else {
             return;
         };
-        let remaining = PENDING_DELETE_UNDO_WINDOW
-            .saturating_sub(started.elapsed())
-            .as_secs()
-            .max(1);
+        let remaining = self.pending_delete_remaining(*started).as_secs().max(1);
+        let can_extend = self.pending_delete_extensions < PENDING_DELETE_MAX_EXTENSIONS
+            && remaining < PENDING_DELETE_HARD_CAP.as_secs();
         let title = self
             .items
             .iter()
             .find(|it| it.id == *pending_id)
             .map(|it| it.title.clone())
             .unwrap_or_else(|| "条目".to_string());
+        let label = if self.pending_delete_hovered {
+            format!("已删除「{title}」· 悬停暂停中（{remaining} 秒后永久移除 · Ctrl+Z 撤销）")
+        } else {
+            format!("已删除「{title}」· {remaining} 秒后永久移除（Ctrl+Z 撤销）")
+        };
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         let mut do_undo = false;
+        let mut do_extend = false;
         let mut do_flush = false;
 
         ui.separator();
-        ui.row()
+        let (_, bar_resp) = ui
+            .row()
             .w_fill()
             .px(14)
             .py(7)
@@ -5735,12 +5842,12 @@ impl ClipRelayApp {
             .items_center()
             .justify_between()
             .bg(sem.amber_bg)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     ui.icon(IconName::Trash)
                         .size(14)
                         .text_color(sem.amber_fg);
-                    ui.text(format!("已删除「{title}」· {remaining} 秒后永久移除"))
+                    ui.text(label)
                         .text_sm()
                         .font_medium()
                         .text_color(t.foreground)
@@ -5751,7 +5858,10 @@ impl ClipRelayApp {
                     if ui.button("撤销").primary().small().clicked() {
                         do_undo = true;
                     }
-                    if ui.button("立即删除").ghost().small().clicked() {
+                    if can_extend && opaque_amber_banner_button(ui, "延长", &t, &sem) {
+                        do_extend = true;
+                    }
+                    if opaque_amber_banner_button(ui, "立即删除", &t, &sem) {
                         do_flush = true;
                     }
                 });
@@ -5761,6 +5871,11 @@ impl ClipRelayApp {
             self.undo_pending_delete();
         } else if do_flush {
             self.flush_pending_delete();
+        } else {
+            if do_extend {
+                self.extend_pending_delete();
+            }
+            self.pending_delete_hovered = bar_resp.hovered();
         }
     }
 
@@ -6207,6 +6322,11 @@ impl App for ClipRelayApp {
                 }
             } else if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
+            } else if !any_input_focused
+                && self.pending_delete.is_some()
+                && ui.shortcut_pressed(Shortcut::command('z'))
+            {
+                self.undo_pending_delete();
             } else if !any_input_focused && ui.take_key(Key::F2) {
                 self.start_inline_edit_for_selected();
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('c')) {
@@ -6438,6 +6558,76 @@ fn opaque_emerald_banner_button(
     resp.clicked()
 }
 
+/// Secondary action button inside `.bg(sem.amber_bg)` banner with explicit opaque hover
+/// bg & border (zero transparent alpha mixing, avoiding dark-mode blend with `t.muted`).
+fn opaque_amber_banner_button(
+    ui: &mut Ui<'_>,
+    label: &str,
+    t: &cpui::Theme,
+    sem: &SemanticPalette,
+) -> bool {
+    let (_, resp) = ui
+        .row()
+        .h(t.control_height_sm)
+        .px(10)
+        .center()
+        .bg(sem.amber_bg)
+        .border(1, sem.amber_border)
+        .rounded_sm()
+        .hover(|s| s.bg(sem.amber_hover).border(1, sem.amber_hover_border))
+        .children_with_response(|ui| {
+            ui.text(label).text_sm().text_color(t.foreground);
+        });
+    resp.clicked()
+}
+
+/// Bounded ticker loop for pending-delete auto-expiry wakeups.
+/// Uses a monotonic `generation` counter so consecutive deletes reset the per-delete tick budget,
+/// and double-checks `active` / `generation` after releasing `running` to close the TOCTOU race.
+fn run_pending_delete_ticker_loop<F>(
+    active: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    tick_interval: Duration,
+    max_ticks_per_gen: u64,
+    mut on_tick: F,
+) where
+    F: FnMut(),
+{
+    loop {
+        let mut current_gen = generation.load(Ordering::SeqCst);
+        let mut ticks_in_gen: u64 = 0;
+        let mut broke_on_inactive = false;
+
+        while ticks_in_gen < max_ticks_per_gen {
+            std::thread::sleep(tick_interval);
+            if !active.load(Ordering::SeqCst) {
+                broke_on_inactive = true;
+                break;
+            }
+            let observed_gen = generation.load(Ordering::SeqCst);
+            if observed_gen != current_gen {
+                current_gen = observed_gen;
+                ticks_in_gen = 0;
+            }
+            ticks_in_gen += 1;
+            on_tick();
+        }
+
+        running.store(false, Ordering::SeqCst);
+
+        if active.load(Ordering::SeqCst)
+            && (broke_on_inactive || generation.load(Ordering::SeqCst) != current_gen)
+            && running
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            continue;
+        }
+        break;
+    }
+}
+
 fn ide_pipe_status_badge(
     ui: &mut Ui<'_>,
     state: IngestPipeState,
@@ -6618,7 +6808,7 @@ mod tests {
         let text_item = match ingest_text(&mut db, &mut ra, "测试普通文本条目".to_string(), &settings)
             .expect("ingest text")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.set_pinned(&text_item.id, true).expect("pin");
@@ -6736,14 +6926,14 @@ mod tests {
 
         let bc1 = "File: crates/billing/src/invoice_calc.rs\n```rust\npub fn total() -> u32 { 42 }\n```\n\nFile: crates/billing/.env\n```dotenv\nKEY=secret\n```\n";
         let archive1 = match ingest_text(&mut db, &mut ra, bc1.to_string(), &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
         std::thread::sleep(Duration::from_millis(5));
         let bc2 = "File: frontend/widgets/chart_view.ts\n```ts\nexport const chart = true\n```\n";
         let archive2 = match ingest_text(&mut db, &mut ra, bc2.to_string(), &settings).unwrap() {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -6851,7 +7041,7 @@ mod tests {
         let pinned_item = match ingest_text(&mut db, &mut ra, "置顶保护内容".to_string(), &settings)
             .expect("ingest pinned")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         db.set_pinned(&pinned_item.id, true).expect("pin");
@@ -6860,7 +7050,7 @@ mod tests {
             match ingest_text(&mut db, &mut ra, "待删除普通内容".to_string(), &settings)
                 .expect("ingest unpinned")
             {
-                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
                 _ => panic!("expected stored"),
             };
 
@@ -6922,14 +7112,14 @@ mod tests {
         let archive_item = match ingest_text(&mut db, &mut ra, bc.to_string(), &settings)
             .expect("ingest code")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored archive"),
         };
         std::thread::sleep(Duration::from_millis(5));
         let text_item = match ingest_text(&mut db, &mut ra, "第二条文本".to_string(), &settings)
             .expect("ingest text")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored text"),
         };
         let archive_id = archive_item.id.clone();
@@ -7219,7 +7409,7 @@ mod tests {
         )
         .unwrap()
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let _text = match ingest_text(
@@ -7230,7 +7420,7 @@ mod tests {
         )
         .unwrap()
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -7359,6 +7549,14 @@ mod tests {
                 "{name} emerald banner button hover border must stay clearly visible"
             );
             assert!(
+                color_dist(sem.amber_hover, sem.amber_bg) >= 0.06,
+                "{name} amber banner button hover bg must not blend into amber_bg"
+            );
+            assert!(
+                color_dist(sem.amber_hover_border, sem.amber_bg) >= 0.15,
+                "{name} amber banner button hover border must stay clearly visible"
+            );
+            assert!(
                 color_dist(sem.amber_hover, theme.muted) >= 0.06,
                 "{name} pinned star hover bg must not blend into hovered card (theme.muted)"
             );
@@ -7392,7 +7590,7 @@ mod tests {
         )
         .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let blob_ref = db.get_item_blob_ref(&item.id).unwrap().unwrap();
@@ -7533,7 +7731,7 @@ mod tests {
         )
         .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let core = SharedCore::new(db_path, db, false);
@@ -7918,7 +8116,7 @@ mod tests {
         )
         .expect("ingest archive")
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored archive"),
         };
         let existing_note = match ingest_text(
@@ -7929,7 +8127,7 @@ mod tests {
         )
         .expect("ingest note")
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored note"),
         };
 
@@ -8057,7 +8255,7 @@ mod tests {
         )
         .expect("ingest")
         {
-            TextIngestOutcome::Stored(it) => it,
+            TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -8371,7 +8569,7 @@ mod tests {
         )
         .expect("ingest secret 1")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let secret_2 = match relay_core::ingest::ingest_text(
@@ -8382,7 +8580,7 @@ mod tests {
         )
         .expect("ingest secret 2")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let clean = match relay_core::ingest::ingest_text(
@@ -8393,7 +8591,7 @@ mod tests {
         )
         .expect("ingest clean")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
 
@@ -8483,21 +8681,21 @@ mod tests {
         let item_a = match ingest_text(&mut db, &mut ra, "alpha text note".to_string(), &settings)
             .expect("ingest a")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         std::thread::sleep(Duration::from_millis(5));
         let item_b = match ingest_text(&mut db, &mut ra, "beta text note".to_string(), &settings)
             .expect("ingest b")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         std::thread::sleep(Duration::from_millis(5));
         let item_c = match ingest_text(&mut db, &mut ra, "gamma text note".to_string(), &settings)
             .expect("ingest c")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         // Pin item_a so it sorts first and lets us test pinned Delete protection
@@ -8764,7 +8962,7 @@ mod tests {
         let item = match ingest_text(&mut db, &mut ra, "sample text".to_string(), &settings)
             .expect("ingest")
         {
-            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            relay_core::ingest::TextIngestOutcome::Stored(it) => *it,
             _ => panic!("expected stored"),
         };
         let core = SharedCore::new(db_path, db, false);
@@ -8809,6 +9007,319 @@ mod tests {
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(!prod_src.contains("t.accent_foreground.alpha(0.16)"));
         assert!(!prod_src.contains("t.border.alpha(0.35)"));
+    }
+
+    #[test]
+    fn pending_delete_has_bounded_expiry_hover_pause_extension_tray_flush_and_cmd_z_undo() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_bounded_delete_undo.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+
+        let item1 = match ingest_text(&mut db, &mut ra, "first item to delete".to_string(), &settings)
+            .expect("ingest item1")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let item2 = match ingest_text(&mut db, &mut ra, "second item to delete".to_string(), &settings)
+            .expect("ingest item2")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        let item3 = match ingest_text(&mut db, &mut ra, "third item to delete".to_string(), &settings)
+            .expect("ingest item3")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        let core = SharedCore::new(db_path.clone(), db, false);
+        let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+        let mut target = Offscreen::new(1060.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+
+        // 1. Schedule delete: Cmd/Ctrl+Z is ignored in focused search input, inline edit, and open modal dialog
+        app.schedule_delete(item1.id.clone());
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str())
+        );
+
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str()),
+            "Cmd/Ctrl+Z in focused search input must not hijack text undo"
+        );
+
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // Inline edit must take priority over Cmd/Ctrl+Z delete undo
+        app.selected_id = Some(item2.id.clone());
+        app.start_inline_edit_for_selected();
+        assert!(app.inline_edit.is_some());
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str()),
+            "Cmd/Ctrl+Z while inline_edit is active must not undo pending_delete"
+        );
+        app.cancel_inline_edit();
+        ctx.frame(&mut target, &mut app);
+
+        app.open_settings_requested = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str()),
+            "Cmd/Ctrl+Z while settings modal is open must not undo pending_delete"
+        );
+
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+
+        // 2. Cmd/Ctrl+Z when unfocused and no modal is open undoes pending_delete
+        ctx.input.push_shortcut(Shortcut::command('z'));
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.pending_delete.is_none(),
+            "Cmd/Ctrl+Z when unfocused must undo pending_delete"
+        );
+        assert_eq!(app.count_for_filter(FilterKind::All), 3);
+
+        // 3. Hover pause prevents expiry past initial 10s window, extend adds bounded time,
+        //    and unhovering after window expiry commits SQLite DELETE
+        app.schedule_delete(item1.id.clone());
+        app.pending_delete_hovered = true;
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(15)) {
+            app.pending_delete = Some((item1.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item1.id.as_str()),
+            "Hovering the pending-delete bar must pause auto-expiry below hard cap"
+        );
+
+        // Hard cap (120s) still flushes even if hovered so deletion cannot hang indefinitely
+        if let Some(old_ts) = Instant::now().checked_sub(PENDING_DELETE_HARD_CAP + Duration::from_secs(1)) {
+            app.pending_delete = Some((item1.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
+        assert!(
+            app.pending_delete.is_none(),
+            "Hard cap must flush pending_delete even while hovered"
+        );
+
+        // Wait for async SQLite delete of item1 to complete
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            let exists = core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item1.id)?.is_some()))
+                .unwrap_or(true);
+            if !exists {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item1.id)?.is_some()))
+                .unwrap(),
+            "Expired pending_delete must be committed to SQLite"
+        );
+
+        // 4. Extend increases window up to bounded max, and normal expiry without hover flushes
+        app.schedule_delete(item2.id.clone());
+        app.extend_pending_delete();
+        assert_eq!(app.pending_delete_extensions, 1);
+        assert_eq!(
+            app.pending_delete_window,
+            PENDING_DELETE_UNDO_WINDOW + PENDING_DELETE_EXTEND_STEP
+        );
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(12)) {
+            app.pending_delete = Some((item2.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
+        assert_eq!(
+            app.pending_delete.as_ref().map(|(id, _)| id.as_str()),
+            Some(item2.id.as_str()),
+            "Extended window (20s) must keep pending_delete active at 12s"
+        );
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(25)) {
+            app.pending_delete = Some((item2.id.clone(), old_ts));
+        }
+        app.check_pending_delete_expiry();
+        assert!(
+            app.pending_delete.is_none(),
+            "Pending delete must flush once extended window expires"
+        );
+
+        // 5. Hiding to tray immediately flushes pending_delete to SQLite so companion/extension stay consistent
+        app.schedule_delete(item3.id.clone());
+        assert!(app.pending_delete.is_some());
+        app.pending_hide_to_tray = true;
+        let hide_out = ctx.frame(&mut target, &mut app);
+        assert!(hide_out.hide_window);
+        assert!(
+            app.pending_delete.is_none(),
+            "Hiding to tray must immediately flush pending_delete"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            let exists = core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item3.id)?.is_some()))
+                .unwrap_or(true);
+            if !exists {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !core
+                .with_db(|db| Ok(db.get_item_blob_ref(&item3.id)?.is_some()))
+                .unwrap(),
+            "Hiding to tray must commit SQLite DELETE for pending_delete item"
+        );
+    }
+
+    #[test]
+    fn pending_delete_ticker_resets_budget_on_generation_switch_and_handles_toctou_race() {
+        // 1. Consecutive delete A -> B while worker is alive resets the per-delete tick budget
+        {
+            let active = Arc::new(AtomicBool::new(true));
+            let running = Arc::new(AtomicBool::new(true));
+            let generation = Arc::new(AtomicU64::new(1));
+            let ticks = Arc::new(AtomicU64::new(0));
+
+            let gen_cb = Arc::clone(&generation);
+            let ticks_cb = Arc::clone(&ticks);
+            run_pending_delete_ticker_loop(
+                Arc::clone(&active),
+                Arc::clone(&running),
+                Arc::clone(&generation),
+                Duration::from_millis(2),
+                3,
+                move || {
+                    let n = ticks_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        // Simulate consecutive delete B right before delete A's 3-tick budget expires
+                        gen_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                5,
+                "Delete B must receive a full 3-tick budget after delete A's 2 ticks"
+            );
+            assert!(
+                !running.load(Ordering::SeqCst),
+                "Ticker must release running flag once the latest generation exhausts its budget"
+            );
+        }
+
+        // 2. Generation bump on the final tick (right before running.store(false)) must re-enter via CAS
+        {
+            let active = Arc::new(AtomicBool::new(true));
+            let running = Arc::new(AtomicBool::new(true));
+            let generation = Arc::new(AtomicU64::new(1));
+            let ticks = Arc::new(AtomicU64::new(0));
+
+            let gen_cb = Arc::clone(&generation);
+            let ticks_cb = Arc::clone(&ticks);
+            run_pending_delete_ticker_loop(
+                Arc::clone(&active),
+                Arc::clone(&running),
+                Arc::clone(&generation),
+                Duration::from_millis(2),
+                3,
+                move || {
+                    let n = ticks_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 3 {
+                        // Arrives after inner loop reaches max_ticks_per_gen, before running.store(false)
+                        gen_cb.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+
+            assert_eq!(
+                ticks.load(Ordering::SeqCst),
+                6,
+                "Post-exhaustion generation bump must re-acquire running and deliver a full 3-tick budget"
+            );
+            assert!(!running.load(Ordering::SeqCst));
+        }
+
+        // 3. Consecutive schedule_delete calls on ClipRelayApp increment generation monotonically
+        //    and reset window/extensions for the new pending item
+        {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let db_path = tmp.path().join("cpui_delete_gen.db");
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            let mut ra = ArchiveReassembler::default();
+            let settings = db.load_settings();
+            let item_a = match ingest_text(
+                &mut db,
+                &mut ra,
+                "File: src/gen_a.rs\n```rust\nfn a() {}\n```\n".to_string(),
+                &settings,
+            )
+            .expect("ingest a")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected Stored"),
+            };
+            let item_b = match ingest_text(
+                &mut db,
+                &mut ra,
+                "File: src/gen_b.rs\n```rust\nfn b() {}\n```\n".to_string(),
+                &settings,
+            )
+            .expect("ingest b")
+            {
+                relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+                _ => panic!("expected Stored"),
+            };
+
+            let core = SharedCore::new(db_path, db, false);
+            let mut app = ClipRelayApp::new(Arc::clone(&core), settings);
+
+            assert_eq!(app.pending_delete_generation.load(Ordering::SeqCst), 0);
+            app.schedule_delete(item_a.id.clone());
+            assert_eq!(app.pending_delete_generation.load(Ordering::SeqCst), 1);
+            app.extend_pending_delete();
+            assert_eq!(app.pending_delete_extensions, 1);
+
+            app.schedule_delete(item_b.id.clone());
+            assert_eq!(
+                app.pending_delete_generation.load(Ordering::SeqCst),
+                2,
+                "Consecutive schedule_delete must bump pending_delete_generation"
+            );
+            assert_eq!(app.pending_delete_extensions, 0);
+            assert_eq!(app.pending_delete_window, PENDING_DELETE_UNDO_WINDOW);
+            assert!(app.pending_delete_active.load(Ordering::SeqCst));
+        }
     }
 
     #[test]

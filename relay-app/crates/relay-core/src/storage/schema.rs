@@ -262,7 +262,7 @@ impl RelayDb {
         const BACKOFF_MS: [u64; 3] = [50, 150, 400];
         let path_ref = path.as_ref();
         let mut last_err = String::new();
-        for attempt in 0..=BACKOFF_MS.len() {
+        for delay_ms in BACKOFF_MS.into_iter().map(Some).chain([None]) {
             let res = Self::open_read_only(path_ref).and_then(|db| f(&db));
             match res {
                 Ok(val) => return Ok(val),
@@ -272,8 +272,8 @@ impl RelayDb {
                         || lower.contains("busy")
                         || lower.contains("database is locked")
                         || lower.contains("database table is locked");
-                    if retryable && attempt < BACKOFF_MS.len() {
-                        std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                    if let Some(ms) = delay_ms.filter(|_| retryable) {
+                        std::thread::sleep(std::time::Duration::from_millis(ms));
                         last_err = err;
                         continue;
                     }

@@ -243,7 +243,7 @@ impl RelayDb {
             .query_row("SELECT kind, blob_sha256 FROM items WHERE id = ?1", params![id], |row| {
                 let kind_str: String = row.get(0)?;
                 Ok(ItemBlobRef {
-                    kind: ItemKind::from_str(&kind_str),
+                    kind: ItemKind::from_db_str(&kind_str),
                     blob_sha256: row.get(1)?,
                 })
             })
@@ -280,7 +280,7 @@ impl RelayDb {
 
     pub(super) fn map_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RelayItemSummary> {
         let kind_str: String = row.get(1)?;
-        let kind = ItemKind::from_str(&kind_str);
+        let kind = ItemKind::from_db_str(&kind_str);
         let plain_text_secret_excluded = if kind == ItemKind::Text {
             let raw_unchecked: String = row.get(13)?;
             let trimmed = raw_unchecked.trim();
@@ -315,7 +315,9 @@ impl RelayDb {
 
     pub fn list_items(&self) -> Result<Vec<RelayItemMeta>, String> {
         let cols = self.meta_select_columns();
-        let sql = format!("SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC");
+        let sql = format!(
+            "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+        );
         let mut stmt = self.conn.prepare(&sql).map_err(|e| format!("Prepare list_items failed: {e}"))?;
         let rows = stmt
             .query_map([], Self::map_meta_row)
@@ -330,7 +332,7 @@ impl RelayDb {
         let tags_json: String = row.get(16)?;
         Ok(RelayItemMeta {
             id: row.get(0)?,
-            kind: ItemKind::from_str(&kind_str),
+            kind: ItemKind::from_db_str(&kind_str),
             title: row.get(2)?,
             mime: row.get(3)?,
             raw_size: row.get::<_, i64>(4)?.max(0) as usize,

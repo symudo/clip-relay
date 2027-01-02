@@ -11,8 +11,9 @@ mod tags;
 mod tests;
 
 pub use models::{
-    ItemBlobRef, ItemKind, NewItemInput, RelayItemMeta, RelayItemSummary, StorageStats,
-    DEFAULT_CHUNK_SIZE_MB, DEFAULT_MAX_ARCHIVE_MB, DEFAULT_MAX_ITEMS, DEFAULT_MAX_TOTAL_MB,
+    ItemBlobRef, ItemKind, NewItemInput, PaginatedItemSummaries, RelayItemMeta, RelayItemSummary,
+    StorageStats, DEFAULT_CHUNK_SIZE_MB, DEFAULT_MAX_ARCHIVE_MB, DEFAULT_MAX_ITEMS,
+    DEFAULT_MAX_TOTAL_MB,
 };
 pub use settings::{default_excluded_apps, RelaySettings};
 pub use tags::{item_matches_query_fallback, normalize_tags, parse_search_query_tokens};
