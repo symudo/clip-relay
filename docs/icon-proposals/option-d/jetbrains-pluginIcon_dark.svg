@@ -1,0 +1,18 @@
+<svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>ClipRelay</title>
+  <defs>
+    <linearGradient id="d_bg_d" x1="4" y1="2" x2="36" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#36312E"/>
+      <stop offset="100%" stop-color="#211E1C"/>
+    </linearGradient>
+    <linearGradient id="d_amb_d" x1="13" y1="15" x2="27" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCD34D"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="36" height="36" rx="9" fill="url(#d_bg_d)"/>
+  <rect x="2.6" y="2.6" width="34.8" height="34.8" rx="8.4" stroke="#FBBF24" stroke-opacity="0.34" stroke-width="1.2"/>
+  <path d="M16.25 10.6H12C9.9 10.6 8.2 12.3 8.2 14.4V25.6C8.2 27.7 9.9 29.4 12 29.4H16.25" stroke="#FAFAF9" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M23.75 10.6H28C30.1 10.6 31.8 12.3 31.8 14.4V25.6C31.8 27.7 30.1 29.4 28 29.4H23.75" stroke="#D6D3D1" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M13.8 20H25.6M21.6 15.6L26 20L21.6 24.4" stroke="url(#d_amb_d)" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

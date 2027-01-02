@@ -5,6 +5,7 @@
   "version": "1.3.0",
   "author": "symudo",
   "publisher": "symudo",
+  "icon": "assets/icon.png",
   "l10n": "./l10n",
   "license": "MIT",
   "repository": {

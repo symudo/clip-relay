@@ -1,0 +1,27 @@
+<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>ClipRelay — Option A: Slate Bridge (VS Code)</title>
+  <defs>
+    <linearGradient id="a_bg" x1="16" y1="6" x2="112" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="a_accent" x1="28" y1="92" x2="86" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="a_clip" x1="36" y1="20" x2="58" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#a_bg)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="1.5"/>
+  <!-- Open-right minimalist clipboard/code card -->
+  <path d="M62 34H37C31.477 34 27 38.477 27 44V74C27 79.523 31.477 84 37 84H62" stroke="#94A3B8" stroke-opacity="0.85" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="37" y="25" width="20" height="10" rx="5" fill="url(#a_clip)"/>
+  <!-- Bold forward relay arrow emerging from clipboard -->
+  <path d="M47 59H97M81 43L98 59L81 75" stroke="#F8FAFC" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Azure relay track + destination node -->
+  <rect x="28" y="94" width="52" height="10" rx="5" fill="url(#a_accent)"/>
+  <circle cx="93" cy="99" r="5.5" fill="#38BDF8"/>
+</svg>

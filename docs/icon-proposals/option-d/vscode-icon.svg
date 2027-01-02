@@ -1,0 +1,21 @@
+<svg width="256" height="256" viewBox="0 0 128 128" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <title>ClipRelay — Option D: Amber Conduit (VS Code)</title>
+  <defs>
+    <linearGradient id="d_bg" x1="14" y1="6" x2="114" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#292524"/>
+      <stop offset="100%" stop-color="#171412"/>
+    </linearGradient>
+    <linearGradient id="d_amber" x1="44" y1="48" x2="88" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#d_bg)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" stroke="#FAFAF9" stroke-opacity="0.13" stroke-width="1.5"/>
+  <!-- Left architectural C-bracket (Clip / Source) -->
+  <path d="M52 34H38C31.373 34 26 39.373 26 46V82C26 88.627 31.373 94 38 94H52" stroke="#FAFAF9" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right architectural receiving bracket (Target / AI) -->
+  <path d="M76 34H90C96.627 34 102 39.373 102 46V82C102 88.627 96.627 94 90 94H76" stroke="#A8A29E" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Warm amber relay arrow in center negative space -->
+  <path d="M44 64H82M69 50L83 64L69 78" stroke="url(#d_amber)" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
