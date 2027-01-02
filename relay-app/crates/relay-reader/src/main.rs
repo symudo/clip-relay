@@ -454,6 +454,8 @@ struct ClipRelayReaderApp {
     mini_mode: bool,
     mini_filter: MiniFilter,
     selected_tag: Option<String>,
+    cached_tag_counts: Vec<(String, usize)>,
+    cached_tag_counts_rev: u64,
     theme_choice: ThemeChoice,
     font_scale: FontScalePreset,
     pending_appearance: Option<Appearance>,
@@ -622,6 +624,8 @@ impl ClipRelayReaderApp {
             mini_mode,
             mini_filter: MiniFilter::All,
             selected_tag: None,
+            cached_tag_counts: Vec::new(),
+            cached_tag_counts_rev: 0,
             theme_choice,
             font_scale,
             pending_appearance: None,
@@ -1904,7 +1908,10 @@ impl ClipRelayReaderApp {
         }
     }
 
-    fn tag_counts(&self) -> Vec<(String, usize)> {
+    fn ensure_tag_counts_cache(&mut self) {
+        if self.cached_tag_counts_rev == self.db_revision {
+            return;
+        }
         let mut counts: HashMap<String, usize> = HashMap::new();
         for it in &self.items {
             for tag in &it.tags {
@@ -1913,7 +1920,14 @@ impl ClipRelayReaderApp {
         }
         let mut out: Vec<(String, usize)> = counts.into_iter().collect();
         out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        out
+        self.cached_tag_counts = out;
+        self.cached_tag_counts_rev = self.db_revision;
+    }
+
+    #[cfg(test)]
+    fn tag_counts(&mut self) -> &[(String, usize)] {
+        self.ensure_tag_counts_cache();
+        &self.cached_tag_counts
     }
 
     fn filtered_items(&self) -> Vec<usize> {
@@ -2389,8 +2403,8 @@ impl ClipRelayReaderApp {
                     }
                 });
 
-                let mini_tags = self.tag_counts();
-                if !mini_tags.is_empty() {
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
                     let mut next_tag_action: Option<Option<String>> = None;
                     ui.row()
                         .flex_wrap()
@@ -2398,7 +2412,7 @@ impl ClipRelayReaderApp {
                         .gap(4)
                         .items_center()
                         .children(|ui| {
-                            for (tag, cnt) in &mini_tags {
+                            for (tag, cnt) in &self.cached_tag_counts {
                                 let active =
                                     self.selected_tag.as_deref() == Some(tag.as_str());
                                 let (_, tag_r) = ui
@@ -2409,6 +2423,15 @@ impl ClipRelayReaderApp {
                                     .items_center()
                                     .rounded_sm()
                                     .bg(if active { t.accent } else { pal.tile_gray_bg })
+                                    .border(1, if active { t.accent } else { pal.card_border })
+                                    .hover(|s| {
+                                        if active {
+                                            s.bg(t.accent_hover).border(1, t.accent_hover)
+                                        } else {
+                                            s.bg(pal.btn_hover_bg)
+                                                .border(1, pal.btn_hover_border)
+                                        }
+                                    })
                                     .children_with_response(|ui| {
                                         ui.text(format!("#{tag}"))
                                             .text_sm()
@@ -3043,13 +3066,13 @@ impl ClipRelayReaderApp {
                 });
 
                 // Group 1.5: Read-only Tag Filters
-                let sidebar_tags = self.tag_counts();
-                if !sidebar_tags.is_empty() {
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
                     ui.column().w_fill().gap(4).children(|ui| {
                         ui.row().px(8).pb(2).children(|ui| {
                             ui.text("标签筛选").text_sm().font_semibold().muted();
                         });
-                        for (tag, cnt) in &sidebar_tags {
+                        for (tag, cnt) in &self.cached_tag_counts {
                             let is_active =
                                 self.selected_tag.as_deref() == Some(tag.as_str());
                             if nav_row(
@@ -4183,6 +4206,15 @@ impl ClipRelayReaderApp {
                                         .py(2)
                                         .rounded_sm()
                                         .bg(if is_active { t.accent } else { pal.tile_gray_bg })
+                                        .border(1, if is_active { t.accent } else { pal.card_border })
+                                        .hover(|s| {
+                                            if is_active {
+                                                s.bg(t.accent_hover).border(1, t.accent_hover)
+                                            } else {
+                                                s.bg(pal.btn_hover_bg)
+                                                    .border(1, pal.btn_hover_border)
+                                            }
+                                        })
                                         .children_with_response(|ui| {
                                             ui.text(format!("#{tag}"))
                                                 .text_sm()
@@ -8589,7 +8621,11 @@ mod tests {
         app.bg_started = true;
         app.nav = NavSection::AllItems;
 
-        let counts = app.tag_counts();
+        let counts = app.tag_counts().to_vec();
+        assert_eq!(
+            app.cached_tag_counts_rev, app.db_revision,
+            "tag_counts must cache by db_revision"
+        );
         assert!(counts.iter().any(|(t, c)| t == "shared" && *c == 2));
         assert!(counts.iter().any(|(t, c)| t == "devops" && *c == 1));
         assert!(counts.iter().any(|(t, c)| t == "prompt" && *c == 1));
@@ -8602,41 +8638,15 @@ mod tests {
         assert_eq!(app.filtered_mini_items()[0].id, id1);
 
         // Render full mode and mini mode offscreen in light & dark themes
-        let dump_png = |t: &Offscreen, name: &str| {
-            let snap = t.snapshot();
-            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
-            for &px in &snap.pixels {
-                rgba.extend_from_slice(&[
-                    ((px >> 16) & 0xff) as u8,
-                    ((px >> 8) & 0xff) as u8,
-                    (px & 0xff) as u8,
-                    255,
-                ]);
-            }
-            image::save_buffer(
-                std::env::temp_dir().join(name),
-                &rgba,
-                snap.width,
-                snap.height,
-                image::ColorType::Rgba8,
-            )
-            .expect("save png");
-        };
         let mut full_target = Offscreen::new(1120.0, 700.0, 1.0).expect("offscreen full");
         let mut ctx_light = Context::new(macos_light_for(FontScalePreset::Standard));
         let mut ctx_dark = Context::new(macos_dark_for(FontScalePreset::Standard));
         ctx_light.frame(&mut full_target, &mut app);
-        if std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some() {
-            dump_png(&full_target, "clip_relay_reader_tags_full_light.png");
-        }
         ctx_dark.frame(&mut full_target, &mut app);
 
         app.mini_mode = true;
         let mut mini_target = Offscreen::new(420.0, 620.0, 1.0).expect("offscreen mini");
         ctx_light.frame(&mut mini_target, &mut app);
-        if std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some() {
-            dump_png(&mini_target, "clip_relay_reader_tags_mini_light.png");
-        }
         ctx_dark.frame(&mut mini_target, &mut app);
         app.mini_mode = false;
 
@@ -8668,5 +8678,10 @@ mod tests {
         let reloaded = app.items.iter().find(|it| it.id == id2).expect("reloaded id2");
         assert_eq!(reloaded.tags, vec!["prompt".to_string(), "release".to_string()]);
         assert!(reloaded.preview_text.contains("beta updated"));
+
+        // Verify cached tag_counts refreshes on db_revision bump
+        let updated_counts = app.tag_counts().to_vec();
+        assert_eq!(app.cached_tag_counts_rev, app.db_revision);
+        assert!(updated_counts.iter().any(|(t, c)| t == "release" && *c == 1));
     }
 }

@@ -142,8 +142,13 @@ struct InlineEditState {
     is_text_item: bool,
     title: String,
     body: String,
+    original_body: String,
+    body_editable: bool,
+    body_unavailable_reason: Option<String>,
     body_loading: bool,
     body_load_seq: u64,
+    was_redacted_on_open: bool,
+    saving: bool,
     focus_title_requested: bool,
 }
 
@@ -1034,8 +1039,26 @@ impl ClipRelayApp {
                 AppEvent::FullTextForEditLoaded { seq, item_id, text } => {
                     if let Some(edit) = self.inline_edit.as_mut() {
                         if edit.body_load_seq == seq && edit.item_id == item_id {
+                            edit.original_body = text.clone();
                             edit.body = text;
+                            edit.body_editable = true;
+                            edit.body_unavailable_reason = None;
                             edit.body_loading = false;
+                        }
+                    }
+                }
+                AppEvent::FullTextForEditUnavailable {
+                    seq,
+                    item_id,
+                    reason,
+                } => {
+                    if let Some(edit) = self.inline_edit.as_mut() {
+                        if edit.body_load_seq == seq && edit.item_id == item_id {
+                            edit.body_editable = false;
+                            edit.body_unavailable_reason = Some(reason.clone());
+                            edit.body_loading = false;
+                            self.status_text = reason;
+                            self.status_is_error = false;
                         }
                     }
                 }
@@ -1060,12 +1083,20 @@ impl ClipRelayApp {
                     }
                 }
                 AppEvent::ItemEdited {
+                    seq,
                     payload,
                     item_id,
                     detail,
                     reload_preview,
                 } => {
                     self.busy_count = self.busy_count.saturating_sub(1);
+                    if self
+                        .inline_edit
+                        .as_ref()
+                        .is_some_and(|e| e.item_id == item_id && e.body_load_seq == seq)
+                    {
+                        self.inline_edit = None;
+                    }
                     self.detail_cache.insert(item_id.clone(), detail);
                     self.tree_version = self.tree_version.wrapping_add(1);
                     self.apply_snapshot(payload);
@@ -1075,6 +1106,25 @@ impl ClipRelayApp {
                     if !self.search_query.trim().is_empty() {
                         self.dispatch_search_query();
                     }
+                }
+                AppEvent::ItemEditFailed {
+                    seq,
+                    item_id,
+                    error,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    if let Some(edit) = self.inline_edit.as_mut() {
+                        if edit.item_id == item_id && edit.body_load_seq == seq {
+                            edit.saving = false;
+                        }
+                    }
+                    let msg = format!("保存修改失败: {error}");
+                    self.status_text = msg.clone();
+                    self.status_is_error = true;
+                    self.pending_toasts.push(PendingToast {
+                        text: msg,
+                        is_error: true,
+                    });
                 }
                 AppEvent::ItemDetail(loaded) => {
                     if self.items.iter().any(|it| it.id == loaded.item_id) {
@@ -1376,6 +1426,11 @@ impl ClipRelayApp {
                     if !self.filter_kind.matches(new_item) {
                         self.filter_kind = FilterKind::All;
                     }
+                    if let Some(ref active_tag) = self.selected_tag {
+                        if !new_item.tags.iter().any(|t| t == active_tag) {
+                            self.selected_tag = None;
+                        }
+                    }
                     if !self.search_query.trim().is_empty() {
                         self.search_query.clear();
                         self.search_debounce.reset();
@@ -1492,6 +1547,7 @@ impl ClipRelayApp {
             return;
         };
         let is_text_item = item.kind == ItemKind::Text;
+        let was_redacted_on_open = is_text_item && self.core.is_item_redacted(&item.id);
         self.inline_edit_seq = self.inline_edit_seq.wrapping_add(1);
         let seq = self.inline_edit_seq;
         self.inline_edit = Some(InlineEditState {
@@ -1499,8 +1555,13 @@ impl ClipRelayApp {
             is_text_item,
             title: item.title,
             body: String::new(),
+            original_body: String::new(),
+            body_editable: false,
+            body_unavailable_reason: None,
             body_loading: is_text_item,
             body_load_seq: seq,
+            was_redacted_on_open,
+            saving: false,
             focus_title_requested: true,
         });
         if is_text_item {
@@ -1515,38 +1576,48 @@ impl ClipRelayApp {
     }
 
     fn cancel_inline_edit(&mut self) {
+        if self.inline_edit.as_ref().is_some_and(|e| e.saving) {
+            return;
+        }
         self.inline_edit = None;
     }
 
     fn save_inline_edit(&mut self) {
-        let Some(edit) = self.inline_edit.as_ref() else {
-            return;
-        };
-        if edit.is_text_item && edit.body_loading {
-            self.status_text = "正在加载完整未截断正文，请稍候再保存".to_string();
-            self.status_is_error = false;
-            return;
-        }
-        let trimmed_title = edit.title.trim().to_string();
-        if trimmed_title.is_empty() {
-            self.status_text = "标题不能为空".to_string();
-            self.status_is_error = true;
-            self.pending_toasts.push(PendingToast {
-                text: "标题不能为空".to_string(),
-                is_error: true,
-            });
-            return;
-        }
-        let edit = self.inline_edit.take().unwrap();
-        let new_text = if edit.is_text_item {
-            Some(edit.body)
-        } else {
-            None
+        let (seq, item_id, trimmed_title, new_text) = {
+            let Some(edit) = self.inline_edit.as_mut() else {
+                return;
+            };
+            if edit.saving {
+                return;
+            }
+            if edit.is_text_item && edit.body_loading {
+                self.status_text = "正在加载完整未截断正文，请稍候再保存".to_string();
+                self.status_is_error = false;
+                return;
+            }
+            let trimmed_title = edit.title.trim().to_string();
+            if trimmed_title.is_empty() {
+                self.status_text = "标题不能为空".to_string();
+                self.status_is_error = true;
+                self.pending_toasts.push(PendingToast {
+                    text: "标题不能为空".to_string(),
+                    is_error: true,
+                });
+                return;
+            }
+            let new_text = if edit.is_text_item && edit.body_editable && edit.body != edit.original_body {
+                Some(edit.body.clone())
+            } else {
+                None
+            };
+            edit.saving = true;
+            (edit.body_load_seq, edit.item_id.clone(), trimmed_title, new_text)
         };
         self.busy_count += 1;
         spawn_save_inline_edit(
             Arc::clone(&self.core),
-            edit.item_id,
+            seq,
+            item_id,
             trimmed_title,
             new_text,
             self.settings.exclude_sensitive_by_default,
@@ -2316,7 +2387,7 @@ impl ClipRelayApp {
                                         .rounded_sm()
                                         .hover(|s| {
                                             if is_active {
-                                                s
+                                                s.bg(t.accent_hover).border(1, t.accent_hover)
                                             } else {
                                                 s.bg(sem.btn_hover_bg)
                                                     .border(1, sem.btn_hover_border)
@@ -3150,7 +3221,10 @@ impl ClipRelayApp {
                                                 edit.focus_title_requested = false;
                                                 ui.focus(&title_resp);
                                             }
-                                            if title_resp.submitted() && !edit.is_text_item {
+                                            if title_resp.submitted()
+                                                && (!edit.is_text_item
+                                                    || (!edit.body_loading && !edit.body_editable))
+                                            {
                                                 action_save_edit = true;
                                             }
                                         }
@@ -3172,16 +3246,16 @@ impl ClipRelayApp {
 
                             ui.row().gap(8).items_center().children(|ui| {
                                 if is_editing_this {
-                                    let body_loading = self
+                                    let (body_loading, saving) = self
                                         .inline_edit
                                         .as_ref()
-                                        .map(|e| e.is_text_item && e.body_loading)
-                                        .unwrap_or(false);
+                                        .map(|e| (e.is_text_item && e.body_loading, e.saving))
+                                        .unwrap_or((false, false));
                                     let save_edit_btn = ui
-                                        .button("保存")
+                                        .button(if saving { "保存中…" } else { "保存" })
                                         .icon(IconName::Check)
                                         .primary()
-                                        .disabled(body_loading)
+                                        .disabled(body_loading || saving)
                                         .response();
                                     ui.tooltip_with(&save_edit_btn, "保存修改 (Ctrl+S)")
                                         .align(Align::Center);
@@ -3193,6 +3267,7 @@ impl ClipRelayApp {
                                         .button("取消")
                                         .icon(IconName::Close)
                                         .outline()
+                                        .disabled(saving)
                                         .response();
                                     ui.tooltip_with(&cancel_edit_btn, "放弃未保存修改 (Esc)")
                                         .align(Align::End);
@@ -3299,9 +3374,10 @@ impl ClipRelayApp {
                                             .px(2)
                                             .py(1)
                                             .rounded_sm()
+                                            .bg(chip_bg)
                                             .hover(|s| {
                                                 if is_filtered {
-                                                    s
+                                                    s.bg(t.accent_hover)
                                                 } else {
                                                     s.bg(sem.btn_hover_bg)
                                                 }
@@ -3321,10 +3397,15 @@ impl ClipRelayApp {
                                             .size(18, 18)
                                             .center()
                                             .rounded_sm()
-                                            .bg(t.background.alpha(0.0))
+                                            .bg(chip_bg)
                                             .hover(|s| {
-                                                s.bg(sem.btn_hover_bg)
-                                                    .border(1, sem.btn_hover_border)
+                                                if is_filtered {
+                                                    s.bg(t.accent_hover)
+                                                        .border(1, sem.btn_hover_border)
+                                                } else {
+                                                    s.bg(sem.btn_hover_bg)
+                                                        .border(1, sem.btn_hover_border)
+                                                }
                                             })
                                             .children_with_response(|ui| {
                                                 ui.icon(IconName::Close)
@@ -4118,11 +4199,25 @@ impl ClipRelayApp {
             .children(|ui| {
                 if editing_text_item {
                     let word_wrap = self.preview_word_wrap;
-                    let (body_loading, line_count) = self
+                    let (
+                        body_loading,
+                        body_editable,
+                        unavailable_reason,
+                        was_redacted_on_open,
+                        line_count,
+                    ) = self
                         .inline_edit
                         .as_ref()
-                        .map(|e| (e.body_loading, e.body.lines().count().max(1)))
-                        .unwrap_or((true, 0));
+                        .map(|e| {
+                            (
+                                e.body_loading,
+                                e.body_editable,
+                                e.body_unavailable_reason.clone(),
+                                e.was_redacted_on_open,
+                                e.body.lines().count().max(1),
+                            )
+                        })
+                        .unwrap_or((true, false, None, false, 0));
 
                     ui.row()
                         .w_fill()
@@ -4135,26 +4230,31 @@ impl ClipRelayApp {
                             ui.icon(IconName::Edit)
                                 .size(13)
                                 .text_color(t.accent);
-                            ui.text("正文内联编辑模式 · Ctrl+S 保存 · Esc 取消")
+                            let header_label = if !body_loading && !body_editable {
+                                "标题内联编辑模式（正文只读） · Enter / Ctrl+S 保存 · Esc 取消"
+                            } else {
+                                "正文内联编辑模式 · Ctrl+S 保存 · Esc 取消"
+                            };
+                            ui.text(header_label)
                                 .text_sm()
                                 .font_medium()
                                 .truncate()
                                 .w_fill();
-                            if !body_loading {
+                            if !body_loading && body_editable {
                                 ui.text(format!("{line_count} 行"))
                                     .text_sm()
                                     .muted()
                                     .tabular_nums(true);
-                            }
-                            let wrap_btn = if self.preview_word_wrap {
-                                ui.button("自动换行").primary().small().response()
-                            } else {
-                                ui.button("自动换行").outline().small().response()
-                            };
-                            ui.tooltip_with(&wrap_btn, "切换自动换行 / 横向滚动")
-                                .align(Align::End);
-                            if wrap_btn.clicked() {
-                                toggle_wrap = true;
+                                let wrap_btn = if self.preview_word_wrap {
+                                    ui.button("自动换行").primary().small().response()
+                                } else {
+                                    ui.button("自动换行").outline().small().response()
+                                };
+                                ui.tooltip_with(&wrap_btn, "切换自动换行 / 横向滚动")
+                                    .align(Align::End);
+                                if wrap_btn.clicked() {
+                                    toggle_wrap = true;
+                                }
                             }
                         });
                     ui.separator();
@@ -4165,22 +4265,78 @@ impl ClipRelayApp {
                                 .text_sm()
                                 .muted();
                         });
-                    } else if let Some(edit_mut) = self.inline_edit.as_mut() {
-                        ui.column().fill().p(6).children(|ui| {
-                            let mut area = ui
-                                .textarea(&mut edit_mut.body)
-                                .mono()
-                                .unframed()
-                                .w_fill()
-                                .h_fill();
-                            if !word_wrap {
-                                area = area.no_wrap();
-                            }
-                            let resp = area.response();
-                            if resp.focused() {
-                                *any_input_focused = true;
-                            }
+                    } else if !body_editable {
+                        let reason = unavailable_reason.unwrap_or_else(|| {
+                            "当前条目正文不支持内联编辑，仅支持修改上方标题".to_string()
                         });
+                        ui.column().fill().p(14).gap(10).children(|ui| {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(10)
+                                .gap(8)
+                                .items_center()
+                                .bg(sem.amber_bg)
+                                .border(1, sem.amber_border)
+                                .rounded_sm()
+                                .children(|ui| {
+                                    ui.icon(IconName::Shield)
+                                        .size(14)
+                                        .text_color(sem.amber_fg);
+                                    ui.text(reason)
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(sem.amber_fg)
+                                        .w_fill();
+                                });
+                            ui.text("可在上方标题输入框中重命名此条目，按 Enter 或 Ctrl+S 保存，不会修改或损坏原始正文。")
+                                .text_sm()
+                                .muted();
+                        });
+                    } else {
+                        if was_redacted_on_open {
+                            ui.row()
+                                .w_fill()
+                                .px(12)
+                                .py(8)
+                                .gap(8)
+                                .items_center()
+                                .bg(sem.amber_bg)
+                                .border(1, sem.amber_border)
+                                .children(|ui| {
+                                    ui.icon(IconName::Shield)
+                                        .size(14)
+                                        .text_color(sem.amber_fg);
+                                    ui.text("注意：当前条目原处于脱敏状态，编辑框已加载原始未脱敏明文；保存正文修改后将重新扫描敏感信息并重置脱敏状态。")
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(sem.amber_fg)
+                                        .w_fill();
+                                });
+                            ui.separator();
+                        }
+                        if let Some(edit_mut) = self.inline_edit.as_mut() {
+                            ui.column().fill().p(6).children(|ui| {
+                                let mut area = ui
+                                    .textarea(&mut edit_mut.body)
+                                    .mono()
+                                    .unframed()
+                                    .w_fill()
+                                    .h_fill();
+                                if !word_wrap {
+                                    area = area.no_wrap();
+                                }
+                                let resp = area.response();
+                                if resp.focused() {
+                                    *any_input_focused = true;
+                                }
+                            });
+                        }
+                    }
+                    if toggle_wrap {
+                        self.preview_word_wrap = !self.preview_word_wrap;
+                        self.settings.preview_word_wrap = self.preview_word_wrap;
+                        self.save_settings_async(false);
                     }
                     return;
                 }
@@ -8365,51 +8521,8 @@ mod tests {
 
         // Render inline edit mode in both light and dark themes
         ctx.frame(&mut target, &mut app);
-        if std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some() {
-            let dump = |t: &Offscreen, name: &str| {
-                let snap = t.snapshot();
-                let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
-                for &px in &snap.pixels {
-                    rgba.extend_from_slice(&[
-                        ((px >> 16) & 0xff) as u8,
-                        ((px >> 8) & 0xff) as u8,
-                        (px & 0xff) as u8,
-                        255,
-                    ]);
-                }
-                image::save_buffer(
-                    std::env::temp_dir().join(name),
-                    &rgba,
-                    snap.width,
-                    snap.height,
-                    image::ColorType::Rgba8,
-                )
-                .expect("save png");
-            };
-            dump(&target, "clip_relay_tags_and_f2_editor_light.png");
-        }
         let mut ctx_dark = Context::new(zinc_dark());
         ctx_dark.frame(&mut target, &mut app);
-        if std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some() {
-            let snap = target.snapshot();
-            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
-            for &px in &snap.pixels {
-                rgba.extend_from_slice(&[
-                    ((px >> 16) & 0xff) as u8,
-                    ((px >> 8) & 0xff) as u8,
-                    (px & 0xff) as u8,
-                    255,
-                ]);
-            }
-            image::save_buffer(
-                std::env::temp_dir().join("clip_relay_tags_and_f2_editor_dark.png"),
-                &rgba,
-                snap.width,
-                snap.height,
-                image::ColorType::Rgba8,
-            )
-            .expect("save png");
-        }
 
         // 3. Global shortcuts (Delete, Space, Enter, F2) must stay disabled while inline_edit is active
         for key in [Key::Delete, Key::Space, Key::Enter, Key::F2] {
@@ -8451,20 +8564,28 @@ mod tests {
         }
         ctx.input.push_shortcut(Shortcut::command('s'));
         ctx.frame(&mut target, &mut app);
-        assert!(app.inline_edit.is_none(), "Ctrl+S must submit and close inline edit");
+        assert!(
+            app.inline_edit.as_ref().is_some_and(|e| e.saving),
+            "Ctrl+S must retain draft with saving=true until background save succeeds"
+        );
 
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             app.drain_events();
-            if app
-                .items
-                .iter()
-                .any(|it| it.id == item2.id && it.title == "Sprint 43 Release Prompt")
+            if app.inline_edit.is_none()
+                && app
+                    .items
+                    .iter()
+                    .any(|it| it.id == item2.id && it.title == "Sprint 43 Release Prompt")
             {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            app.inline_edit.is_none(),
+            "inline edit draft must close after ItemEdited succeeds"
+        );
         let saved = app.items.iter().find(|it| it.id == item2.id).unwrap();
         assert_eq!(saved.title, "Sprint 43 Release Prompt");
         assert!(saved.preview_text.contains("unicorn_token"));
@@ -8492,6 +8613,209 @@ mod tests {
         assert!(
             app.pending_delete.is_none(),
             "Delete must stay disabled while inline tag input has focus"
+        );
+    }
+
+    #[test]
+    fn inline_edit_preserves_draft_on_failure_and_keeps_title_only_mode_for_unavailable_body() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_inline_edit_draft_guard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        let item = db
+            .insert_item(relay_core::storage::NewItemInput {
+                kind: ItemKind::Text,
+                title: "Redacted Note".to_string(),
+                mime: "text/plain; charset=utf-8".to_string(),
+                raw_bytes: b"Original secret body".to_vec(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 4,
+                preview_text: "Original secret body".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert");
+        let core = SharedCore::new(db_path, db, false);
+        core.set_item_redacted(&item.id, true);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.selected_id = Some(item.id.clone());
+
+        // 1. Opening F2 on a redacted item sets was_redacted_on_open = true
+        app.start_inline_edit_for_selected();
+        let seq = app.inline_edit.as_ref().expect("inline_edit").body_load_seq;
+        assert!(app.inline_edit.as_ref().unwrap().was_redacted_on_open);
+
+        // Wait for body to load
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.inline_edit.as_ref().is_some_and(|e| !e.body_loading) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.inline_edit.as_ref().unwrap().body_editable);
+
+        // Render redacted-item warning banner in light & dark themes
+        let mut target = Offscreen::new(1120.0, 720.0, 1.0).expect("offscreen");
+        let mut ctx_light = Context::new(zinc_light());
+        let mut ctx_dark = Context::new(zinc_dark());
+        ctx_light.frame(&mut target, &mut app);
+        ctx_dark.frame(&mut target, &mut app);
+
+        // 2. Title-only edit (body == original_body) must NOT clear redaction state
+        if let Some(edit) = app.inline_edit.as_mut() {
+            edit.title = "Renamed Redacted Note".to_string();
+        }
+        app.save_inline_edit();
+        assert!(app.inline_edit.as_ref().is_some_and(|e| e.saving));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.inline_edit.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.core.is_item_redacted(&item.id),
+            "title-only save must preserve session redaction state"
+        );
+        assert_eq!(
+            app.items.iter().find(|it| it.id == item.id).unwrap().title,
+            "Renamed Redacted Note"
+        );
+
+        // 3. ItemEditFailed must preserve user draft and reset saving=false
+        app.start_inline_edit_for_selected();
+        let fail_seq = app.inline_edit.as_ref().unwrap().body_load_seq;
+        if let Some(edit) = app.inline_edit.as_mut() {
+            edit.body_loading = false;
+            edit.body_editable = true;
+            edit.title = "Unsaved Draft Title".to_string();
+            edit.body = "Unsaved Draft Body".to_string();
+            edit.saving = true;
+        }
+        app.busy_count += 1;
+        let _ = app.tx.send(AppEvent::ItemEditFailed {
+            seq: fail_seq,
+            item_id: item.id.clone(),
+            error: "simulated write error".to_string(),
+        });
+        app.drain_events();
+        let preserved = app
+            .inline_edit
+            .as_ref()
+            .expect("draft must be preserved on save failure");
+        assert!(!preserved.saving, "saving flag must reset on failure");
+        assert_eq!(preserved.title, "Unsaved Draft Title");
+        assert_eq!(preserved.body, "Unsaved Draft Body");
+
+        // 4. FullTextForEditUnavailable keeps inline editor open in title-only mode
+        let _ = app.tx.send(AppEvent::FullTextForEditUnavailable {
+            seq: fail_seq,
+            item_id: item.id.clone(),
+            reason: "正文超过上限，仅支持编辑标题".to_string(),
+        });
+        app.drain_events();
+        let title_only = app
+            .inline_edit
+            .as_ref()
+            .expect("inline edit must remain open in title-only mode");
+        assert!(!title_only.body_editable);
+        assert!(!title_only.body_loading);
+        assert!(title_only.body_unavailable_reason.is_some());
+        ctx_light.frame(&mut target, &mut app);
+        ctx_dark.frame(&mut target, &mut app);
+        let _ = seq;
+    }
+
+    #[test]
+    fn apply_snapshot_resets_mismatched_selected_tag_for_newly_selected_item() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_apply_snapshot_tag_reset.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let settings = RelaySettings::default();
+        let it1 = db
+            .insert_item(relay_core::storage::NewItemInput {
+                kind: ItemKind::Text,
+                title: "Tagged Clip".to_string(),
+                mime: "text/plain; charset=utf-8".to_string(),
+                raw_bytes: b"tagged".to_vec(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 1,
+                preview_text: "tagged".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert 1");
+        db.set_item_tags(&it1.id, &["backend".into()])
+            .expect("tag 1");
+        let it2 = db
+            .insert_item(relay_core::storage::NewItemInput {
+                kind: ItemKind::Text,
+                title: "Fresh Paste".to_string(),
+                mime: "text/plain; charset=utf-8".to_string(),
+                raw_bytes: b"fresh".to_vec(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 1,
+                preview_text: "fresh".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert 2");
+        let id1 = it1.id;
+        let id2 = it2.id;
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+
+        app.selected_tag = Some("backend".to_string());
+        // Selecting id1 (which HAS #backend) preserves selected_tag
+        let (items1, stats1) = app
+            .core
+            .with_db(|db| Ok((db.list_item_summaries()?, db.stats()?)))
+            .expect("snap1");
+        app.apply_snapshot(SnapshotPayload {
+            items: items1,
+            stats: stats1,
+            select_id: Some(id1.clone()),
+            status: None,
+            is_error: false,
+            toast: false,
+            background_ingest: None,
+        });
+        assert_eq!(app.selected_tag.as_deref(), Some("backend"));
+
+        // Selecting newly pasted id2 (which does NOT have #backend) resets selected_tag so it's visible
+        let (items2, stats2) = app
+            .core
+            .with_db(|db| Ok((db.list_item_summaries()?, db.stats()?)))
+            .expect("snap2");
+        app.apply_snapshot(SnapshotPayload {
+            items: items2,
+            stats: stats2,
+            select_id: Some(id2.clone()),
+            status: None,
+            is_error: false,
+            toast: false,
+            background_ingest: None,
+        });
+        assert_eq!(
+            app.selected_tag, None,
+            "mismatched selected_tag must reset when newly pasted item is selected"
+        );
+        app.ensure_filtered_cache();
+        assert!(
+            app.cached_filtered_indices
+                .iter()
+                .any(|&idx| app.items[idx].id == id2),
+            "newly pasted item must be visible in filtered list"
         );
     }
 }

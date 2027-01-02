@@ -1694,23 +1694,218 @@ impl RelayDb {
     }
 
     pub fn rename_item(&mut self, item_id: &str, new_title: &str) -> Result<RelayItemMeta, String> {
+        self.edit_item_inline(item_id, new_title, None, false)
+    }
+
+    pub fn edit_item_inline(
+        &mut self,
+        item_id: &str,
+        new_title: &str,
+        new_text: Option<&str>,
+        exclude_sensitive_by_default: bool,
+    ) -> Result<RelayItemMeta, String> {
         let trimmed = new_title.trim();
         if trimmed.is_empty() {
             return Err("标题不能为空".to_string());
         }
         let now = Utc::now().timestamp_millis();
-        let updated = self
+
+        let tx = self
             .conn
-            .execute(
+            .transaction()
+            .map_err(|e| format!("Begin edit_item_inline tx failed: {e}"))?;
+
+        let existing: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT kind, title, manifest_json, unchecked_json FROM items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Lookup item for inline edit failed: {e}"))?;
+
+        let Some((kind_str, old_title, old_manifest_json, old_unchecked_json)) = existing else {
+            return Err(format!("Item not found: {item_id}"));
+        };
+        let kind = ItemKind::from_str(&kind_str);
+
+        if let Some(new_text) = new_text {
+            if kind != ItemKind::Text {
+                return Err("仅纯文本条目支持正文内联编辑".to_string());
+            }
+
+            let raw_bytes = new_text.as_bytes();
+            let sha256 = sha256_hex(raw_bytes);
+            let raw_size = raw_bytes.len();
+            let estimated_tokens = estimate_tokens(new_text);
+            let secret_scan = scan_text_for_secrets(new_text);
+            let safe_meta_source = if secret_scan.match_count > 0 {
+                redact_secrets_in_text(new_text).redacted_text
+            } else {
+                new_text.to_string()
+            };
+            let preview_text: String = safe_meta_source
+                .lines()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(140)
+                .collect();
+
+            let blob_exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM blobs WHERE sha256 = ?1",
+                    params![&sha256],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|e| format!("Blob check failed: {e}"))?
+                .unwrap_or(false);
+
+            if !blob_exists {
+                let (compression, stored_bytes): (&str, std::borrow::Cow<'_, [u8]>) =
+                    if raw_size < 256 {
+                        ("none", std::borrow::Cow::Borrowed(raw_bytes))
+                    } else {
+                        match zstd::bulk::compress(raw_bytes, 3) {
+                            Ok(compressed) if compressed.len() < raw_size => {
+                                ("zstd", std::borrow::Cow::Owned(compressed))
+                            }
+                            _ => ("none", std::borrow::Cow::Borrowed(raw_bytes)),
+                        }
+                    };
+
+                tx.execute(
+                    "INSERT INTO blobs(sha256, compression, raw_size, stored_size, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        &sha256,
+                        compression,
+                        raw_size as i64,
+                        stored_bytes.len() as i64,
+                        stored_bytes.as_ref()
+                    ],
+                )
+                .map_err(|e| format!("Insert updated text blob failed: {e}"))?;
+            }
+
+            let (manifest, unchecked_paths) = if secret_scan.match_count > 0 {
+                let entry = ArchiveEntryMeta {
+                    path: trimmed.to_string(),
+                    size: raw_size,
+                    is_binary: false,
+                    is_media: false,
+                    is_sensitive: true,
+                    mime: "text/plain".to_string(),
+                    language: "plaintext".to_string(),
+                    estimated_tokens,
+                    secret_match_count: secret_scan.match_count,
+                    secret_rules: secret_scan.rules,
+                };
+                let unchecked = if exclude_sensitive_by_default {
+                    vec![trimmed.to_string()]
+                } else {
+                    Vec::new()
+                };
+                (vec![entry], unchecked)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            let manifest_json =
+                serde_json::to_string(&manifest).unwrap_or_else(|_| "[]".to_string());
+            let unchecked_json =
+                serde_json::to_string(&unchecked_paths).unwrap_or_else(|_| "[]".to_string());
+
+            tx.execute(
+                "UPDATE items
+                 SET title = ?1,
+                     blob_sha256 = ?2,
+                     raw_size = ?3,
+                     preview_text = ?4,
+                     estimated_tokens = ?5,
+                     updated_at = ?6,
+                     manifest_json = ?7,
+                     unchecked_json = ?8
+                 WHERE id = ?9",
+                params![
+                    trimmed,
+                    &sha256,
+                    raw_size as i64,
+                    &preview_text,
+                    estimated_tokens as i64,
+                    now,
+                    &manifest_json,
+                    &unchecked_json,
+                    item_id,
+                ],
+            )
+            .map_err(|e| format!("Update text item row failed: {e}"))?;
+
+            tx.execute(
+                "DELETE FROM item_text_fts WHERE item_id = ?1",
+                params![item_id],
+            )
+            .map_err(|e| format!("Delete old FTS text row failed: {e}"))?;
+            let indexed = truncate_utf8_bytes(new_text, MAX_FTS_INDEX_BYTES);
+            tx.execute(
+                "INSERT INTO item_text_fts(item_id, body) VALUES (?1, ?2)",
+                params![item_id, indexed],
+            )
+            .map_err(|e| format!("Insert updated FTS text row failed: {e}"))?;
+
+            Self::gc_orphan_blobs(&tx)?;
+        } else if kind == ItemKind::Text && old_title != trimmed {
+            // Keep sensitive plain-text manifest/unchecked path synchronized with the renamed title
+            // without rewriting the blob/FTS or clearing session redaction state.
+            let mut manifest: Vec<ArchiveEntryMeta> =
+                serde_json::from_str(&old_manifest_json).unwrap_or_default();
+            let mut manifest_changed = false;
+            for entry in &mut manifest {
+                if entry.path == old_title {
+                    entry.path = trimmed.to_string();
+                    manifest_changed = true;
+                }
+            }
+            let mut unchecked: Vec<String> =
+                serde_json::from_str(&old_unchecked_json).unwrap_or_default();
+            let mut unchecked_changed = false;
+            for p in &mut unchecked {
+                if p == &old_title {
+                    *p = trimmed.to_string();
+                    unchecked_changed = true;
+                }
+            }
+            if manifest_changed || unchecked_changed {
+                let next_manifest_json =
+                    serde_json::to_string(&manifest).unwrap_or(old_manifest_json);
+                let next_unchecked_json =
+                    serde_json::to_string(&unchecked).unwrap_or(old_unchecked_json);
+                tx.execute(
+                    "UPDATE items SET title = ?1, updated_at = ?2, manifest_json = ?3, unchecked_json = ?4 WHERE id = ?5",
+                    params![trimmed, now, &next_manifest_json, &next_unchecked_json, item_id],
+                )
+                .map_err(|e| format!("Rename sensitive text item failed: {e}"))?;
+            } else {
+                tx.execute(
+                    "UPDATE items SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![trimmed, now, item_id],
+                )
+                .map_err(|e| format!("Rename item failed: {e}"))?;
+            }
+        } else {
+            tx.execute(
                 "UPDATE items SET title = ?1, updated_at = ?2 WHERE id = ?3",
                 params![trimmed, now, item_id],
             )
             .map_err(|e| format!("Rename item failed: {e}"))?;
-        if updated == 0 {
-            return Err(format!("Item not found: {item_id}"));
         }
+
+        tx.commit()
+            .map_err(|e| format!("Commit edit_item_inline failed: {e}"))?;
+
         self.get_item_meta(item_id)?
-            .ok_or_else(|| format!("Renamed item disappeared: {item_id}"))
+            .ok_or_else(|| format!("Edited item disappeared: {item_id}"))
     }
 
     pub fn set_item_tags(
@@ -2491,5 +2686,84 @@ mod tests {
             })
             .expect("insert image");
         assert!(db.update_text_item_content(&img.id, "nope", true).is_err());
+    }
+
+    #[test]
+    fn edit_item_inline_is_atomic_and_syncs_sensitive_text_manifest_on_title_only_rename() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("inline_atomic.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+
+        // 1. Non-text item with Some(new_text) must fail atomically without partially renaming title
+        let img = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Image,
+                title: "original.png".to_string(),
+                mime: "image/png".to_string(),
+                raw_bytes: vec![0x89, 0x50, 0x4E, 0x47],
+                file_count: 1,
+                media_count: 1,
+                estimated_tokens: 0,
+                preview_text: String::new(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert image");
+        assert!(
+            db.edit_item_inline(&img.id, "renamed.png", Some("invalid body"), true)
+                .is_err(),
+            "non-text item must reject body update"
+        );
+        let after_fail = db.get_item_meta(&img.id).expect("get").expect("exists");
+        assert_eq!(
+            after_fail.title, "original.png",
+            "failed edit_item_inline must not partially commit title rename"
+        );
+
+        // 2. Sensitive plain-text item renamed without body change must keep blob and sync manifest/unchecked paths
+        let token = ["ghp_", "Q7mK9vR2xP4nL8wZ3cF6yT5bH1jD0sA9uE4v"].concat();
+        let secret_body = format!("GITHUB_TOKEN={token}");
+        let item = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Text,
+                title: "Old Secret Title".to_string(),
+                mime: "text/plain; charset=utf-8".to_string(),
+                raw_bytes: secret_body.as_bytes().to_vec(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 10,
+                preview_text: "old preview".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert text");
+        let sensitive = db
+            .edit_item_inline(&item.id, "Secret Note V1", Some(&secret_body), true)
+            .expect("save sensitive text");
+        assert_eq!(sensitive.manifest.len(), 1);
+        assert_eq!(sensitive.manifest[0].path, "Secret Note V1");
+        assert_eq!(sensitive.unchecked_paths, vec!["Secret Note V1".to_string()]);
+        let original_sha = sensitive.blob_sha256.clone();
+
+        let renamed_only = db
+            .edit_item_inline(&item.id, "Secret Note V2", None, true)
+            .expect("title-only rename");
+        assert_eq!(renamed_only.title, "Secret Note V2");
+        assert_eq!(
+            renamed_only.blob_sha256, original_sha,
+            "title-only rename must not rewrite blob"
+        );
+        assert_eq!(renamed_only.manifest.len(), 1);
+        assert_eq!(
+            renamed_only.manifest[0].path, "Secret Note V2",
+            "manifest entry path must track renamed title"
+        );
+        assert_eq!(
+            renamed_only.unchecked_paths,
+            vec!["Secret Note V2".to_string()],
+            "unchecked_paths must track renamed title"
+        );
     }
 }
