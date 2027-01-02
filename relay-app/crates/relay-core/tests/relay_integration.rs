@@ -2231,6 +2231,7 @@ fn streaming_zip_redaction_handles_large_non_secret_entry_above_extract_cap_and_
             "src/secret.ts".to_string(),
             "src/manual_skip.ts".to_string(),
         ],
+        tags: Vec::new(),
     };
 
     let loaded = relay_core::ingest::LoadedRelayItem {
@@ -2361,6 +2362,7 @@ fn indexed_zip_archive_matches_load_entry_preview_and_handles_duplicates_dirs_an
         blob_sha256: sha256_hex(&zip_bytes),
         manifest: Vec::new(),
         unchecked_paths: Vec::new(),
+        tags: Vec::new(),
     };
 
     let mut indexed = IndexedZipArchive::new(zip_bytes.clone()).expect("build index");

@@ -417,6 +417,22 @@ pub enum AppEvent {
     SearchResults(SearchResultsLoaded),
     ExportDone(ExportOutcome),
     Preview(PreviewLoaded),
+    FullTextForEditLoaded {
+        seq: u64,
+        item_id: String,
+        text: String,
+    },
+    FullTextForEditFailed {
+        seq: u64,
+        item_id: String,
+        error: String,
+    },
+    ItemEdited {
+        payload: SnapshotPayload,
+        item_id: String,
+        detail: ItemDetail,
+        reload_preview: bool,
+    },
     Message {
         text: String,
         is_error: bool,
@@ -1319,6 +1335,86 @@ pub fn spawn_load_preview(
             lang: loaded.lang,
             truncated,
         }))
+    });
+}
+
+pub fn spawn_set_item_tags(
+    core: Arc<SharedCore>,
+    item_id: String,
+    tags: Vec<String>,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    spawn_snapshot_worker(tx, waker, move || {
+        core.with_db(|db| {
+            db.set_item_tags(&item_id, &tags)?;
+            build_snapshot(db, Some(item_id), Some("已更新标签".to_string()), false, false)
+        })
+    });
+}
+
+pub fn spawn_load_full_text_for_edit(
+    core: Arc<SharedCore>,
+    seq: u64,
+    item_id: String,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    std::thread::spawn(move || {
+        let res = core.with_db(|db| {
+            let meta = db
+                .get_item_meta(&item_id)?
+                .ok_or_else(|| "条目不存在".to_string())?;
+            if meta.kind != ItemKind::Text {
+                return Err("仅纯文本条目支持正文内联编辑".to_string());
+            }
+            let raw_bytes = db.get_blob_by_sha256(&meta.blob_sha256)?;
+            Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
+        });
+        let ev = match res {
+            Ok(text) => AppEvent::FullTextForEditLoaded { seq, item_id, text },
+            Err(error) => AppEvent::FullTextForEditFailed { seq, item_id, error },
+        };
+        send_event(&tx, &waker, ev);
+    });
+}
+
+pub fn spawn_save_inline_edit(
+    core: Arc<SharedCore>,
+    item_id: String,
+    new_title: String,
+    new_text: Option<String>,
+    exclude_sensitive_by_default: bool,
+    tx: Sender<AppEvent>,
+    waker: Option<Waker>,
+) {
+    spawn_result_worker(tx, waker, true, true, move || {
+        let reload_preview = new_text.is_some();
+        let (payload, detail) = core.with_db(|db| {
+            let mut meta = db.rename_item(&item_id, &new_title)?;
+            if let Some(ref text) = new_text {
+                core.remove_redacted_item(&item_id);
+                meta = db.update_text_item_content(&item_id, text, exclude_sensitive_by_default)?;
+            }
+            let detail = ItemDetail {
+                manifest: meta.manifest,
+                unchecked_paths: core.effective_unchecked_paths(&item_id, &meta.unchecked_paths),
+            };
+            let status_msg = if reload_preview {
+                "已保存标题与正文修改".to_string()
+            } else {
+                "已更新标题".to_string()
+            };
+            let payload =
+                build_snapshot(db, Some(item_id.clone()), Some(status_msg), false, true)?;
+            Ok((payload, detail))
+        })?;
+        Ok(AppEvent::ItemEdited {
+            payload,
+            item_id,
+            detail,
+            reload_preview,
+        })
     });
 }
 
@@ -3021,5 +3117,124 @@ mod tests {
             core.is_item_redacted(&id2),
             "retained id2 must remain in redacted_items"
         );
+    }
+
+    #[test]
+    fn inline_edit_loads_untruncated_large_text_and_clears_stale_redaction_flags() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("inline_edit_worker.db");
+        let db = RelayDb::open_path(&db_path).expect("open db");
+        let core = SharedCore::new(db_path, db, false);
+
+        // > 96 KB text with a high-entropy secret token at the end (past the 80 KB preview cap)
+        let prefix = "line of prompt context for inline editor test\n".repeat(2200);
+        assert!(prefix.len() > 90 * 1024);
+        let token = ["ghp_", "Q7mK9vR2xP4nL8wZ3cF6yT5bH1jD0sA9uE4v"].concat();
+        let full_text = format!("{prefix}SECRET={token}\nEND_MARKER_9999\n");
+
+        let item_id = ingest_clipboard_payload(&core, ClipboardPayload::Text(full_text.clone()), false)
+            .expect("ingest large text")
+            .select_id
+            .expect("item_id");
+
+        // Mark session redaction active (mutually exclusive with plain-text override)
+        core.set_item_redacted(&item_id, true);
+        assert!(core.is_item_redacted(&item_id));
+
+        let (tx, rx) = mpsc::channel();
+
+        // 1. Load full text for edit: must NOT truncate at 80 KB
+        spawn_load_full_text_for_edit(Arc::clone(&core), 1, item_id.clone(), tx.clone(), None);
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("full text loaded event")
+        {
+            AppEvent::FullTextForEditLoaded { seq, item_id: got_id, text } => {
+                assert_eq!(seq, 1);
+                assert_eq!(got_id, item_id);
+                assert_eq!(text.len(), full_text.len());
+                assert!(text.ends_with("END_MARKER_9999\n"));
+            }
+            other => panic!("expected FullTextForEditLoaded, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        // 2. Save inline edit removing the secret and renaming the clip
+        let cleaned_text = format!("{prefix}SECRET=removed\nEND_MARKER_EDITED\n");
+        spawn_save_inline_edit(
+            Arc::clone(&core),
+            item_id.clone(),
+            "Edited Large Prompt".to_string(),
+            Some(cleaned_text.clone()),
+            true,
+            tx.clone(),
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("item edited event")
+        {
+            AppEvent::ItemEdited {
+                item_id: got_id,
+                payload,
+                ..
+            } => {
+                assert_eq!(got_id, item_id);
+                let updated = payload
+                    .items
+                    .iter()
+                    .find(|it| it.id == item_id)
+                    .expect("updated item");
+                assert_eq!(updated.title, "Edited Large Prompt");
+                assert_eq!(updated.raw_size, cleaned_text.len());
+                assert!(
+                    !updated.plain_text_secret_excluded,
+                    "secret scan must re-run and clear secret flag after removing secret"
+                );
+            }
+            other => panic!("expected ItemEdited, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        // Stale session redaction flag must be cleared
+        assert!(!core.is_item_redacted(&item_id));
+
+        // 2b. Verify plain-text override flag is also cleared on text edit
+        core.set_plain_text_overridden(&item_id, true);
+        assert!(core.is_plain_text_overridden(&item_id));
+        spawn_save_inline_edit(
+            Arc::clone(&core),
+            item_id.clone(),
+            "Edited Large Prompt".to_string(),
+            Some(format!("{cleaned_text}EXTRA_LINE\n")),
+            true,
+            tx.clone(),
+            None,
+        );
+        let _ = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second item edited event");
+        assert!(!core.is_plain_text_overridden(&item_id));
+
+        // 3. Assign tags via worker and verify normalization
+        spawn_set_item_tags(
+            Arc::clone(&core),
+            item_id.clone(),
+            vec!["  Prompt ".to_string(), "RUST".to_string(), "prompt".to_string(), "".to_string()],
+            tx,
+            None,
+        );
+        match rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tags updated event")
+        {
+            AppEvent::Snapshot { payload, .. } => {
+                let updated = payload
+                    .items
+                    .iter()
+                    .find(|it| it.id == item_id)
+                    .expect("tagged item");
+                assert_eq!(updated.tags, vec!["prompt".to_string(), "rust".to_string()]);
+            }
+            other => panic!("expected Snapshot, got {:?}", std::mem::discriminant(&other)),
+        }
     }
 }

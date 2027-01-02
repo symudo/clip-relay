@@ -1,4 +1,5 @@
-use crate::protocol::{sha256_hex, ArchiveEntryMeta};
+use crate::protocol::{estimate_tokens, sha256_hex, ArchiveEntryMeta};
+use crate::secret_scanner::{redact_secrets_in_text, scan_text_for_secrets};
 use chrono::Utc;
 use directories::BaseDirs;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -63,6 +64,8 @@ pub struct RelayItemMeta {
     pub blob_sha256: String,
     pub manifest: Vec<ArchiveEntryMeta>,
     pub unchecked_paths: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +92,8 @@ pub struct RelayItemSummary {
     pub updated_at: i64,
     pub preview_text: String,
     pub blob_sha256: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 impl From<RelayItemMeta> for RelayItemSummary {
@@ -114,6 +119,7 @@ impl From<RelayItemMeta> for RelayItemSummary {
             updated_at: m.updated_at,
             preview_text: m.preview_text,
             blob_sha256: m.blob_sha256,
+            tags: m.tags,
         }
     }
 }
@@ -141,8 +147,98 @@ impl From<&RelayItemMeta> for RelayItemSummary {
             updated_at: m.updated_at,
             preview_text: m.preview_text.clone(),
             blob_sha256: m.blob_sha256.clone(),
+            tags: m.tags.clone(),
         }
     }
+}
+
+/// Normalize tags by trimming whitespace, lowercasing, deduplicating (preserving order),
+/// and dropping empty values.
+pub fn normalize_tags<I, S>(tags: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in tags {
+        let norm = raw.as_ref().trim().to_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        if seen.insert(norm.clone()) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Split a search query into required `#tag` filter tokens (lowercased, without `#`)
+/// and the remaining free-text query string (lowercased).
+pub fn parse_search_query_tokens(query: &str) -> (Vec<String>, String) {
+    let mut tag_filters = Vec::new();
+    let mut seen_tags = HashSet::new();
+    let mut text_parts = Vec::new();
+    for token in query.split_whitespace() {
+        if let Some(rest) = token.strip_prefix('#') {
+            let tag = rest.trim().to_lowercase();
+            if !tag.is_empty() {
+                if seen_tags.insert(tag.clone()) {
+                    tag_filters.push(tag);
+                }
+                continue;
+            }
+        }
+        text_parts.push(token.to_lowercase());
+    }
+    (tag_filters, text_parts.join(" "))
+}
+
+/// Client-side fallback matcher used before debounced SQLite search results arrive.
+pub fn item_matches_query_fallback(
+    title: &str,
+    preview_text: &str,
+    tags: &[String],
+    query: &str,
+) -> bool {
+    let (tag_filters, remaining) = parse_search_query_tokens(query);
+    if !tag_filters.is_empty()
+        && !tag_filters
+            .iter()
+            .all(|tf| tags.iter().any(|t| t == tf))
+    {
+        return false;
+    }
+    if remaining.is_empty() {
+        return true;
+    }
+    title.to_lowercase().contains(&remaining)
+        || preview_text.to_lowercase().contains(&remaining)
+        || tags.iter().any(|t| t.contains(&remaining))
+}
+
+fn parse_tags_json(tags_json: &str) -> Vec<String> {
+    let trimmed = tags_json.trim();
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<String>>(trimmed)
+        .map(normalize_tags)
+        .unwrap_or_default()
+}
+
+fn tags_json_contains_substr(tags_json: &str, query_lower: &str) -> bool {
+    parse_tags_json(tags_json)
+        .iter()
+        .any(|t| t.contains(query_lower))
+}
+
+fn tags_json_matches_all_filters(tags_json: &str, tag_filters: &[String]) -> bool {
+    if tag_filters.is_empty() {
+        return true;
+    }
+    let tags = parse_tags_json(tags_json);
+    tag_filters.iter().all(|tf| tags.iter().any(|t| t == tf))
 }
 
 #[derive(Deserialize)]
@@ -364,6 +460,7 @@ pub struct RelayDb {
     path: PathBuf,
     has_estimated_tokens_col: bool,
     has_unchecked_json_col: bool,
+    has_tags_json_col: bool,
     has_blob_stored_size_col: bool,
 }
 
@@ -429,7 +526,8 @@ impl RelayDb {
                 blob_sha256 TEXT NOT NULL,
                 manifest_json TEXT NOT NULL DEFAULT '[]',
                 unchecked_json TEXT NOT NULL DEFAULT '[]',
-                estimated_tokens INTEGER NOT NULL DEFAULT 0
+                estimated_tokens INTEGER NOT NULL DEFAULT 0,
+                tags_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE INDEX IF NOT EXISTS idx_items_order ON items(pinned DESC, updated_at DESC);
@@ -471,6 +569,14 @@ impl RelayDb {
             .map_err(|e| format!("Failed migrating items.unchecked_json column: {e}"))?;
         }
 
+        if !table_has_column(&conn, "items", "tags_json")? {
+            conn.execute(
+                "ALTER TABLE items ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )
+            .map_err(|e| format!("Failed migrating items.tags_json column: {e}"))?;
+        }
+
         if !table_has_column(&conn, "blobs", "stored_size")? {
             let tx = conn.transaction().map_err(|e| {
                 format!("Failed starting blobs.stored_size migration transaction: {e}")
@@ -504,6 +610,7 @@ impl RelayDb {
             path: path_buf,
             has_estimated_tokens_col: true,
             has_unchecked_json_col: true,
+            has_tags_json_col: true,
             has_blob_stored_size_col: true,
         };
         db.backfill_fts_text_items()?;
@@ -717,6 +824,7 @@ impl RelayDb {
 
         let has_estimated_tokens_col = table_has_column(&conn, "items", "estimated_tokens")?;
         let has_unchecked_json_col = table_has_column(&conn, "items", "unchecked_json")?;
+        let has_tags_json_col = table_has_column(&conn, "items", "tags_json")?;
         let has_blob_stored_size_col = table_has_column(&conn, "blobs", "stored_size")?;
 
         Ok(Self {
@@ -724,6 +832,7 @@ impl RelayDb {
             path: path_buf,
             has_estimated_tokens_col,
             has_unchecked_json_col,
+            has_tags_json_col,
             has_blob_stored_size_col,
         })
     }
@@ -964,29 +1073,27 @@ impl RelayDb {
             .ok_or_else(|| "Inserted item disappeared".to_string())
     }
 
-    fn meta_select_columns(&self) -> &'static str {
-        match (self.has_estimated_tokens_col, self.has_unchecked_json_col) {
-            (true, true) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, COALESCE(unchecked_json, '[]'), estimated_tokens"
-            }
-            (true, false) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, '[]' AS unchecked_json, estimated_tokens"
-            }
-            (false, true) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, COALESCE(unchecked_json, '[]'), 0 AS estimated_tokens"
-            }
-            (false, false) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, thumb_png,
-                 blob_sha256, manifest_json, '[]' AS unchecked_json, 0 AS estimated_tokens"
-            }
-        }
+    fn meta_select_columns(&self) -> String {
+        let unchecked_col = if self.has_unchecked_json_col {
+            "COALESCE(unchecked_json, '[]')"
+        } else {
+            "'[]' AS unchecked_json"
+        };
+        let tokens_col = if self.has_estimated_tokens_col {
+            "estimated_tokens"
+        } else {
+            "0 AS estimated_tokens"
+        };
+        let tags_col = if self.has_tags_json_col {
+            "COALESCE(tags_json, '[]')"
+        } else {
+            "'[]' AS tags_json"
+        };
+        format!(
+            "id, kind, title, mime, raw_size, file_count, media_count,
+             pinned, created_at, updated_at, preview_text, thumb_png,
+             blob_sha256, manifest_json, {unchecked_col}, {tokens_col}, {tags_col}"
+        )
     }
 
     pub fn get_item_meta(&self, id: &str) -> Result<Option<RelayItemMeta>, String> {
@@ -1020,33 +1127,27 @@ impl RelayDb {
             .map_err(|e| format!("Query item blob ref failed: {e}"))
     }
 
-    fn summary_select_columns(&self) -> &'static str {
-        match (self.has_estimated_tokens_col, self.has_unchecked_json_col) {
-            (true, true) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 estimated_tokens,
-                 CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json"
-            }
-            (true, false) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 estimated_tokens,
-                 '' AS plain_text_unchecked_json"
-            }
-            (false, true) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 0 AS estimated_tokens,
-                 CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json"
-            }
-            (false, false) => {
-                "id, kind, title, mime, raw_size, file_count, media_count,
-                 pinned, created_at, updated_at, preview_text, blob_sha256,
-                 0 AS estimated_tokens,
-                 '' AS plain_text_unchecked_json"
-            }
-        }
+    fn summary_select_columns(&self) -> String {
+        let tokens_col = if self.has_estimated_tokens_col {
+            "estimated_tokens"
+        } else {
+            "0 AS estimated_tokens"
+        };
+        let unchecked_col = if self.has_unchecked_json_col {
+            "CASE WHEN kind = 'text' THEN COALESCE(unchecked_json, '') ELSE '' END AS plain_text_unchecked_json"
+        } else {
+            "'' AS plain_text_unchecked_json"
+        };
+        let tags_col = if self.has_tags_json_col {
+            "COALESCE(tags_json, '[]')"
+        } else {
+            "'[]' AS tags_json"
+        };
+        format!(
+            "id, kind, title, mime, raw_size, file_count, media_count,
+             pinned, created_at, updated_at, preview_text, blob_sha256,
+             {tokens_col}, {unchecked_col}, {tags_col}"
+        )
     }
 
     pub fn list_item_summaries(&self) -> Result<Vec<RelayItemSummary>, String> {
@@ -1125,8 +1226,8 @@ impl RelayDb {
     }
 
     pub fn search_item_ids(&self, query: &str) -> Result<Vec<String>, String> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             let mut stmt = self
                 .conn
                 .prepare("SELECT id FROM items ORDER BY pinned DESC, updated_at DESC")
@@ -1141,6 +1242,55 @@ impl RelayDb {
             return Ok(out);
         }
 
+        let (tag_filters, remaining_text) = parse_search_query_tokens(trimmed);
+        if !tag_filters.is_empty() && !self.has_tags_json_col {
+            return Ok(Vec::new());
+        }
+
+        let tag_matched_set: Option<HashSet<String>> = if !tag_filters.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT id, COALESCE(tags_json, '[]')
+                     FROM items
+                     ORDER BY pinned DESC, updated_at DESC",
+                )
+                .map_err(|e| format!("Prepare tag filter query failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("Query tag filter rows failed: {e}"))?;
+            let mut ordered = Vec::new();
+            let mut set = HashSet::new();
+            for r in rows {
+                let (id, tags_json) =
+                    r.map_err(|e| format!("Read tag filter row failed: {e}"))?;
+                if tags_json_matches_all_filters(&tags_json, &tag_filters) {
+                    set.insert(id.clone());
+                    ordered.push(id);
+                }
+            }
+            if remaining_text.is_empty() {
+                return Ok(ordered);
+            }
+            if set.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(set)
+        } else {
+            None
+        };
+
+        let q = remaining_text;
+        let mut matched = self.search_item_ids_free_text(&q)?;
+        if let Some(allowed) = tag_matched_set {
+            matched.retain(|id| allowed.contains(id));
+        }
+        Ok(matched)
+    }
+
+    fn search_item_ids_free_text(&self, q: &str) -> Result<Vec<String>, String> {
         // SQLite's built-in LOWER() is ASCII-only; when the query has no non-ASCII cased
         // characters (true for ASCII and CJK), we can pre-filter in SQLite and skip
         // transferring manifest_json whenever title, preview_text, or FTS body already matches.
@@ -1151,80 +1301,30 @@ impl RelayDb {
         });
         let has_fts = self.has_fts_table()?;
         let has_manifest_fts = self.has_manifest_fts_table()?;
+        let has_tags = self.has_tags_json_col;
         let char_count = q.chars().count();
 
         if sql_lower_exact && has_fts && !q.contains('\0') {
             let mut out = Vec::new();
-            if char_count >= 3 {
-                let fts_query = fts5_quoted_literal(&q);
-                let sql = if has_manifest_fts {
-                    "WITH fts_hits(item_id) AS MATERIALIZED (
-                         SELECT item_id FROM item_text_fts WHERE body MATCH ?2
-                     ),
-                     manifest_hits(item_id) AS MATERIALIZED (
-                         SELECT item_id FROM item_manifest_fts WHERE paths MATCH ?2
-                     )
-                     SELECT i.id,
-                            CASE
-                                WHEN INSTR(LOWER(i.title), ?1) > 0
-                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
-                                  OR i.id IN (SELECT item_id FROM fts_hits)
-                                THEN NULL
-                                ELSE i.manifest_json
-                            END AS manifest_json
-                     FROM items i
-                     WHERE INSTR(LOWER(i.title), ?1) > 0
-                        OR INSTR(LOWER(i.preview_text), ?1) > 0
-                        OR i.id IN (SELECT item_id FROM fts_hits)
-                        OR i.id IN (SELECT item_id FROM manifest_hits)
-                     ORDER BY i.pinned DESC, i.updated_at DESC"
-                } else {
-                    "WITH fts_hits(item_id) AS MATERIALIZED (
-                         SELECT item_id FROM item_text_fts WHERE body MATCH ?2
-                     )
-                     SELECT i.id,
-                            CASE
-                                WHEN INSTR(LOWER(i.title), ?1) > 0
-                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
-                                  OR i.id IN (SELECT item_id FROM fts_hits)
-                                THEN NULL
-                                ELSE i.manifest_json
-                            END AS manifest_json
-                     FROM items i
-                     WHERE INSTR(LOWER(i.title), ?1) > 0
-                        OR INSTR(LOWER(i.preview_text), ?1) > 0
-                        OR i.id IN (SELECT item_id FROM fts_hits)
-                        OR INSTR(LOWER(i.manifest_json), ?1) > 0
-                     ORDER BY i.pinned DESC, i.updated_at DESC"
-                };
-                let mut stmt = self
-                    .conn
-                    .prepare(sql)
-                    .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
-
-                let rows = stmt
-                    .query_map(params![&q, &fts_query], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
-                    })
-                    .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
-
-                for r in rows {
-                    let (id, manifest_opt) =
-                        r.map_err(|e| format!("Read search row failed: {e}"))?;
-                    match manifest_opt {
-                        None => out.push(id),
-                        Some(manifest_json) if manifest_paths_contain(&manifest_json, &q) => {
-                            out.push(id);
-                        }
-                        Some(_) => {}
-                    }
-                }
+            let tags_select_col = if has_tags {
+                "COALESCE(i.tags_json, '[]')"
             } else {
-                let mut stmt = self
-                    .conn
-                    .prepare(
+                "'[]'"
+            };
+            let tags_where_clause = if has_tags {
+                "OR INSTR(LOWER(COALESCE(i.tags_json, '[]')), ?1) > 0"
+            } else {
+                ""
+            };
+            if char_count >= 3 {
+                let fts_query = fts5_quoted_literal(q);
+                let sql = if has_manifest_fts {
+                    format!(
                         "WITH fts_hits(item_id) AS MATERIALIZED (
-                             SELECT item_id FROM item_text_fts WHERE INSTR(LOWER(body), ?1) > 0
+                             SELECT item_id FROM item_text_fts WHERE body MATCH ?2
+                         ),
+                         manifest_hits(item_id) AS MATERIALIZED (
+                             SELECT item_id FROM item_manifest_fts WHERE paths MATCH ?2
                          )
                          SELECT i.id,
                                 CASE
@@ -1233,44 +1333,158 @@ impl RelayDb {
                                       OR i.id IN (SELECT item_id FROM fts_hits)
                                     THEN NULL
                                     ELSE i.manifest_json
-                                END AS manifest_json
+                                END AS manifest_json,
+                                CASE
+                                    WHEN INSTR(LOWER(i.title), ?1) > 0
+                                      OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                      OR i.id IN (SELECT item_id FROM fts_hits)
+                                    THEN NULL
+                                    ELSE {tags_select_col}
+                                END AS tags_json
+                         FROM items i
+                         WHERE INSTR(LOWER(i.title), ?1) > 0
+                            OR INSTR(LOWER(i.preview_text), ?1) > 0
+                            OR i.id IN (SELECT item_id FROM fts_hits)
+                            OR i.id IN (SELECT item_id FROM manifest_hits)
+                            {tags_where_clause}
+                         ORDER BY i.pinned DESC, i.updated_at DESC"
+                    )
+                } else {
+                    format!(
+                        "WITH fts_hits(item_id) AS MATERIALIZED (
+                             SELECT item_id FROM item_text_fts WHERE body MATCH ?2
+                         )
+                         SELECT i.id,
+                                CASE
+                                    WHEN INSTR(LOWER(i.title), ?1) > 0
+                                      OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                      OR i.id IN (SELECT item_id FROM fts_hits)
+                                    THEN NULL
+                                    ELSE i.manifest_json
+                                END AS manifest_json,
+                                CASE
+                                    WHEN INSTR(LOWER(i.title), ?1) > 0
+                                      OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                      OR i.id IN (SELECT item_id FROM fts_hits)
+                                    THEN NULL
+                                    ELSE {tags_select_col}
+                                END AS tags_json
                          FROM items i
                          WHERE INSTR(LOWER(i.title), ?1) > 0
                             OR INSTR(LOWER(i.preview_text), ?1) > 0
                             OR i.id IN (SELECT item_id FROM fts_hits)
                             OR INSTR(LOWER(i.manifest_json), ?1) > 0
-                         ORDER BY i.pinned DESC, i.updated_at DESC",
+                            {tags_where_clause}
+                         ORDER BY i.pinned DESC, i.updated_at DESC"
                     )
+                };
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
                     .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
 
                 let rows = stmt
-                    .query_map(params![&q], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                    .query_map(params![q, &fts_query], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
                     })
                     .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
 
                 for r in rows {
-                    let (id, manifest_opt) =
+                    let (id, manifest_opt, tags_opt) =
                         r.map_err(|e| format!("Read search row failed: {e}"))?;
-                    match manifest_opt {
-                        None => out.push(id),
-                        Some(manifest_json) if manifest_paths_contain(&manifest_json, &q) => {
-                            out.push(id);
+                    match (manifest_opt, tags_opt) {
+                        (None, _) => out.push(id),
+                        (Some(manifest_json), tags_json_opt) => {
+                            let tag_hit = tags_json_opt
+                                .as_deref()
+                                .map(|tj| tags_json_contains_substr(tj, q))
+                                .unwrap_or(false);
+                            if tag_hit || manifest_paths_contain(&manifest_json, q) {
+                                out.push(id);
+                            }
                         }
-                        Some(_) => {}
+                    }
+                }
+            } else {
+                let sql = format!(
+                    "WITH fts_hits(item_id) AS MATERIALIZED (
+                         SELECT item_id FROM item_text_fts WHERE INSTR(LOWER(body), ?1) > 0
+                     )
+                     SELECT i.id,
+                            CASE
+                                WHEN INSTR(LOWER(i.title), ?1) > 0
+                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                  OR i.id IN (SELECT item_id FROM fts_hits)
+                                THEN NULL
+                                ELSE i.manifest_json
+                            END AS manifest_json,
+                            CASE
+                                WHEN INSTR(LOWER(i.title), ?1) > 0
+                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                  OR i.id IN (SELECT item_id FROM fts_hits)
+                                THEN NULL
+                                ELSE {tags_select_col}
+                            END AS tags_json
+                     FROM items i
+                     WHERE INSTR(LOWER(i.title), ?1) > 0
+                        OR INSTR(LOWER(i.preview_text), ?1) > 0
+                        OR i.id IN (SELECT item_id FROM fts_hits)
+                        OR INSTR(LOWER(i.manifest_json), ?1) > 0
+                        {tags_where_clause}
+                     ORDER BY i.pinned DESC, i.updated_at DESC"
+                );
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
+
+                let rows = stmt
+                    .query_map(params![q], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
+
+                for r in rows {
+                    let (id, manifest_opt, tags_opt) =
+                        r.map_err(|e| format!("Read search row failed: {e}"))?;
+                    match (manifest_opt, tags_opt) {
+                        (None, _) => out.push(id),
+                        (Some(manifest_json), tags_json_opt) => {
+                            let tag_hit = tags_json_opt
+                                .as_deref()
+                                .map(|tj| tags_json_contains_substr(tj, q))
+                                .unwrap_or(false);
+                            if tag_hit || manifest_paths_contain(&manifest_json, q) {
+                                out.push(id);
+                            }
+                        }
                     }
                 }
             }
             return Ok(out);
         }
 
+        let tags_col = if has_tags {
+            "COALESCE(tags_json, '[]')"
+        } else {
+            "'[]' AS tags_json"
+        };
+        let fallback_sql = format!(
+            "SELECT id, kind, title, preview_text, blob_sha256, manifest_json, {tags_col}
+             FROM items
+             ORDER BY pinned DESC, updated_at DESC"
+        );
         let mut stmt = self
             .conn
-            .prepare(
-                "SELECT id, kind, title, preview_text, blob_sha256, manifest_json
-                 FROM items
-                 ORDER BY pinned DESC, updated_at DESC",
-            )
+            .prepare(&fallback_sql)
             .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
 
         let rows = stmt
@@ -1282,6 +1496,7 @@ impl RelayDb {
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })
             .map_err(|e| format!("Query search_item_ids failed: {e}"))?;
@@ -1298,9 +1513,12 @@ impl RelayDb {
         let mut blob_match_cache: HashMap<String, bool> = HashMap::new();
         let mut out = Vec::new();
         for r in rows {
-            let (id, kind, title, preview_text, blob_sha256, manifest_json) =
+            let (id, kind, title, preview_text, blob_sha256, manifest_json, tags_json) =
                 r.map_err(|e| format!("Read search row failed: {e}"))?;
-            if title.to_lowercase().contains(&q) || preview_text.to_lowercase().contains(&q) {
+            if title.to_lowercase().contains(q)
+                || preview_text.to_lowercase().contains(q)
+                || tags_json_contains_substr(&tags_json, q)
+            {
                 out.push(id);
                 continue;
             }
@@ -1310,7 +1528,7 @@ impl RelayDb {
                         .query_row(params![&id], |row| row.get::<_, String>(0))
                         .optional()
                         .map_err(|e| format!("Query FTS body failed: {e}"))?
-                        .map(|body| body.to_lowercase().contains(&q))
+                        .map(|body| body.to_lowercase().contains(q))
                 } else {
                     None
                 };
@@ -1326,7 +1544,7 @@ impl RelayDb {
                                     .map(|s| {
                                         truncate_utf8_bytes(s, MAX_FTS_INDEX_BYTES)
                                             .to_lowercase()
-                                            .contains(&q)
+                                            .contains(q)
                                     })
                                     .unwrap_or(false),
                                 Err(_) => false,
@@ -1342,7 +1560,7 @@ impl RelayDb {
                     continue;
                 }
             }
-            if manifest_paths_contain(&manifest_json, &q) {
+            if manifest_paths_contain(&manifest_json, q) {
                 out.push(id);
             }
         }
@@ -1380,6 +1598,7 @@ impl RelayDb {
             updated_at: row.get(9)?,
             preview_text: row.get(10)?,
             blob_sha256: row.get(11)?,
+            tags: parse_tags_json(&row.get::<_, String>(14)?),
         })
     }
 
@@ -1406,6 +1625,7 @@ impl RelayDb {
         let kind_str: String = row.get(1)?;
         let manifest_json: String = row.get(13)?;
         let unchecked_json: String = row.get(14)?;
+        let tags_json: String = row.get(16)?;
         Ok(RelayItemMeta {
             id: row.get(0)?,
             kind: ItemKind::from_str(&kind_str),
@@ -1423,6 +1643,7 @@ impl RelayDb {
             blob_sha256: row.get(12)?,
             manifest: serde_json::from_str(&manifest_json).unwrap_or_default(),
             unchecked_paths: serde_json::from_str(&unchecked_json).unwrap_or_default(),
+            tags: parse_tags_json(&tags_json),
         })
     }
 
@@ -1470,6 +1691,203 @@ impl RelayDb {
             )
             .map_err(|e| format!("Update unchecked_paths failed: {e}"))?;
         Ok(())
+    }
+
+    pub fn rename_item(&mut self, item_id: &str, new_title: &str) -> Result<RelayItemMeta, String> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Err("标题不能为空".to_string());
+        }
+        let now = Utc::now().timestamp_millis();
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE items SET title = ?1, updated_at = ?2 WHERE id = ?3",
+                params![trimmed, now, item_id],
+            )
+            .map_err(|e| format!("Rename item failed: {e}"))?;
+        if updated == 0 {
+            return Err(format!("Item not found: {item_id}"));
+        }
+        self.get_item_meta(item_id)?
+            .ok_or_else(|| format!("Renamed item disappeared: {item_id}"))
+    }
+
+    pub fn set_item_tags(
+        &mut self,
+        item_id: &str,
+        tags: &[String],
+    ) -> Result<RelayItemMeta, String> {
+        let normalized = normalize_tags(tags);
+        let tags_json = serde_json::to_string(&normalized).unwrap_or_else(|_| "[]".to_string());
+        let now = Utc::now().timestamp_millis();
+        let updated = self
+            .conn
+            .execute(
+                "UPDATE items SET tags_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![tags_json, now, item_id],
+            )
+            .map_err(|e| format!("Update item tags failed: {e}"))?;
+        if updated == 0 {
+            return Err(format!("Item not found: {item_id}"));
+        }
+        self.get_item_meta(item_id)?
+            .ok_or_else(|| format!("Tagged item disappeared: {item_id}"))
+    }
+
+    pub fn update_text_item_content(
+        &mut self,
+        item_id: &str,
+        new_text: &str,
+        exclude_sensitive_by_default: bool,
+    ) -> Result<RelayItemMeta, String> {
+        let raw_bytes = new_text.as_bytes();
+        let sha256 = sha256_hex(raw_bytes);
+        let raw_size = raw_bytes.len();
+        let now = Utc::now().timestamp_millis();
+
+        let estimated_tokens = estimate_tokens(new_text);
+        let secret_scan = scan_text_for_secrets(new_text);
+        let safe_meta_source = if secret_scan.match_count > 0 {
+            redact_secrets_in_text(new_text).redacted_text
+        } else {
+            new_text.to_string()
+        };
+        let preview_text: String = safe_meta_source
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(140)
+            .collect();
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("Begin update_text_item_content tx failed: {e}"))?;
+
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT kind, title FROM items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Lookup item for text update failed: {e}"))?;
+
+        let Some((kind_str, current_title)) = existing else {
+            return Err(format!("Item not found: {item_id}"));
+        };
+        if ItemKind::from_str(&kind_str) != ItemKind::Text {
+            return Err("仅纯文本条目支持正文内联编辑".to_string());
+        }
+
+        let blob_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM blobs WHERE sha256 = ?1",
+                params![&sha256],
+                |_| Ok(true),
+            )
+            .optional()
+            .map_err(|e| format!("Blob check failed: {e}"))?
+            .unwrap_or(false);
+
+        if !blob_exists {
+            let (compression, stored_bytes): (&str, std::borrow::Cow<'_, [u8]>) =
+                if raw_size < 256 {
+                    ("none", std::borrow::Cow::Borrowed(raw_bytes))
+                } else {
+                    match zstd::bulk::compress(raw_bytes, 3) {
+                        Ok(compressed) if compressed.len() < raw_size => {
+                            ("zstd", std::borrow::Cow::Owned(compressed))
+                        }
+                        _ => ("none", std::borrow::Cow::Borrowed(raw_bytes)),
+                    }
+                };
+
+            tx.execute(
+                "INSERT INTO blobs(sha256, compression, raw_size, stored_size, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    &sha256,
+                    compression,
+                    raw_size as i64,
+                    stored_bytes.len() as i64,
+                    stored_bytes.as_ref()
+                ],
+            )
+            .map_err(|e| format!("Insert updated text blob failed: {e}"))?;
+        }
+
+        let (manifest, unchecked_paths) = if secret_scan.match_count > 0 {
+            let entry = ArchiveEntryMeta {
+                path: current_title.clone(),
+                size: raw_size,
+                is_binary: false,
+                is_media: false,
+                is_sensitive: true,
+                mime: "text/plain".to_string(),
+                language: "plaintext".to_string(),
+                estimated_tokens,
+                secret_match_count: secret_scan.match_count,
+                secret_rules: secret_scan.rules,
+            };
+            let unchecked = if exclude_sensitive_by_default {
+                vec![current_title]
+            } else {
+                Vec::new()
+            };
+            (vec![entry], unchecked)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        let manifest_json =
+            serde_json::to_string(&manifest).unwrap_or_else(|_| "[]".to_string());
+        let unchecked_json =
+            serde_json::to_string(&unchecked_paths).unwrap_or_else(|_| "[]".to_string());
+
+        tx.execute(
+            "UPDATE items
+             SET blob_sha256 = ?1,
+                 raw_size = ?2,
+                 preview_text = ?3,
+                 estimated_tokens = ?4,
+                 updated_at = ?5,
+                 manifest_json = ?6,
+                 unchecked_json = ?7
+             WHERE id = ?8",
+            params![
+                &sha256,
+                raw_size as i64,
+                &preview_text,
+                estimated_tokens as i64,
+                now,
+                &manifest_json,
+                &unchecked_json,
+                item_id,
+            ],
+        )
+        .map_err(|e| format!("Update text item row failed: {e}"))?;
+
+        tx.execute(
+            "DELETE FROM item_text_fts WHERE item_id = ?1",
+            params![item_id],
+        )
+        .map_err(|e| format!("Delete old FTS text row failed: {e}"))?;
+        let indexed = truncate_utf8_bytes(new_text, MAX_FTS_INDEX_BYTES);
+        tx.execute(
+            "INSERT INTO item_text_fts(item_id, body) VALUES (?1, ?2)",
+            params![item_id, indexed],
+        )
+        .map_err(|e| format!("Insert updated FTS text row failed: {e}"))?;
+
+        Self::gc_orphan_blobs(&tx)?;
+        tx.commit()
+            .map_err(|e| format!("Commit update_text_item_content failed: {e}"))?;
+
+        self.get_item_meta(item_id)?
+            .ok_or_else(|| format!("Updated text item disappeared: {item_id}"))
     }
 
     pub fn delete_item(&mut self, item_id: &str) -> Result<(), String> {
@@ -1826,5 +2244,252 @@ mod tests {
         assert!(!remaining.contains(&ids[0]), "oldest row (id1) must be evicted on timestamp tie");
         assert!(remaining.contains(&ids[1]), "newer row (id2) must be retained");
         assert!(remaining.contains(&ids[2]), "newest row (id3) must be retained");
+    }
+
+    #[test]
+    fn legacy_db_without_tags_json_works_in_read_only_and_migrates_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("legacy_no_tags.db");
+        {
+            let conn = Connection::open(&db_path).expect("open raw sqlite");
+            conn.execute_batch(
+                "
+                CREATE TABLE blobs (
+                    sha256 TEXT PRIMARY KEY,
+                    compression TEXT NOT NULL,
+                    raw_size INTEGER NOT NULL,
+                    data BLOB NOT NULL
+                );
+                CREATE TABLE items (
+                    id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    mime TEXT NOT NULL,
+                    raw_size INTEGER NOT NULL,
+                    file_count INTEGER NOT NULL DEFAULT 1,
+                    media_count INTEGER NOT NULL DEFAULT 0,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    preview_text TEXT NOT NULL DEFAULT '',
+                    thumb_png BLOB,
+                    blob_sha256 TEXT NOT NULL,
+                    manifest_json TEXT NOT NULL DEFAULT '[]'
+                );
+                INSERT INTO blobs(sha256, compression, raw_size, data)
+                VALUES ('abc123', 'none', 11, X'68656C6C6F20776F726C64');
+                INSERT INTO items(
+                    id, kind, title, mime, raw_size, file_count, media_count,
+                    pinned, created_at, updated_at, preview_text, thumb_png,
+                    blob_sha256, manifest_json
+                ) VALUES (
+                    'legacy-1', 'text', 'Legacy Prompt', 'text/plain', 11, 1, 0,
+                    0, 1000, 1000, 'hello world', NULL, 'abc123', '[]'
+                );
+                ",
+            )
+            .expect("seed legacy schema");
+        }
+
+        // Strictly read-only open before migration must succeed and return empty tags
+        {
+            let ro = RelayDb::open_read_only(&db_path).expect("open_read_only on legacy db");
+            let summaries = ro.list_item_summaries().expect("list summaries");
+            assert_eq!(summaries.len(), 1);
+            assert_eq!(summaries[0].id, "legacy-1");
+            assert!(summaries[0].tags.is_empty());
+            let meta = ro.get_item_meta("legacy-1").expect("meta").expect("exists");
+            assert!(meta.tags.is_empty());
+            assert!(ro.search_item_ids("#work").expect("tag search").is_empty());
+            assert_eq!(ro.search_item_ids("Legacy").expect("title search"), vec!["legacy-1"]);
+        }
+
+        // Normal open_path must auto-migrate tags_json without data loss
+        {
+            let mut rw = RelayDb::open_path(&db_path).expect("open_path migrates legacy db");
+            let updated = rw
+                .set_item_tags(
+                    "legacy-1",
+                    &[
+                        "  Alpha  ".to_string(),
+                        "".to_string(),
+                        "alpha".to_string(),
+                        "Project-X".to_string(),
+                    ],
+                )
+                .expect("set tags");
+            assert_eq!(updated.tags, vec!["alpha", "project-x"]);
+        }
+
+        // Read-only open after migration sees migrated tags and supports #tag search
+        {
+            let ro = RelayDb::open_read_only(&db_path).expect("open_read_only after migration");
+            let summaries = ro.list_item_summaries().expect("list summaries");
+            assert_eq!(summaries[0].tags, vec!["alpha", "project-x"]);
+            assert_eq!(ro.search_item_ids("#project-x").expect("#tag search"), vec!["legacy-1"]);
+            assert_eq!(ro.search_item_ids("project-x").expect("tag name search"), vec!["legacy-1"]);
+        }
+    }
+
+    #[test]
+    fn normalize_tags_and_rename_and_tag_search() {
+        assert_eq!(
+            normalize_tags(["  Work ", "WORK", "", "   ", "Rust-API", "work"]),
+            vec!["work", "rust-api"]
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut db = RelayDb::open_path(tmp.path().join("tags_search.db")).expect("open db");
+
+        let item1 = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Text,
+                title: "SQL Helper".to_string(),
+                mime: "text/plain".to_string(),
+                raw_bytes: b"SELECT * FROM users".to_vec(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 6,
+                preview_text: "SELECT * FROM users".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert item1");
+
+        let item2 = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Text,
+                title: "Deploy Checklist".to_string(),
+                mime: "text/plain".to_string(),
+                raw_bytes: b"kubectl apply -f prod.yaml".to_vec(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: 8,
+                preview_text: "kubectl apply -f prod.yaml".to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert item2");
+
+        db.set_item_tags(&item1.id, &["Backend".to_string(), "sql".to_string()])
+            .expect("tag item1");
+        db.set_item_tags(&item2.id, &["backend".to_string(), "ops".to_string()])
+            .expect("tag item2");
+
+        let renamed = db.rename_item(&item1.id, "  Users Query  ").expect("rename");
+        assert_eq!(renamed.title, "Users Query");
+        assert!(db.rename_item(&item1.id, "   ").is_err());
+
+        // Single #tag filter
+        let backend_hits = db.search_item_ids("#backend").expect("#backend");
+        assert_eq!(backend_hits.len(), 2);
+
+        // Multi #tag filter
+        let multi_hits = db.search_item_ids("#backend #ops").expect("#backend #ops");
+        assert_eq!(multi_hits, vec![item2.id.clone()]);
+
+        // Combined #tag + free-text filter
+        let combo_hits = db.search_item_ids("#backend users").expect("#backend users");
+        assert_eq!(combo_hits, vec![item1.id.clone()]);
+
+        // Plain tag name search without '#'
+        let plain_tag_hits = db.search_item_ids("ops").expect("plain tag search");
+        assert_eq!(plain_tag_hits, vec![item2.id.clone()]);
+    }
+
+    #[test]
+    fn update_text_item_content_updates_blob_fts_secrets_and_gcs_orphan_blobs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut db = RelayDb::open_path(tmp.path().join("edit_text.db")).expect("open db");
+
+        let original_text = "Original prompt body with alpha_token_123";
+        let item = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Text,
+                title: "Prompt A".to_string(),
+                mime: "text/plain".to_string(),
+                raw_bytes: original_text.as_bytes().to_vec(),
+                file_count: 1,
+                media_count: 0,
+                estimated_tokens: estimate_tokens(original_text),
+                preview_text: original_text.to_string(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert text item");
+        let old_sha = item.blob_sha256.clone();
+
+        // 1. Edit text to introduce a secret and new FTS phrase
+        let secret_text = "Updated prompt beta_unique_phrase with token ghp_Q7mK9vR2xP4nL8wZ3cF6yT5bH1jD0sA9uE4v";
+        let edited = db
+            .update_text_item_content(&item.id, secret_text, true)
+            .expect("update with secret");
+        assert_ne!(edited.blob_sha256, old_sha);
+        assert_eq!(edited.raw_size, secret_text.len());
+        assert_eq!(edited.estimated_tokens, estimate_tokens(secret_text));
+        assert!(edited.updated_at >= item.updated_at);
+        assert!(
+            !edited.manifest.is_empty() && edited.manifest[0].secret_match_count > 0,
+            "secret scanner must detect newly added secret"
+        );
+        assert!(!edited.unchecked_paths.is_empty(), "secret text must be excluded by default");
+        assert!(
+            !edited.preview_text.contains("ghp_Q7mK9vR2xP4nL8wZ3cF6yT5bH1jD0sA9uE4v"),
+            "preview_text must redact detected secrets"
+        );
+
+        // Old blob must have been garbage-collected
+        assert!(
+            db.get_blob_by_sha256(&old_sha).is_err(),
+            "old unreferenced blob must be deleted by GC"
+        );
+        let stored_bytes = db.get_item_bytes(&item.id).expect("load updated bytes");
+        assert_eq!(String::from_utf8(stored_bytes).unwrap(), secret_text);
+
+        // FTS must match new text and NOT old text
+        assert_eq!(
+            db.search_item_ids("beta_unique_phrase").expect("search new"),
+            vec![item.id.clone()]
+        );
+        assert!(
+            db.search_item_ids("alpha_token_123").expect("search old").is_empty(),
+            "old FTS text must be removed"
+        );
+
+        // 2. Edit text again to remove the secret
+        let clean_text = "Clean prompt gamma_clean_phrase without any credentials";
+        let secret_sha = edited.blob_sha256.clone();
+        let cleaned = db
+            .update_text_item_content(&item.id, clean_text, true)
+            .expect("update clean");
+        assert!(cleaned.manifest.is_empty(), "manifest secret flags must clear");
+        assert!(cleaned.unchecked_paths.is_empty(), "unchecked_paths must clear");
+        assert_eq!(cleaned.preview_text, clean_text);
+        assert!(db.get_blob_by_sha256(&secret_sha).is_err(), "previous secret blob must be GC'd");
+        assert_eq!(
+            db.search_item_ids("gamma_clean_phrase").expect("search clean"),
+            vec![item.id.clone()]
+        );
+
+        // Non-text items must reject content update
+        let img = db
+            .insert_item(NewItemInput {
+                kind: ItemKind::Image,
+                title: "shot.png".to_string(),
+                mime: "image/png".to_string(),
+                raw_bytes: vec![0x89, 0x50, 0x4E, 0x47],
+                file_count: 1,
+                media_count: 1,
+                estimated_tokens: 0,
+                preview_text: String::new(),
+                thumb_png: None,
+                manifest: Vec::new(),
+                unchecked_paths: Vec::new(),
+            })
+            .expect("insert image");
+        assert!(db.update_text_item_content(&img.id, "nope", true).is_err());
     }
 }

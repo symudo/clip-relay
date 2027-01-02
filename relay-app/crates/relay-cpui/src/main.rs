@@ -32,7 +32,8 @@ use relay_core::register::{
     save_chrome_extension_ids, unregister_native_host, RegistrationStatus,
 };
 use relay_core::storage::{
-    default_db_path, ItemKind, RelayDb, RelayItemSummary, RelaySettings, StorageStats,
+    default_db_path, item_matches_query_fallback, normalize_tags, ItemKind, RelayDb,
+    RelayItemSummary, RelaySettings, StorageStats,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -58,8 +59,9 @@ use worker::{
     handle_ingest_pipe_request, persist_pinned_async, persist_unchecked_async,
     spawn_auto_capture_thread, spawn_batch_set_items_redacted, spawn_clear_unpinned,
     spawn_copy_native, spawn_copy_part, spawn_copy_text, spawn_delete_item, spawn_export_ai,
-    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_item_detail, spawn_load_preview,
-    spawn_save_item, spawn_save_settings, spawn_search_items, spawn_set_item_redacted,
+    spawn_ingest_clipboard, spawn_ingest_paths, spawn_load_full_text_for_edit,
+    spawn_load_item_detail, spawn_load_preview, spawn_save_inline_edit, spawn_save_item,
+    spawn_save_settings, spawn_search_items, spawn_set_item_redacted, spawn_set_item_tags,
     spawn_set_plain_text_override, AppEvent, BackgroundIngestNotice, ItemDetail, PreviewLoaded,
     SharedCore, SnapshotPayload,
 };
@@ -135,6 +137,16 @@ impl FilterKind {
     }
 }
 
+struct InlineEditState {
+    item_id: String,
+    is_text_item: bool,
+    title: String,
+    body: String,
+    body_loading: bool,
+    body_load_seq: u64,
+    focus_title_requested: bool,
+}
+
 struct ClipRelayApp {
     core: Arc<SharedCore>,
     tx: Sender<AppEvent>,
@@ -171,6 +183,7 @@ struct ClipRelayApp {
     theme_choice: ThemeChoice,
     font_scale: FontScalePreset,
     filter_kind: FilterKind,
+    selected_tag: Option<String>,
 
     // UI interaction state
     selected_id: Option<String>,
@@ -184,13 +197,19 @@ struct ClipRelayApp {
     sidebar_width: f32,
     tree_pane_height: f32,
     latest_normal_size: Option<(f32, f32)>,
+    tag_input_open: bool,
+    tag_input_value: String,
+    tag_input_focus_requested: bool,
+    inline_edit: Option<InlineEditState>,
+    inline_edit_seq: u64,
 
     // Caches
     app_logo: Option<Bitmap>,
     items_version: u64,
-    filter_cache_sig: (FilterKind, String, u64, u64),
+    filter_cache_sig: (FilterKind, Option<String>, String, u64, u64),
     cached_filtered_indices: Vec<usize>,
     cached_filter_counts: [usize; 6],
+    cached_tag_counts: Vec<(String, usize)>,
     detail_cache: HashMap<String, ItemDetail>,
     detail_seq: u64,
     detail_loading_id: Option<String>,
@@ -350,6 +369,7 @@ impl ClipRelayApp {
             theme_choice,
             font_scale,
             filter_kind,
+            selected_tag: None,
             selected_id,
             checked_ids: HashSet::new(),
             search_query: String::new(),
@@ -361,11 +381,17 @@ impl ClipRelayApp {
             sidebar_width,
             tree_pane_height,
             latest_normal_size: None,
+            tag_input_open: false,
+            tag_input_value: String::new(),
+            tag_input_focus_requested: false,
+            inline_edit: None,
+            inline_edit_seq: 0,
             app_logo: Bitmap::from_png(APP_ICON_PNG).ok(),
             items_version: 0,
-            filter_cache_sig: (FilterKind::All, String::new(), u64::MAX, u64::MAX),
+            filter_cache_sig: (FilterKind::All, None, String::new(), u64::MAX, u64::MAX),
             cached_filtered_indices: Vec::new(),
             cached_filter_counts: [0; 6],
+            cached_tag_counts: Vec::new(),
             detail_cache: HashMap::new(),
             detail_seq: 0,
             detail_loading_id: None,
@@ -892,6 +918,7 @@ impl ClipRelayApp {
         self.sync_search_query();
         let sig = (
             self.filter_kind,
+            self.selected_tag.clone(),
             self.search_query.clone(),
             self.items_version,
             self.search_version,
@@ -900,6 +927,7 @@ impl ClipRelayApp {
             return;
         }
         let mut counts = [0usize; 6];
+        let mut tag_map: HashMap<String, usize> = HashMap::new();
         for it in &self.items {
             if self.is_pending_delete(&it.id) {
                 continue;
@@ -914,10 +942,22 @@ impl ClipRelayApp {
             if it.pinned {
                 counts[5] += 1;
             }
+            for tag in &it.tags {
+                *tag_map.entry(tag.clone()).or_insert(0) += 1;
+            }
         }
         self.cached_filter_counts = counts;
+        let mut tag_counts: Vec<(String, usize)> = tag_map.into_iter().collect();
+        tag_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some(ref active_tag) = self.selected_tag {
+            if !tag_counts.iter().any(|(t, _)| t == active_tag) {
+                self.selected_tag = None;
+            }
+        }
+        self.cached_tag_counts = tag_counts;
 
-        let q = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim().to_string();
+        let active_tag = self.selected_tag.as_deref();
         self.cached_filtered_indices = self
             .items
             .iter()
@@ -929,18 +969,28 @@ impl ClipRelayApp {
                 if !self.filter_kind.matches(it) {
                     return false;
                 }
+                if let Some(tag) = active_tag {
+                    if !it.tags.iter().any(|t| t == tag) {
+                        return false;
+                    }
+                }
                 if q.is_empty() {
                     return true;
                 }
                 if let Some(matched) = &self.search_match_ids {
                     return matched.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q)
-                    || it.preview_text.to_lowercase().contains(&q)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, &q)
             })
             .map(|(i, _)| i)
             .collect();
-        self.filter_cache_sig = sig;
+        self.filter_cache_sig = (
+            self.filter_kind,
+            self.selected_tag.clone(),
+            self.search_query.clone(),
+            self.items_version,
+            self.search_version,
+        );
     }
 
     fn ensure_tree_cache(&mut self) {
@@ -977,6 +1027,54 @@ impl ClipRelayApp {
                         self.busy_count = self.busy_count.saturating_sub(1);
                     }
                     self.apply_snapshot(payload);
+                    if !self.search_query.trim().is_empty() {
+                        self.dispatch_search_query();
+                    }
+                }
+                AppEvent::FullTextForEditLoaded { seq, item_id, text } => {
+                    if let Some(edit) = self.inline_edit.as_mut() {
+                        if edit.body_load_seq == seq && edit.item_id == item_id {
+                            edit.body = text;
+                            edit.body_loading = false;
+                        }
+                    }
+                }
+                AppEvent::FullTextForEditFailed {
+                    seq,
+                    item_id,
+                    error,
+                } => {
+                    let matches_active = self
+                        .inline_edit
+                        .as_ref()
+                        .map(|e| e.body_load_seq == seq && e.item_id == item_id)
+                        .unwrap_or(false);
+                    if matches_active {
+                        self.inline_edit = None;
+                        self.status_text = format!("加载完整正文失败: {error}");
+                        self.status_is_error = true;
+                        self.pending_toasts.push(PendingToast {
+                            text: self.status_text.clone(),
+                            is_error: true,
+                        });
+                    }
+                }
+                AppEvent::ItemEdited {
+                    payload,
+                    item_id,
+                    detail,
+                    reload_preview,
+                } => {
+                    self.busy_count = self.busy_count.saturating_sub(1);
+                    self.detail_cache.insert(item_id.clone(), detail);
+                    self.tree_version = self.tree_version.wrapping_add(1);
+                    self.apply_snapshot(payload);
+                    if reload_preview && self.selected_id.as_deref() == Some(item_id.as_str()) {
+                        self.request_default_preview_for_selected();
+                    }
+                    if !self.search_query.trim().is_empty() {
+                        self.dispatch_search_query();
+                    }
                 }
                 AppEvent::ItemDetail(loaded) => {
                     if self.items.iter().any(|it| it.id == loaded.item_id) {
@@ -1372,6 +1470,9 @@ impl ClipRelayApp {
         if self.selected_id.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.inline_edit = None;
+        self.tag_input_open = false;
+        self.tag_input_value.clear();
         self.selected_id = Some(id.clone());
         self.settings.selected_item_id = Some(id);
         self.collapsed_dirs.clear();
@@ -1381,6 +1482,125 @@ impl ClipRelayApp {
         self.sync_archive_cache_for_selection();
         self.save_settings_async(false);
         self.request_default_preview_for_selected();
+    }
+
+    fn start_inline_edit_for_selected(&mut self) {
+        let Some(item_id) = self.selected_id.clone() else {
+            return;
+        };
+        let Some(item) = self.items.iter().find(|it| it.id == item_id).cloned() else {
+            return;
+        };
+        let is_text_item = item.kind == ItemKind::Text;
+        self.inline_edit_seq = self.inline_edit_seq.wrapping_add(1);
+        let seq = self.inline_edit_seq;
+        self.inline_edit = Some(InlineEditState {
+            item_id: item.id.clone(),
+            is_text_item,
+            title: item.title,
+            body: String::new(),
+            body_loading: is_text_item,
+            body_load_seq: seq,
+            focus_title_requested: true,
+        });
+        if is_text_item {
+            spawn_load_full_text_for_edit(
+                Arc::clone(&self.core),
+                seq,
+                item.id,
+                self.tx.clone(),
+                self.waker.clone(),
+            );
+        }
+    }
+
+    fn cancel_inline_edit(&mut self) {
+        self.inline_edit = None;
+    }
+
+    fn save_inline_edit(&mut self) {
+        let Some(edit) = self.inline_edit.as_ref() else {
+            return;
+        };
+        if edit.is_text_item && edit.body_loading {
+            self.status_text = "正在加载完整未截断正文，请稍候再保存".to_string();
+            self.status_is_error = false;
+            return;
+        }
+        let trimmed_title = edit.title.trim().to_string();
+        if trimmed_title.is_empty() {
+            self.status_text = "标题不能为空".to_string();
+            self.status_is_error = true;
+            self.pending_toasts.push(PendingToast {
+                text: "标题不能为空".to_string(),
+                is_error: true,
+            });
+            return;
+        }
+        let edit = self.inline_edit.take().unwrap();
+        let new_text = if edit.is_text_item {
+            Some(edit.body)
+        } else {
+            None
+        };
+        self.busy_count += 1;
+        spawn_save_inline_edit(
+            Arc::clone(&self.core),
+            edit.item_id,
+            trimmed_title,
+            new_text,
+            self.settings.exclude_sensitive_by_default,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn add_tags_to_item(&mut self, item_id: &str, raw_input: &str) {
+        let Some(item) = self.items.iter().find(|it| it.id == item_id) else {
+            return;
+        };
+        let mut next_tags = item.tags.clone();
+        for token in raw_input.split(|c: char| c.is_whitespace() || c == ',' || c == '，') {
+            let cleaned = token.trim().trim_start_matches('#').trim();
+            if !cleaned.is_empty() {
+                next_tags.push(cleaned.to_string());
+            }
+        }
+        let normalized = normalize_tags(&next_tags);
+        if normalized == item.tags {
+            return;
+        }
+        self.busy_count += 1;
+        spawn_set_item_tags(
+            Arc::clone(&self.core),
+            item_id.to_string(),
+            normalized,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
+    }
+
+    fn remove_tag_from_item(&mut self, item_id: &str, tag_to_remove: &str) {
+        let Some(item) = self.items.iter().find(|it| it.id == item_id) else {
+            return;
+        };
+        let next_tags: Vec<String> = item
+            .tags
+            .iter()
+            .filter(|t| t.as_str() != tag_to_remove)
+            .cloned()
+            .collect();
+        if next_tags.len() == item.tags.len() {
+            return;
+        }
+        self.busy_count += 1;
+        spawn_set_item_tags(
+            Arc::clone(&self.core),
+            item_id.to_string(),
+            next_tags,
+            self.tx.clone(),
+            self.waker.clone(),
+        );
     }
 
     fn step_selection(&mut self, step: ListNavStep) {
@@ -2060,6 +2280,72 @@ impl ClipRelayApp {
                         self.save_settings_async(false);
                     }
 
+                    // Tag filter chips below the six-way FilterKind bar
+                    if !self.cached_tag_counts.is_empty() {
+                        let tag_counts = self.cached_tag_counts.clone();
+                        let active_tag = self.selected_tag.clone();
+                        let mut next_tag_action: Option<Option<String>> = None;
+                        ui.row()
+                            .flex_wrap()
+                            .w_fill()
+                            .gap(4)
+                            .items_center()
+                            .children(|ui| {
+                                for (tag, cnt) in &tag_counts {
+                                    let is_active = active_tag.as_deref() == Some(tag.as_str());
+                                    let bg = if is_active { t.accent } else { t.surface };
+                                    let border = if is_active { t.accent } else { t.border };
+                                    let fg = if is_active {
+                                        t.accent_foreground
+                                    } else {
+                                        t.foreground
+                                    };
+                                    let cnt_fg = if is_active {
+                                        t.accent_foreground
+                                    } else {
+                                        t.muted_foreground
+                                    };
+                                    let (_, chip_resp) = ui
+                                        .row()
+                                        .px(7)
+                                        .py(3)
+                                        .gap(4)
+                                        .items_center()
+                                        .bg(bg)
+                                        .border(1, border)
+                                        .rounded_sm()
+                                        .hover(|s| {
+                                            if is_active {
+                                                s
+                                            } else {
+                                                s.bg(sem.btn_hover_bg)
+                                                    .border(1, sem.btn_hover_border)
+                                            }
+                                        })
+                                        .children_with_response(|ui| {
+                                            ui.text(format!("#{tag}"))
+                                                .text_sm()
+                                                .font_medium()
+                                                .text_color(fg);
+                                            ui.text(format!("{cnt}"))
+                                                .text_sm()
+                                                .text_color(cnt_fg)
+                                                .tabular_nums(true);
+                                        });
+                                    if chip_resp.clicked() {
+                                        if is_active {
+                                            next_tag_action = Some(None);
+                                        } else {
+                                            next_tag_action = Some(Some(tag.clone()));
+                                        }
+                                    }
+                                }
+                            });
+                        if let Some(next_tag) = next_tag_action {
+                            self.selected_tag = next_tag;
+                        }
+                    }
+
                     // High-contrast multi-select combo banner
                     if !self.checked_ids.is_empty() {
                         let count = self.checked_ids.len();
@@ -2162,21 +2448,34 @@ impl ClipRelayApp {
                             } else {
                                 String::new()
                             };
+                            let tag_suffix = if item.tags.is_empty() {
+                                String::new()
+                            } else {
+                                let shown: Vec<String> = item
+                                    .tags
+                                    .iter()
+                                    .take(2)
+                                    .map(|tag| format!("#{tag}"))
+                                    .collect();
+                                format!(" · {}", shown.join(" "))
+                            };
                             let sub_meta = if item.file_count > 1 {
                                 format!(
-                                    "{} 文件 · {}{} · {}",
+                                    "{} 文件 · {}{} · {}{}",
                                     item.file_count,
                                     format_bytes(item.raw_size),
                                     token_part,
-                                    format_short_time(item.updated_at)
+                                    format_short_time(item.updated_at),
+                                    tag_suffix
                                 )
                             } else {
                                 format!(
-                                    "{} · {}{} · {}",
+                                    "{} · {}{} · {}{}",
                                     kind_label(item.kind),
                                     format_bytes(item.raw_size),
                                     token_part,
-                                    format_short_time(item.updated_at)
+                                    format_short_time(item.updated_at),
+                                    tag_suffix
                                 )
                             };
 
@@ -2813,74 +3112,328 @@ impl ClipRelayApp {
                 String::new()
             };
 
+            let is_editing_this = self
+                .inline_edit
+                .as_ref()
+                .map(|e| e.item_id == item.id)
+                .unwrap_or(false);
+            let mut action_enter_edit = false;
+            let mut action_save_edit = false;
+            let mut action_cancel_edit = false;
+            let mut action_add_tag_text: Option<String> = None;
+            let mut action_remove_tag: Option<String> = None;
+            let mut action_filter_tag: Option<String> = None;
+
             ui.column().fill().px(20).pt(14).pb(12).gap(12).children(|ui| {
                 // Item header
-                ui.row()
-                    .w_fill()
-                    .gap(12)
-                    .items_center()
-                    .children(|ui| {
-                        ui.column().w_fill().gap(4).children(|ui| {
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.badge(kind_label(item.kind));
-                                ui.heading(&item.title).truncate().w_fill();
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .gap(12)
+                        .items_center()
+                        .children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.badge(kind_label(item.kind));
+                                    if is_editing_this {
+                                        if let Some(edit) = self.inline_edit.as_mut() {
+                                            let title_resp = ui
+                                                .text_input(&mut edit.title)
+                                                .placeholder("输入条目名称…")
+                                                .small()
+                                                .w_fill()
+                                                .response();
+                                            if title_resp.focused() {
+                                                *any_input_focused = true;
+                                            }
+                                            if edit.focus_title_requested {
+                                                edit.focus_title_requested = false;
+                                                ui.focus(&title_resp);
+                                            }
+                                            if title_resp.submitted() && !edit.is_text_item {
+                                                action_save_edit = true;
+                                            }
+                                        }
+                                    } else {
+                                        ui.heading(&item.title).truncate().w_fill();
+                                    }
+                                });
+                                ui.text(format!(
+                                    "{} · {} 文件{} · 更新于 {}",
+                                    format_bytes(item.raw_size),
+                                    item.file_count,
+                                    media_note,
+                                    format_short_time(item.updated_at)
+                                ))
+                                .text_sm()
+                                .muted()
+                                .tabular_nums(true);
                             });
-                            ui.text(format!(
-                                "{} · {} 文件{} · 更新于 {}",
-                                format_bytes(item.raw_size),
-                                item.file_count,
-                                media_note,
-                                format_short_time(item.updated_at)
-                            ))
-                            .text_sm()
-                            .muted()
-                            .tabular_nums(true);
+
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if is_editing_this {
+                                    let body_loading = self
+                                        .inline_edit
+                                        .as_ref()
+                                        .map(|e| e.is_text_item && e.body_loading)
+                                        .unwrap_or(false);
+                                    let save_edit_btn = ui
+                                        .button("保存")
+                                        .icon(IconName::Check)
+                                        .primary()
+                                        .disabled(body_loading)
+                                        .response();
+                                    ui.tooltip_with(&save_edit_btn, "保存修改 (Ctrl+S)")
+                                        .align(Align::Center);
+                                    if save_edit_btn.clicked() {
+                                        action_save_edit = true;
+                                    }
+
+                                    let cancel_edit_btn = ui
+                                        .button("取消")
+                                        .icon(IconName::Close)
+                                        .outline()
+                                        .response();
+                                    ui.tooltip_with(&cancel_edit_btn, "放弃未保存修改 (Esc)")
+                                        .align(Align::End);
+                                    if cancel_edit_btn.clicked() {
+                                        action_cancel_edit = true;
+                                    }
+                                } else {
+                                    let edit_btn = ui
+                                        .button("编辑")
+                                        .icon(IconName::Edit)
+                                        .outline()
+                                        .response();
+                                    ui.tooltip_with(
+                                        &edit_btn,
+                                        if item.kind == ItemKind::Text {
+                                            "编辑标题与纯文本正文 (F2)"
+                                        } else {
+                                            "重命名条目 (F2)"
+                                        },
+                                    )
+                                    .align(Align::Center);
+                                    if edit_btn.clicked() {
+                                        action_enter_edit = true;
+                                    }
+
+                                    if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
+                                        let copy_native_btn = ui
+                                            .button("原生复制")
+                                            .icon(IconName::Copy)
+                                            .outline()
+                                            .response();
+                                        ui.tooltip_with(
+                                            &copy_native_btn,
+                                            "图片按原生位图、文本按纯文本复制给本地其他软件",
+                                        )
+                                        .align(Align::Center);
+                                        if copy_native_btn.clicked() {
+                                            self.busy_count += 1;
+                                            spawn_copy_native(
+                                                Arc::clone(&self.core),
+                                                item.id.clone(),
+                                                self.tx.clone(),
+                                                self.waker.clone(),
+                                            );
+                                        }
+                                    }
+                                    let save_btn = ui
+                                        .button("另存为")
+                                        .icon(IconName::Save)
+                                        .outline()
+                                        .response();
+                                    ui.tooltip_with(&save_btn, "另存原始文件或归档到磁盘")
+                                        .align(Align::End);
+                                    if save_btn.clicked() {
+                                        let suggested = sanitize_suggested_filename(
+                                            &item.title,
+                                            item.kind == ItemKind::Text,
+                                        );
+                                        self.pending_save_item_id = Some(item.id.clone());
+                                        ui.show_file_dialog(
+                                            "save-item",
+                                            FileDialog::save_file()
+                                                .title("另存为")
+                                                .file_name(&suggested),
+                                        );
+                                    }
+                                }
+                            });
                         });
 
-                        ui.row().gap(8).items_center().children(|ui| {
-                            if matches!(item.kind, ItemKind::Image | ItemKind::Text) {
-                                let copy_native_btn = ui
-                                    .button("原生复制")
-                                    .icon(IconName::Copy)
+                    // Inspector tag chips & inline add/remove control
+                    ui.row()
+                        .flex_wrap()
+                        .w_fill()
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Tag)
+                                .size(13)
+                                .text_color(t.muted_foreground);
+
+                            for tag in &item.tags {
+                                let is_filtered =
+                                    self.selected_tag.as_deref() == Some(tag.as_str());
+                                let chip_bg = if is_filtered { t.accent } else { t.surface };
+                                let chip_border = if is_filtered { t.accent } else { t.border };
+                                let chip_fg = if is_filtered {
+                                    t.accent_foreground
+                                } else {
+                                    t.foreground
+                                };
+                                ui.row()
+                                    .pl(7)
+                                    .pr(3)
+                                    .py(2)
+                                    .gap(4)
+                                    .items_center()
+                                    .bg(chip_bg)
+                                    .border(1, chip_border)
+                                    .rounded_sm()
+                                    .children(|ui| {
+                                        let (_, lbl_resp) = ui
+                                            .row()
+                                            .px(2)
+                                            .py(1)
+                                            .rounded_sm()
+                                            .hover(|s| {
+                                                if is_filtered {
+                                                    s
+                                                } else {
+                                                    s.bg(sem.btn_hover_bg)
+                                                }
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.text(format!("#{tag}"))
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(chip_fg);
+                                            });
+                                        if lbl_resp.clicked() {
+                                            action_filter_tag = Some(tag.clone());
+                                        }
+
+                                        let (_, rm_resp) = ui
+                                            .row()
+                                            .size(18, 18)
+                                            .center()
+                                            .rounded_sm()
+                                            .bg(t.background.alpha(0.0))
+                                            .hover(|s| {
+                                                s.bg(sem.btn_hover_bg)
+                                                    .border(1, sem.btn_hover_border)
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.icon(IconName::Close)
+                                                    .size(10)
+                                                    .text_color(chip_fg);
+                                            });
+                                        ui.tooltip_with(&rm_resp, format!("移除标签 #{tag}"))
+                                            .align(Align::Center);
+                                        if rm_resp.clicked() {
+                                            action_remove_tag = Some(tag.clone());
+                                        }
+                                    });
+                            }
+
+                            if self.tag_input_open {
+                                let tag_resp = ui
+                                    .text_input(&mut self.tag_input_value)
+                                    .placeholder("输入标签后回车…")
+                                    .small()
+                                    .w(150)
+                                    .response();
+                                if tag_resp.focused() {
+                                    *any_input_focused = true;
+                                }
+                                if self.tag_input_focus_requested {
+                                    self.tag_input_focus_requested = false;
+                                    ui.focus(&tag_resp);
+                                }
+                                if tag_resp.submitted() {
+                                    let val = self.tag_input_value.trim().to_string();
+                                    if !val.is_empty() {
+                                        action_add_tag_text = Some(val);
+                                    }
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                } else if tag_resp.focused() && ui.take_key(Key::Escape) {
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                }
+
+                                let confirm_tag_btn = ui
+                                    .button("添加")
+                                    .icon(IconName::Plus)
+                                    .icon_only()
                                     .outline()
+                                    .small()
+                                    .tooltip("确认添加标签")
+                                    .response();
+                                if confirm_tag_btn.clicked() {
+                                    let val = self.tag_input_value.trim().to_string();
+                                    if !val.is_empty() {
+                                        action_add_tag_text = Some(val);
+                                    }
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                }
+
+                                let cancel_tag_btn = ui
+                                    .button("关闭")
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .outline()
+                                    .small()
+                                    .tooltip("取消添加标签")
+                                    .response();
+                                if cancel_tag_btn.clicked() {
+                                    self.tag_input_value.clear();
+                                    self.tag_input_open = false;
+                                }
+                            } else {
+                                let add_tag_btn = ui
+                                    .button("添加标签")
+                                    .icon(IconName::Plus)
+                                    .outline()
+                                    .small()
                                     .response();
                                 ui.tooltip_with(
-                                    &copy_native_btn,
-                                    "图片按原生位图、文本按纯文本复制给本地其他软件",
+                                    &add_tag_btn,
+                                    "为当前条目添加自定义标签（支持空格或逗号分隔多个标签）",
                                 )
-                                .align(Align::Center);
-                                if copy_native_btn.clicked() {
-                                    self.busy_count += 1;
-                                    spawn_copy_native(
-                                        Arc::clone(&self.core),
-                                        item.id.clone(),
-                                        self.tx.clone(),
-                                        self.waker.clone(),
-                                    );
+                                .align(Align::Start);
+                                if add_tag_btn.clicked() {
+                                    self.tag_input_open = true;
+                                    self.tag_input_focus_requested = true;
                                 }
                             }
-                            let save_btn = ui
-                                .button("另存为")
-                                .icon(IconName::Save)
-                                .outline()
-                                .response();
-                            ui.tooltip_with(&save_btn, "另存原始文件或归档到磁盘")
-                                .align(Align::End);
-                            if save_btn.clicked() {
-                                let suggested = sanitize_suggested_filename(
-                                    &item.title,
-                                    item.kind == ItemKind::Text,
-                                );
-                                self.pending_save_item_id = Some(item.id.clone());
-                                ui.show_file_dialog(
-                                    "save-item",
-                                    FileDialog::save_file()
-                                        .title("另存为")
-                                        .file_name(&suggested),
-                                );
-                            }
                         });
-                    });
+                });
+
+                if action_enter_edit {
+                    self.start_inline_edit_for_selected();
+                } else if action_save_edit {
+                    self.save_inline_edit();
+                } else if action_cancel_edit {
+                    self.cancel_inline_edit();
+                }
+                if let Some(raw_tags) = action_add_tag_text {
+                    self.add_tags_to_item(&item.id, &raw_tags);
+                }
+                if let Some(rm_tag) = action_remove_tag {
+                    self.remove_tag_from_item(&item.id, &rm_tag);
+                }
+                if let Some(ftag) = action_filter_tag {
+                    if self.selected_tag.as_deref() == Some(ftag.as_str()) {
+                        self.selected_tag = None;
+                    } else {
+                        self.selected_tag = Some(ftag);
+                    }
+                }
 
                 ui.separator();
 
@@ -3545,18 +4098,93 @@ impl ClipRelayApp {
         }
     }
 
-    /// 预览区独立圆角卡片（原生只读多行编辑框：支持跨任意多行自由选择、Ctrl+A/C、自动换行与横向滚动一键切换 / 图片缩放）
+    /// 预览区独立圆角卡片（原生只读多行编辑框：支持跨任意多行自由选择、Ctrl+A/C、自动换行与横向滚动一键切换 / 图片缩放；纯文本条目在 F2 编辑模式下切换为可编辑多行框）
     fn render_preview_card(&mut self, ui: &mut Ui<'_>, any_input_focused: &mut bool) {
         let t = ui.theme();
         let sem = SemanticPalette::for_theme(&t);
         let mut toggle_wrap = false;
 
+        let editing_text_item = self
+            .inline_edit
+            .as_ref()
+            .map(|e| e.is_text_item && self.selected_id.as_deref() == Some(e.item_id.as_str()))
+            .unwrap_or(false);
+
         ui.column()
             .fill()
             .bg(sem.card_bg)
-            .border(1, t.border)
+            .border(1, if editing_text_item { t.accent } else { t.border })
             .rounded_lg()
             .children(|ui| {
+                if editing_text_item {
+                    let word_wrap = self.preview_word_wrap;
+                    let (body_loading, line_count) = self
+                        .inline_edit
+                        .as_ref()
+                        .map(|e| (e.body_loading, e.body.lines().count().max(1)))
+                        .unwrap_or((true, 0));
+
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .py(7)
+                        .gap(8)
+                        .items_center()
+                        .bg(t.surface)
+                        .children(|ui| {
+                            ui.icon(IconName::Edit)
+                                .size(13)
+                                .text_color(t.accent);
+                            ui.text("正文内联编辑模式 · Ctrl+S 保存 · Esc 取消")
+                                .text_sm()
+                                .font_medium()
+                                .truncate()
+                                .w_fill();
+                            if !body_loading {
+                                ui.text(format!("{line_count} 行"))
+                                    .text_sm()
+                                    .muted()
+                                    .tabular_nums(true);
+                            }
+                            let wrap_btn = if self.preview_word_wrap {
+                                ui.button("自动换行").primary().small().response()
+                            } else {
+                                ui.button("自动换行").outline().small().response()
+                            };
+                            ui.tooltip_with(&wrap_btn, "切换自动换行 / 横向滚动")
+                                .align(Align::End);
+                            if wrap_btn.clicked() {
+                                toggle_wrap = true;
+                            }
+                        });
+                    ui.separator();
+
+                    if body_loading {
+                        ui.column().fill().center().p(16).children(|ui| {
+                            ui.text("正在从数据库加载完整未截断正文…")
+                                .text_sm()
+                                .muted();
+                        });
+                    } else if let Some(edit_mut) = self.inline_edit.as_mut() {
+                        ui.column().fill().p(6).children(|ui| {
+                            let mut area = ui
+                                .textarea(&mut edit_mut.body)
+                                .mono()
+                                .unframed()
+                                .w_fill()
+                                .h_fill();
+                            if !word_wrap {
+                                area = area.no_wrap();
+                            }
+                            let resp = area.response();
+                            if resp.focused() {
+                                *any_input_focused = true;
+                            }
+                        });
+                    }
+                    return;
+                }
+
                 let Some(p) = self.active_preview.as_ref() else {
                     ui.column().fill().center().p(16).children(|ui| {
                         ui.text("点击上方目录树中的任意文件即可实时预览代码或图片")
@@ -5085,8 +5713,16 @@ impl App for ClipRelayApp {
         // Global shortcuts (never hijack active text/number inputs, open modals, or hotkey recording)
         let dialog_open = ui.is_dialog_open("settings") || ui.is_dialog_open("confirm-clear");
         if !dialog_open && !self.hotkey_recording && !hotkey_recording_this_frame {
-            if ui.shortcut_pressed(Shortcut::command('f')) {
+            if self.inline_edit.is_some() {
+                if ui.shortcut_pressed(Shortcut::command('s')) {
+                    self.save_inline_edit();
+                } else if ui.take_key(Key::Escape) {
+                    self.cancel_inline_edit();
+                }
+            } else if ui.shortcut_pressed(Shortcut::command('f')) {
                 self.focus_search_requested = true;
+            } else if !any_input_focused && ui.take_key(Key::F2) {
+                self.start_inline_edit_for_selected();
             } else if !any_input_focused && ui.shortcut_pressed(Shortcut::command('v')) {
                 self.trigger_paste_ingest();
             } else if (!any_input_focused || search_input_focused) && ui.take_key(Key::Up) {
@@ -7639,5 +8275,223 @@ mod tests {
         let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
         assert!(!prod_src.contains("t.accent_foreground.alpha(0.16)"));
         assert!(!prod_src.contains("t.border.alpha(0.35)"));
+    }
+
+    #[test]
+    fn tags_and_f2_inline_edit_workflow_and_input_focus_guards() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("cpui_tags_and_f2.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = db.load_settings();
+
+        let item1 = match ingest_text(
+            &mut db,
+            &mut ra,
+            "SELECT * FROM deployments WHERE env = 'prod';".to_string(),
+            &settings,
+        )
+        .expect("ingest 1")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        let item2 = match ingest_text(
+            &mut db,
+            &mut ra,
+            "Summarize release notes for sprint 42".to_string(),
+            &settings,
+        )
+        .expect("ingest 2")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+
+        db.rename_item(&item1.id, "Prod SQL Query").expect("rename 1");
+        db.rename_item(&item2.id, "Release Notes Prompt").expect("rename 2");
+        db.set_item_tags(&item1.id, &["SQL".into(), "backend".into()])
+            .expect("tags 1");
+        db.set_item_tags(&item2.id, &["prompt".into(), "backend".into()])
+            .expect("tags 2");
+
+        let core = SharedCore::new(db_path, db, false);
+        let mut app = ClipRelayApp::new(core, settings);
+        app.test_export_log = Some(Vec::new());
+
+        // 1. Tag counts & sidebar tag filter
+        app.ensure_filtered_cache();
+        assert!(app.cached_tag_counts.iter().any(|(t, c)| t == "backend" && *c == 2));
+        assert!(app.cached_tag_counts.iter().any(|(t, c)| t == "sql" && *c == 1));
+        assert!(app.cached_tag_counts.iter().any(|(t, c)| t == "prompt" && *c == 1));
+
+        app.selected_tag = Some("sql".to_string());
+        app.ensure_filtered_cache();
+        assert_eq!(app.cached_filtered_indices.len(), 1);
+        assert_eq!(app.items[app.cached_filtered_indices[0]].id, item1.id);
+
+        app.selected_tag = None;
+        app.ensure_filtered_cache();
+        assert_eq!(app.cached_filtered_indices.len(), 2);
+
+        // 2. Select item2 and press F2 to enter inline edit mode
+        app.selected_id = Some(item2.id.clone());
+        let mut target = Offscreen::new(1120.0, 720.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(zinc_light());
+        ctx.frame(&mut target, &mut app);
+
+        ctx.input.push_key(Key::F2);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.inline_edit.is_some(), "F2 must open inline editor");
+        assert_eq!(
+            app.inline_edit.as_ref().unwrap().item_id,
+            item2.id
+        );
+
+        // Wait for worker to load full untruncated text
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.inline_edit.as_ref().is_some_and(|e| !e.body_loading) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            app.inline_edit.as_ref().is_some_and(|e| !e.body_loading),
+            "full text must load for inline editing"
+        );
+
+        // Render inline edit mode in both light and dark themes
+        ctx.frame(&mut target, &mut app);
+        if std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some() {
+            let dump = |t: &Offscreen, name: &str| {
+                let snap = t.snapshot();
+                let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
+                for &px in &snap.pixels {
+                    rgba.extend_from_slice(&[
+                        ((px >> 16) & 0xff) as u8,
+                        ((px >> 8) & 0xff) as u8,
+                        (px & 0xff) as u8,
+                        255,
+                    ]);
+                }
+                image::save_buffer(
+                    std::env::temp_dir().join(name),
+                    &rgba,
+                    snap.width,
+                    snap.height,
+                    image::ColorType::Rgba8,
+                )
+                .expect("save png");
+            };
+            dump(&target, "clip_relay_tags_and_f2_editor_light.png");
+        }
+        let mut ctx_dark = Context::new(zinc_dark());
+        ctx_dark.frame(&mut target, &mut app);
+        if std::env::var_os("CLIP_RELAY_DUMP_SCREENSHOTS").is_some() {
+            let snap = target.snapshot();
+            let mut rgba = Vec::with_capacity((snap.width * snap.height * 4) as usize);
+            for &px in &snap.pixels {
+                rgba.extend_from_slice(&[
+                    ((px >> 16) & 0xff) as u8,
+                    ((px >> 8) & 0xff) as u8,
+                    (px & 0xff) as u8,
+                    255,
+                ]);
+            }
+            image::save_buffer(
+                std::env::temp_dir().join("clip_relay_tags_and_f2_editor_dark.png"),
+                &rgba,
+                snap.width,
+                snap.height,
+                image::ColorType::Rgba8,
+            )
+            .expect("save png");
+        }
+
+        // 3. Global shortcuts (Delete, Space, Enter, F2) must stay disabled while inline_edit is active
+        for key in [Key::Delete, Key::Space, Key::Enter, Key::F2] {
+            ctx.input.push_key(key);
+            ctx.frame(&mut target, &mut app);
+            assert!(app.inline_edit.is_some());
+            assert!(app.pending_delete.is_none());
+            assert!(app.checked_ids.is_empty());
+            assert!(app.test_export_log.as_ref().unwrap().is_empty());
+        }
+
+        // 4. Modify draft and press Escape -> discards unsaved changes
+        if let Some(edit) = app.inline_edit.as_mut() {
+            edit.title = "Discarded Title".to_string();
+            edit.body = "Discarded body".to_string();
+        }
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(app.inline_edit.is_none(), "Escape must cancel inline edit");
+        assert_eq!(
+            app.items.iter().find(|it| it.id == item2.id).unwrap().title,
+            "Release Notes Prompt"
+        );
+
+        // 5. Re-enter inline edit with F2, edit title + body, save with Ctrl+S
+        ctx.input.push_key(Key::F2);
+        ctx.frame(&mut target, &mut app);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app.inline_edit.as_ref().is_some_and(|e| !e.body_loading) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if let Some(edit) = app.inline_edit.as_mut() {
+            edit.title = "Sprint 43 Release Prompt".to_string();
+            edit.body = "Summarize release notes for sprint 43 with unicorn_token".to_string();
+        }
+        ctx.input.push_shortcut(Shortcut::command('s'));
+        ctx.frame(&mut target, &mut app);
+        assert!(app.inline_edit.is_none(), "Ctrl+S must submit and close inline edit");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            app.drain_events();
+            if app
+                .items
+                .iter()
+                .any(|it| it.id == item2.id && it.title == "Sprint 43 Release Prompt")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let saved = app.items.iter().find(|it| it.id == item2.id).unwrap();
+        assert_eq!(saved.title, "Sprint 43 Release Prompt");
+        assert!(saved.preview_text.contains("unicorn_token"));
+
+        // Verify FTS search finds the updated content and #tag filter works
+        let fts_hits = app
+            .core
+            .with_db(|db| db.search_item_ids("#prompt unicorn_token"))
+            .expect("fts search");
+        assert_eq!(fts_hits, vec![item2.id.clone()]);
+
+        // 6. While tag input is open & focused, F2 and Delete must not fire
+        app.tag_input_open = true;
+        app.tag_input_focus_requested = true;
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_key(Key::F2);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.inline_edit.is_none(),
+            "F2 must stay disabled while inline tag input has focus"
+        );
+        ctx.input.push_key(Key::Delete);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.pending_delete.is_none(),
+            "Delete must stay disabled while inline tag input has focus"
+        );
     }
 }
