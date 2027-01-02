@@ -1897,6 +1897,7 @@ mod tests {
             manifest: Vec::new(),
             unchecked_paths: Vec::new(),
             estimated_tokens: 0,
+            tags: Vec::new(),
         };
         LoadedRelayItem { meta, raw_bytes }
     }
@@ -2950,6 +2951,7 @@ mod tests {
             updated_at: 2,
             preview_text: "超长预览内容".repeat(200_000),
             blob_sha256: "a".repeat(64),
+            tags: Vec::new(),
         };
         let resp = build_paginated_items_response(
             Some("req-single-huge".to_string()),
@@ -2994,6 +2996,7 @@ mod tests {
             updated_at: 2,
             preview_text: format!("Preview {id}"),
             blob_sha256: "a".repeat(64),
+            tags: Vec::new(),
         };
         let resp = build_paginated_items_response(
             Some("req-limit-zero".to_string()),

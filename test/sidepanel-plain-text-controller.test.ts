@@ -64,15 +64,18 @@ describe('Sidepanel PlainTextController', () => {
     assert.equal(controller.redact().changed, true)
     assert.equal(controller.hasRedactionBackup(), true)
 
+    // Programmatic overwrite (e.g. clipboard load, clear, or manual edit) clears backup
     controller.setValue('plain non-sensitive notes')
     assert.equal(controller.getValue(), 'plain non-sensitive notes')
     assert.equal(controller.getBeforeRedaction(), null)
     assert.equal(controller.hasRedactionBackup(), false)
 
+    // Undo after overwrite must be a no-op and never resurrect old redacted text
     const undoRes = controller.undo()
     assert.equal(undoRes.restored, false)
     assert.equal(undoRes.value, 'plain non-sensitive notes')
 
+    // Redacting clean text is a no-op
     const redactClean = controller.redact()
     assert.equal(redactClean.changed, false)
     assert.equal(redactClean.matchCount, 0)
@@ -93,6 +96,7 @@ describe('Sidepanel PlainTextController', () => {
     assert.equal(first.changed, true)
     assert.equal(controller.getBeforeRedaction(), original)
 
+    // Simulate a second redact pass against updated text that introduces another secret
     const withNewSecret = `${first.value}\nGH=${SAMPLE_GITHUB_TOKEN}`
     const mixedBanner = controller.getSecretBannerState(withNewSecret)
     assert.equal(mixedBanner.kind, 'secrets_detected')
@@ -102,6 +106,7 @@ describe('Sidepanel PlainTextController', () => {
 
     const second = controller.redact(withNewSecret)
     assert.equal(second.changed, true)
+    // Original backup must still be preserved rather than overwritten by intermediate text
     assert.equal(controller.getBeforeRedaction(), original)
     assert.equal(controller.undo().value, original)
   })
@@ -132,17 +137,18 @@ describe('Sidepanel PlainTextController', () => {
 
     const fixedNow = new Date(2026, 0, 15, 10, 20, 30)
 
+    // Simulate local library plain-text export with a URL title and secret content
     const libraryItem = createPlainTextWorkbenchItem({
       id: 'raw_1',
       rawText: `export GITHUB_TOKEN=${SAMPLE_GITHUB_TOKEN}\n`,
-      customName: 'library-note',
+      customName: 'https://example.com',
       defaultExt: '.txt',
       smartFileName: true,
       now: fixedNow
     })
 
     assert.equal(libraryItem.id, 'raw_1')
-    assert.equal(libraryItem.relativePath, 'library-note.txt')
+    assert.equal(libraryItem.relativePath, 'https___example.com.txt')
     assert.equal(libraryItem.isBinary, false)
     assert.equal(libraryItem.isMedia, false)
     assert.equal(libraryItem.isSensitive, true)
@@ -153,10 +159,12 @@ describe('Sidepanel PlainTextController', () => {
     assert.ok(libraryItem.estimatedTokens > 0)
     assert.equal(new TextDecoder().decode(libraryItem.bytes), libraryItem.textContent)
 
+    // Active paste-box state and redaction backup must remain completely untouched
     assert.equal(controller.getValue(), redactedActive.value)
     assert.equal(controller.getBeforeRedaction(), activePasteRaw)
     assert.equal(controller.hasRedactionBackup(), true)
 
+    // Also verify clean code item with recognized extension
     const cleanCodeItem = createPlainTextWorkbenchItem({
       id: 'raw_2',
       rawText: 'console.log("hello")\n',
