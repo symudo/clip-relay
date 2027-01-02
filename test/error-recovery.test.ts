@@ -699,10 +699,10 @@ describe('Sidepanel recovery payload reconstruction for quick-inject & Local Lib
     const mainPath = path.resolve(process.cwd(), 'browser-extension/src/sidepanel/main.ts')
     const src = fs.readFileSync(mainPath, 'utf8')
 
-    // Every programmatic overwrite of #bc-paste-input must go through setPasteInputValue (which clears plainTextBeforeRedaction)
+    // Every programmatic overwrite of #bc-paste-input must go through setPasteInputValue (which delegates to plainTextController.setValue)
     assert.match(
       src,
-      /function setPasteInputValue\(value: string\): void \{\s*plainTextBeforeRedaction = null\s*\$<HTMLTextAreaElement>\('bc-paste-input'\)\.value = value/
+      /function setPasteInputValue\(value: string\): void \{\s*plainTextController\.setValue\(value\)\s*\$<HTMLTextAreaElement>\('bc-paste-input'\)\.value = value/
     )
     assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = ''"), false)
     assert.equal(src.includes("$<HTMLTextAreaElement>('bc-paste-input').value = txt"), false)
@@ -712,6 +712,7 @@ describe('Sidepanel recovery payload reconstruction for quick-inject & Local Lib
     const libBranchMatch = src.match(/if \(res\.isPlainText\) \{[\s\S]{0,600}activateTab\('pack'\)/)
     assert.ok(libBranchMatch, 'expected local library res.isPlainText branch')
     assert.equal(libBranchMatch[0].includes('addPlainTextAsSingleWorkbenchFile'), false)
+    assert.match(libBranchMatch[0], /createPlainTextWorkbenchItem\(/)
     assert.match(libBranchMatch[0], /res\.archiveName \|\| item\.title/)
   })
 })
