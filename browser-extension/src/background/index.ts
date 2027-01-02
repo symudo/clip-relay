@@ -233,6 +233,10 @@ const nativeBridge = new NativeReaderBridge({
       broadcastSidepanelEvent({ type: 'sp:nativePushResult', ok: false, summary })
       return { ok: false, summary }
     }
+  },
+  onPushError: (_transferId, error) => {
+    const summary = `推送失败：${error}`
+    broadcastSidepanelEvent({ type: 'sp:nativePushResult', ok: false, summary })
   }
 })
 

@@ -11,6 +11,7 @@ import type {
 import {
   formatLocalLibraryAnnouncement,
   formatLocalLibraryCountLabel,
+  formatLocalLibraryDbMeta,
   formatLocalLibraryRowActionLabels,
   LOCAL_LIBRARY_MAX_REFRESH_WINDOW,
   LOCAL_LIBRARY_PAGE_SIZE,
@@ -213,6 +214,7 @@ describe('LocalLibraryQueryController', () => {
     assert.equal(snap.connected, false)
     assert.equal(snap.loading, false)
     assert.equal(formatLocalLibraryCountLabel(snap), '本地库记录 · 未连接')
+    assert.equal(formatLocalLibraryDbMeta(snap), '等待连接')
     assert.equal(resolveLocalLibraryEmptyState(snap).kind, 'disconnected')
     assert.equal(resolveLocalLibraryEmptyState(snap).showReset, false)
     assert.equal(userMessages.length, 0)
@@ -244,13 +246,15 @@ describe('LocalLibraryQueryController', () => {
     assert.equal(snap.connected, true)
     assert.equal(snap.errorMessage, 'SQLite database is locked')
     assert.equal(formatLocalLibraryCountLabel(snap), '本地库读取失败')
+    assert.equal(formatLocalLibraryDbMeta(snap), '读取失败')
     assert.equal(resolveLocalLibraryEmptyState(snap).kind, 'error')
     assert.equal(resolveLocalLibraryEmptyState(snap).showReset, false)
     assert.equal(userMessages.length, 1)
   })
 
-  it('clears stale stats to null when a subsequent refresh fails while still connected', async () => {
+  it('clears stale stats to null and updates db meta when a subsequent refresh fails while still connected', async () => {
     let shouldFail = false
+    let pendingRefresh: Deferred<BgNativeListResponse> | null = null
     const controller = new LocalLibraryQueryController(
       {
         getStatus: async (): Promise<LocalLibraryStatusResponse> => ({
@@ -258,6 +262,9 @@ describe('LocalLibraryQueryController', () => {
           status: { connected: true, dbExists: true }
         }),
         listItems: async () => {
+          if (pendingRefresh) {
+            return pendingRefresh.promise
+          }
           if (shouldFail) {
             return {
               ok: false,
@@ -281,15 +288,82 @@ describe('LocalLibraryQueryController', () => {
 
     await controller.refresh({ trigger: 'tab', filter: { query: '', kind: 'all' } })
     assert.deepEqual(controller.getSnapshot().stats, SAMPLE_STATS)
+    assert.equal(formatLocalLibraryDbMeta(controller.getSnapshot()), '总计 12 条 · 1 KB')
 
+    // Active refresh while previous stats exist -> preserves formatted totals until settled
+    pendingRefresh = createDeferred<BgNativeListResponse>()
+    const pRefresh = controller.refresh({ trigger: 'manual', filter: { query: '', kind: 'all' }, silent: true })
+    assert.equal(controller.getSnapshot().loading, true)
+    assert.equal(formatLocalLibraryDbMeta(controller.getSnapshot()), '总计 12 条 · 1 KB')
+
+    // Connected refresh fails -> replaces stale totals with error status label
     shouldFail = true
-    await controller.refresh({ trigger: 'manual', filter: { query: '', kind: 'all' }, silent: true })
+    pendingRefresh.resolve({
+      ok: false,
+      connected: true,
+      items: [],
+      error: 'SQLite database is locked'
+    })
+    await pRefresh
+    pendingRefresh = null
 
     const snap = controller.getSnapshot()
     assert.equal(snap.connected, true)
     assert.equal(snap.errorMessage, 'SQLite database is locked')
     assert.equal(snap.stats, null)
     assert.deepEqual(snap.items, [])
+    assert.equal(formatLocalLibraryDbMeta(snap), '读取失败')
+
+    // Subsequent retry while stats is null -> returns null so prior label stays unchanged during loading
+    shouldFail = false
+    pendingRefresh = createDeferred<BgNativeListResponse>()
+    const pRetry = controller.refresh({ trigger: 'manual', filter: { query: '', kind: 'all' }, silent: true })
+    assert.equal(controller.getSnapshot().loading, true)
+    assert.equal(formatLocalLibraryDbMeta(controller.getSnapshot()), null)
+    pendingRefresh.resolve({
+      ok: true,
+      connected: true,
+      items: [makeItem('1', 'cached-item')],
+      stats: SAMPLE_STATS
+    })
+    await pRetry
+    pendingRefresh = null
+    assert.equal(formatLocalLibraryDbMeta(controller.getSnapshot()), '总计 12 条 · 1 KB')
+  })
+
+  it('preserves initial db meta text during initial loading and when connected response omits stats', async () => {
+    const pendingInit = createDeferred<BgNativeListResponse>()
+    const controller = new LocalLibraryQueryController(
+      {
+        getStatus: async (): Promise<LocalLibraryStatusResponse> => ({
+          ok: true,
+          status: { connected: true, dbExists: true }
+        }),
+        listItems: async () => pendingInit.promise
+      },
+      {
+        onStateChange: () => {}
+      }
+    )
+
+    controller.applyExternalStatus({ connected: true, dbExists: true })
+
+    const pInit = controller.refresh({ trigger: 'tab', filter: { query: '', kind: 'all' } })
+    assert.equal(controller.getSnapshot().loading, true)
+    assert.equal(formatLocalLibraryDbMeta(controller.getSnapshot()), null)
+
+    pendingInit.resolve({
+      ok: true,
+      connected: true,
+      items: []
+    })
+    await pInit
+    const settled = controller.getSnapshot()
+    assert.equal(settled.connected, true)
+    assert.equal(settled.loading, false)
+    assert.equal(settled.errorMessage, null)
+    assert.equal(settled.stats, null)
+    assert.equal(formatLocalLibraryDbMeta(settled), null)
   })
 
   it('ignores late external status from boot probe after a query has already started', async () => {

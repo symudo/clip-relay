@@ -65,6 +65,7 @@ import { focusFirstVisible, restoreFocusIfContained } from './focusHandoff'
 import {
   formatLocalLibraryAnnouncement,
   formatLocalLibraryCountLabel,
+  formatLocalLibraryDbMeta,
   formatLocalLibraryRowActionLabels,
   LocalLibraryQueryController,
   type LocalLibraryRefreshTrigger,
@@ -1896,11 +1897,10 @@ function applyLocalLibrarySnapshot(snapshot: LocalLibraryStateSnapshot): void {
   }
   syncLocalLibraryAnnouncements(snapshot)
 
-  if (!snapshot.connected && !snapshot.loading) {
-    $('lib-db-meta').textContent = '等待连接'
-  } else if (snapshot.stats) {
-    $('lib-db-meta').textContent =
-      `总计 ${snapshot.stats.total_items} 条 · ${formatBytes(snapshot.stats.total_stored_bytes)}`
+  const dbMetaEl = $('lib-db-meta')
+  const nextDbMeta = formatLocalLibraryDbMeta(snapshot)
+  if (nextDbMeta !== null && dbMetaEl.textContent !== nextDbMeta) {
+    dbMetaEl.textContent = nextDbMeta
   }
 
   if (snapshot.technicalDetails) {
