@@ -515,6 +515,7 @@ struct ClipRelayReaderApp {
     pending_toasts: Vec<PendingToast>,
     pending_save_item_id: Option<String>,
     focus_search_requested: bool,
+    input_focused_last_frame: bool,
     #[cfg(test)]
     test_clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
     // Declared last so Drop releases runtime handles (pipe/tray/single_instance/hotkey/watcher)
@@ -675,6 +676,7 @@ impl ClipRelayReaderApp {
             pending_toasts: Vec::new(),
             pending_save_item_id: None,
             focus_search_requested: false,
+            input_focused_last_frame: false,
             #[cfg(test)]
             test_clipboard_sink: None,
         }
@@ -5706,12 +5708,14 @@ impl App for ClipRelayReaderApp {
             {
                 self.trigger_keyboard_enter();
             } else if !any_input_focused
+                && !self.input_focused_last_frame
                 && ui.take_key(Key::Escape)
                 && !self.checked_ids.is_empty()
             {
                 self.checked_ids.clear();
             }
         }
+        self.input_focused_last_frame = any_input_focused;
     }
 }
 
@@ -8352,6 +8356,88 @@ mod tests {
         assert!(
             app.busy_count > busy_before,
             "pressing F5 unfocused must trigger refresh as advertised in tooltip"
+        );
+    }
+
+    #[test]
+    fn escape_in_focused_search_input_blurs_without_clearing_checked_ids() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("reader_escape_focus_guard.db");
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let item = match ingest_text(&mut db, &mut ra, "escape guard item".to_string(), &settings)
+            .expect("ingest")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.prepare_clean_close();
+        drop(db);
+
+        let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+        app.bg_started = true;
+        app.nav = NavSection::AllItems;
+        app.checked_ids.insert(item.id.clone());
+
+        let mut target = Offscreen::new(1080.0, 720.0, 1.0).expect("offscreen");
+        let mut ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+
+        // Full mode: first Escape blurs focused search input without clearing checked_ids
+        ctx.frame(&mut target, &mut app);
+        ctx.input.push_shortcut(Shortcut::command('f'));
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.input_focused_last_frame,
+            "search input should be focused after Ctrl+F in full mode"
+        );
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.checked_ids.contains(&item.id),
+            "Escape inside focused search input must not clear checked_ids on blur frame (full mode)"
+        );
+        assert!(
+            !app.input_focused_last_frame,
+            "search input should be blurred after Escape in full mode"
+        );
+        // Second Escape clears checked_ids once focus has left the input
+        ctx.input.push_key(Key::Escape);
+        ctx.frame(&mut target, &mut app);
+        assert!(
+            app.checked_ids.is_empty(),
+            "Escape after search input blurs must clear checked_ids (full mode)"
+        );
+
+        // Mini mode: same blur-then-clear behavior
+        app.mini_mode = true;
+        app.checked_ids.insert(item.id.clone());
+        let mut mini_target = Offscreen::new(420.0, 560.0, 1.0).expect("mini offscreen");
+        let mut mini_ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+        mini_ctx.frame(&mut mini_target, &mut app);
+        mini_ctx.input.push_shortcut(Shortcut::command('f'));
+        mini_ctx.frame(&mut mini_target, &mut app);
+        mini_ctx.frame(&mut mini_target, &mut app);
+        assert!(
+            app.input_focused_last_frame,
+            "search input should be focused after Ctrl+F in mini mode"
+        );
+        mini_ctx.input.push_key(Key::Escape);
+        mini_ctx.frame(&mut mini_target, &mut app);
+        assert!(
+            app.checked_ids.contains(&item.id),
+            "Escape inside focused search input must not clear checked_ids on blur frame (mini mode)"
+        );
+        assert!(
+            !app.input_focused_last_frame,
+            "search input should be blurred after Escape in mini mode"
+        );
+        mini_ctx.input.push_key(Key::Escape);
+        mini_ctx.frame(&mut mini_target, &mut app);
+        assert!(
+            app.checked_ids.is_empty(),
+            "Escape after search input blurs must clear checked_ids (mini mode)"
         );
     }
 
