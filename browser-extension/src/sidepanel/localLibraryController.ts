@@ -1,11 +1,19 @@
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import type { BgNativeListResponse, NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
 
+export const LOCAL_LIBRARY_PAGE_SIZE = 50
+
 export type LocalLibraryRefreshTrigger = 'tab' | 'manual' | 'filter' | 'search' | 'db_changed' | 'reset'
 
 export interface LocalLibraryFilter {
   query: string
   kind: string
+}
+
+export interface LocalLibraryListRequest extends LocalLibraryFilter {
+  offset?: number
+  limit?: number
+  includeStats?: boolean
 }
 
 export type LocalLibraryEmptyStateKind = 'loading' | 'disconnected' | 'error' | 'empty_library' | 'zero_match'
@@ -19,9 +27,13 @@ export interface LocalLibraryEmptyState {
 
 export interface LocalLibraryStateSnapshot {
   loading: boolean
+  loadingMore: boolean
   hasLoadedOnce: boolean
   connected: boolean
   items: NativeDbItemSummary[]
+  totalMatched: number
+  hasMore: boolean
+  nextOffset: number
   stats: NativeDbStats | null
   filter: LocalLibraryFilter
   lastStatus: NativeBridgeStatus | null
@@ -38,7 +50,7 @@ export interface LocalLibraryStatusResponse {
 
 export interface LocalLibraryTransport {
   getStatus: () => Promise<LocalLibraryStatusResponse | undefined>
-  listItems: (filter: LocalLibraryFilter) => Promise<BgNativeListResponse | undefined>
+  listItems: (request: LocalLibraryListRequest) => Promise<BgNativeListResponse | undefined>
 }
 
 export interface LocalLibraryControllerCallbacks {
@@ -124,7 +136,11 @@ export function formatLocalLibraryCountLabel(snapshot: LocalLibraryStateSnapshot
   if (snapshot.errorMessage) {
     return '本地库读取失败'
   }
-  return `本地库记录 · ${snapshot.items.length} 条`
+  const total = Math.max(snapshot.totalMatched, snapshot.items.length)
+  if (snapshot.hasMore && total > snapshot.items.length) {
+    return `本地库记录 · 已加载 ${snapshot.items.length} / ${total} 条`
+  }
+  return `本地库记录 · ${total} 条`
 }
 
 export function formatLocalLibraryAnnouncement(snapshot: LocalLibraryStateSnapshot): LocalLibraryAnnouncement | null {
@@ -154,9 +170,13 @@ export class LocalLibraryQueryController {
   private latestSeq = 0
   private state: LocalLibraryStateSnapshot = {
     loading: false,
+    loadingMore: false,
     hasLoadedOnce: false,
     connected: false,
     items: [],
+    totalMatched: 0,
+    hasMore: false,
+    nextOffset: 0,
     stats: null,
     filter: { query: '', kind: 'all' },
     lastStatus: null,
@@ -217,6 +237,7 @@ export class LocalLibraryQueryController {
 
     this.commit({
       loading: true,
+      loadingMore: false,
       filter,
       errorMessage: null,
       technicalDetails: null,
@@ -236,9 +257,13 @@ export class LocalLibraryQueryController {
         if (!status?.connected) {
           this.commit({
             loading: false,
+            loadingMore: false,
             hasLoadedOnce: true,
             connected: false,
             items: [],
+            totalMatched: 0,
+            hasMore: false,
+            nextOffset: 0,
             stats: null,
             lastStatus: status ?? { connected: false },
             errorMessage: null,
@@ -253,7 +278,12 @@ export class LocalLibraryQueryController {
         }
       }
 
-      const listRes = await this.transport.listItems(filter)
+      const listRes = await this.transport.listItems({
+        ...filter,
+        offset: 0,
+        limit: LOCAL_LIBRARY_PAGE_SIZE,
+        includeStats: true
+      })
       if (!this.isLatest(seq)) return false
 
       if (!listRes?.ok) {
@@ -261,11 +291,35 @@ export class LocalLibraryQueryController {
         return this.isLatest(seq)
       }
 
+      const pageItems = Array.isArray(listRes.items) ? listRes.items : []
+      const seen = new Set<string>()
+      const dedupedItems: NativeDbItemSummary[] = []
+      for (const item of pageItems) {
+        if (item && typeof item.id === 'string') {
+          if (seen.has(item.id)) continue
+          seen.add(item.id)
+        }
+        dedupedItems.push(item)
+      }
+      const nextOffset =
+        typeof listRes.nextOffset === 'number' && Number.isFinite(listRes.nextOffset)
+          ? listRes.nextOffset
+          : pageItems.length
+      const hasMore = listRes.hasMore === true && nextOffset > 0 && pageItems.length > 0
+      const totalMatched =
+        typeof listRes.totalMatched === 'number' && Number.isFinite(listRes.totalMatched)
+          ? listRes.totalMatched
+          : Math.max(dedupedItems.length, nextOffset)
+
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: true,
-        items: listRes.items || [],
+        items: dedupedItems,
+        totalMatched,
+        hasMore,
+        nextOffset,
         stats: listRes.stats ?? this.state.stats,
         errorMessage: null,
         technicalDetails: null
@@ -285,15 +339,82 @@ export class LocalLibraryQueryController {
       this.callbacks.onStatusUpdate?.(failedStatus)
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: false,
         items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
         stats: null,
         lastStatus: failedStatus,
         errorMessage: null,
         technicalDetails: ['连接状态：通信异常', `诊断详情：${rawDetail}`]
       })
       return true
+    }
+  }
+
+  async loadMore(): Promise<boolean> {
+    if (this.state.loading || this.state.loadingMore || !this.state.connected || !this.state.hasMore) {
+      return false
+    }
+    const seq = this.latestSeq
+    const filter = { ...this.state.filter }
+    const offset = this.state.nextOffset
+
+    this.commit({
+      loadingMore: true
+    })
+
+    try {
+      const listRes = await this.transport.listItems({
+        ...filter,
+        offset,
+        limit: LOCAL_LIBRARY_PAGE_SIZE,
+        includeStats: false
+      })
+      if (!this.isLatest(seq)) return false
+
+      if (!listRes?.ok) {
+        this.commit({ loadingMore: false })
+        return false
+      }
+
+      const pageItems = Array.isArray(listRes.items) ? listRes.items : []
+      const seen = new Set(this.state.items.map((item) => item.id))
+      const merged = this.state.items.slice()
+      for (const item of pageItems) {
+        if (item && typeof item.id === 'string') {
+          if (seen.has(item.id)) continue
+          seen.add(item.id)
+        }
+        merged.push(item)
+      }
+
+      const nextOffset =
+        typeof listRes.nextOffset === 'number' && Number.isFinite(listRes.nextOffset)
+          ? listRes.nextOffset
+          : offset + pageItems.length
+      const hasMore = listRes.hasMore === true && nextOffset > offset && pageItems.length > 0
+      const totalMatched =
+        typeof listRes.totalMatched === 'number' && Number.isFinite(listRes.totalMatched)
+          ? listRes.totalMatched
+          : Math.max(this.state.totalMatched, merged.length)
+
+      this.commit({
+        loadingMore: false,
+        items: merged,
+        totalMatched,
+        hasMore,
+        nextOffset,
+        stats: listRes.stats ?? this.state.stats
+      })
+      return true
+    } catch {
+      if (!this.isLatest(seq)) return false
+      this.commit({ loadingMore: false })
+      return false
     }
   }
 
@@ -313,9 +434,13 @@ export class LocalLibraryQueryController {
       this.callbacks.onStatusUpdate?.(disconnectedStatus)
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: false,
         items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
         stats: null,
         lastStatus: disconnectedStatus,
         errorMessage: null,
@@ -338,9 +463,13 @@ export class LocalLibraryQueryController {
       }
       this.commit({
         loading: false,
+        loadingMore: false,
         hasLoadedOnce: true,
         connected: false,
         items: [],
+        totalMatched: 0,
+        hasMore: false,
+        nextOffset: 0,
         stats: null,
         lastStatus: disconnectedStatus,
         errorMessage: null,
@@ -352,9 +481,13 @@ export class LocalLibraryQueryController {
     const detail = rawError || '未知错误'
     this.commit({
       loading: false,
+      loadingMore: false,
       hasLoadedOnce: true,
       connected: true,
       items: [],
+      totalMatched: 0,
+      hasMore: false,
+      nextOffset: 0,
       stats: null,
       lastStatus: fallbackStatus,
       errorMessage: detail,

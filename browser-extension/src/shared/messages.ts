@@ -81,6 +81,9 @@ export interface BgNativeListResponse {
   dbPath?: string
   items: NativeDbItemSummary[]
   stats?: NativeDbStats
+  totalMatched?: number
+  hasMore?: boolean
+  nextOffset?: number
   error?: string
 }
 
@@ -123,7 +126,14 @@ export type BgRequest =
   | { type: 'bg:clearPendingArchive'; id?: string }
   | { type: 'bg:readCompletedArchiveChunk'; token: string; chunkIndex: number }
   | { type: 'bg:nativeStatus' }
-  | { type: 'bg:nativeListItems'; kind?: string; query?: string }
+  | {
+      type: 'bg:nativeListItems'
+      kind?: string
+      query?: string
+      offset?: number
+      limit?: number
+      includeStats?: boolean
+    }
   | {
       type: 'bg:nativeExportItems'
       itemIds: string[]

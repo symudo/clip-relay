@@ -50,6 +50,8 @@ struct HostRequest {
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
+    include_stats: Option<bool>,
+    #[serde(default)]
     item_id: Option<String>,
     #[serde(default)]
     item_ids: Option<Vec<String>>,
@@ -197,6 +199,11 @@ fn send_locked<W: Write, T: Serialize + ?Sized>(writer: &Mutex<W>, msg: &T) -> i
     send_payload_locked(writer, &bytes)
 }
 
+enum HostResponse {
+    Json(Value),
+    RawBytes(Vec<u8>),
+}
+
 fn send_response_with_fallback<W: Write>(
     writer: &Mutex<W>,
     req_id: Option<&str>,
@@ -214,6 +221,29 @@ fn send_response_with_fallback<W: Write>(
             send_locked(writer, &fallback)
         }
         Err(err) => Err(err),
+    }
+}
+
+fn send_host_response_with_fallback<W: Write>(
+    writer: &Mutex<W>,
+    req_id: Option<&str>,
+    resp: &HostResponse,
+) -> io::Result<()> {
+    match resp {
+        HostResponse::Json(val) => send_response_with_fallback(writer, req_id, val),
+        HostResponse::RawBytes(bytes) => match send_payload_locked(writer, bytes) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                let fallback = json!({
+                    "id": req_id,
+                    "type": "response",
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+                send_locked(writer, &fallback)
+            }
+            Err(err) => Err(err),
+        },
     }
 }
 
@@ -1117,8 +1147,8 @@ where
             continue;
         }
 
-        let resp = handle_request_with_config(req, &cfg, writer.as_ref(), &mut send_push_ack);
-        if send_response_with_fallback(writer.as_ref(), req_id.as_deref(), &resp).is_err() {
+        let resp = handle_request_encoded(req, &cfg, writer.as_ref(), &mut send_push_ack);
+        if send_host_response_with_fallback(writer.as_ref(), req_id.as_deref(), &resp).is_err() {
             break;
         }
     }
@@ -1129,24 +1159,43 @@ where
     0
 }
 
+#[cfg(test)]
 fn handle_request_with_config<W, FPushAck>(
     req: HostRequest,
     cfg: &ReaderConfig,
     writer: &Mutex<W>,
-    mut send_push_ack: FPushAck,
+    send_push_ack: FPushAck,
 ) -> Value
+where
+    W: Write,
+    FPushAck: FnMut(HostToGuiMessage),
+{
+    match handle_request_encoded(req, cfg, writer, send_push_ack) {
+        HostResponse::Json(val) => val,
+        HostResponse::RawBytes(bytes) => {
+            serde_json::from_slice(&bytes).expect("single-pass paginated response must be valid JSON")
+        }
+    }
+}
+
+fn handle_request_encoded<W, FPushAck>(
+    req: HostRequest,
+    cfg: &ReaderConfig,
+    writer: &Mutex<W>,
+    mut send_push_ack: FPushAck,
+) -> HostResponse
 where
     W: Write,
     FPushAck: FnMut(HostToGuiMessage),
 {
     let req_id = req.id.clone();
     let wrap_err = |err: String| {
-        json!({
+        HostResponse::Json(json!({
             "id": req_id,
             "type": "response",
             "ok": false,
             "error": err,
-        })
+        }))
     };
 
     match req.method.as_str() {
@@ -1155,14 +1204,14 @@ where
                 Ok(p) => p,
                 Err(err) => return wrap_err(err),
             };
-            json!({
+            HostResponse::Json(json!({
                 "id": req_id,
                 "type": "response",
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "dbPath": db_path.to_string_lossy(),
                 "dbExists": db_path.exists(),
-            })
+            }))
         }
         "listItems" => {
             let db_path = match cfg.validated_db_path() {
@@ -1170,20 +1219,29 @@ where
                 Err(err) => return wrap_err(err),
             };
             let kind_filter = req.kind.as_deref().unwrap_or("all");
+            let offset = req.offset.unwrap_or(0);
+            let limit = req.limit.map(|n| n.max(1));
+            let include_stats = req.include_stats.unwrap_or(true);
             match RelayDb::with_read_only_retry(&db_path, |db| {
-                let items = db.search_item_summaries("", Some(kind_filter))?;
-                let stats = db.stats()?;
-                Ok((items, stats))
+                let page =
+                    db.search_item_summaries_paginated("", Some(kind_filter), offset, limit)?;
+                let stats = if include_stats {
+                    Some(db.stats()?)
+                } else {
+                    None
+                };
+                Ok((page, stats))
             }) {
-                Ok((items, stats)) => build_paginated_items_response(
-                    req_id,
+                Ok((page, stats)) => HostResponse::RawBytes(build_paginated_items_response_bytes(
+                    req_id.as_deref(),
                     &db_path,
-                    items,
-                    &stats,
-                    req.offset,
-                    req.limit,
+                    page.items,
+                    page.total_matched,
+                    stats.as_ref(),
+                    offset,
+                    limit,
                     LIST_PAGE_BUDGET_BYTES,
-                ),
+                )),
                 Err(err) => wrap_err(err),
             }
         }
@@ -1194,20 +1252,29 @@ where
             };
             let query = req.query.as_deref().unwrap_or("");
             let kind_filter = req.kind.as_deref().unwrap_or("all");
+            let offset = req.offset.unwrap_or(0);
+            let limit = req.limit.map(|n| n.max(1));
+            let include_stats = req.include_stats.unwrap_or(true);
             match RelayDb::with_read_only_retry(&db_path, |db| {
-                let items = db.search_item_summaries(query, Some(kind_filter))?;
-                let stats = db.stats()?;
-                Ok((items, stats))
+                let page =
+                    db.search_item_summaries_paginated(query, Some(kind_filter), offset, limit)?;
+                let stats = if include_stats {
+                    Some(db.stats()?)
+                } else {
+                    None
+                };
+                Ok((page, stats))
             }) {
-                Ok((items, stats)) => build_paginated_items_response(
-                    req_id,
+                Ok((page, stats)) => HostResponse::RawBytes(build_paginated_items_response_bytes(
+                    req_id.as_deref(),
                     &db_path,
-                    items,
-                    &stats,
-                    req.offset,
-                    req.limit,
+                    page.items,
+                    page.total_matched,
+                    stats.as_ref(),
+                    offset,
+                    limit,
                     LIST_PAGE_BUDGET_BYTES,
-                ),
+                )),
                 Err(err) => wrap_err(err),
             }
         }
@@ -1245,7 +1312,9 @@ where
                         }
                     });
                     match serde_json::to_vec(&resp) {
-                        Ok(bytes) if bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES => resp,
+                        Ok(bytes) if bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES => {
+                            HostResponse::RawBytes(bytes)
+                        }
                         Ok(_) => {
                             if let Some(item_obj) =
                                 resp.get_mut("item").and_then(Value::as_object_mut)
@@ -1256,7 +1325,7 @@ where
                                 Ok(trimmed_bytes)
                                     if trimmed_bytes.len() <= GET_ITEM_DETAIL_BUDGET_BYTES =>
                                 {
-                                    resp
+                                    HostResponse::RawBytes(trimmed_bytes)
                                 }
                                 Ok(trimmed_bytes) => wrap_err(format!(
                                     "记录详情响应超过单帧大小上限: {} bytes (上限 {} bytes)",
@@ -1273,18 +1342,18 @@ where
                 Err(err) => wrap_err(err),
             }
         }
-        "exportItems" => execute_export_request(req, cfg, writer, None),
+        "exportItems" => HostResponse::Json(execute_export_request(req, cfg, writer, None)),
         "pushAck" => {
             send_push_ack(HostToGuiMessage::PushAck {
                 transfer_id: req.transfer_id.unwrap_or_default(),
                 ok: req.ok.unwrap_or(false),
                 summary: req.summary.unwrap_or_default(),
             });
-            json!({
+            HostResponse::Json(json!({
                 "id": req_id,
                 "type": "response",
                 "ok": true,
-            })
+            }))
         }
         other => wrap_err(format!("未知 Native Messaging 方法: {other}")),
     }
@@ -1323,6 +1392,99 @@ fn fit_oversized_summary(mut item: RelayItemSummary, max_item_bytes: usize) -> R
     item
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_paginated_items_response_bytes(
+    req_id: Option<&str>,
+    db_path: &Path,
+    items: Vec<RelayItemSummary>,
+    total_matched: usize,
+    stats: Option<&StorageStats>,
+    offset: usize,
+    limit: Option<usize>,
+    byte_budget: usize,
+) -> Vec<u8> {
+    let start = offset.min(total_matched);
+    let max_count = limit.map(|n| n.max(1)).unwrap_or(usize::MAX);
+    let db_path_str = db_path.to_string_lossy();
+
+    let mut prefix = Vec::with_capacity(160 + db_path_str.len());
+    prefix.extend_from_slice(b"{\"id\":");
+    let _ = serde_json::to_writer(&mut prefix, &req_id);
+    prefix.extend_from_slice(b",\"type\":\"response\",\"ok\":true,\"dbPath\":");
+    let _ = serde_json::to_writer(&mut prefix, &db_path_str);
+    prefix.extend_from_slice(b",\"items\":[");
+
+    let stats_bytes = stats.and_then(|s| serde_json::to_vec(s).ok());
+    let mut max_suffix = Vec::with_capacity(128 + stats_bytes.as_ref().map_or(0, Vec::len));
+    max_suffix.push(b']');
+    if let Some(ref sb) = stats_bytes {
+        max_suffix.extend_from_slice(b",\"stats\":");
+        max_suffix.extend_from_slice(sb);
+    }
+    let _ = write!(
+        max_suffix,
+        ",\"totalMatched\":{total_matched},\"hasMore\":false,\"nextOffset\":{total_matched}}}"
+    );
+
+    let max_frame = byte_budget.min(MAX_OUTBOUND_FRAME_BYTES - 1);
+    let effective_budget = max_frame.saturating_sub(prefix.len().saturating_add(max_suffix.len()));
+
+    let mut frame = Vec::with_capacity(
+        prefix.len()
+            + max_suffix.len()
+            + items.len().min(max_count).min(64).saturating_mul(256),
+    );
+    frame.extend_from_slice(&prefix);
+
+    let mut item_buf = Vec::with_capacity(512);
+    let mut count = 0usize;
+    let mut used_bytes = 0usize;
+
+    for item in items {
+        if count >= max_count {
+            break;
+        }
+        item_buf.clear();
+        if serde_json::to_writer(&mut item_buf, &item).is_err() {
+            continue;
+        }
+        let comma = usize::from(count > 0);
+        let added = item_buf.len().saturating_add(comma);
+        if used_bytes.saturating_add(added) > effective_budget {
+            if count == 0 {
+                let fitted = fit_oversized_summary(item, effective_budget);
+                item_buf.clear();
+                if serde_json::to_writer(&mut item_buf, &fitted).is_ok() {
+                    frame.extend_from_slice(&item_buf);
+                    count = 1;
+                }
+            }
+            break;
+        }
+        if count > 0 {
+            frame.push(b',');
+        }
+        frame.extend_from_slice(&item_buf);
+        used_bytes = used_bytes.saturating_add(added);
+        count += 1;
+    }
+
+    let next_offset = start.saturating_add(count).min(total_matched);
+    let has_more = next_offset < total_matched;
+
+    frame.push(b']');
+    if let Some(ref sb) = stats_bytes {
+        frame.extend_from_slice(b",\"stats\":");
+        frame.extend_from_slice(sb);
+    }
+    let _ = write!(
+        frame,
+        ",\"totalMatched\":{total_matched},\"hasMore\":{has_more},\"nextOffset\":{next_offset}}}"
+    );
+    frame
+}
+
+#[cfg(test)]
 fn build_paginated_items_response(
     req_id: Option<String>,
     db_path: &Path,
@@ -1334,68 +1496,18 @@ fn build_paginated_items_response(
 ) -> Value {
     let total_matched = items.len();
     let start = offset.unwrap_or(0).min(total_matched);
-    let max_count = limit.map(|n| n.max(1)).unwrap_or(usize::MAX);
-    let db_path_str = db_path.to_string_lossy();
-
-    let envelope_skeleton = json!({
-        "id": req_id,
-        "type": "response",
-        "ok": true,
-        "dbPath": db_path_str,
-        "items": [],
-        "stats": stats,
-        "totalMatched": total_matched,
-        "hasMore": true,
-        "nextOffset": total_matched,
-    });
-    let base_bytes = serde_json::to_vec(&envelope_skeleton)
-        .map(|b| b.len())
-        .unwrap_or(1024)
-        + 16;
-    let effective_budget = byte_budget
-        .min(MAX_OUTBOUND_FRAME_BYTES - 1)
-        .saturating_sub(base_bytes);
-
-    let mut page_items: Vec<RelayItemSummary> = Vec::new();
-    let mut used_bytes: usize = 0;
-
-    for item in items.into_iter().skip(start) {
-        if page_items.len() >= max_count {
-            break;
-        }
-        let item_len = serde_json::to_vec(&item)
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX);
-        let added = if page_items.is_empty() {
-            item_len
-        } else {
-            item_len.saturating_add(1)
-        };
-        if used_bytes.saturating_add(added) > effective_budget {
-            if page_items.is_empty() {
-                let fitted = fit_oversized_summary(item, effective_budget);
-                page_items.push(fitted);
-            }
-            break;
-        }
-        used_bytes = used_bytes.saturating_add(added);
-        page_items.push(item);
-    }
-
-    let next_offset = start + page_items.len();
-    let has_more = next_offset < total_matched;
-
-    json!({
-        "id": req_id,
-        "type": "response",
-        "ok": true,
-        "dbPath": db_path_str,
-        "items": page_items,
-        "stats": stats,
-        "totalMatched": total_matched,
-        "hasMore": has_more,
-        "nextOffset": next_offset,
-    })
+    let sliced: Vec<RelayItemSummary> = items.into_iter().skip(start).collect();
+    let bytes = build_paginated_items_response_bytes(
+        req_id.as_deref(),
+        db_path,
+        sliced,
+        total_matched,
+        Some(stats),
+        start,
+        limit,
+        byte_budget,
+    );
+    serde_json::from_slice(&bytes).expect("paginated response must be valid JSON")
 }
 #[cfg(test)]
 mod tests {
@@ -3384,6 +3496,7 @@ mod tests {
                 kind: Some("archive".to_string()),
                 offset: None,
                 limit: None,
+                include_stats: None,
                 item_id: None,
                 item_ids: None,
                 unchecked_overrides: None,
@@ -3407,6 +3520,7 @@ mod tests {
                 kind: Some("archive".to_string()),
                 offset: None,
                 limit: None,
+                include_stats: None,
                 item_id: None,
                 item_ids: None,
                 unchecked_overrides: None,
@@ -3498,6 +3612,7 @@ mod tests {
             kind: kind.map(str::to_string),
             offset: None,
             limit: None,
+            include_stats: None,
             item_id: None,
             item_ids: None,
             unchecked_overrides: None,
@@ -4037,6 +4152,7 @@ mod tests {
             kind: None,
             offset: None,
             limit: None,
+            include_stats: None,
             item_id: None,
             item_ids: Some(vec![item_id.clone()]),
             unchecked_overrides: None,
@@ -4108,5 +4224,270 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].1["type"], "event");
         assert_eq!(frames[0].1["event"], "hostShutdown");
+    }
+
+    #[test]
+    fn list_and_search_items_respect_offset_limit_include_stats_and_single_pass_frame_budget() {
+        use relay_core::storage::NewItemInput;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("native_host_sql_pagination.db");
+        let total_items = 120usize;
+        {
+            let mut db = RelayDb::open_path(&db_path).expect("open db");
+            for i in 0..total_items {
+                db.insert_item(NewItemInput {
+                    kind: if i % 2 == 0 {
+                        ItemKind::Text
+                    } else {
+                        ItemKind::Archive
+                    },
+                    title: format!("paged_clip_{i:04}"),
+                    mime: "text/plain".to_string(),
+                    raw_bytes: format!("body-{i:04}").into_bytes(),
+                    file_count: 1,
+                    media_count: 0,
+                    preview_text: format!("preview-{i:04}"),
+                    thumb_png: None,
+                    manifest: vec![],
+                    unchecked_paths: vec![],
+                    estimated_tokens: 8,
+                })
+                .expect("insert");
+            }
+            db.prepare_clean_close();
+        }
+
+        let cfg = ReaderConfig {
+            db_path: Some(db_path.to_string_lossy().into_owned()),
+            ..ReaderConfig::default()
+        };
+        let sink = Mutex::new(Vec::<u8>::new());
+
+        // 1. Page 0 with includeStats: true
+        let req0: HostRequest = serde_json::from_value(json!({
+            "id": "p0",
+            "method": "listItems",
+            "kind": "all",
+            "offset": 0,
+            "limit": 50,
+            "includeStats": true,
+        }))
+        .expect("parse p0");
+        let raw0 = match handle_request_encoded(req0, &cfg, &sink, |_| {}) {
+            HostResponse::RawBytes(bytes) => bytes,
+            HostResponse::Json(_) => panic!("listItems must use single-pass RawBytes"),
+        };
+        assert!(raw0.len() <= LIST_PAGE_BUDGET_BYTES);
+        assert!(raw0.len() < MAX_OUTBOUND_FRAME_BYTES);
+        let resp0: Value = serde_json::from_slice(&raw0).expect("valid json p0");
+        assert_eq!(resp0["ok"], true);
+        assert_eq!(resp0["items"].as_array().unwrap().len(), 50);
+        assert_eq!(resp0["totalMatched"], total_items);
+        assert_eq!(resp0["hasMore"], true);
+        assert_eq!(resp0["nextOffset"], 50);
+        assert!(resp0.get("stats").is_some(), "includeStats: true must return stats");
+        assert_eq!(resp0["stats"]["total_items"], total_items);
+
+        // 2. Page 1 with includeStats: false -> omits stats completely
+        let req1: HostRequest = serde_json::from_value(json!({
+            "id": "p1",
+            "method": "listItems",
+            "kind": "all",
+            "offset": 50,
+            "limit": 50,
+            "includeStats": false,
+        }))
+        .expect("parse p1");
+        let raw1 = match handle_request_encoded(req1, &cfg, &sink, |_| {}) {
+            HostResponse::RawBytes(bytes) => bytes,
+            HostResponse::Json(_) => panic!("listItems must use single-pass RawBytes"),
+        };
+        assert!(raw1.len() <= LIST_PAGE_BUDGET_BYTES);
+        let resp1: Value = serde_json::from_slice(&raw1).expect("valid json p1");
+        assert_eq!(resp1["ok"], true);
+        assert_eq!(resp1["items"].as_array().unwrap().len(), 50);
+        assert_eq!(resp1["totalMatched"], total_items);
+        assert_eq!(resp1["hasMore"], true);
+        assert_eq!(resp1["nextOffset"], 100);
+        assert!(
+            resp1.get("stats").is_none(),
+            "includeStats: false must omit stats from response"
+        );
+
+        // 3. Final page (offset 100)
+        let req2: HostRequest = serde_json::from_value(json!({
+            "id": "p2",
+            "method": "listItems",
+            "kind": "all",
+            "offset": 100,
+            "limit": 50,
+            "includeStats": false,
+        }))
+        .expect("parse p2");
+        let resp2 = handle_request_with_config(req2, &cfg, &sink, |_| {});
+        assert_eq!(resp2["ok"], true);
+        assert_eq!(resp2["items"].as_array().unwrap().len(), 20);
+        assert_eq!(resp2["totalMatched"], total_items);
+        assert_eq!(resp2["hasMore"], false);
+        assert_eq!(resp2["nextOffset"], total_items);
+        assert!(resp2.get("stats").is_none());
+
+        // Verify all 120 IDs are unique across pages 0..2
+        let mut seen = HashSet::new();
+        for resp in [&resp0, &resp1, &resp2] {
+            for item in resp["items"].as_array().unwrap() {
+                seen.insert(item["id"].as_str().unwrap().to_string());
+            }
+        }
+        assert_eq!(seen.len(), total_items);
+
+        // 4. searchItems with kind filter and includeStats: false
+        let search_req: HostRequest = serde_json::from_value(json!({
+            "id": "s1",
+            "method": "searchItems",
+            "query": "paged_clip_",
+            "kind": "archive",
+            "offset": 10,
+            "limit": 20,
+            "includeStats": false,
+        }))
+        .expect("parse s1");
+        let search_resp = handle_request_with_config(search_req, &cfg, &sink, |_| {});
+        assert_eq!(search_resp["ok"], true);
+        assert_eq!(search_resp["items"].as_array().unwrap().len(), 20);
+        assert_eq!(search_resp["totalMatched"], 60);
+        assert_eq!(search_resp["hasMore"], true);
+        assert_eq!(search_resp["nextOffset"], 30);
+        assert!(search_resp.get("stats").is_none());
+
+        // 5. Wire loop writes single-pass RawBytes directly via write_native_payload
+        let mut input = Vec::new();
+        write_native_message(
+            &mut input,
+            &json!({
+                "id": "wire-1",
+                "method": "listItems",
+                "kind": "all",
+                "offset": 0,
+                "limit": 50,
+                "includeStats": false
+            }),
+        )
+        .expect("write input");
+        let writer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg_clone = cfg.clone();
+        let exit_code = run_native_host_loop_with_pool(
+            Cursor::new(input),
+            Arc::clone(&writer),
+            Arc::clone(&shutdown),
+            ExportWorkerPool::new(1, 2, Arc::clone(&writer), Arc::clone(&shutdown)),
+            move || cfg_clone.clone(),
+            |_| {},
+        );
+        assert_eq!(exit_code, 0);
+        let wire_frames = decode_all_frames(&writer.lock().unwrap());
+        assert_eq!(wire_frames.len(), 1);
+        assert!(wire_frames[0].0 <= LIST_PAGE_BUDGET_BYTES);
+        assert_eq!(wire_frames[0].1["id"], "wire-1");
+        assert_eq!(wire_frames[0].1["items"].as_array().unwrap().len(), 50);
+        assert!(wire_frames[0].1.get("stats").is_none());
+    }
+
+    #[test]
+    fn benchmark_sql_pagination_vs_full_scan_at_500_1000_2000_items() {
+        use relay_core::storage::NewItemInput;
+        use std::time::Instant;
+
+        for total_items in [500usize, 1000, 2000] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let db_path = tmp.path().join(format!("bench_{total_items}.db"));
+            {
+                let mut db = RelayDb::open_path(&db_path).expect("open db");
+                for i in 0..total_items {
+                    db.insert_item(NewItemInput {
+                        kind: ItemKind::Text,
+                        title: format!("Bench Clip #{i:04} — SQLite pagination benchmark"),
+                        mime: "text/plain".to_string(),
+                        raw_bytes: format!("payload-{i:04}").into_bytes(),
+                        file_count: 1,
+                        media_count: 0,
+                        preview_text: format!("Preview text for clip #{i:04} with realistic metadata."),
+                        thumb_png: None,
+                        manifest: vec![],
+                        unchecked_paths: vec![],
+                        estimated_tokens: 42,
+                    })
+                    .expect("insert");
+                }
+                db.prepare_clean_close();
+            }
+
+            let cfg = ReaderConfig {
+                db_path: Some(db_path.to_string_lossy().into_owned()),
+                ..ReaderConfig::default()
+            };
+            let sink = Mutex::new(Vec::<u8>::new());
+
+            // Warmup
+            let warm_req: HostRequest = serde_json::from_value(json!({
+                "id": "warm",
+                "method": "listItems",
+                "kind": "all",
+                "offset": 0,
+                "limit": 50,
+                "includeStats": true,
+            }))
+            .unwrap();
+            let _ = handle_request_encoded(warm_req, &cfg, &sink, |_| {});
+
+            // Baseline: full-scan search_item_summaries + stats + Value double serialization
+            let t_full = Instant::now();
+            let full_res = RelayDb::with_read_only_retry(&db_path, |db| {
+                let items = db.search_item_summaries("", Some("all"))?;
+                let stats = db.stats()?;
+                Ok((items, stats))
+            })
+            .expect("full scan");
+            let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(full_res.0.len(), total_items);
+
+            // Paginated page 0 (offset 0, limit 50, includeStats: true)
+            let t_p0 = Instant::now();
+            let p0_req: HostRequest = serde_json::from_value(json!({
+                "id": "p0",
+                "method": "listItems",
+                "kind": "all",
+                "offset": 0,
+                "limit": 50,
+                "includeStats": true,
+            }))
+            .unwrap();
+            let p0_resp = handle_request_with_config(p0_req, &cfg, &sink, |_| {});
+            let p0_ms = t_p0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(p0_resp["items"].as_array().unwrap().len(), 50);
+            assert_eq!(p0_resp["totalMatched"], total_items);
+
+            // Paginated page 1 (offset 50, limit 50, includeStats: false)
+            let t_p1 = Instant::now();
+            let p1_req: HostRequest = serde_json::from_value(json!({
+                "id": "p1",
+                "method": "listItems",
+                "kind": "all",
+                "offset": 50,
+                "limit": 50,
+                "includeStats": false,
+            }))
+            .unwrap();
+            let p1_resp = handle_request_with_config(p1_req, &cfg, &sink, |_| {});
+            let p1_ms = t_p1.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(p1_resp["items"].as_array().unwrap().len(), 50);
+            assert!(p1_resp.get("stats").is_none());
+
+            eprintln!(
+                "[BENCH pagination n={total_items}] full_scan={full_ms:.2}ms page0(50+stats)={p0_ms:.2}ms page1(50,no_stats)={p1_ms:.2}ms"
+            );
+        }
     }
 }

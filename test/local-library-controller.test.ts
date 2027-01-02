@@ -12,7 +12,9 @@ import {
   formatLocalLibraryAnnouncement,
   formatLocalLibraryCountLabel,
   formatLocalLibraryRowActionLabels,
+  LOCAL_LIBRARY_PAGE_SIZE,
   type LocalLibraryFilter,
+  type LocalLibraryListRequest,
   LocalLibraryQueryController,
   type LocalLibraryStateSnapshot,
   type LocalLibraryStatusResponse,
@@ -520,5 +522,160 @@ describe('LocalLibraryQueryController', () => {
       inject: '脱敏注入 未命名记录',
       load: '将 未命名记录 加载到工作台'
     })
+  })
+
+  it('loads 50-item pages incrementally, deduplicates overlapping IDs, and formats totalMatched count', async () => {
+    const requests: LocalLibraryListRequest[] = []
+    const controller = new LocalLibraryQueryController(
+      {
+        getStatus: async () => ({ ok: true, status: { connected: true, dbExists: true } }),
+        listItems: async (req) => {
+          requests.push(req)
+          if ((req.offset ?? 0) === 0) {
+            return {
+              ok: true,
+              connected: true,
+              items: [makeItem('id-1', 'Clip 1'), makeItem('id-2', 'Clip 2'), makeItem('id-3', 'Clip 3')],
+              stats: SAMPLE_STATS,
+              totalMatched: 2000,
+              hasMore: true,
+              nextOffset: 3
+            }
+          }
+          return {
+            ok: true,
+            connected: true,
+            // Simulate concurrent desktop insert shifting 'id-3' into page 2
+            items: [makeItem('id-3', 'Clip 3'), makeItem('id-4', 'Clip 4')],
+            totalMatched: 2001,
+            hasMore: false,
+            nextOffset: 5
+          }
+        }
+      },
+      {
+        onStateChange: () => {}
+      }
+    )
+
+    controller.applyExternalStatus({ connected: true, dbExists: true })
+
+    // Page 0 request
+    await controller.refresh({ trigger: 'tab', filter: { query: '', kind: 'all' } })
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].offset, 0)
+    assert.equal(requests[0].limit, LOCAL_LIBRARY_PAGE_SIZE)
+    assert.equal(requests[0].includeStats, true)
+
+    const snap0 = controller.getSnapshot()
+    assert.equal(snap0.items.length, 3)
+    assert.equal(snap0.totalMatched, 2000)
+    assert.equal(snap0.hasMore, true)
+    assert.equal(snap0.nextOffset, 3)
+    assert.equal(snap0.loadingMore, false)
+    assert.equal(formatLocalLibraryCountLabel(snap0), '本地库记录 · 已加载 3 / 2000 条')
+
+    // Page 1 incremental append
+    const appended = await controller.loadMore()
+    assert.equal(appended, true)
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].offset, 3)
+    assert.equal(requests[1].limit, LOCAL_LIBRARY_PAGE_SIZE)
+    assert.equal(requests[1].includeStats, false)
+
+    const snap1 = controller.getSnapshot()
+    assert.deepEqual(
+      snap1.items.map((i) => i.id),
+      ['id-1', 'id-2', 'id-3', 'id-4']
+    )
+    assert.equal(snap1.totalMatched, 2001)
+    assert.equal(snap1.hasMore, false)
+    assert.equal(snap1.nextOffset, 5)
+    assert.deepEqual(snap1.stats, SAMPLE_STATS)
+    assert.equal(formatLocalLibraryCountLabel(snap1), '本地库记录 · 2001 条')
+
+    // Further loadMore when hasMore is false is a no-op
+    assert.equal(await controller.loadMore(), false)
+    assert.equal(requests.length, 2)
+  })
+
+  it('resets pagination to offset 0 on filter/db_changed refresh and discards stale in-flight loadMore responses', async () => {
+    const page1Deferred = createDeferred<BgNativeListResponse>()
+    const requests: LocalLibraryListRequest[] = []
+
+    const controller = new LocalLibraryQueryController(
+      {
+        getStatus: async () => ({ ok: true, status: { connected: true, dbExists: true } }),
+        listItems: async (req) => {
+          requests.push(req)
+          if (req.offset === 0 && req.kind === 'all') {
+            return {
+              ok: true,
+              connected: true,
+              items: [makeItem('a1', 'All 1'), makeItem('a2', 'All 2')],
+              stats: SAMPLE_STATS,
+              totalMatched: 100,
+              hasMore: true,
+              nextOffset: 2
+            }
+          }
+          if (req.offset === 2 && req.kind === 'all') {
+            return page1Deferred.promise
+          }
+          return {
+            ok: true,
+            connected: true,
+            items: [makeItem('img1', 'Only Image', 'image')],
+            stats: SAMPLE_STATS,
+            totalMatched: 1,
+            hasMore: false,
+            nextOffset: 1
+          }
+        }
+      },
+      {
+        onStateChange: () => {}
+      }
+    )
+
+    controller.applyExternalStatus({ connected: true, dbExists: true })
+
+    await controller.refresh({ trigger: 'tab', filter: { query: '', kind: 'all' } })
+    const seqBefore = controller.getSnapshot().requestSeq
+
+    // Start loadMore, then interrupt with a kind filter change before page 1 resolves
+    const loadMorePromise = controller.loadMore()
+    assert.equal(controller.getSnapshot().loadingMore, true)
+
+    await controller.refresh({ trigger: 'filter', filter: { query: '', kind: 'image' } })
+    const snapAfterFilter = controller.getSnapshot()
+    assert.ok(snapAfterFilter.requestSeq > seqBefore)
+    assert.equal(snapAfterFilter.loadingMore, false)
+    assert.equal(requests[requests.length - 1].offset, 0)
+    assert.equal(requests[requests.length - 1].includeStats, true)
+    assert.deepEqual(
+      snapAfterFilter.items.map((i) => i.id),
+      ['img1']
+    )
+
+    // Late page 1 response resolves -> must be discarded
+    page1Deferred.resolve({
+      ok: true,
+      connected: true,
+      items: [makeItem('a3', 'Stale Page 2')],
+      totalMatched: 100,
+      hasMore: true,
+      nextOffset: 3
+    })
+    assert.equal(await loadMorePromise, false)
+
+    const finalSnap = controller.getSnapshot()
+    assert.deepEqual(
+      finalSnap.items.map((i) => i.id),
+      ['img1']
+    )
+    assert.equal(finalSnap.totalMatched, 1)
+    assert.equal(finalSnap.hasMore, false)
+    assert.equal(finalSnap.loadingMore, false)
   })
 })

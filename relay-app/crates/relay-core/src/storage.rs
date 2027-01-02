@@ -91,6 +91,12 @@ pub struct RelayItemSummary {
     pub blob_sha256: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct PaginatedItemSummaries {
+    pub items: Vec<RelayItemSummary>,
+    pub total_matched: usize,
+}
+
 impl From<RelayItemMeta> for RelayItemSummary {
     fn from(m: RelayItemMeta) -> Self {
         let plain_text_secret_excluded = m.kind == ItemKind::Text
@@ -1124,12 +1130,164 @@ impl RelayDb {
         Ok(out)
     }
 
-    pub fn search_item_ids(&self, query: &str) -> Result<Vec<String>, String> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
+    pub fn search_item_summaries_paginated(
+        &self,
+        query: &str,
+        kind_filter: Option<&str>,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<PaginatedItemSummaries, String> {
+        let cols = self.summary_select_columns();
+        let kind_clause = kind_filter_sql(kind_filter);
+
+        if query.trim().is_empty() {
+            let count_sql = match kind_clause {
+                Some(cond) => format!("SELECT COUNT(*) FROM items WHERE {cond}"),
+                None => "SELECT COUNT(*) FROM items".to_string(),
+            };
+            let total_matched = self
+                .conn
+                .query_row(&count_sql, [], |row| row.get::<_, i64>(0))
+                .map_err(|e| format!("Count search_item_summaries_paginated failed: {e}"))?
+                .max(0) as usize;
+
+            if total_matched == 0 || offset >= total_matched {
+                return Ok(PaginatedItemSummaries {
+                    items: Vec::new(),
+                    total_matched,
+                });
+            }
+
+            let offset_sql = i64::try_from(offset).unwrap_or(i64::MAX);
+            let mut out = match limit {
+                Some(lim) => Vec::with_capacity(lim.min(total_matched.saturating_sub(offset))),
+                None => Vec::with_capacity(total_matched.saturating_sub(offset)),
+            };
+
+            if let Some(lim) = limit {
+                let limit_sql = i64::try_from(lim).unwrap_or(i64::MAX);
+                let sql = match kind_clause {
+                    Some(cond) => format!(
+                        "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC LIMIT ?1 OFFSET ?2"
+                    ),
+                    None => format!(
+                        "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC LIMIT ?1 OFFSET ?2"
+                    ),
+                };
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("Prepare search_item_summaries_paginated failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![limit_sql, offset_sql], Self::map_summary_row)
+                    .map_err(|e| format!("Query search_item_summaries_paginated failed: {e}"))?;
+                for r in rows {
+                    out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
+                }
+            } else {
+                let sql = match kind_clause {
+                    Some(cond) => format!(
+                        "SELECT {cols} FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC LIMIT -1 OFFSET ?1"
+                    ),
+                    None => format!(
+                        "SELECT {cols} FROM items ORDER BY pinned DESC, updated_at DESC LIMIT -1 OFFSET ?1"
+                    ),
+                };
+                let mut stmt = self
+                    .conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("Prepare search_item_summaries_paginated failed: {e}"))?;
+                let rows = stmt
+                    .query_map(params![offset_sql], Self::map_summary_row)
+                    .map_err(|e| format!("Query search_item_summaries_paginated failed: {e}"))?;
+                for r in rows {
+                    out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
+                }
+            }
+
+            return Ok(PaginatedItemSummaries {
+                items: out,
+                total_matched,
+            });
+        }
+
+        let matched_ids = self.search_item_ids_with_kind(query, kind_filter)?;
+        let total_matched = matched_ids.len();
+        if total_matched == 0 || offset >= total_matched {
+            return Ok(PaginatedItemSummaries {
+                items: Vec::new(),
+                total_matched,
+            });
+        }
+
+        let end = match limit {
+            Some(lim) => offset.saturating_add(lim).min(total_matched),
+            None => total_matched,
+        };
+        let page_ids = &matched_ids[offset..end];
+
+        const SQLITE_IN_CHUNK: usize = 500;
+        let mut out = Vec::with_capacity(page_ids.len());
+        for chunk in page_ids.chunks(SQLITE_IN_CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|idx| format!("?{idx}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = match kind_clause {
+                Some(cond) => format!(
+                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) AND {cond} ORDER BY pinned DESC, updated_at DESC"
+                ),
+                None => format!(
+                    "SELECT {cols} FROM items WHERE id IN ({placeholders}) ORDER BY pinned DESC, updated_at DESC"
+                ),
+            };
             let mut stmt = self
                 .conn
-                .prepare("SELECT id FROM items ORDER BY pinned DESC, updated_at DESC")
+                .prepare(&sql)
+                .map_err(|e| format!("Prepare search_item_summaries_paginated(IN) failed: {e}"))?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), Self::map_summary_row)
+                .map_err(|e| format!("Query search_item_summaries_paginated(IN) failed: {e}"))?;
+            for r in rows {
+                out.push(r.map_err(|e| format!("Read item summary row failed: {e}"))?);
+            }
+        }
+
+        if page_ids.len() > SQLITE_IN_CHUNK {
+            out.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+        }
+
+        Ok(PaginatedItemSummaries {
+            items: out,
+            total_matched,
+        })
+    }
+
+    pub fn search_item_ids(&self, query: &str) -> Result<Vec<String>, String> {
+        self.search_item_ids_with_kind(query, None)
+    }
+
+    fn search_item_ids_with_kind(
+        &self,
+        query: &str,
+        kind_filter: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let q = query.trim().to_lowercase();
+        let kind_clause = kind_filter_sql(kind_filter);
+        if q.is_empty() {
+            let sql = match kind_clause {
+                Some(cond) => format!(
+                    "SELECT id FROM items WHERE {cond} ORDER BY pinned DESC, updated_at DESC"
+                ),
+                None => "SELECT id FROM items ORDER BY pinned DESC, updated_at DESC".to_string(),
+            };
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
                 .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
             let rows = stmt
                 .query_map([], |row| row.get::<_, String>(0))
@@ -1152,54 +1310,61 @@ impl RelayDb {
         let has_fts = self.has_fts_table()?;
         let has_manifest_fts = self.has_manifest_fts_table()?;
         let char_count = q.chars().count();
+        let kind_prefix = kind_clause
+            .map(|cond| format!("({cond}) AND "))
+            .unwrap_or_default();
 
         if sql_lower_exact && has_fts && !q.contains('\0') {
             let mut out = Vec::new();
             if char_count >= 3 {
                 let fts_query = fts5_quoted_literal(&q);
                 let sql = if has_manifest_fts {
-                    "WITH fts_hits(item_id) AS MATERIALIZED (
-                         SELECT item_id FROM item_text_fts WHERE body MATCH ?2
-                     ),
-                     manifest_hits(item_id) AS MATERIALIZED (
-                         SELECT item_id FROM item_manifest_fts WHERE paths MATCH ?2
-                     )
-                     SELECT i.id,
-                            CASE
-                                WHEN INSTR(LOWER(i.title), ?1) > 0
-                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
-                                  OR i.id IN (SELECT item_id FROM fts_hits)
-                                THEN NULL
-                                ELSE i.manifest_json
-                            END AS manifest_json
-                     FROM items i
-                     WHERE INSTR(LOWER(i.title), ?1) > 0
-                        OR INSTR(LOWER(i.preview_text), ?1) > 0
-                        OR i.id IN (SELECT item_id FROM fts_hits)
-                        OR i.id IN (SELECT item_id FROM manifest_hits)
-                     ORDER BY i.pinned DESC, i.updated_at DESC"
+                    format!(
+                        "WITH fts_hits(item_id) AS MATERIALIZED (
+                             SELECT item_id FROM item_text_fts WHERE body MATCH ?2
+                         ),
+                         manifest_hits(item_id) AS MATERIALIZED (
+                             SELECT item_id FROM item_manifest_fts WHERE paths MATCH ?2
+                         )
+                         SELECT i.id,
+                                CASE
+                                    WHEN INSTR(LOWER(i.title), ?1) > 0
+                                      OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                      OR i.id IN (SELECT item_id FROM fts_hits)
+                                    THEN NULL
+                                    ELSE i.manifest_json
+                                END AS manifest_json
+                         FROM items i
+                         WHERE {kind_prefix}(INSTR(LOWER(i.title), ?1) > 0
+                            OR INSTR(LOWER(i.preview_text), ?1) > 0
+                            OR i.id IN (SELECT item_id FROM fts_hits)
+                            OR i.id IN (SELECT item_id FROM manifest_hits))
+                         ORDER BY i.pinned DESC, i.updated_at DESC"
+                    )
                 } else {
-                    "WITH fts_hits(item_id) AS MATERIALIZED (
-                         SELECT item_id FROM item_text_fts WHERE body MATCH ?2
-                     )
-                     SELECT i.id,
-                            CASE
-                                WHEN INSTR(LOWER(i.title), ?1) > 0
-                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
-                                  OR i.id IN (SELECT item_id FROM fts_hits)
-                                THEN NULL
-                                ELSE i.manifest_json
-                            END AS manifest_json
-                     FROM items i
-                     WHERE INSTR(LOWER(i.title), ?1) > 0
-                        OR INSTR(LOWER(i.preview_text), ?1) > 0
-                        OR i.id IN (SELECT item_id FROM fts_hits)
-                        OR INSTR(LOWER(i.manifest_json), ?1) > 0
-                     ORDER BY i.pinned DESC, i.updated_at DESC"
+                    format!(
+                        "WITH fts_hits(item_id) AS MATERIALIZED (
+                             SELECT item_id FROM item_text_fts WHERE body MATCH ?2
+                         )
+                         SELECT i.id,
+                                CASE
+                                    WHEN INSTR(LOWER(i.title), ?1) > 0
+                                      OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                      OR i.id IN (SELECT item_id FROM fts_hits)
+                                    THEN NULL
+                                    ELSE i.manifest_json
+                                END AS manifest_json
+                         FROM items i
+                         WHERE {kind_prefix}(INSTR(LOWER(i.title), ?1) > 0
+                            OR INSTR(LOWER(i.preview_text), ?1) > 0
+                            OR i.id IN (SELECT item_id FROM fts_hits)
+                            OR INSTR(LOWER(i.manifest_json), ?1) > 0)
+                         ORDER BY i.pinned DESC, i.updated_at DESC"
+                    )
                 };
                 let mut stmt = self
                     .conn
-                    .prepare(sql)
+                    .prepare(&sql)
                     .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
 
                 let rows = stmt
@@ -1220,27 +1385,28 @@ impl RelayDb {
                     }
                 }
             } else {
+                let sql = format!(
+                    "WITH fts_hits(item_id) AS MATERIALIZED (
+                         SELECT item_id FROM item_text_fts WHERE INSTR(LOWER(body), ?1) > 0
+                     )
+                     SELECT i.id,
+                            CASE
+                                WHEN INSTR(LOWER(i.title), ?1) > 0
+                                  OR INSTR(LOWER(i.preview_text), ?1) > 0
+                                  OR i.id IN (SELECT item_id FROM fts_hits)
+                                THEN NULL
+                                ELSE i.manifest_json
+                            END AS manifest_json
+                     FROM items i
+                     WHERE {kind_prefix}(INSTR(LOWER(i.title), ?1) > 0
+                        OR INSTR(LOWER(i.preview_text), ?1) > 0
+                        OR i.id IN (SELECT item_id FROM fts_hits)
+                        OR INSTR(LOWER(i.manifest_json), ?1) > 0)
+                     ORDER BY i.pinned DESC, i.updated_at DESC"
+                );
                 let mut stmt = self
                     .conn
-                    .prepare(
-                        "WITH fts_hits(item_id) AS MATERIALIZED (
-                             SELECT item_id FROM item_text_fts WHERE INSTR(LOWER(body), ?1) > 0
-                         )
-                         SELECT i.id,
-                                CASE
-                                    WHEN INSTR(LOWER(i.title), ?1) > 0
-                                      OR INSTR(LOWER(i.preview_text), ?1) > 0
-                                      OR i.id IN (SELECT item_id FROM fts_hits)
-                                    THEN NULL
-                                    ELSE i.manifest_json
-                                END AS manifest_json
-                         FROM items i
-                         WHERE INSTR(LOWER(i.title), ?1) > 0
-                            OR INSTR(LOWER(i.preview_text), ?1) > 0
-                            OR i.id IN (SELECT item_id FROM fts_hits)
-                            OR INSTR(LOWER(i.manifest_json), ?1) > 0
-                         ORDER BY i.pinned DESC, i.updated_at DESC",
-                    )
+                    .prepare(&sql)
                     .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
 
                 let rows = stmt
@@ -1264,13 +1430,21 @@ impl RelayDb {
             return Ok(out);
         }
 
-        let mut stmt = self
-            .conn
-            .prepare(
+        let fallback_sql = match kind_clause {
+            Some(cond) => format!(
                 "SELECT id, kind, title, preview_text, blob_sha256, manifest_json
                  FROM items
-                 ORDER BY pinned DESC, updated_at DESC",
-            )
+                 WHERE {cond}
+                 ORDER BY pinned DESC, updated_at DESC"
+            ),
+            None => "SELECT id, kind, title, preview_text, blob_sha256, manifest_json
+                 FROM items
+                 ORDER BY pinned DESC, updated_at DESC"
+                .to_string(),
+        };
+        let mut stmt = self
+            .conn
+            .prepare(&fallback_sql)
             .map_err(|e| format!("Prepare search_item_ids failed: {e}"))?;
 
         let rows = stmt
