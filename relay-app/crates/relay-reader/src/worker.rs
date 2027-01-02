@@ -1,7 +1,7 @@
 use crate::pipe::{GuiToHostMessage, PipeServer, PipeServerEvent};
 use crate::state::{
-    ClipRelayReaderApp, ItemDetail, NativeCopyPayload, NavSection, PreviewLoaded, ReaderEvent,
-    ReaderPreviewError,
+    ArchiveTreeStats, ClipRelayReaderApp, ItemDetail, NativeCopyPayload, NavSection, PreviewLoaded,
+    ReaderEvent, ReaderPreviewError,
 };
 use crate::watcher::{read_db_snapshot, spawn_db_watcher};
 use chrono::Local;
@@ -284,6 +284,9 @@ impl ClipRelayReaderApp {
         };
         self.save_config();
         self.detail_cache.clear();
+        self.cached_tree_rows.clear();
+        self.cached_tree_stats = ArchiveTreeStats::default();
+        self.tree_cache_sig = (String::new(), String::new(), 0);
         self.archive_cache.clear();
         self.temp_unchecked_overrides.clear();
         self.redacted_items.clear();
@@ -948,7 +951,7 @@ impl ClipRelayReaderApp {
             .find(|m| !m.is_sensitive && !m.is_binary)
             .or_else(|| detail.manifest.first())
             .map(|m| m.path.clone());
-        self.detail_cache.insert(item_id.clone(), detail);
+        self.detail_cache.insert(item_id.clone(), Arc::new(detail));
         self.tree_version = self.tree_version.wrapping_add(1);
 
         if self.selected_id.as_deref() == Some(item_id.as_str()) {

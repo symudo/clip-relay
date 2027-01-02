@@ -477,6 +477,7 @@ impl App for ClipRelayReaderApp {
         if !self.hotkey_recording && !hotkey_recording_this_frame {
             self.dispatch_ui_shortcuts(ui, any_input_focused, search_input_focused);
         }
+        self.input_focused_last_frame = any_input_focused;
     }
 }
 
@@ -610,6 +611,7 @@ impl ClipRelayReaderApp {
         {
             self.trigger_keyboard_enter();
         } else if !any_input_focused
+            && !self.input_focused_last_frame
             && ui.take_key(Key::Escape)
             && !self.checked_ids.is_empty()
         {

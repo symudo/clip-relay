@@ -1,4 +1,4 @@
-use crate::state::ClipRelayReaderApp;
+use crate::state::{ArchiveTreeStats, ClipRelayReaderApp};
 use crate::theme::MacPalette;
 use crate::widgets::{kind_tile_colors, tinted_tile};
 use cpui::{Align, FileDialog, IconName, Ui};
@@ -6,11 +6,10 @@ use relay_core::protocol::{
     format_bytes, is_image_path, sanitize_suggested_filename, ArchiveEntryMeta,
 };
 use relay_core::storage::{ItemKind, RelayItemSummary};
-use relay_ui_common::tree::{
-    build_flat_tree_rows, toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind,
-};
+use relay_ui_common::tree::{toggle_dir_unchecked, CheckState, FlatTreeRow, FlatTreeRowKind};
 use relay_ui_common::{format_short_time, kind_icon, kind_label};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 #[derive(Default)]
 struct InspectorActions {
@@ -27,8 +26,8 @@ struct InspectorActions {
 struct ArchiveTreeRenderContext<'a> {
     pal: &'a MacPalette,
     theme: &'a cpui::Theme,
+    item_id: &'a str,
     manifest: &'a [ArchiveEntryMeta],
-    cur_unchecked: &'a [String],
     tree_filter: &'a str,
     active_entry: Option<&'a str>,
 }
@@ -330,24 +329,16 @@ impl ClipRelayReaderApp {
         any_input_focused: &mut bool,
         actions: &mut InspectorActions,
     ) {
-        let Some(detail) = self.detail_cache.get(&item.id).cloned() else {
+        let Some(detail) = self.detail_cache.get(&item.id).map(Arc::clone) else {
             return;
         };
         let is_redacted = self.redacted_items.contains(&item.id);
-        let secret_match_total: usize = detail.manifest.iter().map(|m| m.secret_match_count).sum();
-        let cur_unchecked = self.effective_unchecked_for(&item.id);
-        let sig = (item.id.clone(), self.tree_filter.clone(), self.tree_version);
-        if self.tree_cache_sig != sig {
-            self.cached_tree_rows = build_flat_tree_rows(
-                &detail.manifest,
-                &cur_unchecked,
-                &self.collapsed_dirs,
-                &self.tree_filter,
-            );
-            self.tree_cache_sig = sig;
-        }
-
-        let checked_total = detail.manifest.len().saturating_sub(cur_unchecked.len());
+        self.ensure_tree_cache_for(&item.id, &detail);
+        let ArchiveTreeStats {
+            total_files,
+            checked_total,
+            secret_match_total,
+        } = self.cached_tree_stats;
         ui.column().w_fill().h(200).children(|ui| {
             ui.row()
                 .w_fill()
@@ -368,7 +359,7 @@ impl ClipRelayReaderApp {
                     if tf_resp.focused() {
                         *any_input_focused = true;
                     }
-                    ui.text(format!("{checked_total}/{}", detail.manifest.len()))
+                    ui.text(format!("{checked_total}/{total_files}"))
                         .text_sm()
                         .muted()
                         .tabular_nums(true);
@@ -389,7 +380,10 @@ impl ClipRelayReaderApp {
                         actions.toggle_redact_to = Some(true);
                     }
                     if ui.button("排除敏感").ghost().small().clicked() {
-                        let mut set: HashSet<String> = cur_unchecked.iter().cloned().collect();
+                        let mut set: HashSet<String> = self
+                            .effective_unchecked_for(&item.id)
+                            .into_iter()
+                            .collect();
                         for m in &detail.manifest {
                             if m.is_sensitive {
                                 set.insert(m.path.clone());
@@ -402,8 +396,7 @@ impl ClipRelayReaderApp {
                 });
             ui.separator();
 
-            let rows = &self.cached_tree_rows;
-            if rows.is_empty() {
+            if self.cached_tree_rows.is_empty() {
                 ui.column().fill().center().children(|ui| {
                     ui.text("无匹配文件").text_sm().muted();
                 });
@@ -416,16 +409,21 @@ impl ClipRelayReaderApp {
                 let tree_ctx = ArchiveTreeRenderContext {
                     pal,
                     theme: t,
+                    item_id: &item.id,
                     manifest: &detail.manifest,
-                    cur_unchecked: &cur_unchecked,
                     tree_filter: &self.tree_filter,
                     active_entry,
                 };
-                ui.list(rows.len())
+                ui.list(self.cached_tree_rows.len())
                     .row_height(26.0)
                     .fill()
                     .show(|ui, idx| {
-                        Self::render_inspector_tree_row(ui, &tree_ctx, &rows[idx], actions);
+                        self.render_inspector_tree_row(
+                            ui,
+                            &tree_ctx,
+                            &self.cached_tree_rows[idx],
+                            actions,
+                        );
                     });
             }
         });
@@ -433,6 +431,7 @@ impl ClipRelayReaderApp {
     }
 
     fn render_inspector_tree_row(
+        &self,
         ui: &mut Ui<'_>,
         ctx: &ArchiveTreeRenderContext<'_>,
         row: &FlatTreeRow,
@@ -470,9 +469,10 @@ impl ClipRelayReaderApp {
                         .size(12)
                         .text_color(t.muted_foreground);
                         if ui.checkbox(&mut chk, "").changed() {
+                            let cur_unchecked = self.effective_unchecked_for(ctx.item_id);
                             actions.next_unchecked = Some(toggle_dir_unchecked(
                                 ctx.manifest,
-                                ctx.cur_unchecked,
+                                &cur_unchecked,
                                 full_path,
                                 chk,
                                 ctx.tree_filter,
@@ -530,8 +530,10 @@ impl ClipRelayReaderApp {
                     })
                     .children_with_response(|ui| {
                         if ui.checkbox(&mut chk, "").changed() {
-                            let mut set: HashSet<String> =
-                                ctx.cur_unchecked.iter().cloned().collect();
+                            let mut set: HashSet<String> = self
+                                .effective_unchecked_for(ctx.item_id)
+                                .into_iter()
+                                .collect();
                             if chk {
                                 set.remove(full_path);
                             } else {

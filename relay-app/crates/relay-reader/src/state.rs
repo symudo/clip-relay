@@ -15,7 +15,7 @@ use relay_core::ingest::collect_redaction_auto_recheck_paths;
 use relay_core::ipc::QuitSignalGuard;
 use relay_core::protocol::{ActiveArchiveCache, ArchiveEntryMeta};
 use relay_core::storage::{ItemKind, RelayItemSummary, StorageStats};
-use relay_ui_common::tree::FlatTreeRow;
+use relay_ui_common::tree::{build_flat_tree_rows, FlatTreeRow};
 use relay_ui_common::{
     MultipartState, PendingToast, SearchDebounceController, ThemeChoice,
 };
@@ -102,6 +102,29 @@ impl MiniFilter {
 pub(crate) struct ItemDetail {
     pub(crate) manifest: Vec<ArchiveEntryMeta>,
     pub(crate) default_unchecked: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ArchiveTreeStats {
+    pub(crate) total_files: usize,
+    pub(crate) checked_total: usize,
+    pub(crate) secret_match_total: usize,
+}
+
+pub(crate) fn compute_archive_tree_stats(
+    manifest: &[ArchiveEntryMeta],
+    unchecked_paths: &[String],
+) -> ArchiveTreeStats {
+    let total_files = manifest.len();
+    let checked_total = total_files.saturating_sub(unchecked_paths.len());
+    let secret_match_total = manifest
+        .iter()
+        .fold(0usize, |acc, m| acc.saturating_add(m.secret_match_count));
+    ArchiveTreeStats {
+        total_files,
+        checked_total,
+        secret_match_total,
+    }
 }
 
 pub(crate) struct PreviewLoaded {
@@ -245,7 +268,7 @@ pub(crate) struct ClipRelayReaderApp {
     pub(crate) search_query: String,
     pub(crate) search_debounce: SearchDebounceController,
     pub(crate) search_match_ids: Option<HashSet<String>>,
-    pub(crate) detail_cache: HashMap<String, ItemDetail>,
+    pub(crate) detail_cache: HashMap<String, Arc<ItemDetail>>,
     pub(crate) detail_seq: u64,
     pub(crate) detail_loading_id: Option<String>,
     // Session-only temporary unchecked overrides, export-time redaction flags & plain-text false-positive overrides (NEVER persisted to relay.db)
@@ -258,6 +281,9 @@ pub(crate) struct ClipRelayReaderApp {
     pub(crate) tree_cache_sig: (String, String, u64),
     pub(crate) tree_version: u64,
     pub(crate) cached_tree_rows: Vec<FlatTreeRow>,
+    pub(crate) cached_tree_stats: ArchiveTreeStats,
+    #[cfg(test)]
+    pub(crate) tree_cache_rebuilds: usize,
     pub(crate) preview_seq: u64,
     pub(crate) active_preview: Option<PreviewLoaded>,
     pub(crate) image_actual_size: bool,
@@ -278,6 +304,7 @@ pub(crate) struct ClipRelayReaderApp {
     pub(crate) pending_toasts: Vec<PendingToast>,
     pub(crate) pending_save_item_id: Option<String>,
     pub(crate) focus_search_requested: bool,
+    pub(crate) input_focused_last_frame: bool,
     #[cfg(test)]
     pub(crate) test_clipboard_sink: Option<Arc<Mutex<Vec<String>>>>,
     // Declared last so Drop releases runtime handles (pipe/tray/single_instance/hotkey/watcher)
@@ -422,6 +449,9 @@ impl ClipRelayReaderApp {
             tree_cache_sig: (String::new(), String::new(), 0),
             tree_version: 1,
             cached_tree_rows: Vec::new(),
+            cached_tree_stats: ArchiveTreeStats::default(),
+            #[cfg(test)]
+            tree_cache_rebuilds: 0,
             preview_seq: 0,
             active_preview: None,
             image_actual_size: false,
@@ -438,6 +468,7 @@ impl ClipRelayReaderApp {
             pending_toasts: Vec::new(),
             pending_save_item_id: None,
             focus_search_requested: false,
+            input_focused_last_frame: false,
             #[cfg(test)]
             test_clipboard_sink: None,
         }
@@ -480,6 +511,28 @@ impl ClipRelayReaderApp {
             .get(item_id)
             .map(|d| d.default_unchecked.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn ensure_tree_cache_for(&mut self, item_id: &str, detail: &ItemDetail) {
+        if self.tree_cache_sig.0 == item_id
+            && self.tree_cache_sig.1 == self.tree_filter
+            && self.tree_cache_sig.2 == self.tree_version
+        {
+            return;
+        }
+        let cur_unchecked = self.effective_unchecked_for(item_id);
+        self.cached_tree_rows = build_flat_tree_rows(
+            &detail.manifest,
+            &cur_unchecked,
+            &self.collapsed_dirs,
+            &self.tree_filter,
+        );
+        self.cached_tree_stats = compute_archive_tree_stats(&detail.manifest, &cur_unchecked);
+        self.tree_cache_sig = (item_id.to_string(), self.tree_filter.clone(), self.tree_version);
+        #[cfg(test)]
+        {
+            self.tree_cache_rebuilds += 1;
+        }
     }
 
     pub(crate) fn select_item(&mut self, item_id: String) {

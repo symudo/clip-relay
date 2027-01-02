@@ -1,10 +1,10 @@
 use super::*;
 use crate::config::ReaderConfig;
 use crate::state::{
-    ClipRelayReaderApp, ItemDetail, ListNavStep, NativeCopyPayload, NavSection, PreviewLoaded,
-    ReaderEvent,
+    compute_archive_tree_stats, ArchiveTreeStats, ClipRelayReaderApp, ItemDetail, ListNavStep,
+    NativeCopyPayload, NavSection, PreviewLoaded, ReaderEvent,
 };
-use crate::theme::{self, FontScalePreset, MacPalette};
+use crate::theme::{self, macos_light_for, FontScalePreset, MacPalette};
 use crate::worker::{
     format_reader_preview_text, load_preview_with_cache, prepare_native_copy_payload, send_status,
 };
@@ -14,7 +14,7 @@ use relay_core::ingest::{
     build_outbound_payload_from_loaded, is_plain_text_excluded, save_item_bytes_to_disk,
     LoadedRelayItem,
 };
-use relay_core::protocol::ActiveArchiveCache;
+use relay_core::protocol::{ActiveArchiveCache, ArchiveEntryMeta};
 use relay_core::storage::{ItemKind, RelayDb, RelayItemSummary};
 use relay_ui_common::{MultipartState, ThemeChoice};
 use std::collections::HashSet;
@@ -451,9 +451,58 @@ fn debounces_rapid_search_input_and_clears_immediately_on_empty_query() {
         .map(|ids| ids.contains(&archive.id) && ids.len() == 1)
         .unwrap_or(false));
 
+    // Edit and backspace back to the prior query within the debounce window:
+    // Scheduled clears search_match_ids, so backspacing must re-schedule and re-dispatch.
+    app.search_query = "reader_target_mod.rsx".to_string();
+    assert!(!app.sync_search_query_at(t0 + Duration::from_millis(300)));
+    assert!(app.search_match_ids.is_none());
+    assert_eq!(
+        app.search_debounce.pending_query(),
+        Some("reader_target_mod.rsx")
+    );
+
+    app.search_query = "reader_target_mod.rs".to_string();
+    let backspace_at = t0 + Duration::from_millis(350);
+    assert!(!app.sync_search_query_at(backspace_at));
+    assert!(app.search_match_ids.is_none());
+    assert_eq!(
+        app.search_debounce.pending_query(),
+        Some("reader_target_mod.rs")
+    );
+    assert_eq!(
+        app.search_debounce.pending_deadline(),
+        Some(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW)
+    );
+    assert_eq!(app.search_debounce.seq(), 1);
+
+    // Before the re-scheduled deadline elapses, no dispatch occurs
+    assert!(!app.sync_search_query_at(backspace_at + Duration::from_millis(100)));
+    assert_eq!(app.search_debounce.seq(), 1);
+
+    // Once the re-scheduled deadline elapses, search dispatches again and restores matches
+    assert!(app.sync_search_query_at(backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW));
+    assert_eq!(app.search_debounce.seq(), 2);
+    assert_eq!(app.search_debounce.last_dispatched(), "reader_target_mod.rs");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        app.drain_events();
+        if app.search_match_ids.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app
+        .search_match_ids
+        .as_ref()
+        .map(|ids| ids.contains(&archive.id) && ids.len() == 1)
+        .unwrap_or(false));
+
     // Clearing query immediately resets search results without debounce
     app.search_query.clear();
-    assert!(!app.sync_search_query_at(t0 + Duration::from_millis(300)));
+    assert!(!app.sync_search_query_at(
+        backspace_at + relay_ui_common::SEARCH_DEBOUNCE_WINDOW + Duration::from_millis(10)
+    ));
     assert!(app.search_match_ids.is_none());
     assert!(app.search_debounce.last_dispatched().is_empty());
     assert!(app.search_debounce.pending_query().is_none());
@@ -590,10 +639,10 @@ fn reader_redaction_uncheck_then_recheck_secret_file_still_restores_exclusion_on
     app.bg_started = true;
     app.detail_cache.insert(
         item.id.clone(),
-        ItemDetail {
+        Arc::new(ItemDetail {
             manifest: item.manifest.clone(),
             default_unchecked: item.unchecked_paths.clone(),
-        },
+        }),
     );
 
     // 1. Enable redaction -> src/config.ts is auto-rechecked in session view.
@@ -990,10 +1039,10 @@ fn mini_mode_cold_cache_redaction_toggle_unblocks_and_reblocks_all_export_paths(
     .expect("meta exists");
     app.detail_cache.insert(
         secret_item.id.clone(),
-        ItemDetail {
+        Arc::new(ItemDetail {
             manifest: loaded_meta.manifest,
             default_unchecked: loaded_meta.unchecked_paths,
-        },
+        }),
     );
     assert!(
         app.effective_unchecked_for(&secret_item.id).is_empty(),
@@ -1928,10 +1977,10 @@ fn renders_plain_text_override_and_batch_redaction_in_full_and_mini_modes() {
     app.checked_ids.insert(clean_item.id.clone());
     app.detail_cache.insert(
         secret_item.id.clone(),
-        ItemDetail {
+        Arc::new(ItemDetail {
             manifest: secret_item.manifest.clone(),
             default_unchecked: secret_item.unchecked_paths.clone(),
-        },
+        }),
     );
     let preview_text = format!("export AWS_ACCESS_KEY_ID={aws_key}\n");
     let preview_len = preview_text.len();
@@ -2512,6 +2561,88 @@ fn f5_key_triggers_refresh_and_mini_search_matches_full_search_semantics() {
 }
 
 #[test]
+fn escape_in_focused_search_input_blurs_without_clearing_checked_ids() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("reader_escape_focus_guard.db");
+    let mut db = RelayDb::open_path(&db_path).expect("open db");
+    let mut ra = ArchiveReassembler::default();
+    let settings = RelaySettings::default();
+    let item = match ingest_text(&mut db, &mut ra, "escape guard item".to_string(), &settings)
+        .expect("ingest")
+    {
+        relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+        _ => panic!("expected stored"),
+    };
+    db.prepare_clean_close();
+    drop(db);
+
+    let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+    app.bg_started = true;
+    app.nav = NavSection::AllItems;
+    app.checked_ids.insert(item.id.clone());
+
+    let mut target = Offscreen::new(1080.0, 720.0, 1.0).expect("offscreen");
+    let mut ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+
+    // Full mode: first Escape blurs focused search input without clearing checked_ids
+    ctx.frame(&mut target, &mut app);
+    ctx.input.push_shortcut(Shortcut::command('f'));
+    ctx.frame(&mut target, &mut app);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.input_focused_last_frame,
+        "search input should be focused after Ctrl+F in full mode"
+    );
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.checked_ids.contains(&item.id),
+        "Escape inside focused search input must not clear checked_ids on blur frame (full mode)"
+    );
+    assert!(
+        !app.input_focused_last_frame,
+        "search input should be blurred after Escape in full mode"
+    );
+    // Second Escape clears checked_ids once focus has left the input
+    ctx.input.push_key(Key::Escape);
+    ctx.frame(&mut target, &mut app);
+    assert!(
+        app.checked_ids.is_empty(),
+        "Escape after search input blurs must clear checked_ids (full mode)"
+    );
+
+    // Mini mode: same blur-then-clear behavior
+    app.mini_mode = true;
+    app.checked_ids.insert(item.id.clone());
+    let mut mini_target = Offscreen::new(420.0, 560.0, 1.0).expect("mini offscreen");
+    let mut mini_ctx = Context::new(macos_light_for(FontScalePreset::Standard));
+    mini_ctx.frame(&mut mini_target, &mut app);
+    mini_ctx.input.push_shortcut(Shortcut::command('f'));
+    mini_ctx.frame(&mut mini_target, &mut app);
+    mini_ctx.frame(&mut mini_target, &mut app);
+    assert!(
+        app.input_focused_last_frame,
+        "search input should be focused after Ctrl+F in mini mode"
+    );
+    mini_ctx.input.push_key(Key::Escape);
+    mini_ctx.frame(&mut mini_target, &mut app);
+    assert!(
+        app.checked_ids.contains(&item.id),
+        "Escape inside focused search input must not clear checked_ids on blur frame (mini mode)"
+    );
+    assert!(
+        !app.input_focused_last_frame,
+        "search input should be blurred after Escape in mini mode"
+    );
+    mini_ctx.input.push_key(Key::Escape);
+    mini_ctx.frame(&mut mini_target, &mut app);
+    assert!(
+        app.checked_ids.is_empty(),
+        "Escape after search input blurs must clear checked_ids (mini mode)"
+    );
+}
+
+#[test]
 fn reader_production_hovers_never_use_translucent_muted_alpha() {
     for (path, prod_src) in collect_production_rs_sources() {
         assert!(
@@ -2520,4 +2651,107 @@ fn reader_production_hovers_never_use_translucent_muted_alpha() {
             path.display()
         );
     }
+}
+
+#[test]
+fn reader_archive_tree_stats_matches_reference_and_caches_across_hits() {
+    let make_entry = |path: &str, is_sensitive: bool, secret_match_count: usize| {
+        ArchiveEntryMeta {
+            path: path.to_string(),
+            size: 64,
+            estimated_tokens: 20,
+            mime: "text/plain".to_string(),
+            language: "rs".to_string(),
+            is_binary: false,
+            is_media: false,
+            is_sensitive,
+            secret_match_count,
+            secret_rules: if secret_match_count > 0 {
+                vec!["GITHUB_PAT".to_string()]
+            } else {
+                Vec::new()
+            },
+        }
+    };
+
+    // 1. Empty manifest and saturating_sub parity
+    assert_eq!(
+        compute_archive_tree_stats(&[], &["extra.rs".to_string()]),
+        ArchiveTreeStats {
+            total_files: 0,
+            checked_total: 0,
+            secret_match_total: 0,
+        }
+    );
+
+    let manifest = vec![
+        make_entry("src/lib.rs", false, 0),
+        make_entry("src/secret.env", true, 4),
+        make_entry("docs/guide.md", false, 1),
+    ];
+    let default_unchecked = vec!["src/secret.env".to_string()];
+
+    assert_eq!(
+        compute_archive_tree_stats(&manifest, &default_unchecked),
+        ArchiveTreeStats {
+            total_files: 3,
+            checked_total: 2,
+            secret_match_total: 5,
+        }
+    );
+
+    // 2. Cache hit / miss / invalidation in ClipRelayReaderApp
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("relay.db");
+    let db = RelayDb::open_path(&db_path).expect("open db");
+    db.prepare_clean_close();
+    drop(db);
+
+    let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path));
+    app.bg_started = true;
+    let item_id = "reader-archive-stats-test".to_string();
+    let detail = Arc::new(ItemDetail {
+        manifest,
+        default_unchecked,
+    });
+    app.detail_cache.insert(item_id.clone(), Arc::clone(&detail));
+
+    app.ensure_tree_cache_for(&item_id, &detail);
+    assert_eq!(app.tree_cache_rebuilds, 1);
+    assert_eq!(
+        app.cached_tree_stats,
+        ArchiveTreeStats {
+            total_files: 3,
+            checked_total: 2,
+            secret_match_total: 5,
+        }
+    );
+
+    // Repeated steady-state cache hit must not rebuild
+    app.ensure_tree_cache_for(&item_id, &detail);
+    app.ensure_tree_cache_for(&item_id, &detail);
+    assert_eq!(
+        app.tree_cache_rebuilds, 1,
+        "steady-state cache hit in relay-reader must not rebuild tree rows or stats"
+    );
+
+    // Applying a temporary unchecked override invalidates tree_version and updates stats
+    app.apply_temp_unchecked_override(&item_id, Vec::new());
+    app.ensure_tree_cache_for(&item_id, &detail);
+    assert_eq!(app.tree_cache_rebuilds, 2);
+    assert_eq!(
+        app.cached_tree_stats,
+        ArchiveTreeStats {
+            total_files: 3,
+            checked_total: 3,
+            secret_match_total: 5,
+        }
+    );
+
+    // Changing tree_filter invalidates cache once
+    app.tree_filter = "secret".to_string();
+    app.ensure_tree_cache_for(&item_id, &detail);
+    assert_eq!(app.tree_cache_rebuilds, 3);
+    app.ensure_tree_cache_for(&item_id, &detail);
+    assert_eq!(app.tree_cache_rebuilds, 3);
 }

@@ -1,3 +1,4 @@
+import { formatBytes } from '../../../protocol/ts/fileNaming'
 import { describeNativeBridgeError } from '../shared/bridgeCopy'
 import type { BgNativeListResponse, NativeBridgeStatus, NativeDbItemSummary, NativeDbStats } from '../shared/messages'
 
@@ -125,6 +126,19 @@ export function formatLocalLibraryCountLabel(snapshot: LocalLibraryStateSnapshot
     return '本地库读取失败'
   }
   return `本地库记录 · ${snapshot.items.length} 条`
+}
+
+export function formatLocalLibraryDbMeta(snapshot: LocalLibraryStateSnapshot): string | null {
+  if (!snapshot.connected && !snapshot.loading) {
+    return '等待连接'
+  }
+  if (snapshot.connected && !snapshot.loading && snapshot.errorMessage) {
+    return '读取失败'
+  }
+  if (snapshot.stats) {
+    return `总计 ${snapshot.stats.total_items} 条 · ${formatBytes(snapshot.stats.total_stored_bytes)}`
+  }
+  return null
 }
 
 export function formatLocalLibraryAnnouncement(snapshot: LocalLibraryStateSnapshot): LocalLibraryAnnouncement | null {
