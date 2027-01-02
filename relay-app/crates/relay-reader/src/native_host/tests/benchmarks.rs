@@ -45,6 +45,7 @@ fn make_synthetic_50mb_loaded_item() -> LoadedRelayItem {
         manifest: Vec::new(),
         unchecked_paths: Vec::new(),
         estimated_tokens: 0,
+        tags: Vec::new(),
     };
     LoadedRelayItem { meta, raw_bytes }
 }
