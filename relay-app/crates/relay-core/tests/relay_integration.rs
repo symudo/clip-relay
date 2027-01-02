@@ -3687,6 +3687,215 @@ fn list_item_summaries_handles_malformed_unchecked_json_and_legacy_missing_colum
 }
 
 #[test]
+fn search_item_summaries_paginated_applies_sql_limit_offset_and_kind_filters() {
+    use relay_core::storage::NewItemInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("paginated.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+
+    // Insert 15 items across different kinds; pin item 3 and item 10
+    let mut expected_all_ids = Vec::new();
+    for i in 0..15usize {
+        let kind = match i % 3 {
+            0 => ItemKind::Text,
+            1 => ItemKind::Archive,
+            _ => ItemKind::Image,
+        };
+        let title = format!("alpha_record_{i:02}");
+        let body = format!("body for alpha_record_{i:02}").into_bytes();
+        let inserted = db
+            .insert_item(NewItemInput {
+                kind,
+                title,
+                mime: "text/plain".to_string(),
+                raw_bytes: body,
+                file_count: 1,
+                media_count: usize::from(kind == ItemKind::Image),
+                preview_text: format!("preview alpha_record_{i:02}"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+                estimated_tokens: 10,
+            })
+            .unwrap();
+        if i == 3 || i == 10 {
+            db.set_pinned(&inserted.id, true).unwrap();
+        }
+        expected_all_ids.push(inserted.id);
+    }
+
+    let full_all = db.search_item_summaries("", Some("all")).unwrap();
+    assert_eq!(full_all.len(), 15);
+    let full_all_ids: Vec<&str> = full_all.iter().map(|i| i.id.as_str()).collect();
+
+    // Empty query paginated in 4-item pages matches exact full-scan order
+    let mut paged_ids = Vec::new();
+    for offset in (0..15).step_by(4) {
+        let page = db
+            .search_item_summaries_paginated("", Some("all"), offset, Some(4))
+            .unwrap();
+        assert_eq!(page.total_matched, 15);
+        assert!(page.items.len() <= 4);
+        for it in page.items {
+            paged_ids.push(it.id);
+        }
+    }
+    let paged_refs: Vec<&str> = paged_ids.iter().map(String::as_str).collect();
+    assert_eq!(paged_refs, full_all_ids);
+
+    // Out-of-bounds offset returns empty items with exact total_matched
+    let oob = db
+        .search_item_summaries_paginated("", Some("all"), 50, Some(10))
+        .unwrap();
+    assert_eq!(oob.total_matched, 15);
+    assert!(oob.items.is_empty());
+
+    // Empty query with kind filter ("pinned")
+    let pinned_page = db
+        .search_item_summaries_paginated("", Some("pinned"), 0, Some(1))
+        .unwrap();
+    assert_eq!(pinned_page.total_matched, 2);
+    assert_eq!(pinned_page.items.len(), 1);
+    assert!(pinned_page.items[0].pinned);
+
+    // Non-empty query combined with kind filter ("archive")
+    let full_archive_search = db
+        .search_item_summaries("alpha_record", Some("archive"))
+        .unwrap();
+    assert_eq!(full_archive_search.len(), 5);
+    let page1 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 0, Some(2))
+        .unwrap();
+    let page2 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 2, Some(2))
+        .unwrap();
+    let page3 = db
+        .search_item_summaries_paginated("alpha_record", Some("archive"), 4, Some(2))
+        .unwrap();
+    assert_eq!(page1.total_matched, 5);
+    assert_eq!(page2.total_matched, 5);
+    assert_eq!(page3.total_matched, 5);
+    let combined: Vec<&str> = page1
+        .items
+        .iter()
+        .chain(page2.items.iter())
+        .chain(page3.items.iter())
+        .map(|i| i.id.as_str())
+        .collect();
+    let expected: Vec<&str> = full_archive_search.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(combined, expected);
+}
+
+#[test]
+fn search_item_summaries_paginated_is_deterministic_across_pages_for_same_millisecond_items() {
+    use relay_core::storage::NewItemInput;
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("same_ms_paginated.db");
+    let mut db = RelayDb::open_path(&db_path).unwrap();
+
+    // Insert 520 items (> SQLITE_IN_CHUNK=500) so we also cover multi-chunk IN reassembly.
+    let mut inserted_ids = Vec::with_capacity(520);
+    for i in 0..520usize {
+        let kind = if i % 2 == 0 {
+            ItemKind::Text
+        } else {
+            ItemKind::Code
+        };
+        let inserted = db
+            .insert_item(NewItemInput {
+                kind,
+                title: format!("tie_needle_{i:04}"),
+                mime: "text/plain".to_string(),
+                raw_bytes: format!("same-ms payload tie_needle_{i:04}").into_bytes(),
+                file_count: 1,
+                media_count: 0,
+                preview_text: format!("preview tie_needle_{i:04}"),
+                thumb_png: None,
+                manifest: vec![],
+                unchecked_paths: vec![],
+                estimated_tokens: 8,
+            })
+            .unwrap();
+        if i == 10 || i == 250 || i == 510 {
+            db.set_pinned(&inserted.id, true).unwrap();
+        }
+        inserted_ids.push(inserted.id);
+    }
+
+    // Force every row to share the exact same millisecond updated_at timestamp.
+    {
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute("UPDATE items SET updated_at = 1700000000000", [])
+            .unwrap();
+    }
+
+    // Expected deterministic order: pinned items (rowid DESC: 510, 250, 10), then unpinned (rowid DESC).
+    let expected_order: Vec<String> = [510usize, 250, 10]
+        .into_iter()
+        .map(|idx| inserted_ids[idx].clone())
+        .chain(
+            (0..520usize)
+                .rev()
+                .filter(|&idx| idx != 10 && idx != 250 && idx != 510)
+                .map(|idx| inserted_ids[idx].clone()),
+        )
+        .collect();
+
+    // 1. Empty query paginated in 37-item pages: zero duplicates, zero missing, exact order.
+    let mut empty_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(37) {
+        let page = db
+            .search_item_summaries_paginated("", Some("all"), offset, Some(37))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            empty_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(empty_paged_ids.len(), 520);
+    assert_eq!(
+        empty_paged_ids.iter().collect::<HashSet<_>>().len(),
+        520,
+        "empty-query pagination must not duplicate or drop same-ms items"
+    );
+    assert_eq!(empty_paged_ids, expected_order);
+
+    // 2. Non-empty FTS search paginated in 53-item pages: exact order, zero duplicates/drops.
+    let mut search_paged_ids = Vec::with_capacity(520);
+    for offset in (0..520).step_by(53) {
+        let page = db
+            .search_item_summaries_paginated("tie_needle", Some("all"), offset, Some(53))
+            .unwrap();
+        assert_eq!(page.total_matched, 520);
+        for item in page.items {
+            search_paged_ids.push(item.id);
+        }
+    }
+    assert_eq!(search_paged_ids, expected_order);
+
+    // 3. Single multi-chunk (>500) page lookup preserves exact page_ids / rowid DESC order.
+    let all_in_one_page = db
+        .search_item_summaries_paginated("tie_needle", Some("all"), 0, Some(600))
+        .unwrap();
+    assert_eq!(all_in_one_page.total_matched, 520);
+    let multi_chunk_ids: Vec<String> = all_in_one_page.items.into_iter().map(|i| i.id).collect();
+    assert_eq!(multi_chunk_ids, expected_order);
+
+    // 4. Full search_item_summaries matches paginated order identically.
+    let full_search_ids: Vec<String> = db
+        .search_item_summaries("tie_needle", Some("all"))
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(full_search_ids, expected_order);
+}
+
+#[test]
 fn verifies_cross_repo_blockclip_golden_vectors() {
     #[derive(serde::Deserialize)]
     struct ProducerInput {

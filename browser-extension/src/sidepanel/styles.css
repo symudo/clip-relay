@@ -1657,6 +1657,17 @@ html.theme-transitioning .status-bar {
   flex: none;
 }
 
+.lib-load-more-row {
+  display: flex;
+  justify-content: center;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.lib-load-more-btn {
+  min-width: 140px;
+}
+
 @media (forced-colors: active) {
   .card,
   .btn,

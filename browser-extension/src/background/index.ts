@@ -664,13 +664,22 @@ export async function handleBgRequest(msg: BgRequest, sender?: RuntimeSenderLike
 
     case 'bg:nativeListItems': {
       try {
-        const res = await nativeBridge.listOrSearchItems(msg.kind || 'all', msg.query || '')
+        const res = await nativeBridge.listOrSearchItemsPage({
+          kind: msg.kind || 'all',
+          query: msg.query || '',
+          offset: msg.offset,
+          limit: msg.limit,
+          includeStats: msg.includeStats
+        })
         const out: BgNativeListResponse = {
           ok: true,
           connected: true,
           dbPath: res.dbPath,
           items: res.items,
-          stats: res.stats
+          ...(res.stats ? { stats: res.stats } : {}),
+          totalMatched: res.totalMatched,
+          hasMore: res.hasMore,
+          nextOffset: res.nextOffset
         }
         return out
       } catch (err) {
