@@ -1257,6 +1257,93 @@ pub fn extract_all_zip_entries_filtered_with_cancel(
     Ok(entries)
 }
 
+/// Copy checked entries from a ZIP archive directly into an existing `ZipWriter` using
+/// raw compressed streams (zero decompression, zero recompression, never trips the 128 MiB
+/// `DEFAULT_MAX_EXTRACT_BYTES` guard).
+///
+/// Preserves per-archive duplicate-path skipping (`seen`) and delegates cross-archive path
+/// disambiguation to `resolve_path`. Returns `(kept_file_count, kept_media_count)`.
+pub fn append_zip_raw_copy_with_cancel<W, F>(
+    writer: &mut ZipWriter<W>,
+    zip_bytes: &[u8],
+    skip_paths: &HashSet<&str>,
+    manifest: &[ArchiveEntryMeta],
+    mut resolve_path: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<(usize, usize), String>
+where
+    W: Write + std::io::Seek,
+    F: FnMut(&str) -> String,
+{
+    if is_cancelled(cancel) {
+        return Err("export cancelled".to_string());
+    }
+    let reader = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
+    let media_lookup: HashMap<&str, bool> = manifest
+        .iter()
+        .map(|m| (m.path.as_str(), m.is_media))
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
+    let mut kept_files = 0usize;
+    let mut kept_media = 0usize;
+    for i in 0..archive.len() {
+        if is_cancelled(cancel) {
+            return Err("export cancelled".to_string());
+        }
+        let file = archive
+            .by_index(i)
+            .map_err(|e| format!("zip entry #{i} error: {e}"))?;
+        if file.is_dir() {
+            continue;
+        }
+        let clean = normalize_rel_path(file.name());
+        if clean.is_empty() || !seen.insert(clean.clone()) || skip_paths.contains(clean.as_str()) {
+            continue;
+        }
+        let target_path = resolve_path(&clean);
+        if target_path.is_empty() {
+            continue;
+        }
+        let is_media = media_lookup
+            .get(clean.as_str())
+            .copied()
+            .unwrap_or_else(|| is_media_path(&clean));
+        writer
+            .raw_copy_file_rename(file, &target_path)
+            .map_err(|e| format!("zip raw_copy failed for {target_path}: {e}"))?;
+        kept_files += 1;
+        if is_media {
+            kept_media += 1;
+        }
+    }
+    Ok((kept_files, kept_media))
+}
+
+/// Write a single raw byte payload directly into an existing `ZipWriter` using the standard
+/// Stored/Deflated selection rule without running token estimation or secret scanning.
+/// Returns `true` if the entry counts as media (`is_media_path || detect_binary`).
+pub fn append_raw_entry_to_zip<W: Write + std::io::Seek>(
+    writer: &mut ZipWriter<W>,
+    relative_path: &str,
+    bytes: &[u8],
+) -> Result<bool, String> {
+    let clean = normalize_rel_path(relative_path);
+    let method = if bytes.len() < 32 || is_already_compressed_ext(&clean) {
+        CompressionMethod::Stored
+    } else {
+        CompressionMethod::Deflated
+    };
+    let opts = SimpleFileOptions::default().compression_method(method);
+    writer
+        .start_file(&clean, opts)
+        .map_err(|e| format!("zip start_file failed for {clean}: {e}"))?;
+    writer
+        .write_all(bytes)
+        .map_err(|e| format!("zip write failed for {clean}: {e}"))?;
+    Ok(is_media_path(&clean) || detect_binary(&clean, bytes))
+}
+
 /// Filter a ZIP archive by copying only checked entries' raw compressed streams directly
 /// (zero decompression, zero recompression, never trips the 128 MB decompressed guard).
 /// Returns `(filtered_zip_bytes, kept_file_count, kept_media_count)`.
@@ -1277,49 +1364,22 @@ pub fn filter_zip_raw_copy_with_cancel(
     if is_cancelled(cancel) {
         return Err("export cancelled".to_string());
     }
-    let reader = Cursor::new(zip_bytes);
-    let mut archive = ZipArchive::new(reader).map_err(|e| format!("invalid zip archive: {e}"))?;
-    let media_lookup: HashMap<&str, bool> = manifest
-        .iter()
-        .map(|m| (m.path.as_str(), m.is_media))
-        .collect();
-    let mut seen: HashSet<String> = HashSet::with_capacity(archive.len().min(4096));
     let mut buf = Cursor::new(Vec::with_capacity(zip_bytes.len().min(4 * 1024 * 1024)));
-    let mut kept_files = 0usize;
-    let mut kept_media = 0usize;
-    {
+    let (kept_files, kept_media) = {
         let mut writer = ZipWriter::new(&mut buf);
-        for i in 0..archive.len() {
-            if is_cancelled(cancel) {
-                return Err("export cancelled".to_string());
-            }
-            let file = archive
-                .by_index(i)
-                .map_err(|e| format!("zip entry #{i} error: {e}"))?;
-            if file.is_dir() {
-                continue;
-            }
-            let clean = normalize_rel_path(file.name());
-            if clean.is_empty() || !seen.insert(clean.clone()) || skip_paths.contains(clean.as_str())
-            {
-                continue;
-            }
-            let is_media = media_lookup
-                .get(clean.as_str())
-                .copied()
-                .unwrap_or_else(|| is_media_path(&clean));
-            writer
-                .raw_copy_file_rename(file, &clean)
-                .map_err(|e| format!("zip raw_copy failed for {clean}: {e}"))?;
-            kept_files += 1;
-            if is_media {
-                kept_media += 1;
-            }
-        }
+        let counts = append_zip_raw_copy_with_cancel(
+            &mut writer,
+            zip_bytes,
+            skip_paths,
+            manifest,
+            |clean| clean.to_string(),
+            cancel,
+        )?;
         writer
             .finish()
             .map_err(|e| format!("zip finish failed: {e}"))?;
-    }
+        counts
+    };
     if kept_files == 0 {
         return Err("当前没有勾选任何可导出的文件".to_string());
     }
