@@ -21,6 +21,7 @@ struct InspectorActions {
     toggle_override_to: Option<bool>,
     toggle_collapse_dir: Option<String>,
     toggle_wrap: bool,
+    toggle_tag_filter: Option<String>,
 }
 
 struct ArchiveTreeRenderContext<'a> {
@@ -74,13 +75,7 @@ impl ClipRelayReaderApp {
             .bg(pal.card_bg)
             .border(1, pal.card_border)
             .children(|ui| {
-                Self::render_inspector_header(
-                    ui,
-                    &pal,
-                    t.font_size_heading,
-                    &item,
-                    &mut actions,
-                );
+                self.render_inspector_header(ui, &pal, &item, &mut actions);
                 ui.separator();
 
                 if item.kind == ItemKind::Text {
@@ -104,6 +99,22 @@ impl ClipRelayReaderApp {
         if actions.toggle_wrap {
             self.preview_word_wrap = !self.preview_word_wrap;
             self.save_config();
+        }
+        if let Some(tag) = actions.toggle_tag_filter {
+            if self.selected_tag.as_deref() == Some(tag.as_str()) {
+                self.selected_tag = None;
+            } else {
+                self.selected_tag = Some(tag);
+            }
+            if self.nav.is_item_view() {
+                let filtered = self.filtered_items();
+                if let Some(&first_idx) = filtered.first() {
+                    let id = self.items[first_idx].id.clone();
+                    if self.selected_id.as_deref() != Some(id.as_str()) {
+                        self.select_item(id);
+                    }
+                }
+            }
         }
         if let Some(dir) = actions.toggle_collapse_dir {
             if !self.collapsed_dirs.remove(&dir) {
@@ -157,46 +168,94 @@ impl ClipRelayReaderApp {
     }
 
     fn render_inspector_header(
+        &self,
         ui: &mut Ui<'_>,
         pal: &MacPalette,
-        heading_size: f32,
         item: &RelayItemSummary,
         actions: &mut InspectorActions,
     ) {
-        ui.row()
-            .w_fill()
-            .px(16)
-            .py(12)
-            .gap(10)
-            .items_center()
-            .children(|ui| {
-                let (tbg, tfg) = kind_tile_colors(item.kind, pal);
-                tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text(&item.title)
-                        .text_size(heading_size)
-                        .font_semibold()
-                        .truncate();
-                    ui.text(format!(
-                        "{} · {} · {} 文件 / {} 媒体 · 更新于 {}",
-                        kind_label(item.kind),
-                        format_bytes(item.raw_size),
-                        item.file_count,
-                        item.media_count,
-                        format_short_time(item.updated_at)
-                    ))
-                    .text_sm()
-                    .muted();
+        let t = ui.theme();
+        ui.column().w_fill().px(16).py(12).gap(8).children(|ui| {
+            ui.row()
+                .w_fill()
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    let (tbg, tfg) = kind_tile_colors(item.kind, pal);
+                    tinted_tile(ui, kind_icon(item.kind), tbg, tfg);
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text(&item.title)
+                            .text_size(t.font_size_heading)
+                            .font_semibold()
+                            .truncate();
+                        ui.text(format!(
+                            "{} · {} · {} 文件 / {} 媒体 · 更新于 {}",
+                            kind_label(item.kind),
+                            format_bytes(item.raw_size),
+                            item.file_count,
+                            item.media_count,
+                            format_short_time(item.updated_at)
+                        ))
+                        .text_sm()
+                        .muted();
+                    });
+                    if matches!(item.kind, ItemKind::Text | ItemKind::Image)
+                        && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
+                    {
+                        actions.do_copy_native = true;
+                    }
+                    if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
+                        actions.do_save_dialog = true;
+                    }
                 });
-                if matches!(item.kind, ItemKind::Text | ItemKind::Image)
-                    && ui.button("原生复制").icon(IconName::Copy).outline().small().clicked()
-                {
-                    actions.do_copy_native = true;
-                }
-                if ui.button("另存为").icon(IconName::Save).outline().small().clicked() {
-                    actions.do_save_dialog = true;
-                }
-            });
+
+            if !item.tags.is_empty() {
+                ui.row()
+                    .flex_wrap()
+                    .w_fill()
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Tag)
+                            .size(12)
+                            .text_color(t.muted_foreground);
+                        for tag in &item.tags {
+                            let is_active =
+                                self.selected_tag.as_deref() == Some(tag.as_str());
+                            let (_, badge_resp) = ui
+                                .row()
+                                .px(7)
+                                .py(2)
+                                .rounded_sm()
+                                .bg(if is_active { t.accent } else { pal.tile_gray_bg })
+                                .border(1, if is_active { t.accent } else { pal.card_border })
+                                .hover(|s| {
+                                    if is_active {
+                                        s.bg(t.accent_hover).border(1, t.accent_hover)
+                                    } else {
+                                        s.bg(pal.btn_hover_bg)
+                                            .border(1, pal.btn_hover_border)
+                                    }
+                                })
+                                .children_with_response(|ui| {
+                                    ui.text(format!("#{tag}"))
+                                        .text_sm()
+                                        .font_medium()
+                                        .text_color(if is_active {
+                                            t.accent_foreground
+                                        } else {
+                                            pal.tile_gray_fg
+                                        });
+                                });
+                            ui.tooltip_with(&badge_resp, format!("点击按标签 #{tag} 筛选"))
+                                .align(Align::Start);
+                            if badge_resp.clicked() {
+                                actions.toggle_tag_filter = Some(tag.clone());
+                            }
+                        }
+                    });
+            }
+        });
     }
 
     fn render_inspector_plain_text_banner(

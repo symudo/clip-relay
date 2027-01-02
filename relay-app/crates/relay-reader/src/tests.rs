@@ -2755,3 +2755,111 @@ fn reader_archive_tree_stats_matches_reference_and_caches_across_hits() {
     app.ensure_tree_cache_for(&item_id, &detail);
     assert_eq!(app.tree_cache_rebuilds, 3);
 }
+
+#[test]
+fn read_only_tags_filtering_watcher_reload_and_legacy_db_compat() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("reader_tags_test.db");
+
+    // 1. Seed DB with tagged items
+    let (id1, id2) = {
+        let mut db = RelayDb::open_path(&db_path).expect("open db");
+        let mut ra = ArchiveReassembler::default();
+        let settings = RelaySettings::default();
+        let item1 = match ingest_text(&mut db, &mut ra, "Deploy script v1".to_string(), &settings)
+            .expect("ingest 1")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        std::thread::sleep(Duration::from_millis(5));
+        let item2 = match ingest_text(
+            &mut db,
+            &mut ra,
+            "Prompt template alpha".to_string(),
+            &settings,
+        )
+        .expect("ingest 2")
+        {
+            relay_core::ingest::TextIngestOutcome::Stored(it) => it,
+            _ => panic!("expected stored"),
+        };
+        db.set_item_tags(&item1.id, &["devops".into(), "shared".into()])
+            .expect("tags 1");
+        db.set_item_tags(&item2.id, &["prompt".into(), "shared".into()])
+            .expect("tags 2");
+        db.prepare_clean_close();
+        (item1.id, item2.id)
+    };
+
+    // 2. Open read-only in ClipRelayReaderApp
+    let mut app = ClipRelayReaderApp::new(ReaderConfig::default(), Some(db_path.clone()));
+    app.bg_started = true;
+    app.nav = NavSection::AllItems;
+
+    let counts = app.tag_counts().to_vec();
+    assert_eq!(
+        app.cached_tag_counts_rev, app.db_revision,
+        "tag_counts must cache by db_revision"
+    );
+    assert!(counts.iter().any(|(t, c)| t == "shared" && *c == 2));
+    assert!(counts.iter().any(|(t, c)| t == "devops" && *c == 1));
+    assert!(counts.iter().any(|(t, c)| t == "prompt" && *c == 1));
+
+    // 3. Filter by tag in both full mode and mini mode
+    app.selected_tag = Some("devops".to_string());
+    assert_eq!(app.filtered_items().len(), 1);
+    assert_eq!(app.items[app.filtered_items()[0]].id, id1);
+    assert_eq!(app.filtered_mini_items().len(), 1);
+    assert_eq!(app.filtered_mini_items()[0].id, id1);
+
+    // Render full mode and mini mode offscreen in light & dark themes
+    let mut full_target = Offscreen::new(1120.0, 700.0, 1.0).expect("offscreen full");
+    let mut ctx_light = Context::new(macos_light_for(FontScalePreset::Standard));
+    let mut ctx_dark = Context::new(macos_dark_for(FontScalePreset::Standard));
+    ctx_light.frame(&mut full_target, &mut app);
+    ctx_dark.frame(&mut full_target, &mut app);
+
+    app.mini_mode = true;
+    let mut mini_target = Offscreen::new(420.0, 620.0, 1.0).expect("offscreen mini");
+    ctx_light.frame(&mut mini_target, &mut app);
+    ctx_dark.frame(&mut mini_target, &mut app);
+    app.mini_mode = false;
+
+    // 4. Verify #tag search works via strictly read-only connection
+    let ro_db = RelayDb::open_read_only(&db_path).expect("open read only");
+    let tag_hits = ro_db.search_item_ids("#prompt").expect("tag search");
+    assert_eq!(tag_hits, vec![id2.clone()]);
+    drop(ro_db);
+
+    // 5. Mutate tags & text from main writer and reload snapshot in reader
+    {
+        let mut db = RelayDb::open_path(&db_path).expect("reopen writer");
+        db.set_item_tags(&id2, &["prompt".into(), "release".into()])
+            .expect("update tags");
+        db.update_text_item_content(&id2, "Prompt template beta updated", true)
+            .expect("update text");
+        db.prepare_clean_close();
+    }
+    let snap = crate::watcher::read_db_snapshot(&db_path).expect("read updated snapshot");
+    let _ = app.tx.send(ReaderEvent::SnapshotLoaded {
+        db_path: db_path.clone(),
+        items: snap.items,
+        stats: snap.stats,
+        fingerprint: snap.fingerprint,
+        broadcast_to_browser: false,
+        silent: true,
+    });
+    app.drain_events();
+    let reloaded = app.items.iter().find(|it| it.id == id2).expect("reloaded id2");
+    assert_eq!(
+        reloaded.tags,
+        vec!["prompt".to_string(), "release".to_string()]
+    );
+    assert!(reloaded.preview_text.contains("beta updated"));
+
+    // Verify cached tag_counts refreshes on db_revision bump
+    let updated_counts = app.tag_counts().to_vec();
+    assert_eq!(app.cached_tag_counts_rev, app.db_revision);
+    assert!(updated_counts.iter().any(|(t, c)| t == "release" && *c == 1));
+}

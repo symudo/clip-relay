@@ -14,7 +14,9 @@ use relay_core::hotkey::{
 use relay_core::ingest::collect_redaction_auto_recheck_paths;
 use relay_core::ipc::QuitSignalGuard;
 use relay_core::protocol::{ActiveArchiveCache, ArchiveEntryMeta};
-use relay_core::storage::{ItemKind, RelayItemSummary, StorageStats};
+use relay_core::storage::{
+    item_matches_query_fallback, ItemKind, RelayItemSummary, StorageStats,
+};
 use relay_ui_common::tree::{build_flat_tree_rows, FlatTreeRow};
 use relay_ui_common::{
     MultipartState, PendingToast, SearchDebounceController, ThemeChoice,
@@ -237,6 +239,9 @@ pub(crate) struct ClipRelayReaderApp {
     pub(crate) nav: NavSection,
     pub(crate) mini_mode: bool,
     pub(crate) mini_filter: MiniFilter,
+    pub(crate) selected_tag: Option<String>,
+    pub(crate) cached_tag_counts: Vec<(String, usize)>,
+    pub(crate) cached_tag_counts_rev: u64,
     pub(crate) theme_choice: ThemeChoice,
     pub(crate) font_scale: FontScalePreset,
     pub(crate) pending_appearance: Option<Appearance>,
@@ -408,6 +413,9 @@ impl ClipRelayReaderApp {
             nav: NavSection::Overview,
             mini_mode,
             mini_filter: MiniFilter::All,
+            selected_tag: None,
+            cached_tag_counts: Vec::new(),
+            cached_tag_counts_rev: 0,
             theme_choice,
             font_scale,
             pending_appearance: None,
@@ -664,8 +672,31 @@ impl ClipRelayReaderApp {
         self.archive_cache.retain_sha256(active_sha);
     }
 
+    pub(crate) fn ensure_tag_counts_cache(&mut self) {
+        if self.cached_tag_counts_rev == self.db_revision {
+            return;
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for it in &self.items {
+            for tag in &it.tags {
+                *counts.entry(tag.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.cached_tag_counts = out;
+        self.cached_tag_counts_rev = self.db_revision;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tag_counts(&mut self) -> &[(String, usize)] {
+        self.ensure_tag_counts_cache();
+        &self.cached_tag_counts
+    }
+
     pub(crate) fn filtered_items(&self) -> Vec<usize> {
-        let q = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim();
+        let active_tag = self.selected_tag.as_deref();
         self.items
             .iter()
             .enumerate()
@@ -673,14 +704,18 @@ impl ClipRelayReaderApp {
                 if !self.nav.matches_item(it) {
                     return false;
                 }
+                if let Some(tag) = active_tag {
+                    if !it.tags.iter().any(|t| t == tag) {
+                        return false;
+                    }
+                }
                 if q.is_empty() {
                     return true;
                 }
                 if let Some(ids) = &self.search_match_ids {
                     return ids.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q)
-                    || it.preview_text.to_lowercase().contains(&q)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, q)
             })
             .map(|(i, _)| i)
             .collect()
@@ -694,19 +729,23 @@ impl ClipRelayReaderApp {
     }
 
     pub(crate) fn filtered_mini_items(&self) -> Vec<RelayItemSummary> {
-        let q_lower = self.search_query.trim().to_lowercase();
+        let q = self.search_query.trim();
+        let active_tag = self.selected_tag.as_deref();
         self.items
             .iter()
             .filter(|it| self.mini_filter.matches(it))
+            .filter(|it| match active_tag {
+                Some(tag) => it.tags.iter().any(|t| t == tag),
+                None => true,
+            })
             .filter(|it| {
-                if q_lower.is_empty() {
+                if q.is_empty() {
                     return true;
                 }
                 if let Some(ref ids) = self.search_match_ids {
                     return ids.contains(&it.id);
                 }
-                it.title.to_lowercase().contains(&q_lower)
-                    || it.preview_text.to_lowercase().contains(&q_lower)
+                item_matches_query_fallback(&it.title, &it.preview_text, &it.tags, q)
             })
             .cloned()
             .collect()

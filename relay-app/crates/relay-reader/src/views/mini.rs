@@ -309,6 +309,67 @@ impl ClipRelayReaderApp {
                         }
                     }
                 });
+
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
+                    let mut next_tag_action: Option<Option<String>> = None;
+                    ui.row()
+                        .flex_wrap()
+                        .w_fill()
+                        .gap(4)
+                        .items_center()
+                        .children(|ui| {
+                            for (tag, cnt) in &self.cached_tag_counts {
+                                let active =
+                                    self.selected_tag.as_deref() == Some(tag.as_str());
+                                let (_, tag_r) = ui
+                                    .row()
+                                    .px(7)
+                                    .py(2)
+                                    .gap(3)
+                                    .items_center()
+                                    .rounded_sm()
+                                    .bg(if active { t.accent } else { pal.tile_gray_bg })
+                                    .border(1, if active { t.accent } else { pal.card_border })
+                                    .hover(|s| {
+                                        if active {
+                                            s.bg(t.accent_hover).border(1, t.accent_hover)
+                                        } else {
+                                            s.bg(pal.btn_hover_bg)
+                                                .border(1, pal.btn_hover_border)
+                                        }
+                                    })
+                                    .children_with_response(|ui| {
+                                        ui.text(format!("#{tag}"))
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(if active {
+                                                t.accent_foreground
+                                            } else {
+                                                pal.tile_gray_fg
+                                            });
+                                        ui.text(format!("{cnt}"))
+                                            .text_sm()
+                                            .text_color(if active {
+                                                t.accent_foreground
+                                            } else {
+                                                t.muted_foreground
+                                            })
+                                            .tabular_nums(true);
+                                    });
+                                if tag_r.clicked() {
+                                    next_tag_action = if active {
+                                        Some(None)
+                                    } else {
+                                        Some(Some(tag.clone()))
+                                    };
+                                }
+                            }
+                        });
+                    if let Some(next_tag) = next_tag_action {
+                        self.selected_tag = next_tag;
+                    }
+                }
             });
     }
 

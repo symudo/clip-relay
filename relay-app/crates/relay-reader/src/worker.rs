@@ -295,6 +295,7 @@ impl ClipRelayReaderApp {
         self.checked_ids.clear();
         self.active_preview = None;
         self.selected_id = None;
+        self.selected_tag = None;
         self.search_match_ids = None;
         self.search_debounce.reset();
         self.trigger_refresh(false);
@@ -902,6 +903,16 @@ impl ClipRelayReaderApp {
             .retain(|id| valid_ids.contains(id.as_str()));
         self.redaction_auto_rechecked
             .retain(|id, _| valid_ids.contains(id.as_str()));
+
+        if let Some(ref active_tag) = self.selected_tag {
+            if !self
+                .items
+                .iter()
+                .any(|it| it.tags.iter().any(|t| t == active_tag))
+            {
+                self.selected_tag = None;
+            }
+        }
 
         if self
             .selected_id

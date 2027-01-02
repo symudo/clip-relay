@@ -193,6 +193,7 @@ impl ClipRelayReaderApp {
         let t = ui.theme();
         let pal = MacPalette::for_theme(&t);
         let mut next_nav: Option<NavSection> = None;
+        let mut next_tag_toggle: Option<Option<String>> = None;
 
         ui.column()
             .w(212)
@@ -236,6 +237,34 @@ impl ClipRelayReaderApp {
                         }
                     }
                 });
+
+                // Group 1.5: Read-only Tag Filters
+                self.ensure_tag_counts_cache();
+                if !self.cached_tag_counts.is_empty() {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.row().px(8).pb(2).children(|ui| {
+                            ui.text("标签筛选").text_sm().font_semibold().muted();
+                        });
+                        for (tag, cnt) in &self.cached_tag_counts {
+                            let is_active =
+                                self.selected_tag.as_deref() == Some(tag.as_str());
+                            if nav_row(
+                                ui,
+                                &format!("#{tag}"),
+                                IconName::Tag,
+                                Some(*cnt),
+                                is_active,
+                                &pal,
+                            ) {
+                                next_tag_toggle = if is_active {
+                                    Some(None)
+                                } else {
+                                    Some(Some(tag.clone()))
+                                };
+                            }
+                        }
+                    });
+                }
 
                 // Group 2: System & Bridge
                 ui.column().w_fill().gap(4).children(|ui| {
@@ -299,6 +328,22 @@ impl ClipRelayReaderApp {
                         ui.text(refresh_txt).text_sm().muted();
                     });
             });
+
+        if let Some(next_tag) = next_tag_toggle {
+            self.selected_tag = next_tag;
+            if self.selected_tag.is_some() && !self.nav.is_item_view() {
+                self.nav = NavSection::AllItems;
+            }
+            if self.nav.is_item_view() {
+                let filtered = self.filtered_items();
+                if let Some(&first_idx) = filtered.first() {
+                    let id = self.items[first_idx].id.clone();
+                    if self.selected_id.as_deref() != Some(id.as_str()) {
+                        self.select_item(id);
+                    }
+                }
+            }
+        }
 
         if let Some(sec) = next_nav {
             self.nav = sec;

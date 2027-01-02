@@ -531,4 +531,66 @@ describe('Background message dispatch sender privilege enforcement', () => {
       assert.equal(env.nativeConnectCalls, 1, tc.label)
     }
   })
+
+  it('allowlists bg:openSidePanel for content scripts on Chrome and Firefox, enforces sender tab, and returns gesture errors', async () => {
+    // 1. Chrome content script -> calls chrome.sidePanel.open({ tabId: 42 })
+    installMockExtensionRuntime('chrome', CHROME_EXT_ID, `chrome-extension://${CHROME_EXT_ID}/`)
+    const openedChromeOpts: any[] = []
+    ;(globalThis as any).chrome.sidePanel = {
+      async open(opts: any) {
+        openedChromeOpts.push(opts)
+      }
+    }
+
+    const chromeContentSender: RuntimeSenderLike = {
+      id: CHROME_EXT_ID,
+      tab: { id: 42, windowId: 1, url: 'https://chatgpt.com/' },
+      url: 'https://chatgpt.com/'
+    }
+    const okChrome = await handleBgRequest({ type: 'bg:openSidePanel' }, chromeContentSender)
+    assert.equal(okChrome.ok, true)
+    assert.deepEqual(openedChromeOpts, [{ tabId: 42 }])
+
+    // Rejects untrusted sender
+    const badOrigin = await handleBgRequest(
+      { type: 'bg:openSidePanel' },
+      { id: 'other-extension-id', tab: { id: 42, url: 'https://chatgpt.com/' }, url: 'https://chatgpt.com/' }
+    )
+    assert.equal(badOrigin.ok, false)
+    assert.equal(badOrigin.error, 'Unauthorized sender')
+
+    // Rejects content-script sender without numeric tab.id
+    const missingTab = await handleBgRequest(
+      { type: 'bg:openSidePanel' },
+      { id: CHROME_EXT_ID, tab: { url: 'https://chatgpt.com/' }, url: 'https://chatgpt.com/' }
+    )
+    assert.equal(missingTab.ok, false)
+    assert.equal(missingTab.error, 'Missing sender tab')
+
+    // Propagates user-gesture rejection cleanly
+    ;(globalThis as any).chrome.sidePanel.open = async () => {
+      throw new Error('sidePanel.open() may only be called in response to a user gesture.')
+    }
+    const deniedChrome = await handleBgRequest({ type: 'bg:openSidePanel' }, chromeContentSender)
+    assert.equal(deniedChrome.ok, false)
+    assert.equal(deniedChrome.error, 'sidePanel.open() may only be called in response to a user gesture.')
+
+    // 2. Firefox content script -> calls browser.sidebarAction.open()
+    installMockExtensionRuntime('browser', FIREFOX_EXT_ID, `moz-extension://${FIREFOX_UUID}/`)
+    let firefoxOpenCalls = 0
+    ;(globalThis as any).browser.sidebarAction = {
+      toggle: () => {},
+      open: async () => {
+        firefoxOpenCalls += 1
+      }
+    }
+    const firefoxContentSender: RuntimeSenderLike = {
+      id: FIREFOX_EXT_ID,
+      tab: { id: 42, windowId: 1, url: 'https://claude.ai/' },
+      url: 'https://claude.ai/'
+    }
+    const okFirefox = await handleBgRequest({ type: 'bg:openSidePanel' }, firefoxContentSender)
+    assert.equal(okFirefox.ok, true)
+    assert.equal(firefoxOpenCalls, 1)
+  })
 })
