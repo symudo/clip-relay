@@ -8564,9 +8564,18 @@ mod tests {
         }
         ctx.input.push_shortcut(Shortcut::command('s'));
         ctx.frame(&mut target, &mut app);
+        // `cpui::Context::frame` may run a settle pass inside the same frame after `Ctrl+S`
+        // triggers `save_inline_edit()`, allowing a fast background save's `AppEvent::ItemEdited`
+        // to be drained before `frame()` returns. Either the draft is still retained with
+        // `saving == true`, or `ItemEdited` has already committed and closed the draft.
         assert!(
-            app.inline_edit.as_ref().is_some_and(|e| e.saving),
-            "Ctrl+S must retain draft with saving=true until background save succeeds"
+            app.inline_edit.as_ref().is_some_and(|e| e.saving)
+                || (app.inline_edit.is_none()
+                    && app
+                        .items
+                        .iter()
+                        .any(|it| it.id == item2.id && it.title == "Sprint 43 Release Prompt")),
+            "Ctrl+S must retain draft with saving=true until ItemEdited commits"
         );
 
         let deadline = Instant::now() + Duration::from_secs(3);
