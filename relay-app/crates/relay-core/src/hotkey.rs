@@ -497,7 +497,9 @@ impl ThreadCoordination {
 #[cfg(windows)]
 mod platform {
     use super::{HotkeySpec, HotkeyStatus, ThreadCoordination};
+    use crate::direct_paste::{capture_external_foreground_window, TargetWindow};
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::Duration;
@@ -562,6 +564,7 @@ mod platform {
     pub struct GlobalHotkeyManager {
         coord: ThreadCoordination,
         pending_rebind: Arc<Mutex<Option<RebindRequest>>>,
+        last_foreground_hwnd: Arc<AtomicUsize>,
         thread: Option<JoinHandle<()>>,
         configured: Option<HotkeySpec>,
         suspended: bool,
@@ -577,6 +580,8 @@ mod platform {
             let coord_bg = coord.clone();
             let pending_rebind: Arc<Mutex<Option<RebindRequest>>> = Arc::new(Mutex::new(None));
             let pending_bg = Arc::clone(&pending_rebind);
+            let last_foreground_hwnd = Arc::new(AtomicUsize::new(0));
+            let last_fg_bg = Arc::clone(&last_foreground_hwnd);
             let (ready_tx, ready_rx) = mpsc::channel::<HotkeyStatus>();
 
             let thread = std::thread::Builder::new()
@@ -606,6 +611,10 @@ mod platform {
                         }
                         if msg.message == WM_HOTKEY && msg.wParam == HOTKEY_ID as usize {
                             if !coord_bg.stop_requested() {
+                                let captured = capture_external_foreground_window()
+                                    .map(TargetWindow::raw)
+                                    .unwrap_or(0);
+                                last_fg_bg.store(captured, Ordering::SeqCst);
                                 on_trigger();
                             }
                         } else if msg.message == WM_REBIND_HOTKEY {
@@ -630,6 +639,7 @@ mod platform {
                         let mgr = Self {
                             coord,
                             pending_rebind,
+                            last_foreground_hwnd,
                             thread: Some(handle),
                             configured: initial,
                             suspended: false,
@@ -648,6 +658,7 @@ mod platform {
                         let mgr = Self {
                             coord,
                             pending_rebind,
+                            last_foreground_hwnd,
                             thread: Some(handle),
                             configured: initial,
                             suspended: false,
@@ -667,6 +678,7 @@ mod platform {
                     let mgr = Self {
                         coord,
                         pending_rebind,
+                        last_foreground_hwnd,
                         thread: None,
                         configured: initial,
                         suspended: false,
@@ -753,6 +765,11 @@ mod platform {
         pub fn status(&self) -> &HotkeyStatus {
             &self.status
         }
+
+        /// Take the external foreground window handle captured when `WM_HOTKEY` last fired.
+        pub fn take_captured_foreground_window(&self) -> Option<TargetWindow> {
+            TargetWindow::from_raw(self.last_foreground_hwnd.swap(0, Ordering::SeqCst))
+        }
     }
 
     impl Drop for GlobalHotkeyManager {
@@ -779,6 +796,7 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     use super::{HotkeySpec, HotkeyStatus};
+    use crate::direct_paste::TargetWindow;
 
     /// Non-Windows no-op stub that preserves API parity and tracks configured shortcut status.
     pub struct GlobalHotkeyManager {
@@ -842,6 +860,10 @@ mod platform {
 
         pub fn status(&self) -> &HotkeyStatus {
             &self.status
+        }
+
+        pub fn take_captured_foreground_window(&self) -> Option<TargetWindow> {
+            None
         }
     }
 }
@@ -933,6 +955,7 @@ mod tests {
     fn manager_lifecycle_starts_updates_and_drops_cleanly() {
         let initial = HotkeySpec::parse("Ctrl+Alt+F11").expect("valid");
         let (mut mgr, status) = GlobalHotkeyManager::start(Some(initial), || {});
+        assert_eq!(mgr.take_captured_foreground_window(), None);
         #[cfg(not(windows))]
         assert_eq!(
             status,

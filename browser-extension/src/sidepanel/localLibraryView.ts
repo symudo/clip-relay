@@ -49,6 +49,8 @@ interface LocalLibraryViewContext {
   libExtensionId: string
   libRefreshTimer: ReturnType<typeof setTimeout> | null
   libSearchTimer: ReturnType<typeof setTimeout> | null
+  libRenderedSeq: number
+  libRenderedIds: string[]
 }
 
 function libKindLabel(kind: NativeDbItemSummary['kind']): string {
@@ -164,17 +166,142 @@ function renderLocalLibraryLoadingPlaceholder(listEl: HTMLElement): void {
   listEl.appendChild(placeholder)
 }
 
+function createLocalLibraryRowElement(ctx: LocalLibraryViewContext, item: NativeDbItemSummary): HTMLDivElement {
+  const row = document.createElement('div')
+  row.className = 'lib-item-row'
+  row.dataset.itemId = item.id
+
+  const main = document.createElement('div')
+  main.className = 'lib-item-main'
+
+  const tile = document.createElement('span')
+  tile.className = `tile tile-sm ${libTintClass(item.kind)}`
+  tile.textContent = item.kind === 'image' ? '图' : item.kind === 'file' ? '件' : item.kind === 'text' ? '文' : '档'
+
+  const textBox = document.createElement('div')
+  textBox.className = 'lib-item-text'
+
+  const title = document.createElement('div')
+  title.className = 'lib-item-title'
+  title.title = item.title
+  title.textContent = `${item.pinned ? '★ ' : ''}${item.title}`
+
+  const meta = document.createElement('div')
+  meta.className = 'lib-item-meta tabular'
+  const tokenPart =
+    typeof item.estimated_tokens === 'number' && item.estimated_tokens > 0
+      ? ` · ${formatTokens(item.estimated_tokens)}`
+      : ''
+  meta.textContent = `${libKindLabel(item.kind)} · ${formatBytes(item.raw_size)} · ${item.file_count} 文件${tokenPart}`
+
+  textBox.appendChild(title)
+  textBox.appendChild(meta)
+  main.appendChild(tile)
+  main.appendChild(textBox)
+
+  const actions = document.createElement('div')
+  actions.className = 'lib-item-actions'
+
+  const hasRedactedMarker = item.title.includes('[REDACTED:') || (item.preview_text ?? '').includes('[REDACTED:')
+  const actionLabels = formatLocalLibraryRowActionLabels(item.title, hasRedactedMarker)
+  const injectBtn = document.createElement('button')
+  injectBtn.type = 'button'
+  injectBtn.className = 'btn btn-primary btn-sm'
+  injectBtn.dataset.redactSecrets = hasRedactedMarker ? '1' : '0'
+  injectBtn.textContent = hasRedactedMarker ? '脱敏注入' : '注入'
+  injectBtn.setAttribute('aria-label', actionLabels.inject)
+  injectBtn.title = hasRedactedMarker
+    ? '该条目含疑似密钥：出站自动脱敏后注入当前 AI 对话（不修改本地原件）'
+    : '按当前还原模式直接注入当前 AI 对话'
+  injectBtn.addEventListener('click', () => {
+    void handleLocalLibraryExport(ctx, item, 'inject', injectBtn, injectBtn.dataset.redactSecrets === '1')
+  })
+
+  const loadBtn = document.createElement('button')
+  loadBtn.type = 'button'
+  loadBtn.className = 'btn btn-secondary btn-sm'
+  loadBtn.textContent = '工作台'
+  loadBtn.setAttribute('aria-label', actionLabels.load)
+  loadBtn.title = '载入工作台预览、筛选文件或一键脱敏'
+  loadBtn.addEventListener('click', () => {
+    void handleLocalLibraryExport(ctx, item, 'workbench', loadBtn, false)
+  })
+
+  actions.appendChild(injectBtn)
+  actions.appendChild(loadBtn)
+
+  row.appendChild(main)
+  row.appendChild(actions)
+  return row
+}
+
+function syncLocalLibraryLoadMoreFooter(
+  ctx: LocalLibraryViewContext,
+  listEl: HTMLElement,
+  snapshot: LocalLibraryStateSnapshot
+): void {
+  const existingFooter = listEl.querySelector<HTMLDivElement>('.lib-load-more-row')
+  if (!snapshot.hasMore) {
+    existingFooter?.remove()
+    return
+  }
+
+  const remaining = Math.max(0, snapshot.totalMatched - snapshot.items.length)
+  const label = snapshot.loadingMore
+    ? '加载更多中…'
+    : snapshot.loadMoreError
+      ? '加载失败，点击重试'
+      : remaining > 0
+        ? `加载更多（剩余 ${remaining} 条）`
+        : '加载更多'
+
+  if (existingFooter) {
+    const btn = existingFooter.querySelector<HTMLButtonElement>('#btn-lib-load-more')
+    if (btn) {
+      btn.disabled = snapshot.loadingMore
+      btn.setAttribute('aria-busy', snapshot.loadingMore ? 'true' : 'false')
+      btn.textContent = label
+    }
+    if (listEl.lastElementChild !== existingFooter) {
+      listEl.appendChild(existingFooter)
+    }
+    return
+  }
+
+  const footer = document.createElement('div')
+  footer.className = 'lib-load-more-row'
+  const btn = document.createElement('button')
+  btn.id = 'btn-lib-load-more'
+  btn.type = 'button'
+  btn.className = 'btn btn-secondary btn-sm lib-load-more-btn'
+  btn.disabled = snapshot.loadingMore
+  btn.setAttribute('aria-busy', snapshot.loadingMore ? 'true' : 'false')
+  btn.textContent = label
+  btn.addEventListener('click', () => {
+    void ctx.libController.loadMore()
+  })
+  footer.appendChild(btn)
+  listEl.appendChild(footer)
+}
+
 function renderLocalLibraryList(
   ctx: LocalLibraryViewContext,
   snapshot: LocalLibraryStateSnapshot = ctx.libController.getSnapshot()
 ): void {
   const listEl = $('lib-item-list')
-  listEl.innerHTML = ''
   if (snapshot.loading && snapshot.items.length === 0) {
+    ctx.libRenderedSeq = -1
+    ctx.libRenderedIds = []
+    listEl.innerHTML = ''
+    listEl.scrollTop = 0
     renderLocalLibraryLoadingPlaceholder(listEl)
     return
   }
   if (snapshot.items.length === 0) {
+    ctx.libRenderedSeq = -1
+    ctx.libRenderedIds = []
+    listEl.innerHTML = ''
+    listEl.scrollTop = 0
     const emptyState = resolveLocalLibraryEmptyState(snapshot)
     const empty = document.createElement('div')
     empty.className = 'empty-state'
@@ -208,72 +335,51 @@ function renderLocalLibraryList(
     return
   }
 
+  const canAppend =
+    ctx.libRenderedSeq === snapshot.requestSeq &&
+    ctx.libRenderedIds.length > 0 &&
+    snapshot.items.length >= ctx.libRenderedIds.length &&
+    ctx.libRenderedIds.every((id, idx) => snapshot.items[idx]?.id === id)
+
+  if (canAppend) {
+    if (snapshot.items.length > ctx.libRenderedIds.length) {
+      const existingFooter = listEl.querySelector<HTMLDivElement>('.lib-load-more-row')
+      const frag = document.createDocumentFragment()
+      for (let i = ctx.libRenderedIds.length; i < snapshot.items.length; i++) {
+        const item = snapshot.items[i]
+        frag.appendChild(createLocalLibraryRowElement(ctx, item))
+        ctx.libRenderedIds.push(item.id)
+      }
+      if (existingFooter) {
+        listEl.insertBefore(frag, existingFooter)
+      } else {
+        listEl.appendChild(frag)
+      }
+    }
+    syncLocalLibraryLoadMoreFooter(ctx, listEl, snapshot)
+    return
+  }
+
+  const preserveScroll = snapshot.trigger === 'db_changed'
+  const prevScrollTop = preserveScroll ? listEl.scrollTop : 0
+  listEl.innerHTML = ''
+  const frag = document.createDocumentFragment()
   for (const item of snapshot.items) {
-    const row = document.createElement('div')
-    row.className = 'lib-item-row'
-
-    const main = document.createElement('div')
-    main.className = 'lib-item-main'
-
-    const tile = document.createElement('span')
-    tile.className = `tile tile-sm ${libTintClass(item.kind)}`
-    tile.textContent = item.kind === 'image' ? '图' : item.kind === 'file' ? '件' : item.kind === 'text' ? '文' : '档'
-
-    const textBox = document.createElement('div')
-    textBox.className = 'lib-item-text'
-
-    const title = document.createElement('div')
-    title.className = 'lib-item-title'
-    title.title = item.title
-    title.textContent = `${item.pinned ? '★ ' : ''}${item.title}`
-
-    const meta = document.createElement('div')
-    meta.className = 'lib-item-meta tabular'
-    const tokenPart =
-      typeof item.estimated_tokens === 'number' && item.estimated_tokens > 0
-        ? ` · ${formatTokens(item.estimated_tokens)}`
-        : ''
-    meta.textContent = `${libKindLabel(item.kind)} · ${formatBytes(item.raw_size)} · ${item.file_count} 文件${tokenPart}`
-
-    textBox.appendChild(title)
-    textBox.appendChild(meta)
-    main.appendChild(tile)
-    main.appendChild(textBox)
-
-    const actions = document.createElement('div')
-    actions.className = 'lib-item-actions'
-
-    const hasRedactedMarker = item.title.includes('[REDACTED:') || (item.preview_text ?? '').includes('[REDACTED:')
-    const actionLabels = formatLocalLibraryRowActionLabels(item.title, hasRedactedMarker)
-    const injectBtn = document.createElement('button')
-    injectBtn.type = 'button'
-    injectBtn.className = 'btn btn-primary btn-sm'
-    injectBtn.dataset.redactSecrets = hasRedactedMarker ? '1' : '0'
-    injectBtn.textContent = hasRedactedMarker ? '脱敏注入' : '注入'
-    injectBtn.setAttribute('aria-label', actionLabels.inject)
-    injectBtn.title = hasRedactedMarker
-      ? '该条目含疑似密钥：出站自动脱敏后注入当前 AI 对话（不修改本地原件）'
-      : '按当前还原模式直接注入当前 AI 对话'
-    injectBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(ctx, item, 'inject', injectBtn, injectBtn.dataset.redactSecrets === '1')
-    })
-
-    const loadBtn = document.createElement('button')
-    loadBtn.type = 'button'
-    loadBtn.className = 'btn btn-secondary btn-sm'
-    loadBtn.textContent = '工作台'
-    loadBtn.setAttribute('aria-label', actionLabels.load)
-    loadBtn.title = '载入工作台预览、筛选文件或一键脱敏'
-    loadBtn.addEventListener('click', () => {
-      void handleLocalLibraryExport(ctx, item, 'workbench', loadBtn, false)
-    })
-
-    actions.appendChild(injectBtn)
-    actions.appendChild(loadBtn)
-
-    row.appendChild(main)
-    row.appendChild(actions)
-    listEl.appendChild(row)
+    frag.appendChild(createLocalLibraryRowElement(ctx, item))
+  }
+  listEl.appendChild(frag)
+  ctx.libRenderedSeq = snapshot.requestSeq
+  ctx.libRenderedIds = snapshot.items.map((item) => item.id)
+  syncLocalLibraryLoadMoreFooter(ctx, listEl, snapshot)
+  if (preserveScroll) {
+    listEl.scrollTop = prevScrollTop
+  } else if (
+    snapshot.trigger === 'filter' ||
+    snapshot.trigger === 'search' ||
+    snapshot.trigger === 'reset' ||
+    snapshot.trigger === 'manual'
+  ) {
+    listEl.scrollTop = 0
   }
 }
 
@@ -515,6 +621,15 @@ function bindLocalLibraryEvents(ctx: LocalLibraryViewContext): void {
       void refreshLocalLibrary(ctx, 'search', true)
     }, 220)
   })
+  const libListEl = $('lib-item-list')
+  libListEl.addEventListener('scroll', () => {
+    if (ctx.deps.isDemoMode) return
+    const snap = ctx.libController.getSnapshot()
+    if (!snap.connected || !snap.hasMore || snap.loading || snap.loadingMore || snap.loadMoreError) return
+    if (libListEl.scrollTop + libListEl.clientHeight >= libListEl.scrollHeight - 80) {
+      void ctx.libController.loadMore()
+    }
+  })
   $('btn-copy-ext-id').addEventListener('click', async () => {
     let extId = ctx.libExtensionId
     if (!extId && !ctx.deps.isDemoMode) {
@@ -542,17 +657,22 @@ export function createLocalLibraryView(deps: LocalLibraryViewDeps): LocalLibrary
     libController: null as unknown as LocalLibraryQueryController,
     libExtensionId: '',
     libRefreshTimer: null,
-    libSearchTimer: null
+    libSearchTimer: null,
+    libRenderedSeq: -1,
+    libRenderedIds: []
   }
 
   ctx.libController = new LocalLibraryQueryController(
     {
       getStatus: () => sendRuntimeMessage<{ ok: boolean; status?: NativeBridgeStatus }>({ type: 'bg:nativeStatus' }),
-      listItems: ({ kind, query }) =>
+      listItems: ({ kind, query, offset, limit, includeStats }) =>
         sendRuntimeMessage<BgNativeListResponse>({
           type: 'bg:nativeListItems',
           kind,
-          query
+          query,
+          offset,
+          limit,
+          includeStats
         })
     },
     {
